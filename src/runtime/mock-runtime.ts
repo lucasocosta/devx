@@ -1,0 +1,177 @@
+import type { AgentRuntime, StageRunRequest, StageRunResponse } from "./agent-runtime.js";
+
+export interface ScriptedStageBehavior {
+  output?: string;
+  chunks?: string[];
+  status?: "passed" | "failed";
+  error?: string;
+  /**
+   * Simulates the model dynamically invoking optional skills via SkillProvider.readSkill()
+   * at runtime!
+   */
+  invokeSkills?: string[];
+  /**
+   * Simulates tool execution events during the stage.
+   */
+  tools?: Array<{ name: string; argsSummary?: string; success?: boolean; error?: string }>;
+  /**
+   * Simulates subagent delegation events during the stage.
+   */
+  subagents?: Array<{ name: string; displayName?: string; success?: boolean }>;
+  /**
+   * Optional tiny delay (ms) for TUI animations in demo mode; defaults to 0ms in tests.
+   */
+  delayMs?: number;
+}
+
+export type StageScriptHandler =
+  | ScriptedStageBehavior
+  | ((request: StageRunRequest) => ScriptedStageBehavior | Promise<ScriptedStageBehavior>);
+
+export interface MockAgentRuntimeOptions {
+  /**
+   * Keyed by `"stageId"` or `"stageId#attempt"` (e.g. `"test#1"` fails, `"test#2"` passes).
+   */
+  scripts?: Record<string, StageScriptHandler>;
+  defaultDelayMs?: number;
+}
+
+export class MockAgentRuntime implements AgentRuntime {
+  readonly name = "mock-deterministic";
+  readonly calls: StageRunRequest[] = [];
+  private readonly scripts: Record<string, StageScriptHandler>;
+  private readonly defaultDelayMs: number;
+
+  constructor(options: MockAgentRuntimeOptions = {}) {
+    this.scripts = options.scripts ?? {};
+    this.defaultDelayMs = options.defaultDelayMs ?? 0;
+  }
+
+  async executeStage(request: StageRunRequest): Promise<StageRunResponse> {
+    this.calls.push(request);
+
+    const attemptKey = `${request.stageId}#${request.attempt}`;
+    const handler = this.scripts[attemptKey] ?? this.scripts[request.stageId];
+
+    const behavior: ScriptedStageBehavior = handler
+      ? typeof handler === "function"
+        ? await handler(request)
+        : handler
+      : buildDefaultMockBehavior(request);
+
+    const delayMs = behavior.delayMs ?? this.defaultDelayMs;
+    const invokedSkills = new Set<string>(request.requiredSkills.map((s) => s.metadata.name));
+
+    for (const skillName of behavior.invokeSkills ?? []) {
+      const content = await request.skillProvider.readSkill(skillName, {
+        signal: new AbortController().signal,
+      });
+      if (content !== null && content !== undefined) {
+        invokedSkills.add(skillName);
+        request.emit({
+          type: "skill.invoked",
+          timestamp: new Date().toISOString(),
+          stageId: request.stageId,
+          skillName,
+          trigger: "agent-invoked",
+        });
+      }
+    }
+
+    for (let i = 0; i < (behavior.tools ?? []).length; i++) {
+      const tool = behavior.tools![i]!;
+      const toolCallId = `mock-tc-${request.stageId}-${request.attempt}-${i + 1}`;
+      request.emit({
+        type: "tool.started",
+        timestamp: new Date().toISOString(),
+        stageId: request.stageId,
+        agentId: request.agent.id,
+        toolCallId,
+        toolName: tool.name,
+        argsSummary: tool.argsSummary,
+      });
+      if (delayMs > 0) await sleep(delayMs);
+      request.emit({
+        type: "tool.completed",
+        timestamp: new Date().toISOString(),
+        stageId: request.stageId,
+        agentId: request.agent.id,
+        toolCallId,
+        toolName: tool.name,
+        success: tool.success ?? true,
+        error: tool.error,
+      });
+    }
+
+    for (const sub of behavior.subagents ?? []) {
+      request.emit({
+        type: "subagent.started",
+        timestamp: new Date().toISOString(),
+        stageId: request.stageId,
+        agentName: sub.name,
+        displayName: sub.displayName ?? sub.name,
+      });
+      if (delayMs > 0) await sleep(delayMs);
+      request.emit({
+        type: "subagent.completed",
+        timestamp: new Date().toISOString(),
+        stageId: request.stageId,
+        agentName: sub.name,
+        success: sub.success ?? true,
+      });
+    }
+
+    const chunks = behavior.chunks ?? (behavior.output ? [behavior.output] : []);
+    let output = "";
+    for (const chunk of chunks) {
+      output += chunk;
+      request.emit({
+        type: "agent.delta",
+        timestamp: new Date().toISOString(),
+        stageId: request.stageId,
+        agentId: request.agent.id,
+        content: chunk,
+      });
+      if (delayMs > 0) await sleep(delayMs);
+    }
+
+    request.emit({
+      type: "agent.message",
+      timestamp: new Date().toISOString(),
+      stageId: request.stageId,
+      agentId: request.agent.id,
+      content: output,
+    });
+
+    return {
+      status: behavior.status ?? "passed",
+      output,
+      invokedSkills: Array.from(invokedSkills),
+      error: behavior.error,
+    };
+  }
+}
+
+function buildDefaultMockBehavior(request: StageRunRequest): ScriptedStageBehavior {
+  const skillsLabel =
+    request.requiredSkills.map((s) => s.metadata.name).join(", ") || "none";
+  return {
+    tools: [
+      {
+        name: "workspace_inspect",
+        argsSummary: `{"cwd":"${request.sandbox.workingDirectory}"}`,
+        success: true,
+      },
+    ],
+    chunks: [
+      `[${request.agent.name}] Stage "${request.stageId}" (attempt ${request.attempt})\n`,
+      `Loaded skills: ${skillsLabel}\n`,
+      `Completed successfully for workflow "${request.workflowId}".`,
+    ],
+    status: "passed",
+  };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}

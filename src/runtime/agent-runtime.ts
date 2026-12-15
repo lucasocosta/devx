@@ -1,0 +1,43 @@
+import type { SkillProvider } from "@microsoft/copilot-sdk";
+import type { AgentDefinition, LoadedSkill } from "../core/schemas.js";
+import type { HarnessEvent } from "../core/types.js";
+import type { SandboxContext } from "../sandbox/sandbox.js";
+
+export interface StageRunRequest {
+  workflowId: string;
+  stageId: string;
+  attempt: number;
+  prompt: string;
+  agent: AgentDefinition;
+  subagents: AgentDefinition[];
+  /**
+   * Skills eagerly loaded on demand for this stage (stage.skills + agent.default_skills).
+   */
+  requiredSkills: LoadedSkill[];
+  /**
+   * Optional skill IDs exposed via the lazy SkillProvider so the model can invoke them on demand.
+   */
+  optionalSkillIds: string[];
+  /**
+   * Scoped lazy Copilot SDK 2.0 SkillProvider containing only this stage's allowed skills.
+   */
+  skillProvider: SkillProvider;
+  sandbox: SandboxContext;
+  model?: string;
+  timeoutMs?: number;
+  emit: (event: HarnessEvent) => void;
+}
+
+export interface StageRunResponse {
+  status: "passed" | "failed";
+  output: string;
+  invokedSkills: string[];
+  error?: string;
+}
+
+export interface AgentRuntime {
+  readonly name: string;
+  start?(): Promise<void>;
+  executeStage(request: StageRunRequest): Promise<StageRunResponse>;
+  stop?(): Promise<void>;
+}

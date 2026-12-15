@@ -1,0 +1,56 @@
+import { readFile } from "node:fs/promises";
+import { parse as parseTomlRaw } from "smol-toml";
+import type { z } from "zod";
+
+export class TomlValidationError extends Error {
+  readonly filePath?: string;
+  readonly issues: string[];
+
+  constructor(message: string, issues: string[] = [], filePath?: string) {
+    super(message);
+    this.name = "TomlValidationError";
+    this.filePath = filePath;
+    this.issues = issues;
+  }
+}
+
+export function parseTomlString<T>(
+  content: string,
+  schema: z.ZodType<T>,
+  filePath?: string,
+): T {
+  let raw: unknown;
+  try {
+    raw = parseTomlRaw(content);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new TomlValidationError(
+      `Invalid TOML syntax${filePath ? ` in ${filePath}` : ""}: ${detail}`,
+      [detail],
+      filePath,
+    );
+  }
+
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    const issues = parsed.error.issues.map((issue) => {
+      const loc = issue.path.length > 0 ? issue.path.join(".") : "<root>";
+      return `${loc}: ${issue.message}`;
+    });
+    throw new TomlValidationError(
+      `Schema validation failed${filePath ? ` in ${filePath}` : ""}:\n  - ${issues.join("\n  - ")}`,
+      issues,
+      filePath,
+    );
+  }
+
+  return parsed.data;
+}
+
+export async function parseTomlFile<T>(
+  filePath: string,
+  schema: z.ZodType<T>,
+): Promise<T> {
+  const content = await readFile(filePath, "utf8");
+  return parseTomlString(content, schema, filePath);
+}

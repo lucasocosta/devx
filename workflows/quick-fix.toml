@@ -1,0 +1,67 @@
+id = "quick-fix"
+name = "Quick Fix"
+description = "Streamlined workflow for small bug fixes, typos, and targeted edits."
+version = "1.0"
+
+[routing]
+complexities = ["simple"]
+keywords = ["typo", "hotfix", "quick fix", "rename", "corrigir texto"]
+priority = 10
+
+[[stages]]
+id = "implement"
+title = "Implement Fix"
+description = "Locate the target code and apply a minimal, clean fix."
+agent = "developer"
+skills = ["typescript-engineering"]
+optional_skills = ["repo-analysis"]
+artifact_key = "implementation"
+gate = "none"
+max_attempts = 2
+prompt_template = """
+Apply a minimal, safe fix for the following developer task:
+{{task}}
+
+If revision or test failure feedback was provided, address it directly:
+{{feedback}}
+"""
+
+[[stages]]
+id = "test"
+title = "Verify Fix"
+description = "Run targeted tests to validate the fix without regressions."
+agent = "tester"
+skills = ["automated-testing"]
+artifact_key = "test_report"
+gate = "none"
+max_attempts = 2
+on_fail = "implement"
+prompt_template = """
+Verify the quick fix for:
+{{task}}
+
+Implementation summary:
+{{artifacts.implementation}}
+
+Run relevant tests and report STATUS: PASS or STATUS: FAIL with details.
+"""
+
+[[stages]]
+id = "review"
+title = "Final Check"
+description = "Quick diff review before handing off to the developer."
+agent = "reviewer"
+skills = ["code-review"]
+artifact_key = "review"
+gate = "approval"
+gate_message = "Approve quick-fix changes or request adjustments."
+on_reject = "implement"
+prompt_template = """
+Review the quick fix and test report:
+
+Implementation:
+{{artifacts.implementation}}
+
+Tests:
+{{artifacts.test_report}}
+"""

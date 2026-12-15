@@ -1,0 +1,93 @@
+id = "architecture"
+name = "Architecture & High-Risk Change"
+description = "Deep multi-agent workflow for refactors, security-sensitive features, migrations, and sandbox/infrastructure work."
+version = "1.0"
+
+[routing]
+complexities = ["complex"]
+keywords = ["architecture", "arquitetura", "refactor", "security", "kubernetes", "migration", "sandbox"]
+priority = 15
+
+[[stages]]
+id = "architecture-plan"
+title = "Architecture & Risk Plan"
+description = "Deep codebase investigation, ADR-style design, and phased rollout plan."
+agent = "architect"
+skills = ["repo-analysis", "implementation-planning"]
+optional_skills = ["security-audit"]
+artifact_key = "plan"
+gate = "approval"
+gate_message = "Critical decision gate: review architecture plan and risks before implementation."
+on_reject = "architecture-plan"
+max_attempts = 4
+prompt_template = """
+Analyze the codebase deeply and produce an architectural plan for:
+{{task}}
+
+Address modularity, backwards compatibility, security boundaries, and rollback strategy.
+Revision feedback (if any):
+{{feedback}}
+"""
+
+[[stages]]
+id = "implement"
+title = "Modular Implementation"
+description = "Execute the architectural plan with subagent assistance as needed."
+agent = "developer"
+subagents = ["tester"]
+skills = ["typescript-engineering"]
+optional_skills = ["repo-analysis", "security-audit"]
+artifact_key = "implementation"
+gate = "none"
+max_attempts = 3
+prompt_template = """
+Implement the approved architectural plan:
+{{artifacts.plan}}
+
+Original task: {{task}}
+Feedback / failure diagnostics (if any):
+{{feedback}}
+"""
+
+[[stages]]
+id = "verify"
+title = "Comprehensive Verification"
+description = "Run unit, contract, and integration checks."
+agent = "tester"
+skills = ["automated-testing"]
+artifact_key = "test_report"
+gate = "none"
+max_attempts = 3
+on_fail = "implement"
+prompt_template = """
+Execute comprehensive automated verification for:
+{{task}}
+
+Architecture Plan:
+{{artifacts.plan}}
+
+Implementation:
+{{artifacts.implementation}}
+
+Include STATUS: FAIL if any verification fails.
+"""
+
+[[stages]]
+id = "security-review"
+title = "Security & Architecture Review"
+description = "Full code and security audit before final approval."
+agent = "reviewer"
+skills = ["code-review", "security-audit"]
+artifact_key = "review"
+gate = "approval"
+gate_message = "Final sign-off required after security and architecture review."
+on_reject = "implement"
+max_attempts = 3
+prompt_template = """
+Conduct a strict architectural and security review for:
+{{task}}
+
+Plan: {{artifacts.plan}}
+Implementation: {{artifacts.implementation}}
+Verification: {{artifacts.test_report}}
+"""

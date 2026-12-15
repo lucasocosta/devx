@@ -1,0 +1,183 @@
+export type TaskComplexity = "simple" | "standard" | "complex";
+
+export type GateMode = "none" | "approval";
+
+export type GateAction = "approve" | "revise" | "skip" | "abort";
+
+export interface GateDecision {
+  action: GateAction;
+  feedback?: string;
+}
+
+export interface HumanApprovalRequest {
+  workflowId: string;
+  stageId: string;
+  stageTitle: string;
+  agentId: string;
+  attempt: number;
+  summary: string;
+  output: string;
+  loadedSkills: string[];
+}
+
+export type HumanApprovalHandler = (
+  request: HumanApprovalRequest,
+) => Promise<GateDecision> | GateDecision;
+
+export type StageStatus =
+  | "pending"
+  | "running"
+  | "awaiting_approval"
+  | "completed"
+  | "failed"
+  | "skipped";
+
+export interface LoadedResourceEvent {
+  kind: "agent" | "skill";
+  id: string;
+  stageId: string;
+  trigger: "stage-required" | "stage-optional" | "agent-default" | "runtime-on-demand";
+  fromCache: boolean;
+  sourcePath: string;
+  timestamp: string;
+}
+
+export interface StageExecutionResult {
+  stageId: string;
+  agentId: string;
+  status: "passed" | "failed" | "skipped" | "aborted";
+  output: string;
+  attempt: number;
+  loadedAgents: string[];
+  loadedSkills: string[];
+  invokedSkills: string[];
+  durationMs: number;
+  error?: string;
+}
+
+export interface WorkflowRunState {
+  runId: string;
+  task: string;
+  workflowId: string;
+  workflowName: string;
+  complexity: TaskComplexity;
+  status: "idle" | "running" | "awaiting_approval" | "completed" | "failed" | "aborted";
+  currentStageId?: string;
+  stageStatuses: Record<string, StageStatus>;
+  stageResults: StageExecutionResult[];
+  artifacts: Record<string, string>;
+  loadHistory: LoadedResourceEvent[];
+  startedAt: string;
+  finishedAt?: string;
+}
+
+export type HarnessEvent =
+  | {
+      type: "workflow.started";
+      timestamp: string;
+      runId: string;
+      workflowId: string;
+      workflowName: string;
+      complexity: TaskComplexity;
+      task: string;
+      stages: Array<{ id: string; title: string; agent: string; gate: GateMode }>;
+    }
+  | {
+      type: "stage.started";
+      timestamp: string;
+      stageId: string;
+      stageTitle: string;
+      agentId: string;
+      attempt: number;
+      requiredSkills: string[];
+      optionalSkills: string[];
+      subagents: string[];
+    }
+  | {
+      type: "resource.loaded";
+      timestamp: string;
+      resource: LoadedResourceEvent;
+    }
+  | {
+      type: "agent.delta";
+      timestamp: string;
+      stageId: string;
+      agentId: string;
+      content: string;
+    }
+  | {
+      type: "agent.message";
+      timestamp: string;
+      stageId: string;
+      agentId: string;
+      content: string;
+    }
+  | {
+      type: "tool.started";
+      timestamp: string;
+      stageId: string;
+      agentId: string;
+      toolCallId: string;
+      toolName: string;
+      argsSummary?: string;
+    }
+  | {
+      type: "tool.completed";
+      timestamp: string;
+      stageId: string;
+      agentId: string;
+      toolCallId: string;
+      toolName: string;
+      success: boolean;
+      error?: string;
+    }
+  | {
+      type: "skill.invoked";
+      timestamp: string;
+      stageId: string;
+      skillName: string;
+      trigger: string;
+    }
+  | {
+      type: "subagent.started";
+      timestamp: string;
+      stageId: string;
+      agentName: string;
+      displayName: string;
+    }
+  | {
+      type: "subagent.completed";
+      timestamp: string;
+      stageId: string;
+      agentName: string;
+      success: boolean;
+    }
+  | {
+      type: "gate.requested";
+      timestamp: string;
+      request: HumanApprovalRequest;
+    }
+  | {
+      type: "gate.resolved";
+      timestamp: string;
+      stageId: string;
+      decision: GateDecision;
+    }
+  | {
+      type: "human.intervention";
+      timestamp: string;
+      stageId?: string;
+      message: string;
+    }
+  | {
+      type: "stage.completed";
+      timestamp: string;
+      result: StageExecutionResult;
+    }
+  | {
+      type: "workflow.completed";
+      timestamp: string;
+      state: WorkflowRunState;
+    };
+
+export type HarnessEventListener = (event: HarnessEvent) => void;

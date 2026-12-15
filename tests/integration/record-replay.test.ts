@@ -1,0 +1,89 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  MockAgentRuntime,
+  RecordReplayRuntime,
+  createHarness,
+  type HarnessEvent,
+} from "../../src/index.js";
+
+const REPO_ROOT = process.cwd();
+
+describe("Record & Replay cassette testing harness", () => {
+  it("records a workflow execution to disk and replays it offline identically in milliseconds", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "devx-cassette-"));
+    const cassettePath = path.join(tmpDir, "quick-fix.cassette.json");
+
+    try {
+      // 1. Record pass (in real use, innerRuntime is CopilotSdkRuntime)
+      const sourceRuntime = new MockAgentRuntime({
+        scripts: {
+          implement: {
+            chunks: ["Patching ", "target file..."],
+            invokeSkills: ["repo-analysis"],
+            tools: [{ name: "edit", argsSummary: "README.md" }],
+          },
+          test: {
+            output: "STATUS: PASS - all checks green",
+          },
+          review: {
+            output: "Approved cleanly.",
+          },
+        },
+      });
+
+      const recorder = new RecordReplayRuntime({
+        mode: "record",
+        cassettePath,
+        innerRuntime: sourceRuntime,
+      });
+
+      const recordHarness = createHarness({
+        workingDirectory: REPO_ROOT,
+        runtime: recorder,
+      });
+
+      const recordedState = await recordHarness.engine.run({
+        task: "Fix typo in README",
+        workflowId: "quick-fix",
+        workingDirectory: REPO_ROOT,
+        autoApprove: true,
+      });
+      expect(recordedState.status).toBe("completed");
+
+      // 2. Replay pass (100% offline, zero LLM calls, deterministic events)
+      const replayer = new RecordReplayRuntime({
+        mode: "replay",
+        cassettePath,
+      });
+
+      const replayHarness = createHarness({
+        workingDirectory: REPO_ROOT,
+        runtime: replayer,
+      });
+
+      const replayedEvents: HarnessEvent[] = [];
+      replayHarness.engine.subscribe((e) => replayedEvents.push(e));
+
+      const t0 = Date.now();
+      const replayedState = await replayHarness.engine.run({
+        task: "Fix typo in README",
+        workflowId: "quick-fix",
+        workingDirectory: REPO_ROOT,
+        autoApprove: true,
+      });
+      const elapsedMs = Date.now() - t0;
+
+      expect(replayedState.status).toBe("completed");
+      expect(replayedState.artifacts).toEqual(recordedState.artifacts);
+      expect(replayHarness.skillRegistry.getLoadedIds()).toContain("repo-analysis");
+      expect(replayedEvents.some((e) => e.type === "skill.invoked")).toBe(true);
+      expect(replayedEvents.some((e) => e.type === "tool.started")).toBe(true);
+      expect(elapsedMs).toBeLessThan(1000);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
