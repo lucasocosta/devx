@@ -137,3 +137,34 @@ it.each([["", 1], ["talvez\n", 1], ["a\na\n", 0]] as const)(
     expect(child.stdout).toContain(status ? "workflow abortado" : "workflow concluído");
   },
 );
+
+it("salva, lista, sobrescreve e remove o nível de raciocínio sem alterar o modelo", async () => {
+  const dir = await mkdtemp(path.join(process.cwd(), ".teste-effort-"));
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  const run = (...args: string[]) => runCli([...args, "--mock", "--cwd", dir]);
+  try {
+    expect(() => parseCliArgs(["--effort", "alto"])).toThrow("--effort");
+    expect(parseCliArgs(["--effort", "auto"]).effort).toBe("auto");
+    expect(await run("models", "set", "gpt-5.4")).toBe(0);
+    expect(await run("models", "effort", "medium")).toBe(0);
+    expect(await run("models", "effort", "developer=high")).toBe(0);
+    expect(await run("models", "effort", "developer=invalido")).toBe(1);
+    expect(await run("models")).toBe(0);
+    for (const msg of ["raciocínio: low, medium, high, xhigh", "Effort padrão atual: medium", "Effort de developer: high"]) {
+      expect(log).toHaveBeenCalledWith(expect.stringContaining(msg));
+    }
+    expect(await run("run", "teste", "-w", "quick-fix", "--headless", "-y", "-e", "xhigh")).toBe(0);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("modelo=gpt-5.4, effort=xhigh"));
+    expect(await run("models", "effort", "reset", "developer")).toBe(0);
+    expect(await run("models", "effort", "auto")).toBe(0);
+    const { config } = await loadDevxConfig(dir, dir);
+    expect(config.default_model).toBe("gpt-5.4");
+    expect(config.agent_efforts).toEqual({});
+    expect(config.default_reasoning_effort).toBeUndefined();
+  } finally {
+    log.mockRestore();
+    error.mockRestore();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

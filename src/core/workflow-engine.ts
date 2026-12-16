@@ -1,7 +1,7 @@
 import { statusLabels, complexityLabels } from "./labels.js";
 import { randomUUID } from "node:crypto";
 import type { AgentRegistry } from "./agent-registry.js";
-import type { LoadedSkill } from "./schemas.js";
+import type { LoadedSkill, ReasoningEffort, AgentDefinition } from "./schemas.js";
 import type { SkillRegistry } from "./skill-registry.js";
 import type {
   GateDecision,
@@ -16,7 +16,7 @@ import type {
   WorkflowRunState,
 } from "./types.js";
 import type { WorkflowRegistry } from "./workflow-registry.js";
-import type { AgentRuntime } from "../runtime/agent-runtime.js";
+import type { AgentRuntime, RuntimeModelInfo } from "../runtime/agent-runtime.js";
 import type { ExecutionSandbox } from "../sandbox/sandbox.js";
 import { LocalSandbox } from "../sandbox/local-sandbox.js";
 import type { IntegrationProvider } from "../integrations/provider.js";
@@ -37,6 +37,9 @@ export interface WorkflowRunOptions {
   workflowId?: string;
   complexityOverride?: TaskComplexity;
   modelOverride?: string;
+  reasoningEffortOverride?: ReasoningEffort | "auto";
+  defaultReasoningEffort?: ReasoningEffort;
+  agentEffortOverrides?: Record<string, ReasoningEffort>;
   defaultModel?: string;
   agentModelOverrides?: Record<string, string>;
   approvalHandler?: HumanApprovalHandler;
@@ -226,6 +229,7 @@ export class WorkflowEngine {
 
     const agentModel = (id: string) => options.agentModelOverrides && Object.hasOwn(options.agentModelOverrides, id)
       ? options.agentModelOverrides[id] : undefined;
+    let catalog: RuntimeModelInfo[] | undefined;
     const stageAttempts = new Map<string, number>();
     const feedbackByStage = new Map<string, string>();
     const maxTotalSteps = options.maxTotalSteps ?? 20;
@@ -288,11 +292,12 @@ export class WorkflowEngine {
         const stageLoadedSkills: string[] = [];
 
         const recordLoaded = (event: LoadedResourceEvent) => {
+          if (event.kind === "skill" && stageLoadedSkills.includes(event.id)) return;
           state.loadHistory.push(event);
           if (event.kind === "agent" && !stageLoadedAgents.includes(event.id)) {
             stageLoadedAgents.push(event.id);
           }
-          if (event.kind === "skill" && !stageLoadedSkills.includes(event.id)) {
+          if (event.kind === "skill") {
             stageLoadedSkills.push(event.id);
           }
           this.emit({
@@ -309,6 +314,33 @@ export class WorkflowEngine {
           onLoaded: recordLoaded,
         });
 
+        const effectiveModel =
+          options.modelOverride ??
+          stage.model ??
+          workflow.default_model ??
+          agentModel(primaryAgent.id) ??
+          primaryAgent.model ??
+          options.defaultModel;
+
+        const effortFor = async (agent: AgentDefinition, model?: string) => {
+          const perAgent = options.agentEffortOverrides;
+          const effort = options.reasoningEffortOverride ?? stage.reasoning_effort ??
+            workflow.default_reasoning_effort ??
+            (perAgent && Object.hasOwn(perAgent, agent.id) ? perAgent[agent.id] : undefined) ??
+            agent.reasoning_effort ?? options.defaultReasoningEffort;
+          if (!effort || effort === "auto") return undefined;
+          // A stage or agent can select a different model from the one in the picker.
+          if (model && this.runtime.listModels) {
+            catalog ??= await this.runtime.listModels().catch(() => []);
+            const info = catalog.find((item) => item.id === model);
+            if (info?.supportsReasoningEffort === false ||
+                (info?.supportedReasoningEfforts && !info.supportedReasoningEfforts.includes(effort))) {
+              return undefined;
+            }
+          }
+          return effort;
+        };
+        const reasoningEffort = await effortFor(primaryAgent, effectiveModel);
         const loadedSubagents = [];
         for (const subId of stage.subagents) {
           const sub = await this.agentRegistry.loadAgent(subId, {
@@ -317,7 +349,7 @@ export class WorkflowEngine {
             onLoaded: recordLoaded,
           });
           const model = options.modelOverride ?? agentModel(sub.id) ?? sub.model ?? options.defaultModel;
-          loadedSubagents.push({ ...sub, model });
+          loadedSubagents.push({ ...sub, model, reasoning_effort: await effortFor(sub, model ?? effectiveModel) });
         }
 
         // 2. Load required skills (stage.skills + agent.default_skills) STRICTLY ON DEMAND.
@@ -347,16 +379,9 @@ export class WorkflowEngine {
         const skillProvider = this.skillRegistry.createScopedCopilotSkillProvider({
           stageId: stage.id,
           allowedSkillIds,
+          requiredSkills,
           onLoaded: recordLoaded,
         });
-
-        const effectiveModel =
-          options.modelOverride ??
-          stage.model ??
-          workflow.default_model ??
-          agentModel(primaryAgent.id) ??
-          primaryAgent.model ??
-          options.defaultModel;
 
         this.emit({
           type: "stage.started",
@@ -365,6 +390,7 @@ export class WorkflowEngine {
           stageTitle: stage.title,
           agentId: primaryAgent.id,
           model: effectiveModel,
+          reasoningEffort,
           attempt,
           requiredSkills: requiredSkillIds,
           optionalSkills: stage.optional_skills,
@@ -391,13 +417,14 @@ export class WorkflowEngine {
           stageId: stage.id,
           attempt,
           prompt,
-          agent: primaryAgent,
+          agent: { ...primaryAgent, reasoning_effort: reasoningEffort },
           subagents: loadedSubagents,
           requiredSkills,
           optionalSkillIds: stage.optional_skills,
           skillProvider,
           sandbox: sandboxCtx,
           model: effectiveModel,
+          reasoningEffort,
           emit: (event) => this.emit(event),
         });
 

@@ -59,6 +59,7 @@ export declare class SkillRegistry {
     createScopedCopilotSkillProvider(options: {
         stageId: string;
         allowedSkillIds: readonly string[];
+        requiredSkills?: readonly LoadedSkill[];
         onLoaded?: (event: LoadedResourceEvent) => void;
     }): SkillProvider;
 }

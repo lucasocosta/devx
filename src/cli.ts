@@ -8,6 +8,8 @@ import {
   createHarness,
   AgentIdSchema,
   ModelIdSchema,
+  ReasoningEffortSchema,
+  type ReasoningEffort,
   loadDevxConfig,
   saveDevxConfig,
   FALLBACK_COPILOT_MODELS,
@@ -30,6 +32,7 @@ export interface ParsedCliArgs {
   workflowId?: string;
   complexity?: TaskComplexity;
   model?: string;
+  effort?: ReasoningEffort | "auto";
   cwd: string;
   mock: boolean;
   headless: boolean;
@@ -74,6 +77,12 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
       }
     } else if (token === "--model" || token === "-m") {
       result.model = ModelIdSchema.parse(valueFor());
+    } else if (token === "--effort" || token === "-e") {
+      const effort = valueFor();
+      if (effort !== "auto" && !ReasoningEffortSchema.safeParse(effort).success) {
+        throw new Error("Valor inválido para --effort. Use auto, low, medium, high ou xhigh.");
+      }
+      result.effort = effort === "auto" ? effort : ReasoningEffortSchema.parse(effort);
     } else if (token === "--cwd") {
       result.cwd = path.resolve(defaultCwd, valueFor());
     } else if (token === "--mock") {
@@ -131,6 +140,8 @@ Uso:
   devx models [--mock]                 Lista modelos disponíveis na conta Copilot e config atual
   devx models set <modelo>             Salva o modelo padrão em .devx/config.toml
   devx models set <agente>=<modelo>    Define modelo específico por agente (ex: planner=claude-opus-4.5)
+  devx models effort [agente=]<nível>  Salva o nível de raciocínio ou remove com auto
+  devx models effort reset [agente]    Remove o nível local
   devx models reset [agente]           Remove o modelo local e herda a configuração global
   devx list [--cwd <dir>]              Lista workflows TOML, agentes e skills descobertos
   devx validate [--cwd <dir>]          Valida workflows TOML e referências cruzadas
@@ -138,6 +149,7 @@ Uso:
 Opções:
   -w, --workflow <id>                  Workflow TOML explícito (padrão: roteamento adaptativo)
   -c, --complexity <nível>             Força complexidade: simple | standard | complex
+  -e, --effort <nível>                 Raciocínio nesta execução (auto, low, medium, high, xhigh)
   -m, --model <modelo>                 Modelo explícito para a execução atual
       --cwd <dir>                      Diretório alvo do repositório
       --mock                           Usa runtime mock determinístico (sem chamadas LLM)
@@ -191,6 +203,15 @@ export async function runCli(argv: string[]): Promise<number> {
   const loadedConfig = await loadDevxConfig(parsed.cwd);
   const devxConfig = loadedConfig.config;
 
+  const modelOptions = {
+    modelOverride: parsed.model === "auto" ? undefined : parsed.model,
+    defaultModel: parsed.model === "auto" ? undefined : devxConfig.default_model,
+    agentModelOverrides: devxConfig.agent_models,
+    reasoningEffortOverride: parsed.effort,
+    defaultReasoningEffort: devxConfig.default_reasoning_effort,
+    agentEffortOverrides: devxConfig.agent_efforts,
+  };
+
   let runtime: AgentRuntime = parsed.mock
     ? new MockAgentRuntime({ defaultDelayMs: parsed.headless ? 0 : 30 })
     : new CopilotSdkRuntime();
@@ -212,6 +233,26 @@ export async function runCli(argv: string[]): Promise<number> {
     const sub = parsed.subArgs ?? [];
     const action = sub[0];
 
+    if (action === "effort") {
+      const reset = sub[1] === "reset";
+      const parts = sub[1]?.split("=") ?? [];
+      const agent = (reset ? sub[2] : parts.length > 1 ? parts[0] : undefined)?.trim();
+      const level = reset ? "auto" : parts.at(-1)?.trim();
+      const parsedLevel = ReasoningEffortSchema.safeParse(level);
+      if ((reset ? sub.length > 3 : sub.length !== 2 || parts.length > 2) ||
+          (agent !== undefined && !AgentIdSchema.safeParse(agent).success) ||
+          (level !== "auto" && !parsedLevel.success)) {
+        console.error("Uso: devx models effort [agente=]<auto|low|medium|high|xhigh> ou reset [agente]");
+        return 1;
+      }
+      const effort = parsedLevel.data ?? null;
+      const saved = await saveDevxConfig(parsed.cwd, agent
+        ? { agent_efforts: { [agent]: effort } }
+        : { default_reasoning_effort: effort });
+      console.log(`✓ Effort ${agent ?? "padrão"}: ${effort ?? "padrão local removido"} em ${saved.filePath}`);
+      return 0;
+    }
+
     if (action === "set") {
       const arg = sub[1]?.trim();
       if (!arg || sub.length !== 2) {
@@ -227,7 +268,7 @@ export async function runCli(argv: string[]): Promise<number> {
           return 1;
         }
         const saved = await saveDevxConfig(parsed.cwd, {
-          agent_models: { [agentId.trim()]: modelId.trim() },
+          agent_models: { [agentId.trim()]: modelId.trim() === "auto" ? null : modelId.trim() },
         });
         console.log(
           `✓ Modelo do agente "${agentId.trim()}" salvo como "${modelId.trim()}" em ${saved.filePath}`,
@@ -268,7 +309,7 @@ export async function runCli(argv: string[]): Promise<number> {
     }
 
     if (action !== undefined) {
-      console.error("Uso: devx models [set <modelo> | reset [agente]]");
+      console.error("Uso: devx models [set <modelo> | effort [agente=]<nível> | reset [agente]]");
       return 1;
     }
     let models: RuntimeModelInfo[] = [];
@@ -292,13 +333,20 @@ export async function runCli(argv: string[]): Promise<number> {
       const isDefault = devxConfig.default_model === m.id;
       const marker = isDefault ? "★ " : "  ";
       const vendor = m.vendor ? ` [${m.vendor}]` : "";
-      const reasoning = m.supportsReasoningEffort ? " · raciocínio" : "";
+      const reasoning = m.supportsReasoningEffort || m.supportedReasoningEfforts?.length
+        ? ` · raciocínio: ${m.supportedReasoningEfforts?.join(", ") || "níveis não informados"}` +
+          (m.defaultReasoningEffort ? ` (padrão: ${m.defaultReasoningEffort})` : "")
+        : " · raciocínio: n/a";
       console.log(`${marker}${m.id.padEnd(26)} ${m.name}${vendor}${reasoning}`);
     }
 
     console.log(
       `\nModelo padrão atual: ${devxConfig.default_model ?? "auto (padrão do agente / Copilot)"}`,
     );
+    console.log(`Effort padrão atual: ${devxConfig.default_reasoning_effort ?? "auto"}`);
+    for (const [agent, effort] of Object.entries(devxConfig.agent_efforts)) {
+      console.log(`  - Effort de ${agent}: ${effort}`);
+    }
     const agentEntries = Object.entries(devxConfig.agent_models);
     if (agentEntries.length > 0) {
       console.log("Modelos por agente (.devx/config.toml):");
@@ -379,9 +427,7 @@ export async function runCli(argv: string[]): Promise<number> {
         workingDirectory: parsed.cwd,
         workflowId: parsed.workflowId,
         complexityOverride: parsed.complexity,
-        modelOverride: parsed.model,
-        defaultModel: devxConfig.default_model,
-        agentModelOverrides: devxConfig.agent_models,
+        ...modelOptions,
         autoApprove: parsed.autoApprove,
       },
       runtimeName: harness.runtime.name,
@@ -412,9 +458,10 @@ export async function runCli(argv: string[]): Promise<number> {
               return FALLBACK_COPILOT_MODELS;
             }
           },
-      onSaveDefaultModel: async (modelId) => {
-        await saveDevxConfig(parsed.cwd, { default_model: modelId });
-        return { defaultModel: modelId ?? (await loadDevxConfig(parsed.cwd)).config.default_model };
+      onSaveDefaultModel: async (modelId, effort) => {
+        await saveDevxConfig(parsed.cwd, { default_model: modelId, default_reasoning_effort: effort ?? null });
+        const { config } = await loadDevxConfig(parsed.cwd);
+        return { defaultModel: config.default_model, defaultReasoningEffort: config.default_reasoning_effort };
       },
       interactiveLoop: true,
     }).finally(() => runtime.stop?.());
@@ -438,7 +485,7 @@ export async function runCli(argv: string[]): Promise<number> {
           break;
         case "stage.started":
           console.log(
-            `[etapa] ${event.stageId} (agente=${event.agentId}, modelo=${event.model ?? "auto"}, tentativa=${event.attempt}, skills=[${event.requiredSkills.join(",")}])`,
+            `[etapa] ${event.stageId} (agente=${event.agentId}, modelo=${event.model ?? "auto"}, effort=${event.reasoningEffort ?? "auto"}, tentativa=${event.attempt}, skills=[${event.requiredSkills.join(",")}])`,
           );
           break;
         case "resource.loaded":
@@ -467,9 +514,7 @@ export async function runCli(argv: string[]): Promise<number> {
       workingDirectory: parsed.cwd,
       workflowId: parsed.workflowId,
       complexityOverride: parsed.complexity,
-      modelOverride: parsed.model,
-      defaultModel: devxConfig.default_model,
-      agentModelOverrides: devxConfig.agent_models,
+      ...modelOptions,
       autoApprove: parsed.autoApprove,
       approvalHandler: parsed.autoApprove ? undefined : approval.ask,
     }).finally(() => {
@@ -487,9 +532,7 @@ export async function runCli(argv: string[]): Promise<number> {
       workingDirectory: parsed.cwd,
       workflowId: parsed.workflowId,
       complexityOverride: parsed.complexity,
-      modelOverride: parsed.model,
-      defaultModel: devxConfig.default_model,
-      agentModelOverrides: devxConfig.agent_models,
+      ...modelOptions,
       autoApprove: parsed.autoApprove,
     },
     runtimeName: harness.runtime.name,

@@ -1,5 +1,5 @@
 import type { SkillProvider } from "@microsoft/copilot-sdk";
-import type { AgentDefinition, LoadedSkill } from "../core/schemas.js";
+import type { AgentDefinition, LoadedSkill, ReasoningEffort } from "../core/schemas.js";
 import type { HarnessEvent } from "../core/types.js";
 import type { SandboxContext } from "../sandbox/sandbox.js";
 export interface StageRunRequest {
@@ -23,6 +23,7 @@ export interface StageRunRequest {
     skillProvider: SkillProvider;
     sandbox: SandboxContext;
     model?: string;
+    reasoningEffort?: ReasoningEffort | "auto";
     signal?: AbortSignal;
     timeoutMs?: number;
     emit: (event: HarnessEvent) => void;
@@ -38,6 +39,8 @@ export interface RuntimeModelInfo {
     name: string;
     vendor?: string;
     supportsReasoningEffort?: boolean;
+    supportedReasoningEfforts?: string[];
+    defaultReasoningEffort?: string;
 }
 export interface AgentRuntime {
     readonly name: string;

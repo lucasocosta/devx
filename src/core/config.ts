@@ -4,9 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { parseTomlFile } from "./toml.js";
-import { ModelIdSchema, AgentIdSchema } from "./schemas.js";
+import { ModelIdSchema, AgentIdSchema, ReasoningEffortSchema, type ReasoningEffort } from "./schemas.js";
 
 export const DevxConfigSchema = z.strictObject({
+  default_reasoning_effort: ReasoningEffortSchema.optional(),
+  agent_efforts: z.record(AgentIdSchema, ReasoningEffortSchema).default({}),
   default_model: ModelIdSchema.optional(),
   agent_models: z.record(AgentIdSchema, ModelIdSchema).default({}),
 });
@@ -51,6 +53,7 @@ export async function loadDevxConfig(
 
   let merged: DevxConfig = {
     agent_models: {},
+    agent_efforts: {},
   };
 
   const uniquePaths = Array.from(new Set([userConfigPath, projectConfigPath]));
@@ -62,6 +65,8 @@ export async function loadDevxConfig(
     const parsed = await parseTomlFile(cfgPath, DevxConfigSchema);
     loadedFrom.push(cfgPath);
     merged = {
+      default_reasoning_effort: parsed.default_reasoning_effort ?? merged.default_reasoning_effort,
+      agent_efforts: { ...merged.agent_efforts, ...parsed.agent_efforts },
       default_model: parsed.default_model ?? merged.default_model,
       agent_models: {
         ...merged.agent_models,
@@ -92,6 +97,16 @@ export function serializeDevxConfigToml(config: DevxConfig): string {
     lines.push(`default_model = "${escapeTomlString(config.default_model)}"`);
   }
 
+  if (config.default_reasoning_effort) {
+    lines.push(`default_reasoning_effort = "${config.default_reasoning_effort}"`);
+  }
+  if (Object.keys(config.agent_efforts).length) {
+    lines.push("", "[agent_efforts]");
+    for (const id of Object.keys(config.agent_efforts).sort()) {
+      lines.push(`${id} = "${config.agent_efforts[id]}"`);
+    }
+  }
+
   const agentEntries = Object.entries(config.agent_models)
     .filter(([, model]) => Boolean(model.trim()))
     .sort(([a], [b]) => a.localeCompare(b));
@@ -108,6 +123,8 @@ export function serializeDevxConfigToml(config: DevxConfig): string {
 }
 
 export interface SaveDevxConfigPatch {
+  default_reasoning_effort?: ReasoningEffort | null;
+  agent_efforts?: Record<string, ReasoningEffort | null>;
   /**
    * Set a string to persist a default model, or `null` to clear it back to auto.
    */
@@ -140,7 +157,7 @@ export async function saveDevxConfig(
 }
 
 async function updateConfig(filePath: string, patch: SaveDevxConfigPatch) {
-  let current: DevxConfig = { agent_models: {} };
+  let current: DevxConfig = { agent_models: {}, agent_efforts: {} };
   if (await fileExists(filePath)) {
     current = await parseTomlFile(filePath, DevxConfigSchema);
   }
@@ -164,7 +181,17 @@ async function updateConfig(filePath: string, patch: SaveDevxConfigPatch) {
     }
   }
 
+  const efforts = { ...current.agent_efforts };
+  for (const [id, effort] of Object.entries(patch.agent_efforts ?? {})) {
+    AgentIdSchema.parse(id);
+    if (effort === null) delete efforts[id];
+    else efforts[id] = effort;
+  }
+  const nextEffort = patch.default_reasoning_effort === undefined
+    ? current.default_reasoning_effort : patch.default_reasoning_effort;
   const nextConfig: DevxConfig = DevxConfigSchema.parse({
+    ...(nextEffort != null ? { default_reasoning_effort: nextEffort } : {}),
+    agent_efforts: efforts,
     ...(nextDefaultModel ? { default_model: nextDefaultModel } : {}),
     agent_models: nextAgentModels,
   });

@@ -1,7 +1,7 @@
 import type { WorkflowEngine, WorkflowRunOptions } from "../core/workflow-engine.js";
 import type { WorkflowRunState } from "../core/types.js";
 import type { RuntimeModelInfo } from "../runtime/agent-runtime.js";
-import { type TuiWorkflowSummary } from "./App.js";
+import { type HarnessAppProps, type TuiWorkflowSummary } from "./App.js";
 export declare function runHarnessTui(options: {
     engine: WorkflowEngine;
     runOptions: Omit<WorkflowRunOptions, "approvalHandler" | "task"> & {
@@ -14,8 +14,6 @@ export declare function runHarnessTui(options: {
     availableSkillsCount?: number;
     availableModels?: RuntimeModelInfo[];
     loadModels?: () => Promise<RuntimeModelInfo[]>;
-    onSaveDefaultModel?: (modelId: string | null) => Promise<void | {
-        defaultModel?: string;
-    }> | void;
+    onSaveDefaultModel?: HarnessAppProps["onSaveDefaultModel"];
     interactiveLoop?: boolean;
 }): Promise<WorkflowRunState | undefined>;

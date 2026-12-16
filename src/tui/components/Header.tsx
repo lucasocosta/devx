@@ -9,6 +9,7 @@ export interface HeaderProps {
   complexity?: TaskComplexity;
   runtimeName: string;
   modelName?: string;
+  reasoningEffort?: string;
   sandboxKind: string;
   status: string;
   task: string;
@@ -45,6 +46,7 @@ export const Header: React.FC<HeaderProps> = ({
   complexity,
   runtimeName,
   modelName,
+  reasoningEffort,
   sandboxKind,
   status,
   task,
@@ -75,7 +77,7 @@ export const Header: React.FC<HeaderProps> = ({
           {modelName ? (
             <>
               <Text dimColor>·</Text>
-              <Text color="magenta">{modelName}</Text>
+              <Text color="magenta">{modelName}{reasoningEffort ? ` (${reasoningEffort})` : ""}</Text>
             </>
           ) : null}
           <Text dimColor>/{sandboxKind}</Text>

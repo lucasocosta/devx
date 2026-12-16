@@ -53,6 +53,16 @@ describe("Copilot SDK 2.0 runtime contract adapter", () => {
 
     const options = buildCopilotSessionOptions(request);
 
+    expect(options).not.toHaveProperty("reasoningEffort");
+    expect(options.agents?.definitions?.[0]).not.toHaveProperty("reasoningEffort");
+    const explicit = buildCopilotSessionOptions({ ...request, reasoningEffort: "xhigh" });
+    expect(explicit.reasoningEffort).toBe("xhigh");
+    expect(explicit.agents?.definitions?.[0]?.reasoningEffort).toBe("xhigh");
+    const automatic = buildCopilotSessionOptions({
+      ...request, agent: { ...developer, reasoning_effort: "low" }, reasoningEffort: "auto",
+    });
+    expect(automatic).not.toHaveProperty("reasoningEffort");
+    expect(automatic.agents?.definitions?.[0]).not.toHaveProperty("reasoningEffort");
     expect(options.clientName).toBe("devx-harness");
     expect(options.events?.streaming).toBe(true);
     expect(options.model).toBe("gpt-5.4");
@@ -232,3 +242,21 @@ it("não aprova uma resposta vazia do SDK", async () => {
   expect(result.status).toBe("failed");
   expect(result.stageResults[0]?.error).toContain("não retornou");
 });
+
+it.each([[undefined, 600_000], ["12345", 12345], ["-5", 600_000]] as const)(
+  "informa o limite efetivo da etapa para DEVX_STAGE_TIMEOUT_MS=%s", async (value, expected) => {
+    vi.stubEnv("DEVX_STAGE_TIMEOUT_MS", value);
+    try {
+      const sendAndWait = vi.fn(async () => { throw new Error("Timeout waiting for session.idle"); });
+      const session = { on: () => () => {}, sendAndWait, disconnect: async () => {} };
+      const client = { start: async () => {}, stop: async () => [], createSession: async () => session };
+      const runtime = new CopilotSdkRuntime({ clientFactory: () => client as unknown as CopilotClient });
+      const { engine } = createHarness({ workingDirectory: REPO_ROOT, runtime });
+      const state = await engine.run({ task: "teste", workingDirectory: REPO_ROOT, autoApprove: true });
+      expect(sendAndWait).toHaveBeenCalledWith(expect.anything(), expected);
+      expect(state.stageResults[0]?.error).toContain(`Tempo limite de ${expected} ms`);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  },
+);

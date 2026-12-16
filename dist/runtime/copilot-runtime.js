@@ -1,8 +1,18 @@
 import { CopilotClient, approveAll, } from "@microsoft/copilot-sdk";
+const standardEfforts = {
+    supportsReasoningEffort: true,
+    supportedReasoningEfforts: ["low", "medium", "high"],
+    defaultReasoningEffort: "medium",
+};
+const extendedEfforts = {
+    ...standardEfforts,
+    supportedReasoningEfforts: [...standardEfforts.supportedReasoningEfforts, "xhigh"],
+};
 export const FALLBACK_COPILOT_MODELS = [
-    { id: "claude-sonnet-4.5", name: "Claude Sonnet 4.5", vendor: "Anthropic", supportsReasoningEffort: true },
-    { id: "claude-opus-4.5", name: "Claude Opus 4.5", vendor: "Anthropic", supportsReasoningEffort: true },
-    { id: "gpt-5.4", name: "GPT-5.4", vendor: "OpenAI", supportsReasoningEffort: true },
+    { id: "claude-sonnet-4.5", name: "Claude Sonnet 4.5", vendor: "Anthropic", ...standardEfforts },
+    { id: "claude-opus-4.5", name: "Claude Opus 4.5", vendor: "Anthropic", ...standardEfforts },
+    { id: "gpt-5.4", name: "GPT-5.4", vendor: "OpenAI", ...extendedEfforts },
+    { id: "gpt-6-luna", name: "GPT-6 Luna", vendor: "OpenAI", ...extendedEfforts },
     { id: "gpt-5-mini", name: "GPT-5 mini", vendor: "OpenAI", supportsReasoningEffort: false },
 ];
 export function mapAgentToCopilotCustomAgent(agent, preloadSkillNames, modelOverride) {
@@ -14,7 +24,7 @@ export function mapAgentToCopilotCustomAgent(agent, preloadSkillNames, modelOver
         tools: agent.tools ?? null,
         skills: preloadSkillNames.length > 0 ? preloadSkillNames : undefined,
         model: modelOverride ?? agent.model,
-        reasoningEffort: agent.reasoning_effort,
+        ...(agent.reasoning_effort && { reasoningEffort: agent.reasoning_effort }),
         maxToolTurns: agent.max_tool_turns,
     };
 }
@@ -28,12 +38,15 @@ export function mapAgentToCopilotCustomAgent(agent, preloadSkillNames, modelOver
 export function buildCopilotSessionOptions(request, options = {}) {
     const requiredSkillNames = request.requiredSkills.map((s) => s.metadata.name);
     const effectiveModel = request.model ?? request.agent.model ?? options.defaultModel;
-    const primaryAgentConfig = mapAgentToCopilotCustomAgent(request.agent, requiredSkillNames, effectiveModel);
+    const requested = request.reasoningEffort ?? request.agent.reasoning_effort;
+    const reasoningEffort = requested === "auto" ? undefined : requested;
+    const primaryAgentConfig = mapAgentToCopilotCustomAgent({ ...request.agent, reasoning_effort: reasoningEffort }, requiredSkillNames, effectiveModel);
     const subagentConfigs = request.subagents.map((sub) => mapAgentToCopilotCustomAgent(sub, sub.default_skills));
     return {
         events: { streaming: true },
         clientName: "devx-harness",
         model: effectiveModel,
+        ...(reasoningEffort && { reasoningEffort }),
         workingDirectory: request.sandbox.workingDirectory,
         enableConfigDiscovery: false,
         agents: {
@@ -65,6 +78,10 @@ export function buildCopilotSessionOptions(request, options = {}) {
                 .join("\n"),
         },
     };
+}
+function stageTimeout() {
+    const ms = Number(process.env.DEVX_STAGE_TIMEOUT_MS);
+    return Number.isSafeInteger(ms) && ms > 0 && ms <= 2_147_483_647 ? ms : 600_000;
 }
 export class CopilotSdkRuntime {
     name = "copilot-sdk-2.0";
@@ -113,7 +130,9 @@ export class CopilotSdkRuntime {
             id: m.id,
             name: m.name || m.id,
             vendor: m.vendor,
-            supportsReasoningEffort: Boolean(m.capabilities?.supports?.reasoningEffort),
+            supportsReasoningEffort: m.capabilities?.supports?.reasoningEffort ?? Boolean(m.supportedReasoningEfforts?.length),
+            supportedReasoningEfforts: m.supportedReasoningEfforts,
+            defaultReasoningEffort: m.defaultReasoningEffort,
         }));
     }
     executeStage(request) {
@@ -222,13 +241,13 @@ export class CopilotSdkRuntime {
                     break;
             }
         };
+        const timeoutMs = request.timeoutMs ?? this.options.stageTimeoutMs ?? stageTimeout();
         let unsubscribe;
         const abort = () => { void session.abort().catch(() => { }); };
         request.signal?.addEventListener("abort", abort, { once: true });
         try {
             unsubscribe = session.on(onEvent);
             request.signal?.throwIfAborted();
-            const timeoutMs = request.timeoutMs ?? this.options.stageTimeoutMs ?? 120_000;
             const response = await session.sendAndWait({ prompt: request.prompt }, timeoutMs);
             const finalContent = response?.data.content ?? streamedOutput;
             if (sessionError || !finalContent.trim()) {
@@ -249,11 +268,16 @@ export class CopilotSdkRuntime {
         }
         catch (err) {
             const message = err instanceof Error ? err.message : String(err);
+            const timedOut = /timeout|timed out/i.test(message);
+            if (timedOut)
+                await session.abort?.().catch(() => { });
             return {
                 status: "failed",
                 output: streamedOutput,
                 invokedSkills: Array.from(invokedSkills),
-                error: message,
+                error: timedOut
+                    ? `Tempo limite de ${timeoutMs} ms excedido na etapa "${request.stageId}". Ajuste DEVX_STAGE_TIMEOUT_MS.`
+                    : message,
             };
         }
         finally {

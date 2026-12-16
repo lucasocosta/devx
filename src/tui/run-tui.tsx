@@ -3,7 +3,7 @@ import { render } from "ink";
 import type { WorkflowEngine, WorkflowRunOptions } from "../core/workflow-engine.js";
 import type { WorkflowRunState } from "../core/types.js";
 import type { RuntimeModelInfo } from "../runtime/agent-runtime.js";
-import { HarnessApp, type TuiWorkflowSummary } from "./App.js";
+import { HarnessApp, type HarnessAppProps, type TuiWorkflowSummary } from "./App.js";
 
 export async function runHarnessTui(options: {
   engine: WorkflowEngine;
@@ -15,7 +15,7 @@ export async function runHarnessTui(options: {
   availableSkillsCount?: number;
   availableModels?: RuntimeModelInfo[];
   loadModels?: () => Promise<RuntimeModelInfo[]>;
-  onSaveDefaultModel?: (modelId: string | null) => Promise<void | { defaultModel?: string }> | void;
+  onSaveDefaultModel?: HarnessAppProps["onSaveDefaultModel"];
   interactiveLoop?: boolean;
 }): Promise<WorkflowRunState | undefined> {
   return new Promise<WorkflowRunState | undefined>((resolve, reject) => {

@@ -1,6 +1,7 @@
 import { statusLabels, decisionLabels, complexityLabels, triggerLabel } from "../core/labels.js";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Box, Text, useApp, useInput } from "ink";
+import type { ReasoningEffort } from "../core/schemas.js";
+import { Box, Text, useApp, useInput, type Key } from "ink";
 import type { WorkflowEngine, WorkflowRunOptions } from "../core/workflow-engine.js";
 import type {
   GateDecision,
@@ -12,7 +13,7 @@ import type {
 import { classifyTaskComplexity } from "../core/workflow-registry.js";
 import type { RuntimeModelInfo } from "../runtime/agent-runtime.js";
 import { FALLBACK_COPILOT_MODELS } from "../runtime/copilot-runtime.js";
-import { eraseLast, useVisibleRows } from "./input.js";
+import { eraseLast, useVisibleRows, type ModalInput } from "./input.js";
 import { Header } from "./components/Header.js";
 import { StagePipeline, type StageSummaryItem } from "./components/StagePipeline.js";
 import {
@@ -45,7 +46,8 @@ export interface HarnessAppProps {
   availableSkillsCount?: number;
   availableModels?: RuntimeModelInfo[];
   loadModels?: () => Promise<RuntimeModelInfo[]>;
-  onSaveDefaultModel?: (modelId: string | null) => Promise<void | { defaultModel?: string }> | void;
+  onSaveDefaultModel?: (modelId: string | null, effort?: ReasoningEffort) =>
+    Promise<void | { defaultModel?: string; defaultReasoningEffort?: ReasoningEffort }> | void;
   /**
    * When true, the TUI stays open on completion until the user starts a new task or presses [Esc].
    */
@@ -115,10 +117,15 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   // null means an explicit, single-run "auto" choice.
   const [override, setOverride] = useState<string | null | undefined>(runOptions.modelOverride);
   const selectedModel = override === null ? undefined : override ?? defaultModel;
+  const [defaultEffort, setDefaultEffort] = useState(runOptions.defaultReasoningEffort);
+  const [effortOverride, setEffortOverride] = useState(runOptions.reasoningEffortOverride);
+  const selectedEffort = effortOverride === "auto" ? undefined : effortOverride ?? defaultEffort;
+  const [activeEffort, setActiveEffort] = useState<string | undefined>(selectedEffort);
+  const modalInput: ModalInput = useRef(null);
   const runController = useRef<AbortController | null>(null);
   const saveVersion = useRef(0);
   const visibleRows = useVisibleRows(12, showDetails ? 23 + stages.length : 19);
-  const gateRows = useVisibleRows(14, 22);
+  const gateRows = useVisibleRows(14, 14);
   const artifactLines = useMemo(() => artifacts.reduce(
     (count, item) => count + item.content.split("\n").length + 2, 0,
   ), [artifacts]);
@@ -225,6 +232,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       const controller = new AbortController();
       runController.current = controller;
       setActiveStageModel(selectedModel);
+      setActiveEffort(selectedEffort);
+      setEffortOverride(undefined);
       setActiveAgent(undefined);
       setOverride(undefined);
       setModelStatusNote(null);
@@ -255,6 +264,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           signal: runOptions.signal ? AbortSignal.any([runOptions.signal, controller.signal]) : controller.signal,
           defaultModel: override === null ? undefined : defaultModel,
           modelOverride: override ?? undefined,
+          defaultReasoningEffort: defaultEffort,
+          reasoningEffortOverride: effortOverride,
           approvalHandler: async (request) => {
             if (controller.signal.aborted) return { action: "abort" };
             if (runOptions.autoApprove) {
@@ -276,6 +287,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           if (controller.signal.aborted) return;
           setStreamingText("");
           setActiveAgent(undefined);
+          gateResolverRef.current = null;
+          setPendingGate(null);
           const error = err instanceof Error ? err : new Error(String(err));
           setErrorMessage(error.message);
           setStatus("failed");
@@ -284,7 +297,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           onError?.(error);
         });
     },
-    [engine, onComplete, onError, runOptions, override, defaultModel, selectedModel],
+    [engine, onComplete, onError, runOptions, override, defaultModel, selectedModel, effortOverride, defaultEffort, selectedEffort],
   );
 
   const startWorkflowRunRef = useRef(startWorkflowRun);
@@ -293,26 +306,15 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const handleGlobalInput = useCallback(
     (
       input: string,
-      key: {
-        escape: boolean;
-        return: boolean;
-        tab: boolean;
-        backspace: boolean;
-        delete: boolean;
-        upArrow: boolean;
-        downArrow: boolean;
-        pageUp: boolean;
-        pageDown: boolean;
-        ctrl: boolean;
-        meta: boolean;
-      },
+      key: Key,
     ) => {
-      if (pendingGateRef.current || modelPickerOpenRef.current) {
+      if (key.ctrl && input === "c") {
+        exit();
         return;
       }
 
-      if (key.ctrl && input === "c") {
-        exit();
+      if (pendingGateRef.current || modelPickerOpenRef.current) {
+        modalInput.current?.(input, key);
         return;
       }
 
@@ -441,7 +443,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     [engine, exit, interactiveLoop],
   );
 
-  useInput(handleGlobalInput, { isActive: !pendingGate && !modelPickerOpen });
+  useInput(handleGlobalInput);
 
   useEffect(() => {
     const unsubscribe = engine.subscribe((event: HarnessEvent) => {
@@ -471,6 +473,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           const startedAtMs = Date.now();
           setActiveAgent(event.agentId);
           setActiveStageModel(event.model);
+          setActiveEffort(event.reasoningEffort);
           setStreamingText("");
           setStages((prev) =>
             prev.map((s) =>
@@ -479,6 +482,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
                     ...s,
                     status: "running",
                     model: event.model,
+                    reasoningEffort: event.reasoningEffort,
                     attempt: event.attempt,
                     startedAtMs,
                     durationMs: undefined,
@@ -607,7 +611,12 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
               };
             }),
           );
-          if (event.result.error) pushEntry("error", "etapa", event.result.error);
+          if (event.result.error) {
+            pushEntry("error", "etapa", event.result.error);
+            setErrorMessage(event.result.error);
+          } else {
+            setErrorMessage(null);
+          }
           if (event.result.output.trim()) {
             const stageTitle =
               stageTitlesRef.current[event.result.stageId] ?? event.result.stageId;
@@ -626,6 +635,11 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
 
         case "workflow.completed":
           setStatus(event.state.status);
+          if (event.state.status === "failed") {
+            const last = event.state.stageResults.at(-1);
+            setErrorMessage(last?.error || (last?.status === "failed" && last.output) ||
+              "Limite de etapas ou tentativas atingido. Revise o workflow e tente novamente.");
+          }
           setStages((prev) => prev.map((stage) => ({
             ...stage, status: event.state.stageStatuses[stage.id] ?? stage.status,
           })));
@@ -642,13 +656,13 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
 
     if (hasInitialTask && !initialStartedRef.current) {
       initialStartedRef.current = true;
-      startWorkflowRun(runOptions.task!, runOptions.workflowId);
+      startWorkflowRunRef.current(runOptions.task!, runOptions.workflowId);
     }
 
     return () => {
       unsubscribe();
     };
-  }, [engine, hasInitialTask, pushEntry, runOptions.task, runOptions.workflowId, startWorkflowRun]);
+  }, [engine, hasInitialTask, pushEntry, runOptions.task, runOptions.workflowId]);
 
   const handleResolveGate = (decision: GateDecision) => {
     const resolver = gateResolverRef.current;
@@ -657,20 +671,27 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     resolver?.(decision);
   };
 
-  const handleSelectModel = (modelId: string | undefined, persist: boolean) => {
+  const handleSelectModel = (modelId: string | undefined, persist: boolean, effort?: ReasoningEffort) => {
+    setEffortOverride(persist ? undefined : effort ?? "auto");
     const version = ++saveVersion.current;
     setOverride(persist ? undefined : modelId ?? null);
     modelPickerOpenRef.current = false;
     setModelPickerOpen(false);
     if (persist) {
       setDefaultModel(modelId);
+      setDefaultEffort(effort);
     }
     if (persist && onSaveDefaultModel) {
       setModelStatusNote("salvando...");
-      Promise.resolve().then(() => onSaveDefaultModel(modelId ?? null))
+      Promise.resolve().then(() => effort
+        ? onSaveDefaultModel(modelId ?? null, effort)
+        : onSaveDefaultModel(modelId ?? null))
         .then((result) => {
           if (version !== saveVersion.current) return;
-          if (result) setDefaultModel(result.defaultModel);
+          if (result) {
+            setDefaultModel(result.defaultModel);
+            setDefaultEffort(result.defaultReasoningEffort);
+          }
           setModelStatusNote("salvo em .devx/config.toml");
         })
         .catch(() => {
@@ -693,6 +714,16 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
 
   const displayedModel = mode === "compose" ? selectedModel ?? "auto" : activeStageModel ?? "auto";
 
+  if (pendingGate) {
+    return (
+      <Box flexDirection="column" paddingX={1}>
+        <Text wrap="truncate">{workflowName} · {displayedModel}{activeEffort ? ` (${activeEffort})` : ""}</Text>
+        <Text dimColor wrap="truncate">Sob demanda: {pendingGate.loadedSkills.join(", ")}</Text>
+        <ApprovalPrompt modalInput={modalInput} maxPreviewLines={gateRows} request={pendingGate} onResolve={handleResolveGate} />
+      </Box>
+    );
+  }
+
   return (
     <Box flexDirection="column" paddingX={1} paddingY={1}>
       <Header
@@ -701,6 +732,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         complexity={mode === "compose" ? adaptivePreview?.complexity : complexity}
         runtimeName={runtimeName}
         modelName={displayedModel}
+        reasoningEffort={mode === "compose" ? selectedEffort : activeEffort}
         sandboxKind={sandboxKind}
         status={status}
         task={activeTask || taskDraft || "(aguardando tarefa do desenvolvedor)"}
@@ -711,6 +743,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         modelPickerOpen ? (
           <ModelPicker
             models={modelsCatalog}
+            modalInput={modalInput}
+            currentEffort={selectedEffort}
             currentModel={selectedModel}
             loading={loadingModels}
             onSelect={handleSelectModel}
@@ -725,6 +759,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             workflowChoices={workflowChoices}
             selectedWorkflowChoice={selectedWorkflowChoice}
             selectedModel={selectedModel}
+            reasoningEffort={selectedEffort}
             modelStatusNote={modelStatusNote}
             agentModelOverrides={runOptions.agentModelOverrides}
             availableWorkflows={availableWorkflows}
@@ -748,37 +783,31 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             showDetails={showDetails}
           />
 
-          {pendingGate ? (
-            <ApprovalPrompt maxPreviewLines={gateRows} request={pendingGate} onResolve={handleResolveGate} />
-          ) : (
-            <ActivityFeed
-              maxVisible={visibleRows}
-              entries={entries}
-              streamingText={streamingText}
-              activeAgent={activeAgent}
-              artifacts={artifacts}
-              activeTab={activeTab}
-              scrollOffset={scrollOffset}
-            />
-          )}
+          <ActivityFeed
+            maxVisible={visibleRows}
+            entries={entries}
+            streamingText={streamingText}
+            activeAgent={activeAgent}
+            artifacts={artifacts}
+            activeTab={activeTab}
+            scrollOffset={scrollOffset}
+          />
 
           {errorMessage ? (
             <Box borderStyle="round" borderColor="red" paddingX={1} marginTop={1}>
-              <Text color="red">Erro: {errorMessage}</Text>
+              <Text color="red" wrap="truncate">Erro: {errorMessage.replace(/\s+/g, " ")}</Text>
             </Box>
           ) : null}
 
-          {!pendingGate ? (
-            <InteractiveComposer
-              mode={mode}
-              value={composerInput}
-              interactiveLoop={interactiveLoop}
-              lastSentNote={lastSentNote}
-              hasArtifacts={artifacts.length > 0}
-              activeTab={activeTab}
-              showDetails={showDetails}
-            />
-          ) : null}
+          <InteractiveComposer
+            mode={mode}
+            value={composerInput}
+            interactiveLoop={interactiveLoop}
+            lastSentNote={lastSentNote}
+            hasArtifacts={artifacts.length > 0}
+            activeTab={activeTab}
+            showDetails={showDetails}
+          />
         </>
       )}
     </Box>

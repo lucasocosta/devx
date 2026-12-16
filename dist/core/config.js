@@ -4,8 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { parseTomlFile } from "./toml.js";
-import { ModelIdSchema, AgentIdSchema } from "./schemas.js";
+import { ModelIdSchema, AgentIdSchema, ReasoningEffortSchema } from "./schemas.js";
 export const DevxConfigSchema = z.strictObject({
+    default_reasoning_effort: ReasoningEffortSchema.optional(),
+    agent_efforts: z.record(AgentIdSchema, ReasoningEffortSchema).default({}),
     default_model: ModelIdSchema.optional(),
     agent_models: z.record(AgentIdSchema, ModelIdSchema).default({}),
 });
@@ -35,6 +37,7 @@ export async function loadDevxConfig(workingDirectory, homeDir = os.homedir()) {
     const loadedFrom = [];
     let merged = {
         agent_models: {},
+        agent_efforts: {},
     };
     const uniquePaths = Array.from(new Set([userConfigPath, projectConfigPath]));
     for (const cfgPath of uniquePaths) {
@@ -44,6 +47,8 @@ export async function loadDevxConfig(workingDirectory, homeDir = os.homedir()) {
         const parsed = await parseTomlFile(cfgPath, DevxConfigSchema);
         loadedFrom.push(cfgPath);
         merged = {
+            default_reasoning_effort: parsed.default_reasoning_effort ?? merged.default_reasoning_effort,
+            agent_efforts: { ...merged.agent_efforts, ...parsed.agent_efforts },
             default_model: parsed.default_model ?? merged.default_model,
             agent_models: {
                 ...merged.agent_models,
@@ -68,6 +73,15 @@ export function serializeDevxConfigToml(config) {
     ];
     if (config.default_model) {
         lines.push(`default_model = "${escapeTomlString(config.default_model)}"`);
+    }
+    if (config.default_reasoning_effort) {
+        lines.push(`default_reasoning_effort = "${config.default_reasoning_effort}"`);
+    }
+    if (Object.keys(config.agent_efforts).length) {
+        lines.push("", "[agent_efforts]");
+        for (const id of Object.keys(config.agent_efforts).sort()) {
+            lines.push(`${id} = "${config.agent_efforts[id]}"`);
+        }
     }
     const agentEntries = Object.entries(config.agent_models)
         .filter(([, model]) => Boolean(model.trim()))
@@ -100,7 +114,7 @@ export async function saveDevxConfig(workingDirectory, patch, targetPath) {
     }
 }
 async function updateConfig(filePath, patch) {
-    let current = { agent_models: {} };
+    let current = { agent_models: {}, agent_efforts: {} };
     if (await fileExists(filePath)) {
         current = await parseTomlFile(filePath, DevxConfigSchema);
     }
@@ -121,7 +135,19 @@ async function updateConfig(filePath, patch) {
             }
         }
     }
+    const efforts = { ...current.agent_efforts };
+    for (const [id, effort] of Object.entries(patch.agent_efforts ?? {})) {
+        AgentIdSchema.parse(id);
+        if (effort === null)
+            delete efforts[id];
+        else
+            efforts[id] = effort;
+    }
+    const nextEffort = patch.default_reasoning_effort === undefined
+        ? current.default_reasoning_effort : patch.default_reasoning_effort;
     const nextConfig = DevxConfigSchema.parse({
+        ...(nextEffort != null ? { default_reasoning_effort: nextEffort } : {}),
+        agent_efforts: efforts,
         ...(nextDefaultModel ? { default_model: nextDefaultModel } : {}),
         agent_models: nextAgentModels,
     });

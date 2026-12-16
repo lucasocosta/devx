@@ -285,6 +285,10 @@ export class SkillRegistry {
      */
     createScopedCopilotSkillProvider(options) {
         const allowedSet = new Set(options.allowedSkillIds);
+        const reads = new Map();
+        for (const skill of options.requiredSkills ?? []) {
+            reads.set(skill.metadata.name, Promise.resolve(skill.rawContent));
+        }
         return {
             listSkills: async () => {
                 await this.ensureDiscovered();
@@ -306,12 +310,19 @@ export class SkillRegistry {
                 if (!allowedSet.has(name) || !this.index.has(name)) {
                     return null;
                 }
-                const loaded = await this.loadSkill(name, {
-                    stageId: options.stageId,
-                    trigger: "runtime-on-demand",
-                    onLoaded: options.onLoaded,
-                });
-                return loaded.rawContent;
+                let read = reads.get(name);
+                if (!read) {
+                    read = this.loadSkill(name, {
+                        stageId: options.stageId,
+                        trigger: "runtime-on-demand",
+                        onLoaded: options.onLoaded,
+                    }).then((skill) => skill.rawContent).catch((error) => {
+                        reads.delete(name);
+                        throw error;
+                    });
+                    reads.set(name, read);
+                }
+                return read;
             },
         };
     }

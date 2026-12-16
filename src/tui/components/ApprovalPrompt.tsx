@@ -1,10 +1,12 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Box, Text, useInput } from "ink";
-import { eraseLast } from "../input.js";
+import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Box, Text } from "ink";
+import wrapAnsi from "wrap-ansi";
+import { eraseLast, useTerminalSize, useModalInput, type ModalInput } from "../input.js";
 import type { GateDecision, HumanApprovalRequest } from "../../core/types.js";
 
 export interface ApprovalPromptProps {
   request: HumanApprovalRequest;
+  modalInput?: ModalInput;
   onResolve: (decision: GateDecision) => void;
   maxPreviewLines?: number;
   initialFeedbackMode?: boolean;
@@ -13,6 +15,7 @@ export interface ApprovalPromptProps {
 
 export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
   request,
+  modalInput,
   onResolve,
   maxPreviewLines = 14,
   initialFeedbackMode = false,
@@ -22,10 +25,15 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
   const [feedbackText, setFeedbackText] = useState(initialFeedbackText);
   const [scrollOffset, setScrollOffset] = useState(0);
 
-  const allLines = request.output ? request.output.split("\n") : ["(saída vazia)"];
+  const { columns } = useTerminalSize();
+  const width = Math.max(1, (columns || 80) - 8);
+  const allLines = useMemo(() => wrapAnsi(
+    (request.output || "(saída vazia)").replaceAll("\t", "    "), width,
+    { hard: true, trim: false },
+  ).split("\n"), [request.output, width]);
   const maxScroll = Math.max(0, allLines.length - maxPreviewLines);
 
-  useEffect(() => { setScrollOffset((offset) => Math.min(offset, maxScroll)); }, [maxScroll]);
+  useLayoutEffect(() => { setScrollOffset((offset) => Math.min(offset, maxScroll)); }, [maxScroll]);
 
   const feedbackModeRef = useRef(initialFeedbackMode);
   feedbackModeRef.current = feedbackMode;
@@ -36,7 +44,7 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
   const onResolveRef = useRef(onResolve);
   onResolveRef.current = onResolve;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setScrollOffset(0);
     setFeedbackMode(initialFeedbackMode);
     setFeedbackText(initialFeedbackText);
@@ -112,7 +120,7 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
 
       if (key.ctrl || key.meta) return;
       const lower = input.toLowerCase();
-      if (lower === "a") {
+      if (key.return || lower === "a") {
         onResolveRef.current({ action: "approve" });
       } else if (lower === "r") {
         feedbackModeRef.current = true;
@@ -126,7 +134,7 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
     [],
   );
 
-  useInput(handleInput);
+  useModalInput(handleInput, modalInput);
 
   const clampedScroll = Math.min(scrollOffset, maxScroll);
   const visibleLines = allLines.slice(clampedScroll, clampedScroll + maxPreviewLines);
@@ -143,20 +151,21 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
         paddingY={0}
       >
         <Box justifyContent="space-between" gap={2}>
-          <Text bold color="yellow">
+          <Text bold color="yellow" wrap="truncate">
             APROVAÇÃO · {request.stageTitle} (tentativa {request.attempt})
           </Text>
           <Text color="yellow">
             linhas {startLine}-{endLine} / {allLines.length} ▲▼
           </Text>
         </Box>
-        <Text dimColor>{request.summary}</Text>
+        <Text dimColor wrap="truncate">{request.summary.replace(/\s+/g, " ")}</Text>
 
         <Box flexDirection="column" marginY={1}>
           {visibleLines.map((line, idx) => {
             const isHeading = line.trimStart().startsWith("#");
             return (
               <Text
+                wrap="truncate"
                 key={`gate-line-${clampedScroll + idx}`}
                 bold={isHeading}
                 color={isHeading ? "cyan" : "white"}
@@ -167,61 +176,24 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
           })}
         </Box>
 
-        <Box
-          borderStyle="single"
-          borderTop={true}
-          borderBottom={false}
-          borderLeft={false}
-          borderRight={false}
-          borderColor="gray"
-          justifyContent="space-between"
-          gap={2}
-        >
-          <Box gap={2}>
-            <Text bold color="black" backgroundColor="green">
-              {" [a] Aprovar "}
+        {feedbackMode ? (
+          <>
+            <Text color="cyan" wrap="truncate">▸ Feedback de revisão · {request.stageTitle}</Text>
+            <Text wrap="truncate-start">❯ {feedbackText.replace(/[\r\n]/g, " ")}▌</Text>
+            <Text>Enter envia · Esc cancela</Text>
+          </>
+        ) : (
+          <>
+            <Text>
+              <Text bold color="black" backgroundColor="green"> [a/Enter] Aprovar </Text>
+              <Text color="cyan"> [r] Revisar </Text>
+              <Text>[s] Pular </Text>
+              <Text color="red">[q] Abortar</Text>
             </Text>
-            {feedbackMode ? (
-              <Text bold color="black" backgroundColor="cyan">
-                {" [r] Revisar "}
-              </Text>
-            ) : (
-              <Text bold color="cyan">
-                [r] Revisar com feedback
-              </Text>
-            )}
-            <Text dimColor>[s] Pular</Text>
-            <Text color="red">[q] Abortar</Text>
-          </Box>
-          <Text dimColor>[↑/↓] rolar</Text>
-        </Box>
+            <Text dimColor>[↑/↓ / PgUp / PgDn] ler saída completa</Text>
+          </>
+        )}
       </Box>
-
-      {/* Inline revision composer docked cleanly below the gate card */}
-      {feedbackMode ? (
-        <Box flexDirection="column" borderStyle="round" borderColor="cyan" paddingX={1}>
-          <Box justifyContent="space-between">
-            <Text bold color="cyan">
-              ▸ Feedback de revisão · {request.stageTitle}
-            </Text>
-            <Text dimColor>Enter envia · Esc cancela</Text>
-          </Box>
-          <Box>
-            <Text bold color="cyan">
-              {"❯ "}
-            </Text>
-            <Text color="white">{feedbackText}</Text>
-            <Text color="cyan">▌</Text>
-          </Box>
-        </Box>
-      ) : (
-        <Box justifyContent="space-between" paddingX={1}>
-          <Text dimColor>
-            Pressione [r] para escrever ajustes, ou [a] para aprovar e continuar.
-          </Text>
-          <Text dimColor>[↑/↓ / PgUp / PgDn] ler saída completa</Text>
-        </Box>
-      )}
     </Box>
   );
 };

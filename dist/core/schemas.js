@@ -3,13 +3,16 @@ export const ComplexitySchema = z.enum(["simple", "standard", "complex"]);
 export const GateModeSchema = z.enum(["none", "approval"]).default("none");
 export const AgentIdSchema = z.string().regex(/^[a-z0-9-]+$/, "O ID do agente deve usar kebab-case");
 export const ModelIdSchema = z.string().trim().regex(/^[^\s\p{Cc}=]+$/u, "ID de modelo inválido");
+export const ReasoningEffortSchema = z.enum(["low", "medium", "high", "xhigh"], {
+    error: "Nível de raciocínio inválido. Use low, medium, high ou xhigh.",
+});
 export const AgentDefinitionSchema = z.object({
     id: AgentIdSchema,
     name: z.string().min(1),
     role: z.string().min(1),
     description: z.string().min(1),
     model: ModelIdSchema.optional(),
-    reasoning_effort: z.enum(["low", "medium", "high", "xhigh"]).optional(),
+    reasoning_effort: ReasoningEffortSchema.optional(),
     max_tool_turns: z.number().int().positive().optional(),
     tools: z.array(z.string().min(1)).optional(),
     default_skills: z.array(z.string().min(1)).default([]),
@@ -37,6 +40,7 @@ export const WorkflowStageSchema = z.object({
     on_reject: z.string().min(1).optional(),
     when_complexity: z.array(ComplexitySchema).optional(),
     model: ModelIdSchema.optional(),
+    reasoning_effort: ReasoningEffortSchema.optional(),
 });
 export const WorkflowDefinitionSchema = z
     .object({
@@ -44,6 +48,7 @@ export const WorkflowDefinitionSchema = z
     name: z.string().min(1),
     description: z.string().min(1),
     version: z.string().default("1.0"),
+    default_reasoning_effort: ReasoningEffortSchema.optional(),
     default_model: ModelIdSchema.optional(),
     routing: WorkflowRoutingSchema,
     stages: z.array(WorkflowStageSchema).min(1),

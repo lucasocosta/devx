@@ -111,6 +111,7 @@ describe("Model discovery, config persistence, and precedence", () => {
           name: "Claude Sonnet 4.5",
           vendor: "Anthropic",
           capabilities: { supports: { reasoningEffort: true } },
+          supportedReasoningEfforts: ["low", "high"], defaultReasoningEffort: "high",
         },
         {
           id: "gpt-5.4",
@@ -131,6 +132,7 @@ describe("Model discovery, config persistence, and precedence", () => {
         name: "Claude Sonnet 4.5",
         vendor: "Anthropic",
         supportsReasoningEffort: true,
+        supportedReasoningEfforts: ["low", "high"], defaultReasoningEffort: "high",
       },
       {
         id: "gpt-5.4",
@@ -189,6 +191,7 @@ it("serializa alterações concorrentes e rejeita IDs inválidos sem corromper o
     expect((await loadDevxConfig(dir, dir)).config).toEqual({
       default_model: 'modelo-"a"\\b',
       agent_models: { tester: "teste", developer: "desenvolvimento" },
+      agent_efforts: {},
     });
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -243,4 +246,64 @@ it("aplica o modelo ao subagente sem alterar o agente em cache", async () => {
   });
   expect(runtime.calls.find((c) => c.stageId === "implement")?.subagents[0]?.model).toBe("especifico");
   expect((await agentRegistry.loadAgent("tester", { stageId: "verify" })).model).toBeUndefined();
+});
+
+it("resolve o esforço da execução, etapa, workflow, agente e configuração em ordem", async () => {
+  const runtime = new MockAgentRuntime();
+  const { engine, workflowRegistry, agentRegistry } = createHarness({ workingDirectory: process.cwd(), runtime });
+  await workflowRegistry.discover();
+  const workflow = workflowRegistry.get("quick-fix")!;
+  const developer = await agentRegistry.loadAgent("developer", { stageId: "implement" });
+  developer.reasoning_effort = "medium";
+  const options = { task: "teste", workflowId: workflow.id, workingDirectory: process.cwd(),
+    autoApprove: true, defaultReasoningEffort: "low" as const };
+  const events: (string | undefined)[] = [];
+  engine.subscribe((event) => {
+    if (event.type === "stage.started") events.push(event.reasoningEffort);
+  });
+  await engine.run(options);
+  expect(events.splice(0)).toEqual(["medium", "low", "low"]);
+  const perAgent = { ...options, agentEffortOverrides: { developer: "high" as const } };
+  await engine.run(perAgent);
+  expect(events.splice(0)).toEqual(["high", "low", "low"]);
+  workflow.default_reasoning_effort = "xhigh";
+  workflow.stages[1]!.reasoning_effort = "medium";
+  await engine.run(perAgent);
+  expect(events.splice(0)).toEqual(["xhigh", "medium", "xhigh"]);
+  await engine.run({ ...perAgent, reasoningEffortOverride: "high" });
+  expect(events.splice(0)).toEqual(["high", "high", "high"]);
+  await engine.run({ ...perAgent, reasoningEffortOverride: "auto" });
+  expect(runtime.calls.slice(-3).every((call) => !call.reasoningEffort)).toBe(true);
+  expect(developer.reasoning_effort).toBe("medium");
+});
+
+it("omite níveis incompatíveis com o modelo efetivo de cada agente", async () => {
+  const runtime = new MockAgentRuntime();
+  const list = vi.spyOn(runtime, "listModels");
+  const { engine } = createHarness({ workingDirectory: process.cwd(), runtime });
+  await engine.run({
+    task: "teste", workingDirectory: process.cwd(), workflowId: "quick-fix", autoApprove: true,
+    defaultModel: "gpt-5.4", defaultReasoningEffort: "xhigh",
+    agentModelOverrides: { developer: "gpt-5-mini", reviewer: "claude-sonnet-4.5" },
+  });
+  expect(runtime.calls.map((c) => c.reasoningEffort)).toEqual([undefined, "xhigh", undefined]);
+  expect(list).toHaveBeenCalledOnce();
+});
+
+it("combina esforços globais e locais e restaura a herança ao remover um valor", async () => {
+  const dir = await mkdtemp(path.join(process.cwd(), ".teste-config-"));
+  const project = path.join(dir, "projeto");
+  try {
+    await saveDevxConfig(dir, { default_reasoning_effort: "low", agent_efforts: { planner: "high", tester: "low" } });
+    await saveDevxConfig(project, { default_reasoning_effort: "medium", agent_efforts: { planner: "xhigh" } });
+    expect((await loadDevxConfig(project, dir)).config).toMatchObject({
+      default_reasoning_effort: "medium", agent_efforts: { planner: "xhigh", tester: "low" },
+    });
+    await saveDevxConfig(project, { default_reasoning_effort: null, agent_efforts: { planner: null } });
+    expect((await loadDevxConfig(project, dir)).config).toMatchObject({
+      default_reasoning_effort: "low", agent_efforts: { planner: "high", tester: "low" },
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

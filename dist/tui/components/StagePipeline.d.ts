@@ -5,6 +5,7 @@ export interface StageSummaryItem {
     title: string;
     agent: string;
     model?: string;
+    reasoningEffort?: string;
     gate: GateMode;
     status: StageStatus;
     attempt?: number;

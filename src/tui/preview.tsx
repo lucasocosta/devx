@@ -1,4 +1,5 @@
 import { decisionLabels } from "../core/labels.js";
+import type { ReasoningEffort } from "../core/schemas.js";
 import React, { useEffect, useState } from "react";
 import { Box, Text, render, useApp, useInput } from "ink";
 import type { HumanApprovalRequest } from "../core/types.js";
@@ -141,6 +142,7 @@ const SCENES = [
 const UiPreviewApp: React.FC = () => {
   const { exit } = useApp();
   const [sceneIdx, setSceneIdx] = useState(2);
+  const [effort, setEffort] = useState<ReasoningEffort | undefined>("high");
   const [selectedModel, setSelectedModel] = useState<string | undefined>("claude-sonnet-4.5");
   const [showDetails, setShowDetails] = useState(false);
   const [scrollOffset, setScrollOffset] = useState(0);
@@ -167,6 +169,7 @@ const UiPreviewApp: React.FC = () => {
         exit();
         return;
       }
+      if (isModelScene && (key.leftArrow || key.rightArrow)) return;
       if (key.leftArrow) {
         setSceneIdx((prev) => (prev - 1 + SCENES.length) % SCENES.length);
         setScrollOffset(0);
@@ -232,7 +235,7 @@ const UiPreviewApp: React.FC = () => {
             ),
           )}
         </Box>
-        <Text dimColor>[←/→] cena · [Ctrl+C] sair</Text>
+        <Text dimColor>[←/→] {isModelScene ? "effort" : "cena"} · [Ctrl+C] sair</Text>
       </Box>
 
       {sceneIdx === 0 ? (
@@ -243,6 +246,7 @@ const UiPreviewApp: React.FC = () => {
             complexity="standard"
             runtimeName="copilot-sdk"
             modelName={selectedModel ?? "auto"}
+            reasoningEffort={effort}
             sandboxKind="local"
             status="idle"
             task="Add CSV export feature to reports"
@@ -252,6 +256,7 @@ const UiPreviewApp: React.FC = () => {
             workflowChoices={["auto", "quick-fix", "feature", "architecture"]}
             selectedWorkflowChoice="auto"
             selectedModel={selectedModel}
+            reasoningEffort={effort}
             agentModelOverrides={{ planner: "claude-opus-4.5", tester: "gpt-5-mini" }}
             availableWorkflows={MOCK_WORKFLOWS}
             detectedComplexity="standard"
@@ -270,6 +275,7 @@ const UiPreviewApp: React.FC = () => {
             complexity="standard"
             runtimeName="copilot-sdk"
             modelName={selectedModel ?? "auto"}
+            reasoningEffort={effort}
             sandboxKind="local"
             status="idle"
             task="Add CSV export feature to reports"
@@ -277,7 +283,9 @@ const UiPreviewApp: React.FC = () => {
           <ModelPicker
             models={FALLBACK_COPILOT_MODELS}
             currentModel={selectedModel}
-            onSelect={(modelId) => {
+            currentEffort={effort}
+            onSelect={(modelId, _, level) => {
+              setEffort(level);
               setSelectedModel(modelId);
               setSceneIdx(0);
             }}
@@ -294,6 +302,7 @@ const UiPreviewApp: React.FC = () => {
             complexity="standard"
             runtimeName="copilot-sdk"
             modelName={selectedModel ?? "auto"}
+            reasoningEffort={effort}
             sandboxKind="local"
             status="running"
             task="Add CSV export feature to reports"
@@ -334,6 +343,7 @@ const UiPreviewApp: React.FC = () => {
             complexity="standard"
             runtimeName="copilot-sdk"
             modelName={selectedModel ?? "auto"}
+            reasoningEffort={effort}
             sandboxKind="local"
             status="awaiting_approval"
             task="Add CSV export feature to reports"
@@ -383,6 +393,7 @@ const UiPreviewApp: React.FC = () => {
             complexity="standard"
             runtimeName="copilot-sdk"
             modelName={selectedModel ?? "auto"}
+            reasoningEffort={effort}
             sandboxKind="local"
             status="running"
             task="Add CSV export feature to reports"
@@ -422,6 +433,7 @@ const UiPreviewApp: React.FC = () => {
             complexity="standard"
             runtimeName="copilot-sdk"
             modelName={selectedModel ?? "auto"}
+            reasoningEffort={effort}
             sandboxKind="local"
             status="completed"
             task="Add CSV export feature to reports"

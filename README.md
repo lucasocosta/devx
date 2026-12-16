@@ -23,7 +23,7 @@ Para instalar uma versão específica, atualizar ou remover:
 
 ```bash
 # Fixar uma versão específica:
-npm install -g https://github.com/lucasocosta/devx/releases/download/v0.2.2/devx.tgz
+npm install -g https://github.com/lucasocosta/devx/releases/download/v0.2.3/devx.tgz
 
 # Atualizar para a versão mais recente:
 npm install -g https://github.com/lucasocosta/devx/releases/latest/download/devx.tgz
@@ -63,7 +63,7 @@ npm link                 # opcional: aponta o comando global `devx` para este re
 - **TUI Stream-First (Ink + React)**:
   - Stepper horizontal em 1 linha com spinner e tempo por etapa, drawer expansível de detalhes (`[Ctrl+D]`), streaming ao vivo, abas `[Tab]` (`Atividade` / `Artefatos`) com scroll real (`↑/↓`, `PgUp/PgDn`).
   - **Canal interativo fixo** na base para enviar ajustes/orientações ao agente ao vivo durante a execução (`Enter`).
-  - **Gates HITL** com leitura completa com scroll, revisão inline (`[r]`), aprovação (`[a]`), pular (`[s]`) e abortar (`[q]`).
+  - **Gates HITL** com leitura completa com scroll, revisão inline (`[r]`), aprovação (`[a/Enter]`), pular (`[s]`) e abortar (`[q]`).
   - **Seletor de Modelo interativo** (`[Ctrl+P]`) na tela inicial com persistência em `.devx/config.toml` / `~/.devx/config.toml` e suporte a modelos por papel (`[agent_models]`).
 - **Arquitetura Extensível**: pronta para sandboxes isolados em Kubernetes (`src/sandbox/kubernetes-sandbox.ts`) e integrações GitLab/Jira (`src/integrations/provider.ts`).
 
@@ -80,6 +80,10 @@ devx models
 devx models set claude-sonnet-4.5
 devx models set planner=claude-opus-4.5
 devx models reset
+devx models effort medium
+devx models effort planner=high
+devx models effort planner=auto
+devx models effort reset
 
 # Validar workflows TOML e referências cruzadas (lazy, zero leituras de corpo)
 devx validate
@@ -100,6 +104,27 @@ devx run "Corrigir typo no README" --mock --headless --auto-approve
 devx run "Corrigir typo no README" --record .devx/cassettes/quick-fix.json
 devx run "Corrigir typo no README" --replay .devx/cassettes/quick-fix.json
 ```
+
+### Modelo e nível de raciocínio
+
+Abra o seletor com **Ctrl+P**. Use **↑/↓** para escolher o modelo e **←/→** para alternar entre `auto` e os níveis disponíveis. **Enter** salva as duas escolhas em `.devx/config.toml`, **Espaço** aplica apenas à próxima execução e **Esc** cancela. Modelos sem suporte mostram `n/a`. Consulte `devx models` para ver os níveis e o padrão informado pelo SDK.
+
+Use `devx run "Revisar os testes" --model gpt-6-luna --effort high` ou a forma curta `-e high`. Os níveis são `low`, `medium`, `high` e `xhigh`. A opção `--effort auto` deixa a decisão com o SDK nesta execução. Para remover uma configuração local e voltar a herdar o padrão de `~/.devx/config.toml`, use `devx models effort auto` ou `devx models effort reset [agente]`.
+
+Exemplo de configuração do projeto
+
+```toml
+default_reasoning_effort = "medium"
+
+[agent_efforts]
+planner = "high"
+```
+
+O primeiro valor definido prevalece, nesta ordem: opção da execução, `reasoning_effort` da etapa, `default_reasoning_effort` do workflow, `agent_efforts` para o agente, `reasoning_effort` do agente e `default_reasoning_effort` da configuração.
+
+Na aprovação, **Enter** aprova ou envia a revisão se o campo de feedback estiver aberto. Use **↑/↓** ou **PgUp/PgDn** para ler todo o plano. Após a execução interativa, digite outra tarefa e pressione **Enter**, volte ao início com **Ctrl+N** ou saia com **Esc**. O comando `devx run "tarefa"` retorna ao terminal ao terminar, com código 0 em caso de sucesso e 1 em caso de falha ou aborto.
+
+O limite de espera pela resposta do Copilot é de 10 minutos por tentativa. Para alterá-lo, defina `DEVX_STAGE_TIMEOUT_MS` em milissegundos, por exemplo `DEVX_STAGE_TIMEOUT_MS=900000 devx`.
 
 ### Pré-visualização da TUI (no repositório)
 

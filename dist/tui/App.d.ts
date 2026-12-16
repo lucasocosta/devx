@@ -1,4 +1,5 @@
 import React from "react";
+import type { ReasoningEffort } from "../core/schemas.js";
 import type { WorkflowEngine, WorkflowRunOptions } from "../core/workflow-engine.js";
 import type { WorkflowRunState } from "../core/types.js";
 import type { RuntimeModelInfo } from "../runtime/agent-runtime.js";
@@ -16,8 +17,9 @@ export interface HarnessAppProps {
     availableSkillsCount?: number;
     availableModels?: RuntimeModelInfo[];
     loadModels?: () => Promise<RuntimeModelInfo[]>;
-    onSaveDefaultModel?: (modelId: string | null) => Promise<void | {
+    onSaveDefaultModel?: (modelId: string | null, effort?: ReasoningEffort) => Promise<void | {
         defaultModel?: string;
+        defaultReasoningEffort?: ReasoningEffort;
     }> | void;
     /**
      * When true, the TUI stays open on completion until the user starts a new task or presses [Esc].

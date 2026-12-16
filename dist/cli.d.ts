@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { type TaskComplexity } from "./index.js";
+import { type ReasoningEffort, type TaskComplexity } from "./index.js";
 export interface ParsedCliArgs {
     command: "tui" | "run" | "list" | "validate" | "models" | "help";
     subArgs?: string[];
@@ -7,6 +7,7 @@ export interface ParsedCliArgs {
     workflowId?: string;
     complexity?: TaskComplexity;
     model?: string;
+    effort?: ReasoningEffort | "auto";
     cwd: string;
     mock: boolean;
     headless: boolean;

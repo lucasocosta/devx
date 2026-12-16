@@ -456,7 +456,7 @@ it("ignora Ctrl+A na aprovação, adapta a altura e libera o runtime ao desmonta
   try {
     await waitForFrame(app.lastFrame, (f) => f.includes("APROVAÇÃO ·"));
     app.stdin.write("\x01");
-    Object.defineProperty(app.stdout, "rows", { value: 26 });
+    Object.defineProperty(app.stdout, "rows", { value: 18 });
     app.stdout.emit("resize");
     await waitForFrame(app.lastFrame, (f) => f.includes("linhas 1-4 / 24"));
     expect(runtime.calls).toHaveLength(1);
@@ -530,6 +530,84 @@ it("restaura o modelo global após remover o padrão local", async () => {
     app.stdin.write("\r");
     await waitForFrame(app.lastFrame, (f) => f.includes("Modelo: global"));
     expect(save).toHaveBeenCalledWith(null);
+  } finally {
+    app.unmount();
+  }
+});
+
+it("seleciona effort sem auto duplicado e avança com Enter em duas aprovações a 80x24", async () => {
+  const runtime = new MockAgentRuntime({ scripts: { plan: { output: "界".repeat(900) + " FIM" } } });
+  const { engine } = createHarness({ workingDirectory: process.cwd(), runtime });
+  const save = vi.fn(async () => {});
+  const subscribe = vi.spyOn(engine, "subscribe");
+  const app = render(<HarnessApp engine={engine} runtimeName="mock" sandboxKind="local" interactiveLoop
+    runOptions={{ workingDirectory: process.cwd(), workflowId: "feature" }}
+    availableModels={[{ id: "auto", name: "Auto" }, { id: "luna", name: "Luna",
+      supportedReasoningEfforts: ["low", "high"], defaultReasoningEffort: "low" }]}
+    onSaveDefaultModel={save} />);
+  const wait = (text: string) => waitForFrame(app.lastFrame, (f) => f.includes(text));
+  try {
+    await vi.waitFor(() => expect(app.stdin.listenerCount("readable")).toBeGreaterThan(0));
+    await wait("escolher modelo");
+    Object.defineProperties(app.stdout, { rows: { value: 24 }, columns: { value: 80 } });
+    app.stdout.emit("resize");
+    app.stdin.write("\x10");
+    await wait("Selecionar Modelo");
+    app.stdin.write("\x1b[B");
+    app.stdin.write("\x1b[D");
+    await wait("Effort: high");
+    app.stdin.write("\r");
+    await wait("luna (high)");
+    expect(save).toHaveBeenCalledWith("luna", "high");
+    app.stdin.write("teste");
+    app.stdin.write("\r");
+    const gate = await wait("[a/Enter] Aprovar");
+    expect(gate.split("\n").length).toBeLessThanOrEqual(24);
+    expect(gate).not.toContain("FIM");
+    for (let i = 0; i < 4; i++) app.stdin.write("\x1b[6~");
+    await wait("FIM");
+    app.stdin.write("\r");
+    await wait("APROVAÇÃO · Revisão de Código");
+    app.stdin.write("\r");
+    await wait("Execução encerrada");
+    expect(runtime.calls.every((call) => call.reasoningEffort === "high")).toBe(true);
+    expect(subscribe).toHaveBeenCalledOnce();
+    app.stdin.write("\x0e");
+    await wait("escolher modelo");
+  } finally {
+    app.unmount();
+  }
+});
+
+it("ignora effort sem suporte e permite recomeçar depois de uma falha", async () => {
+  const runtime = new MockAgentRuntime({ scripts: {
+    implement: { status: "failed", error: "Tempo limite de 123 ms excedido" },
+  } });
+  const { engine } = createHarness({ workingDirectory: process.cwd(), runtime });
+  const app = render(<HarnessApp engine={engine} runtimeName="mock" sandboxKind="local" interactiveLoop
+    runOptions={{ workingDirectory: process.cwd(), workflowId: "quick-fix", defaultReasoningEffort: "high" }}
+    availableModels={[{ id: "simples", name: "Simples", supportsReasoningEffort: false }]} />);
+  const wait = (text: string) => waitForFrame(app.lastFrame, (f) => f.includes(text));
+  try {
+    await vi.waitFor(() => expect(app.stdin.listenerCount("readable")).toBeGreaterThan(0));
+    await wait("escolher modelo");
+    app.stdin.write("\x10");
+    await wait("Selecionar Modelo");
+    app.stdin.write("\x1b[B");
+    app.stdin.write("\x1b[C");
+    expect(await wait("❯ simples")).toContain("n/a (não suportado)");
+    app.stdin.write(" ");
+    await wait("somente esta execução");
+    app.stdin.write("teste");
+    app.stdin.write("\r");
+    expect(await wait("Execução encerrada")).toContain("Erro: Tempo limite de 123 ms");
+    expect(runtime.calls.every((call) => !call.reasoningEffort)).toBe(true);
+    app.stdin.write("\x0e");
+    await wait("escolher modelo");
+    app.stdin.write("\x10");
+    await wait("Selecionar Modelo");
+    app.stdin.write("\x1b");
+    await wait("escolher modelo");
   } finally {
     app.unmount();
   }

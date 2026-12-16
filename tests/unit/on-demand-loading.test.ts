@@ -159,3 +159,16 @@ it("invalida dados antigos na redescoberta sem antecipar leituras", async () => 
   expect(agents.getDiskReadCount()).toBe(2);
   expect(skills.getDiskBodyReadCount()).toBe(2);
 });
+
+it("compartilha leituras simultâneas da mesma skill por etapa", async () => {
+  const registry = new SkillRegistry(resolveDefaultDirectories(REPO_ROOT).skillDirs);
+  await registry.discover();
+  for (const stageId of ["plan", "review"]) {
+    const provider = registry.createScopedCopilotSkillProvider({ stageId, allowedSkillIds: ["repo-analysis"] });
+    const results = await Promise.all(Array.from({ length: 5 }, () =>
+      provider.readSkill("repo-analysis", { signal: new AbortController().signal })));
+    expect(new Set(results).size).toBe(1);
+    expect(registry.getLoadEvents().filter((e) => e.stageId === stageId)).toHaveLength(1);
+  }
+  expect(registry.getDiskBodyReadCount()).toBe(1);
+});

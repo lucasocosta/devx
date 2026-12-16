@@ -10,6 +10,13 @@ export declare const GateModeSchema: z.ZodDefault<z.ZodEnum<{
 }>>;
 export declare const AgentIdSchema: z.ZodString;
 export declare const ModelIdSchema: z.ZodString;
+export declare const ReasoningEffortSchema: z.ZodEnum<{
+    low: "low";
+    medium: "medium";
+    high: "high";
+    xhigh: "xhigh";
+}>;
+export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
 export declare const AgentDefinitionSchema: z.ZodObject<{
     id: z.ZodString;
     name: z.ZodString;
@@ -61,6 +68,12 @@ export declare const WorkflowStageSchema: z.ZodObject<{
         complex: "complex";
     }>>>;
     model: z.ZodOptional<z.ZodString>;
+    reasoning_effort: z.ZodOptional<z.ZodEnum<{
+        low: "low";
+        medium: "medium";
+        high: "high";
+        xhigh: "xhigh";
+    }>>;
 }, z.core.$strip>;
 export type WorkflowStageDefinition = z.infer<typeof WorkflowStageSchema>;
 export declare const WorkflowDefinitionSchema: z.ZodObject<{
@@ -68,6 +81,12 @@ export declare const WorkflowDefinitionSchema: z.ZodObject<{
     name: z.ZodString;
     description: z.ZodString;
     version: z.ZodDefault<z.ZodString>;
+    default_reasoning_effort: z.ZodOptional<z.ZodEnum<{
+        low: "low";
+        medium: "medium";
+        high: "high";
+        xhigh: "xhigh";
+    }>>;
     default_model: z.ZodOptional<z.ZodString>;
     routing: z.ZodObject<{
         complexities: z.ZodArray<z.ZodEnum<{
@@ -102,6 +121,12 @@ export declare const WorkflowDefinitionSchema: z.ZodObject<{
             complex: "complex";
         }>>>;
         model: z.ZodOptional<z.ZodString>;
+        reasoning_effort: z.ZodOptional<z.ZodEnum<{
+            low: "low";
+            medium: "medium";
+            high: "high";
+            xhigh: "xhigh";
+        }>>;
     }, z.core.$strip>>;
 }, z.core.$strip>;
 export type WorkflowDefinition = z.infer<typeof WorkflowDefinitionSchema>;

@@ -7,6 +7,7 @@ export interface StageSummaryItem {
   title: string;
   agent: string;
   model?: string;
+  reasoningEffort?: string;
   gate: GateMode;
   status: StageStatus;
   attempt?: number;
@@ -161,7 +162,8 @@ export const StagePipeline: React.FC<StagePipelineProps> = ({
                 </Text>{" "}
                 <Text dimColor>
                   (agente: {stage.agent}
-                  {stage.model ? `, modelo: ${stage.model}` : ""}
+                  {stage.model || stage.reasoningEffort ? `, modelo: ${stage.model ?? "auto"}` : ""}
+                  {stage.reasoningEffort ? ` (${stage.reasoningEffort})` : ""}
                   {stage.attempt ? `, tentativa #${stage.attempt}` : ""}
                   {stage.gate === "approval" ? ", aprovação humana" : ""})
                 </Text>

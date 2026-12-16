@@ -1,168 +1,86 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Box, Text, useInput } from "ink";
-import { useVisibleRows } from "../input.js";
+import React, { useRef, useState } from "react";
+import { Box, Text } from "ink";
+import { useModalInput, useVisibleRows, type ModalInput } from "../input.js";
+import { ReasoningEffortSchema, type ReasoningEffort } from "../../core/schemas.js";
 import type { RuntimeModelInfo } from "../../runtime/agent-runtime.js";
 
 export interface ModelPickerProps {
   models: RuntimeModelInfo[];
   currentModel?: string;
+  currentEffort?: ReasoningEffort;
   loading?: boolean;
-  onSelect: (modelId: string | undefined, persist: boolean) => void;
+  modalInput?: ModalInput;
+  onSelect: (modelId: string | undefined, persist: boolean, effort?: ReasoningEffort) => void;
   onCancel: () => void;
 }
 
-interface PickerEntry {
-  id: string | undefined;
-  label: string;
-  meta: string;
+function levelsFor(model?: RuntimeModelInfo): ReasoningEffort[] {
+  if (!model || model.supportsReasoningEffort === false) return [];
+  const levels = model.supportedReasoningEfforts;
+  return ReasoningEffortSchema.options.filter((level) =>
+    levels ? levels.includes(level) : model.supportsReasoningEffort);
 }
 
 export const ModelPicker: React.FC<ModelPickerProps> = ({
-  models,
-  currentModel,
-  loading = false,
-  onSelect,
-  onCancel,
+  models, currentModel, currentEffort, loading, modalInput, onSelect, onCancel,
 }) => {
-  const entries: PickerEntry[] = [
-    {
-      id: undefined,
-      label: "auto",
-      meta: "Usa modelo do agente / workflow / padrão Copilot",
-    },
-    ...models.map((m) => ({
-      id: m.id,
-      label: m.id,
-      meta: [
-        m.name !== m.id ? m.name : "",
-        m.vendor ? `[${m.vendor}]` : "",
-        m.supportsReasoningEffort ? "· raciocínio" : "",
-      ]
-        .filter(Boolean)
-        .join(" "),
-    })),
-  ];
-
+  const entries = [undefined, ...models.filter((m) => m.id !== "auto")];
   const [focusedId, setFocusedId] = useState(currentModel);
-  const cursor = Math.max(0, entries.findIndex((entry) => entry.id === focusedId));
+  const [effort, setEffort] = useState(currentEffort);
+  const cursor = Math.max(0, entries.findIndex((m) => m?.id === focusedId));
+  const focused = entries[cursor];
+  const levels = levelsFor(focused);
+  const selected = effort && levels.includes(effort) ? effort : undefined;
+  const position = useRef({ cursor, effort: selected });
+  position.current = { cursor, effort: selected };
 
-  const cursorRef = useRef(cursor);
-  cursorRef.current = cursor;
-  const entriesRef = useRef(entries);
-  entriesRef.current = entries;
-  const onSelectRef = useRef(onSelect);
-  onSelectRef.current = onSelect;
-  const onCancelRef = useRef(onCancel);
-  onCancelRef.current = onCancel;
+  useModalInput((input, key) => {
+    if (key.escape || (key.ctrl && input === "p")) return onCancel();
+    const pos = position.current;
+    if (key.upArrow || key.downArrow) {
+      pos.cursor = (pos.cursor + (key.upArrow ? -1 : 1) + entries.length) % entries.length;
+      const next = entries[pos.cursor];
+      pos.effort = next?.id === currentModel ? currentEffort : undefined;
+      setFocusedId(next?.id);
+      setEffort(pos.effort);
+      return;
+    }
+    const model = entries[pos.cursor];
+    const choices = [undefined, ...levelsFor(model)];
+    if (key.leftArrow || key.rightArrow) {
+      const index = Math.max(0, choices.indexOf(pos.effort));
+      pos.effort = choices[(index + (key.leftArrow ? -1 : 1) + choices.length) % choices.length];
+      setEffort(pos.effort);
+    } else if (key.return || input === " ") {
+      onSelect(model?.id, key.return, choices.includes(pos.effort) ? pos.effort : undefined);
+    }
+  }, modalInput);
 
-  useEffect(() => { setFocusedId(currentModel); }, [currentModel]);
-
-  const handleInput = useCallback(
-    (
-      input: string,
-      key: {
-        upArrow: boolean;
-        downArrow: boolean;
-        return: boolean;
-        escape: boolean;
-        ctrl: boolean;
-      },
-    ) => {
-      if (key.escape || (key.ctrl && input === "p")) {
-        onCancelRef.current();
-        return;
-      }
-      if (key.upArrow) {
-        const next =
-          (cursorRef.current - 1 + entriesRef.current.length) % entriesRef.current.length;
-        cursorRef.current = next;
-        setFocusedId(entriesRef.current[next]?.id);
-        return;
-      }
-      if (key.downArrow) {
-        const next = (cursorRef.current + 1) % entriesRef.current.length;
-        cursorRef.current = next;
-        setFocusedId(entriesRef.current[next]?.id);
-        return;
-      }
-      if (key.return) {
-        const chosen = entriesRef.current[cursorRef.current];
-        onSelectRef.current(chosen?.id, true);
-        return;
-      }
-      if (input === " ") {
-        const chosen = entriesRef.current[cursorRef.current];
-        onSelectRef.current(chosen?.id, false);
-      }
-    },
-    [],
-  );
-
-  useInput(handleInput);
-
-  const maxVisible = useVisibleRows(10, 15);
+  const maxVisible = useVisibleRows(10, 16);
   const start = Math.max(0, Math.min(cursor - Math.floor(maxVisible / 2), entries.length - maxVisible));
-  const visible = entries.slice(start, start + maxVisible);
-
   return (
-    <Box
-      flexDirection="column"
-      borderStyle="round"
-      borderColor="magenta"
-      paddingX={2}
-      paddingY={1}
-      marginTop={1}
-    >
-      <Box justifyContent="space-between" gap={2}>
-        <Text bold color="magenta">
-          Selecionar Modelo
-        </Text>
-        <Text dimColor>
-          {loading ? "carregando catálogo..." : `${models.length} modelos disponíveis`}
-        </Text>
-      </Box>
-
+    <Box flexDirection="column" borderStyle="round" borderColor="magenta" paddingX={1} marginTop={1}>
+      <Text bold color="magenta">Selecionar Modelo · {loading ? "carregando catálogo..." : `${entries.length - 1} modelos disponíveis`}</Text>
       <Box flexDirection="column" marginY={1}>
-        {visible.map((entry, idx) => {
-          const absoluteIdx = start + idx;
-          const isFocused = absoluteIdx === cursor;
-          const isCurrent = entry.id === currentModel;
+        {entries.slice(start, start + maxVisible).map((model, i) => {
+          const active = cursor === start + i;
+          const id = model?.id ?? "auto";
           return (
-            <Box key={entry.id === undefined ? "auto" : `model-${entry.id}`} justifyContent="space-between" gap={2}>
-              <Text>
-                <Text color={isFocused ? "magenta" : "gray"} bold={isFocused}>
-                  {isFocused ? "❯ " : "  "}
-                </Text>
-                <Text
-                  bold={isFocused || isCurrent}
-                  color={isFocused ? "white" : isCurrent ? "cyan" : "gray"}
-                >
-                  {entry.label.padEnd(24)}
-                </Text>{" "}
-                <Text dimColor={!isFocused}>{entry.meta}</Text>
-              </Text>
-              {isCurrent ? <Text color="green">★ ativo</Text> : null}
-            </Box>
+            <Text key={id} wrap="truncate" color={active ? "magenta" : "white"} bold={active}>
+              {active ? "❯ " : "  "}{id.padEnd(24)} {model ? model.name : "Padrão do agente / workflow / Copilot"}
+              {model?.vendor ? ` [${model.vendor}]` : ""}
+              {id === (currentModel ?? "auto") ? " ★ ativo" : ""}
+            </Text>
           );
         })}
       </Box>
-
-      <Box justifyContent="space-between" gap={2}>
-        <Box gap={2}>
-          <Text>
-            <Text bold color="magenta">[↑/↓]</Text> <Text dimColor>Navegar</Text>
-          </Text>
-          <Text>
-            <Text bold color="green">[Enter]</Text> <Text dimColor>Aplicar e salvar padrão</Text>
-          </Text>
-          <Text>
-            <Text bold color="cyan">[Espaço]</Text> <Text dimColor>Só esta execução</Text>
-          </Text>
-          <Text>
-            <Text bold color="gray">[Esc]</Text> <Text dimColor>Cancelar</Text>
-          </Text>
-        </Box>
-      </Box>
+      <Text color="cyan" wrap="truncate">
+        [←/→] Effort: {levels.length ? selected ?? "auto" : "n/a (não suportado)"}
+        {levels.length ? ` · auto, ${levels.join(", ")}` : ""}
+        {focused?.defaultReasoningEffort ? ` · padrão: ${focused.defaultReasoningEffort}` : ""}
+      </Text>
+      <Text>[↑/↓] Navegar  [Enter] Aplicar e salvar padrão</Text>
+      <Text>[Espaço] Só esta execução  [Esc] Cancelar</Text>
     </Box>
   );
 };

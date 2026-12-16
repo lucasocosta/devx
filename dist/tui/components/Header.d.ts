@@ -6,6 +6,7 @@ export interface HeaderProps {
     complexity?: TaskComplexity;
     runtimeName: string;
     modelName?: string;
+    reasoningEffort?: string;
     sandboxKind: string;
     status: string;
     task: string;

@@ -1,18 +1,31 @@
-import { useStdout } from "ink";
-import { useEffect, useState } from "react";
+import { useInput, useStdout } from "ink";
+import { useEffect, useLayoutEffect, useState } from "react";
 const segmenter = new Intl.Segmenter("pt-BR", { granularity: "grapheme" });
 export function eraseLast(value) {
     const last = segmenter.segment(value).containing(value.length - 1);
     return last ? value.slice(0, last.index) : "";
 }
-export function useVisibleRows(limit, reserved) {
+export function useTerminalSize() {
     const { stdout } = useStdout();
-    const [rows, setRows] = useState(stdout.rows);
+    const [size, setSize] = useState({ rows: stdout.rows, columns: stdout.columns });
     useEffect(() => {
-        const resize = () => setRows(stdout.rows);
+        const resize = () => setSize({ rows: stdout.rows, columns: stdout.columns });
         stdout.on("resize", resize);
         return () => { stdout.off("resize", resize); };
     }, [stdout]);
+    return size;
+}
+export function useVisibleRows(limit, reserved) {
+    const { rows } = useTerminalSize();
     return rows ? Math.max(1, Math.min(limit, rows - reserved)) : limit;
+}
+export function useModalInput(handler, target) {
+    useInput(handler, { isActive: !target });
+    useLayoutEffect(() => {
+        if (!target)
+            return;
+        target.current = handler;
+        return () => { target.current = null; };
+    }, [handler, target]);
 }
 //# sourceMappingURL=input.js.map

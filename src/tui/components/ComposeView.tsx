@@ -25,6 +25,7 @@ export interface ComposeViewProps {
   workflowChoices: string[];
   selectedWorkflowChoice: string;
   selectedModel?: string;
+  reasoningEffort?: string;
   modelStatusNote?: string | null;
   agentModelOverrides?: Record<string, string>;
   availableWorkflows: TuiWorkflowSummary[];
@@ -40,6 +41,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   workflowChoices,
   selectedWorkflowChoice,
   selectedModel,
+  reasoningEffort,
   modelStatusNote,
   agentModelOverrides = {},
   availableWorkflows,
@@ -114,7 +116,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
           <Box gap={1}>
             <Text dimColor>Modelo:</Text>
             <Text bold color={selectedModel ? "magenta" : "white"}>
-              {selectedModel ?? "auto (padrão do agente/Copilot)"}
+              {selectedModel ?? "auto (padrão do agente/Copilot)"}{reasoningEffort ? ` (${reasoningEffort})` : ""}
             </Text>
             {modelStatusNote ? <Text color="green">· {modelStatusNote}</Text> : null}
           </Box>

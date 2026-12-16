@@ -1,4 +1,5 @@
 import type { AgentRegistry } from "./agent-registry.js";
+import type { ReasoningEffort } from "./schemas.js";
 import type { SkillRegistry } from "./skill-registry.js";
 import type { HarnessEventListener, HumanApprovalHandler, TaskComplexity, WorkflowRunState } from "./types.js";
 import type { WorkflowRegistry } from "./workflow-registry.js";
@@ -20,6 +21,9 @@ export interface WorkflowRunOptions {
     workflowId?: string;
     complexityOverride?: TaskComplexity;
     modelOverride?: string;
+    reasoningEffortOverride?: ReasoningEffort | "auto";
+    defaultReasoningEffort?: ReasoningEffort;
+    agentEffortOverrides?: Record<string, ReasoningEffort>;
     defaultModel?: string;
     agentModelOverrides?: Record<string, string>;
     approvalHandler?: HumanApprovalHandler;

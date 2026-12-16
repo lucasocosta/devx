@@ -19,6 +19,7 @@ export interface ComposeViewProps {
     workflowChoices: string[];
     selectedWorkflowChoice: string;
     selectedModel?: string;
+    reasoningEffort?: string;
     modelStatusNote?: string | null;
     agentModelOverrides?: Record<string, string>;
     availableWorkflows: TuiWorkflowSummary[];
