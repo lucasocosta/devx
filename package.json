@@ -1,15 +1,30 @@
 {
   "name": "devx",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "AI-assisted software development orchestration harness (CLI/TUI) powered by Microsoft Copilot SDK 2.0",
   "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "bin": {
     "devx": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "workflows",
+    "agents",
+    "skills",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lucasocosta/devx.git"
   },
   "scripts": {
     "dev": "tsx src/cli.ts",
     "ui:preview": "tsx src/tui/preview.tsx",
     "build": "tsc",
+    "prepare": "npm run build",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",

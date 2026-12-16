@@ -2,6 +2,49 @@
 
 Orquestrador CLI/TUI para desenvolvimento de software assistido por IA com **Node.js 22+**, **TypeScript**, **Ink + React**, **Microsoft Copilot SDK 2.0** (`@microsoft/copilot-sdk`) e **TOML workflows** com carregamento estritamente sob demanda de agentes e skills (100% em PT-BR).
 
+## Instalação (direto do GitHub)
+
+Pré-requisito: **Node.js 22+** (`node -v`).
+
+### Instalar globalmente no `PATH` (recomendado)
+
+```bash
+npm install -g github:lucasocosta/devx
+```
+
+O `npm` compila o pacote automaticamente (`prepare`) e registra o comando **`devx`** no seu `PATH` (Linux, macOS e Windows). Depois basta rodar `devx` em qualquer repositório:
+
+```bash
+devx --help
+devx
+```
+
+Para instalar uma versão específica ou atualizar/remover:
+
+```bash
+npm install -g github:lucasocosta/devx#v0.2.1  # fixar tag específica
+npm install -g github:lucasocosta/devx         # atualizar para a versão mais recente
+npm uninstall -g devx                          # desinstalar
+```
+
+### Executar sem instalar via `npx`
+
+```bash
+npx github:lucasocosta/devx
+npx github:lucasocosta/devx -- --help
+npx github:lucasocosta/devx -- models --mock
+```
+
+### Desenvolvimento local (a partir do clone)
+
+```bash
+git clone https://github.com/lucasocosta/devx.git
+cd devx
+npm install
+npm run dev              # executa via tsx sem precisar compilar
+npm link                 # opcional: aponta o comando global `devx` para este repo local
+```
+
 ## Destaques
 
 - **Workflows TOML em PT-BR** (`workflows/*.toml` e overrides por projeto em `.devx/workflows/*.toml`):
@@ -21,37 +64,42 @@ Orquestrador CLI/TUI para desenvolvimento de software assistido por IA com **Nod
 
 ## Uso
 
+> Se estiver rodando localmente sem instalação global, substitua `devx` por `npm run dev --`.
+
 ```bash
 # Abrir a TUI interativa (Tab troca workflow, Ctrl+P troca modelo)
-npm run dev
-
-# Pré-visualização interativa de todas as cenas da TUI sem chamadas LLM
-npm run ui:preview
+devx
 
 # Listar modelos disponíveis na conta Copilot e configuração ativa
-npm run dev -- models
-npm run dev -- models set claude-sonnet-4.5
-npm run dev -- models set planner=claude-opus-4.5
-npm run dev -- models reset
+devx models
+devx models set claude-sonnet-4.5
+devx models set planner=claude-opus-4.5
+devx models reset
 
 # Validar workflows TOML e referências cruzadas (lazy, zero leituras de corpo)
-npm run dev -- validate
+devx validate
 
 # Listar workflows, agentes e skills descobertos
-npm run dev -- list
+devx list
 
 # Executar tarefa diretamente na TUI com Copilot SDK 2.0 (ou override de modelo)
-npm run dev -- run "Adicionar exportação CSV nos relatórios" --model claude-sonnet-4.5
+devx run "Adicionar exportação CSV nos relatórios" --model claude-sonnet-4.5
 
 # Preview local rápido sem chamadas LLM
-npm run dev -- run "Adicionar exportação CSV nos relatórios" --mock
+devx run "Adicionar exportação CSV nos relatórios" --mock
 
 # Modo headless para CI / scripts
-npm run dev -- run "Corrigir typo no README" --mock --headless --auto-approve
+devx run "Corrigir typo no README" --mock --headless --auto-approve
 
 # Gravar sessão real em cassette e reproduzir offline em ms
-npm run dev -- run "Corrigir typo no README" --record .devx/cassettes/quick-fix.json
-npm run dev -- run "Corrigir typo no README" --replay .devx/cassettes/quick-fix.json
+devx run "Corrigir typo no README" --record .devx/cassettes/quick-fix.json
+devx run "Corrigir typo no README" --replay .devx/cassettes/quick-fix.json
+```
+
+### Pré-visualização da TUI (no repositório)
+
+```bash
+npm run ui:preview
 ```
 
 ## Testes Automatizados (4 Camadas)

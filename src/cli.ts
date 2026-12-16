@@ -499,8 +499,10 @@ export async function runCli(argv: string[]): Promise<number> {
   return state?.status === "completed" ? 0 : 1;
 }
 
-const isDirectExecution = process.argv[1] && existsSync(process.argv[1]) &&
-  realpathSync.native(process.argv[1]) === fileURLToPath(import.meta.url);
+const isDirectExecution =
+  Boolean(process.argv[1]) &&
+  existsSync(process.argv[1]!) &&
+  realpathSync.native(process.argv[1]!) === realpathSync.native(fileURLToPath(import.meta.url));
 
 if (isDirectExecution) {
   runCli(process.argv.slice(2))
