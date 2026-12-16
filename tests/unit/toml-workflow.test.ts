@@ -73,7 +73,7 @@ prompt_template = "{{task}}"
     } catch (err) {
       expect(err).toBeInstanceOf(TomlValidationError);
       const validationErr = err as TomlValidationError;
-      expect(validationErr.issues.some((m) => m.includes("Duplicate stage id"))).toBe(true);
+      expect(validationErr.issues.some((m) => m.includes("ID de etapa duplicado"))).toBe(true);
       expect(validationErr.issues.some((m) => m.includes("missing-stage"))).toBe(true);
       expect(validationErr.issues.some((m) => m.includes("also-missing"))).toBe(true);
     }

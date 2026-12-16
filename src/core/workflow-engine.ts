@@ -1,8 +1,10 @@
+import { statusLabels, complexityLabels } from "./labels.js";
 import { randomUUID } from "node:crypto";
 import type { AgentRegistry } from "./agent-registry.js";
-import type { LoadedSkill, WorkflowDefinition, WorkflowStageDefinition } from "./schemas.js";
+import type { LoadedSkill } from "./schemas.js";
 import type { SkillRegistry } from "./skill-registry.js";
 import type {
+  GateDecision,
   HarnessEvent,
   HarnessEventListener,
   HumanApprovalHandler,
@@ -29,11 +31,14 @@ export interface WorkflowEngineDependencies {
 }
 
 export interface WorkflowRunOptions {
+  signal?: AbortSignal;
   task: string;
   workingDirectory: string;
   workflowId?: string;
   complexityOverride?: TaskComplexity;
   modelOverride?: string;
+  defaultModel?: string;
+  agentModelOverrides?: Record<string, string>;
   approvalHandler?: HumanApprovalHandler;
   autoApprove?: boolean;
   maxTotalSteps?: number;
@@ -51,26 +56,26 @@ export function renderPromptTemplate(
     interventions: string[];
   },
 ): string {
-  let rendered = template
-    .replaceAll("{{task}}", context.task)
-    .replaceAll("{{workflow_name}}", context.workflowName)
-    .replaceAll("{{complexity}}", context.complexity)
-    .replaceAll("{{feedback}}", context.feedback ?? "")
-    .replaceAll(
-      "{{interventions}}",
-      context.interventions.length > 0 ? context.interventions.join("\n- ") : "",
-    );
-
-  rendered = rendered.replace(/\{\{artifacts\.([a-zA-Z0-9_-]+)\}\}/g, (_match, key: string) => {
-    return context.artifacts[key] ?? "(not produced yet)";
-  });
+  const fields = {
+    task: context.task,
+    workflow_name: context.workflowName,
+    complexity: context.complexity,
+    feedback: context.feedback ?? "",
+    interventions: context.interventions.join("\n- "),
+  };
+  let rendered = template.replace(
+    /\{\{(task|workflow_name|complexity|feedback|interventions|artifacts\.([a-zA-Z0-9_-]+))\}\}/g,
+    (_, field: keyof typeof fields, artifact?: string) => artifact
+      ? Object.hasOwn(context.artifacts, artifact) ? context.artifacts[artifact]! : "(ainda não produzido)"
+      : fields[field],
+  );
 
   if (context.feedback && !template.includes("{{feedback}}")) {
-    rendered += `\n\n## Revision Feedback\n${context.feedback}`;
+    rendered += `\n\n## Feedback de Revisão\n${context.feedback}`;
   }
 
   if (context.interventions.length > 0 && !template.includes("{{interventions}}")) {
-    rendered += `\n\n## Developer Interventions\n- ${context.interventions.join("\n- ")}`;
+    rendered += `\n\n## Orientações do Desenvolvedor\n- ${context.interventions.join("\n- ")}`;
   }
 
   return rendered.trim();
@@ -124,7 +129,20 @@ export class WorkflowEngine {
     }
   }
 
+  private running = false;
+
   async run(options: WorkflowRunOptions): Promise<WorkflowRunState> {
+    if (this.running) throw new Error("Já existe uma execução em andamento.");
+    this.running = true;
+    try {
+      return await this.runWorkflow(options);
+    } finally {
+      this.pendingInterventions.length = 0;
+      this.running = false;
+    }
+  }
+
+  private async runWorkflow(options: WorkflowRunOptions): Promise<WorkflowRunState> {
     const runId = `run-${randomUUID().slice(0, 8)}`;
     const startedAt = new Date().toISOString();
 
@@ -133,7 +151,7 @@ export class WorkflowEngine {
       for (const provider of this.integrations) {
         if (!provider.fetchIssue) continue;
         const issue = await provider.fetchIssue(options.issueId);
-        enrichedTask = `[${issue.source.toUpperCase()} ${issue.id}] ${issue.title}\n\n${issue.description}\n\nDeveloper task: ${options.task}`;
+        enrichedTask = `[${issue.source.toUpperCase()} ${issue.id}] ${issue.title}\n\n${issue.description}\n\nTarefa do desenvolvedor: ${options.task}`;
         break;
       }
     }
@@ -152,7 +170,7 @@ export class WorkflowEngine {
     );
     if (!refCheck.valid) {
       throw new Error(
-        `Workflow "${workflow.id}" failed reference validation:\n  - ${refCheck.errors.join("\n  - ")}`,
+        `Workflow "${workflow.id}" com referências inválidas:\n  - ${refCheck.errors.join("\n  - ")}`,
       );
     }
 
@@ -192,7 +210,6 @@ export class WorkflowEngine {
     });
 
     const sandboxCtx = await this.sandbox.prepare(options.workingDirectory);
-    await this.runtime.start?.();
 
     const approvalHandler: HumanApprovalHandler =
       options.approvalHandler ??
@@ -200,13 +217,15 @@ export class WorkflowEngine {
         ? () => ({ action: "approve" })
         : () => {
             throw new Error(
-              "Stage requires human approval, but no approvalHandler was supplied (pass approvalHandler or autoApprove: true).",
+              "A etapa exige aprovação humana. Informe approvalHandler ou autoApprove: true.",
             );
           });
 
     const stageIndexById = new Map<string, number>();
     workflow.stages.forEach((s, idx) => stageIndexById.set(s.id, idx));
 
+    const agentModel = (id: string) => options.agentModelOverrides && Object.hasOwn(options.agentModelOverrides, id)
+      ? options.agentModelOverrides[id] : undefined;
     const stageAttempts = new Map<string, number>();
     const feedbackByStage = new Map<string, string>();
     const maxTotalSteps = options.maxTotalSteps ?? 20;
@@ -214,7 +233,10 @@ export class WorkflowEngine {
     let cursor = 0;
 
     try {
+      options.signal?.throwIfAborted();
+      await this.runtime.start?.();
       while (cursor < workflow.stages.length) {
+        options.signal?.throwIfAborted();
         if (totalStepsExecuted >= maxTotalSteps) {
           state.status = "failed";
           break;
@@ -234,7 +256,7 @@ export class WorkflowEngine {
             stageId: stage.id,
             agentId: stage.agent,
             status: "skipped",
-            output: `Skipped because complexity "${selection.complexity}" is not in [${stage.when_complexity.join(", ")}]`,
+            output: `Etapa pulada porque a complexidade "${selection.complexity}" não está em [${stage.when_complexity.join(", ")}]`,
             attempt: 0,
             loadedAgents: [],
             loadedSkills: [],
@@ -253,6 +275,11 @@ export class WorkflowEngine {
 
         totalStepsExecuted += 1;
         const attempt = (stageAttempts.get(stage.id) ?? 0) + 1;
+        if (attempt > stage.max_attempts) {
+          state.status = "failed";
+          stageStatuses[stage.id] = "failed";
+          break;
+        }
         stageAttempts.set(stage.id, attempt);
         stageStatuses[stage.id] = "running";
 
@@ -289,7 +316,8 @@ export class WorkflowEngine {
             trigger: "stage-required",
             onLoaded: recordLoaded,
           });
-          loadedSubagents.push(sub);
+          const model = options.modelOverride ?? agentModel(sub.id) ?? sub.model ?? options.defaultModel;
+          loadedSubagents.push({ ...sub, model });
         }
 
         // 2. Load required skills (stage.skills + agent.default_skills) STRICTLY ON DEMAND.
@@ -322,12 +350,21 @@ export class WorkflowEngine {
           onLoaded: recordLoaded,
         });
 
+        const effectiveModel =
+          options.modelOverride ??
+          stage.model ??
+          workflow.default_model ??
+          agentModel(primaryAgent.id) ??
+          primaryAgent.model ??
+          options.defaultModel;
+
         this.emit({
           type: "stage.started",
           timestamp: new Date().toISOString(),
           stageId: stage.id,
           stageTitle: stage.title,
           agentId: primaryAgent.id,
+          model: effectiveModel,
           attempt,
           requiredSkills: requiredSkillIds,
           optionalSkills: stage.optional_skills,
@@ -347,7 +384,9 @@ export class WorkflowEngine {
           interventions: interventionsSnapshot,
         });
 
+        options.signal?.throwIfAborted();
         const runtimeResponse = await this.runtime.executeStage({
+          signal: options.signal,
           workflowId: workflow.id,
           stageId: stage.id,
           attempt,
@@ -358,10 +397,11 @@ export class WorkflowEngine {
           optionalSkillIds: stage.optional_skills,
           skillProvider,
           sandbox: sandboxCtx,
-          model: options.modelOverride ?? stage.model ?? workflow.default_model,
+          model: effectiveModel,
           emit: (event) => this.emit(event),
         });
 
+        options.signal?.throwIfAborted();
         const artifactKey = stage.artifact_key ?? stage.id;
         state.artifacts[artifactKey] = runtimeResponse.output;
 
@@ -394,7 +434,7 @@ export class WorkflowEngine {
             if (targetIdx !== undefined) {
               feedbackByStage.set(
                 stage.on_fail,
-                `Stage "${stage.id}" failed on attempt ${attempt}:\n${runtimeResponse.error ?? runtimeResponse.output}`,
+                `A etapa "${stage.id}" falhou na tentativa ${attempt}:\n${runtimeResponse.error ?? runtimeResponse.output}`,
               );
               cursor = targetIdx;
               continue;
@@ -402,7 +442,7 @@ export class WorkflowEngine {
           } else if (attempt < stage.max_attempts) {
             feedbackByStage.set(
               stage.id,
-              `Previous attempt ${attempt} failed:\n${runtimeResponse.error ?? runtimeResponse.output}`,
+              `A tentativa anterior (${attempt}) falhou:\n${runtimeResponse.error ?? runtimeResponse.output}`,
             );
             continue;
           }
@@ -424,7 +464,7 @@ export class WorkflowEngine {
             attempt,
             summary:
               stage.gate_message ??
-              `Review output of stage "${stage.title}" before continuing.`,
+              `Revise a saída da etapa "${stage.title}" antes de continuar.`,
             output: runtimeResponse.output,
             loadedSkills: stageLoadedSkills,
           };
@@ -435,7 +475,7 @@ export class WorkflowEngine {
             request: approvalRequest,
           });
 
-          const decision = await approvalHandler(approvalRequest);
+          const decision = await waitForApproval(approvalHandler, approvalRequest, options.signal);
 
           this.emit({
             type: "gate.resolved",
@@ -451,7 +491,7 @@ export class WorkflowEngine {
             const abortedResult: StageExecutionResult = {
               ...stageResult,
               status: "aborted",
-              error: decision.feedback ?? "Aborted by developer at approval gate",
+              error: decision.feedback ?? "Execução abortada pelo desenvolvedor na aprovação",
             };
             state.stageResults.push(abortedResult);
             this.emit({
@@ -490,7 +530,7 @@ export class WorkflowEngine {
             const targetIdx = stageIndexById.get(targetId) ?? cursor;
             feedbackByStage.set(
               targetId,
-              decision.feedback?.trim() || "Developer requested revisions.",
+              decision.feedback?.trim() || "O desenvolvedor solicitou ajustes.",
             );
             cursor = targetIdx;
             continue;
@@ -516,8 +556,11 @@ export class WorkflowEngine {
       this.activeStageId = undefined;
       state.currentStageId = undefined;
       state.finishedAt = new Date().toISOString();
-      await this.runtime.stop?.();
-      await this.sandbox.dispose(sandboxCtx);
+      try {
+        await this.runtime.stop?.();
+      } finally {
+        await this.sandbox.dispose(sandboxCtx);
+      }
     }
 
     this.emit({
@@ -544,12 +587,31 @@ export class WorkflowEngine {
   }
 }
 
+async function waitForApproval(
+  handler: HumanApprovalHandler,
+  request: HumanApprovalRequest,
+  signal?: AbortSignal,
+): Promise<GateDecision> {
+  if (!signal) return handler(request);
+  if (signal.aborted) return { action: "abort" };
+  let abort!: () => void;
+  const cancelled = new Promise<GateDecision>((resolve) => {
+    abort = () => resolve({ action: "abort" });
+  });
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    return await Promise.race([cancelled, handler(request)]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
 function buildRunSummary(state: WorkflowRunState): string {
   const lines = [
     `Workflow: ${state.workflowName} (${state.workflowId})`,
-    `Complexity: ${state.complexity}`,
-    `Status: ${state.status}`,
-    `Stages executed: ${state.stageResults.length}`,
+    `Complexidade: ${complexityLabels[state.complexity]}`,
+    `Situação: ${statusLabels[state.status]}`,
+    `Etapas executadas: ${state.stageResults.length}`,
   ];
   return lines.join("\n");
 }

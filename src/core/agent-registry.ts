@@ -26,6 +26,7 @@ export class AgentRegistry {
    * Later directories override earlier ones (e.g., `.devx/agents` overrides built-in `agents`).
    */
   async discover(): Promise<void> {
+    this.loadedCache.clear();
     this.index.clear();
     for (const rootDir of this.directories) {
       let entries;
@@ -88,7 +89,7 @@ export class AgentRegistry {
     const entry = this.index.get(id);
     if (!entry) {
       throw new Error(
-        `Unknown agent "${id}". Available agents: ${this.listAvailableIds().join(", ") || "(none)"}`,
+        `Agente desconhecido "${id}". Agentes disponíveis: ${this.listAvailableIds().join(", ") || "(nenhum)"}`,
       );
     }
 
@@ -114,7 +115,7 @@ export class AgentRegistry {
 
     if (agent.id !== id) {
       throw new Error(
-        `Agent file "${entry.filePath}" declares id="${agent.id}" which does not match filename "${id}.toml"`,
+        `O arquivo do agente "${entry.filePath}" declara id="${agent.id}" que não corresponde ao nome do arquivo "${id}.toml"`,
       );
     }
 

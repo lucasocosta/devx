@@ -1,13 +1,13 @@
 ---
 name: repo-analysis
-description: Systematic repository exploration, dependency mapping, and context gathering before proposing changes.
+description: Exploração sistemática do repositório, mapeamento de dependências e coleta de contexto antes de propor alterações.
 tags: [analysis, discovery, planning]
 allowed-tools: [view, grep, glob]
 ---
 
-# Repository Analysis Skill
+# Skill de Análise de Repositório
 
-1. Inspect repository structure, package manifests, TypeScript config, and existing tests.
-2. Trace call sites and interfaces touching the requested behavior before proposing edits.
-3. Identify platform assumptions (Windows path separators, Node 22+ ESM conventions) and existing conventions.
-4. Keep analysis evidence-based: reference concrete file paths and symbols.
+1. Inspecione a estrutura do repositório, manifestos de pacotes, configuração TypeScript e testes existentes.
+2. Rastreie pontos de chamada e interfaces que tocam o comportamento solicitado antes de propor edições.
+3. Identifique premissas de plataforma (separadores de caminho no Windows, convenções ESM no Node 22+) e padrões já adotados.
+4. Mantenha a análise baseada em evidências: cite caminhos concretos de arquivos e símbolos, sempre redigindo em português do Brasil (PT-BR).

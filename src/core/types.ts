@@ -88,6 +88,7 @@ export type HarnessEvent =
       stageId: string;
       stageTitle: string;
       agentId: string;
+      model?: string;
       attempt: number;
       requiredSkills: string[];
       optionalSkills: string[];

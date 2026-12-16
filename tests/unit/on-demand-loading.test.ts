@@ -141,3 +141,21 @@ describe("On-demand (lazy) loading of agents and skills", () => {
     expect(dynamicLoad?.fromCache).toBe(false);
   });
 });
+
+it("invalida dados antigos na redescoberta sem antecipar leituras", async () => {
+  const dirs = resolveDefaultDirectories(REPO_ROOT);
+  const agents = new AgentRegistry(dirs.agentDirs);
+  const skills = new SkillRegistry(dirs.skillDirs);
+  const context = { stageId: "plan", trigger: "stage-required" } as const;
+  await agents.loadAgent("planner", context);
+  await skills.loadSkill("repo-analysis", context);
+  await Promise.all([agents.discover(), skills.discover()]);
+  expect(agents.getLoadedIds()).toEqual([]);
+  expect(skills.getLoadedIds()).toEqual([]);
+  expect(agents.getDiskReadCount()).toBe(1);
+  expect(skills.getDiskBodyReadCount()).toBe(1);
+  await agents.loadAgent("planner", context);
+  await skills.loadSkill("repo-analysis", context);
+  expect(agents.getDiskReadCount()).toBe(2);
+  expect(skills.getDiskBodyReadCount()).toBe(2);
+});

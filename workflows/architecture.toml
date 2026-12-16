@@ -1,38 +1,38 @@
 id = "architecture"
-name = "Architecture & High-Risk Change"
-description = "Deep multi-agent workflow for refactors, security-sensitive features, migrations, and sandbox/infrastructure work."
+name = "Arquitetura e Alto Risco"
+description = "Fluxo profundo multiagente para refatorações, recursos críticos de segurança, migrações e trabalho de sandbox/infraestrutura."
 version = "1.0"
 
 [routing]
 complexities = ["complex"]
-keywords = ["architecture", "arquitetura", "refactor", "security", "kubernetes", "migration", "sandbox"]
+keywords = ["architecture", "arquitetura", "refactor", "refatorar", "security", "segurança", "kubernetes", "migration", "migração", "sandbox"]
 priority = 15
 
 [[stages]]
 id = "architecture-plan"
-title = "Architecture & Risk Plan"
-description = "Deep codebase investigation, ADR-style design, and phased rollout plan."
+title = "Plano de Arquitetura e Riscos"
+description = "Investigação profunda do código, desenho estilo ADR e plano de entrega faseado."
 agent = "architect"
 skills = ["repo-analysis", "implementation-planning"]
 optional_skills = ["security-audit"]
 artifact_key = "plan"
 gate = "approval"
-gate_message = "Critical decision gate: review architecture plan and risks before implementation."
+gate_message = "Decisão crítica. revise o plano arquitetural e os riscos antes de implementar."
 on_reject = "architecture-plan"
 max_attempts = 4
 prompt_template = """
-Analyze the codebase deeply and produce an architectural plan for:
+Analise profundamente a base de código e produza um plano arquitetural em português do Brasil (PT-BR) para:
 {{task}}
 
-Address modularity, backwards compatibility, security boundaries, and rollback strategy.
-Revision feedback (if any):
+Aborde modularidade, compatibilidade retroativa, fronteiras de segurança e estratégia de reversão.
+Feedback de revisão (se houver):
 {{feedback}}
 """
 
 [[stages]]
 id = "implement"
-title = "Modular Implementation"
-description = "Execute the architectural plan with subagent assistance as needed."
+title = "Implementação Modular"
+description = "Executa o plano arquitetural com apoio de subagentes quando necessário."
 agent = "developer"
 subagents = ["tester"]
 skills = ["typescript-engineering"]
@@ -41,18 +41,18 @@ artifact_key = "implementation"
 gate = "none"
 max_attempts = 3
 prompt_template = """
-Implement the approved architectural plan:
+Implemente o plano arquitetural aprovado (relate as alterações em português do Brasil):
 {{artifacts.plan}}
 
-Original task: {{task}}
-Feedback / failure diagnostics (if any):
+Tarefa original: {{task}}
+Feedback / diagnósticos de falha (se houver):
 {{feedback}}
 """
 
 [[stages]]
 id = "verify"
-title = "Comprehensive Verification"
-description = "Run unit, contract, and integration checks."
+title = "Verificação Abrangente"
+description = "Executa validações unitárias, de contrato e de integração."
 agent = "tester"
 skills = ["automated-testing"]
 artifact_key = "test_report"
@@ -60,34 +60,34 @@ gate = "none"
 max_attempts = 3
 on_fail = "implement"
 prompt_template = """
-Execute comprehensive automated verification for:
+Execute uma verificação automatizada abrangente em português do Brasil para:
 {{task}}
 
-Architecture Plan:
+Plano Arquitetural:
 {{artifacts.plan}}
 
-Implementation:
+Implementação:
 {{artifacts.implementation}}
 
-Include STATUS: FAIL if any verification fails.
+Inclua STATUS: FAIL caso alguma verificação falhe.
 """
 
 [[stages]]
 id = "security-review"
-title = "Security & Architecture Review"
-description = "Full code and security audit before final approval."
+title = "Revisão de Segurança e Arquitetura"
+description = "Auditoria completa de código e segurança antes da aprovação final."
 agent = "reviewer"
 skills = ["code-review", "security-audit"]
 artifact_key = "review"
 gate = "approval"
-gate_message = "Final sign-off required after security and architecture review."
+gate_message = "Aprovação final obrigatória após revisão de segurança e arquitetura."
 on_reject = "implement"
 max_attempts = 3
 prompt_template = """
-Conduct a strict architectural and security review for:
+Conduza uma revisão rigorosa de arquitetura e segurança em português do Brasil (PT-BR) para:
 {{task}}
 
-Plan: {{artifacts.plan}}
-Implementation: {{artifacts.implementation}}
-Verification: {{artifacts.test_report}}
+Plano: {{artifacts.plan}}
+Implementação: {{artifacts.implementation}}
+Verificação: {{artifacts.test_report}}
 """

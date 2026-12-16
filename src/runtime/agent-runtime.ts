@@ -24,6 +24,7 @@ export interface StageRunRequest {
   skillProvider: SkillProvider;
   sandbox: SandboxContext;
   model?: string;
+  signal?: AbortSignal;
   timeoutMs?: number;
   emit: (event: HarnessEvent) => void;
 }
@@ -35,9 +36,17 @@ export interface StageRunResponse {
   error?: string;
 }
 
+export interface RuntimeModelInfo {
+  id: string;
+  name: string;
+  vendor?: string;
+  supportsReasoningEffort?: boolean;
+}
+
 export interface AgentRuntime {
   readonly name: string;
   start?(): Promise<void>;
+  listModels?(): Promise<RuntimeModelInfo[]>;
   executeStage(request: StageRunRequest): Promise<StageRunResponse>;
   stop?(): Promise<void>;
 }

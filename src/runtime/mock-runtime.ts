@@ -1,4 +1,10 @@
-import type { AgentRuntime, StageRunRequest, StageRunResponse } from "./agent-runtime.js";
+import type {
+  AgentRuntime,
+  RuntimeModelInfo,
+  StageRunRequest,
+  StageRunResponse,
+} from "./agent-runtime.js";
+import { FALLBACK_COPILOT_MODELS } from "./copilot-runtime.js";
 
 export interface ScriptedStageBehavior {
   output?: string;
@@ -34,6 +40,7 @@ export interface MockAgentRuntimeOptions {
    */
   scripts?: Record<string, StageScriptHandler>;
   defaultDelayMs?: number;
+  models?: RuntimeModelInfo[];
 }
 
 export class MockAgentRuntime implements AgentRuntime {
@@ -41,10 +48,16 @@ export class MockAgentRuntime implements AgentRuntime {
   readonly calls: StageRunRequest[] = [];
   private readonly scripts: Record<string, StageScriptHandler>;
   private readonly defaultDelayMs: number;
+  private readonly models: RuntimeModelInfo[];
 
   constructor(options: MockAgentRuntimeOptions = {}) {
     this.scripts = options.scripts ?? {};
     this.defaultDelayMs = options.defaultDelayMs ?? 0;
+    this.models = options.models ?? FALLBACK_COPILOT_MODELS;
+  }
+
+  async listModels(): Promise<RuntimeModelInfo[]> {
+    return [...this.models];
   }
 
   async executeStage(request: StageRunRequest): Promise<StageRunResponse> {
@@ -154,7 +167,7 @@ export class MockAgentRuntime implements AgentRuntime {
 
 function buildDefaultMockBehavior(request: StageRunRequest): ScriptedStageBehavior {
   const skillsLabel =
-    request.requiredSkills.map((s) => s.metadata.name).join(", ") || "none";
+    request.requiredSkills.map((s) => s.metadata.name).join(", ") || "nenhuma";
   return {
     tools: [
       {
@@ -164,9 +177,9 @@ function buildDefaultMockBehavior(request: StageRunRequest): ScriptedStageBehavi
       },
     ],
     chunks: [
-      `[${request.agent.name}] Stage "${request.stageId}" (attempt ${request.attempt})\n`,
-      `Loaded skills: ${skillsLabel}\n`,
-      `Completed successfully for workflow "${request.workflowId}".`,
+      `[${request.agent.name}] Etapa "${request.stageId}" (tentativa ${request.attempt})\n`,
+      `Skills carregadas: ${skillsLabel}\n`,
+      `Concluído com sucesso para o workflow "${request.workflowId}".`,
     ],
     status: "passed",
   };

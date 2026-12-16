@@ -1,3 +1,4 @@
+import { complexityLabels } from "../../core/labels.js";
 import React from "react";
 import { Box, Text } from "ink";
 import type { TaskComplexity } from "../../core/types.js";
@@ -7,9 +8,35 @@ export interface HeaderProps {
   workflowId: string;
   complexity?: TaskComplexity;
   runtimeName: string;
+  modelName?: string;
   sandboxKind: string;
   status: string;
   task: string;
+  elapsedSeconds?: number;
+}
+
+export function formatDuration(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function statusDisplay(status: string): { icon: string; label: string; color: string } {
+  switch (status) {
+    case "completed":
+      return { icon: "✓", label: "CONCLUÍDO", color: "green" };
+    case "failed":
+      return { icon: "✗", label: "FALHOU", color: "red" };
+    case "aborted":
+      return { icon: "✗", label: "ABORTADO", color: "red" };
+    case "awaiting_approval":
+      return { icon: "?", label: "AGUARDANDO APROVAÇÃO", color: "yellow" };
+    case "running":
+      return { icon: "●", label: "EXECUTANDO", color: "cyan" };
+    default:
+      return { icon: "○", label: "PRONTO", color: "cyan" };
+  }
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -17,38 +44,49 @@ export const Header: React.FC<HeaderProps> = ({
   workflowId,
   complexity,
   runtimeName,
+  modelName,
   sandboxKind,
   status,
   task,
+  elapsedSeconds,
 }) => {
-  const statusColor =
-    status === "completed"
-      ? "green"
-      : status === "failed" || status === "aborted"
-        ? "red"
-        : status === "awaiting_approval"
-          ? "yellow"
-          : "cyan";
+  const badge = statusDisplay(status);
+  const showTimer = typeof elapsedSeconds === "number" && status !== "idle";
+  const displayTask = task.length > 96 ? `${task.slice(0, 93)}...` : task;
 
   return (
-    <Box flexDirection="column" borderStyle="round" borderColor="cyan" paddingX={1}>
+    <Box flexDirection="column">
       <Box justifyContent="space-between" gap={2}>
-        <Box flexShrink={0}>
+        <Box gap={1} flexWrap="wrap">
           <Text bold color="cyan">
-            devx harness
+            ◆ devx
           </Text>
+          <Text dimColor>·</Text>
+          <Text bold color="white">
+            {workflowName}
+          </Text>
+          {complexity ? (
+            <Text color="magenta">({complexityLabels[complexity]})</Text>
+          ) : workflowId && workflowId !== "auto" ? (
+            <Text dimColor>({workflowId})</Text>
+          ) : null}
+          <Text dimColor>·</Text>
+          <Text color="blue">{runtimeName}</Text>
+          {modelName ? (
+            <>
+              <Text dimColor>·</Text>
+              <Text color="magenta">{modelName}</Text>
+            </>
+          ) : null}
+          <Text dimColor>/{sandboxKind}</Text>
         </Box>
-        <Text>
-          workflow: <Text bold>{workflowName}</Text> ({workflowId}) | complexity:{" "}
-          <Text color="magenta">{complexity ?? "auto"}</Text> | runtime:{" "}
-          <Text color="blue">{runtimeName}</Text> | sandbox: {sandboxKind}
+        <Text bold color={badge.color}>
+          {badge.icon} {badge.label}
+          {showTimer ? ` · ${formatDuration(elapsedSeconds)}` : ""}
         </Text>
       </Box>
-      <Box justifyContent="space-between" marginTop={0}>
-        <Text dimColor>Task: {task.length > 90 ? `${task.slice(0, 87)}...` : task}</Text>
-        <Text bold color={statusColor}>
-          [{status.toUpperCase()}]
-        </Text>
+      <Box>
+        <Text dimColor>Tarefa: {displayTask}</Text>
       </Box>
     </Box>
   );

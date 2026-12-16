@@ -6,22 +6,42 @@ export interface StageSummaryItem {
   id: string;
   title: string;
   agent: string;
+  model?: string;
   gate: GateMode;
   status: StageStatus;
+  attempt?: number;
+  durationMs?: number;
+  startedAtMs?: number;
 }
 
 export interface StagePipelineProps {
   stages: StageSummaryItem[];
   loadedAgents: string[];
   loadedSkills: string[];
+  totalAgentsCount?: number;
+  totalSkillsCount?: number;
+  spinnerFrame?: string;
+  nowMs?: number;
+  showDetails?: boolean;
 }
 
-function statusBadge(status: StageStatus): { icon: string; color: string } {
+function formatCompactElapsed(ms: number): string {
+  const secs = Math.max(0, Math.floor(ms / 1000));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return `${mins}m${String(rem).padStart(2, "0")}s`;
+}
+
+function stageBadge(
+  status: StageStatus,
+  spinnerFrame: string,
+): { icon: string; color: string } {
   switch (status) {
     case "completed":
       return { icon: "✓", color: "green" };
     case "running":
-      return { icon: "●", color: "cyan" };
+      return { icon: spinnerFrame, color: "cyan" };
     case "awaiting_approval":
       return { icon: "?", color: "yellow" };
     case "failed":
@@ -33,39 +53,137 @@ function statusBadge(status: StageStatus): { icon: string; color: string } {
   }
 }
 
+function summarizeList(items: string[], maxShown = 2): string {
+  if (items.length === 0) return "nenhum";
+  if (items.length <= maxShown) return items.join(", ");
+  return `${items.slice(0, maxShown).join(", ")}, +${items.length - maxShown}`;
+}
+
 export const StagePipeline: React.FC<StagePipelineProps> = ({
   stages,
   loadedAgents,
   loadedSkills,
+  totalAgentsCount,
+  totalSkillsCount,
+  spinnerFrame = "⠋",
+  nowMs,
+  showDetails = false,
 }) => {
+  const agentRatio =
+    typeof totalAgentsCount === "number" && totalAgentsCount > 0
+      ? `${loadedAgents.length}/${totalAgentsCount}`
+      : String(loadedAgents.length);
+  const skillRatio =
+    typeof totalSkillsCount === "number" && totalSkillsCount > 0
+      ? `${loadedSkills.length}/${totalSkillsCount}`
+      : String(loadedSkills.length);
+
   return (
-    <Box flexDirection="column" borderStyle="single" borderColor="gray" paddingX={1} marginTop={1}>
-      <Text bold>Workflow Stages</Text>
-      <Box flexDirection="column" marginTop={0}>
-        {stages.map((stage) => {
-          const badge = statusBadge(stage.status);
-          return (
-            <Text key={stage.id}>
-              <Text color={badge.color}>{badge.icon}</Text>{" "}
-              <Text bold={stage.status === "running" || stage.status === "awaiting_approval"}>
-                {stage.title}
-              </Text>{" "}
-              <Text dimColor>
-                (agent: {stage.agent}
-                {stage.gate === "approval" ? ", HITL gate" : ""})
+    <Box
+      flexDirection="column"
+      marginTop={1}
+      borderStyle="single"
+      borderTop={true}
+      borderBottom={true}
+      borderLeft={false}
+      borderRight={false}
+      borderColor="gray"
+    >
+      {/* 1-line horizontal stepper */}
+      <Box flexWrap="wrap" gap={1}>
+        {stages.length === 0 ? (
+          <Text dimColor>Preparando etapas do workflow...</Text>
+        ) : (
+          stages.map((stage, idx) => {
+            const badge = stageBadge(stage.status, spinnerFrame);
+            const active =
+              stage.status === "running" || stage.status === "awaiting_approval";
+            const elapsedMs =
+              typeof stage.durationMs === "number"
+                ? stage.durationMs
+                : stage.startedAtMs && nowMs
+                  ? Math.max(0, nowMs - stage.startedAtMs)
+                  : undefined;
+
+            return (
+              <React.Fragment key={stage.id}>
+                <Text>
+                  <Text color={badge.color} bold>
+                    {badge.icon}{" "}
+                  </Text>
+                  <Text
+                    bold={active}
+                    color={
+                      stage.status === "completed"
+                        ? "green"
+                        : stage.status === "awaiting_approval"
+                          ? "yellow"
+                          : stage.status === "failed"
+                            ? "red"
+                            : active
+                              ? "white"
+                              : "gray"
+                    }
+                  >
+                    {stage.title}
+                  </Text>
+                  {typeof elapsedMs === "number" && stage.status !== "pending" ? (
+                    <Text dimColor>{` (${formatCompactElapsed(elapsedMs)})`}</Text>
+                  ) : null}
+                </Text>
+                {idx < stages.length - 1 ? <Text dimColor>→</Text> : null}
+              </React.Fragment>
+            );
+          })
+        )}
+      </Box>
+
+      {/* Compact on-demand context summary */}
+      <Box justifyContent="space-between" gap={2}>
+        <Text dimColor>
+          Sob demanda: <Text color="green">{agentRatio} agentes</Text> (
+          {summarizeList(loadedAgents, 2)}) ·{" "}
+          <Text color="yellow">{skillRatio} skills</Text> ({summarizeList(loadedSkills, 2)})
+        </Text>
+        <Text dimColor>[Ctrl+D] {showDetails ? "ocultar" : "detalhes"}</Text>
+      </Box>
+
+      {/* Optional expanded details drawer */}
+      {showDetails ? (
+        <Box flexDirection="column" marginTop={1} paddingLeft={1}>
+          {stages.map((stage) => {
+            const badge = stageBadge(stage.status, spinnerFrame);
+            return (
+              <Text key={`detail-${stage.id}`}>
+                <Text color={badge.color}>{badge.icon}</Text>{" "}
+                <Text bold={stage.status === "running" || stage.status === "awaiting_approval"}>
+                  {stage.title}
+                </Text>{" "}
+                <Text dimColor>
+                  (agente: {stage.agent}
+                  {stage.model ? `, modelo: ${stage.model}` : ""}
+                  {stage.attempt ? `, tentativa #${stage.attempt}` : ""}
+                  {stage.gate === "approval" ? ", aprovação humana" : ""})
+                </Text>
+              </Text>
+            );
+          })}
+          <Box marginTop={1} flexDirection="column">
+            <Text dimColor>
+              Agentes carregados:{" "}
+              <Text color="green">
+                {loadedAgents.length > 0 ? loadedAgents.join(", ") : "(nenhum ainda)"}
               </Text>
             </Text>
-          );
-        })}
-      </Box>
-      <Box marginTop={1} flexDirection="column">
-        <Text dimColor>
-          Loaded on demand — Agents:{" "}
-          <Text color="green">{loadedAgents.length > 0 ? loadedAgents.join(", ") : "(none yet)"}</Text>{" "}
-          | Skills:{" "}
-          <Text color="yellow">{loadedSkills.length > 0 ? loadedSkills.join(", ") : "(none yet)"}</Text>
-        </Text>
-      </Box>
+            <Text dimColor>
+              Skills carregadas:{" "}
+              <Text color="yellow">
+                {loadedSkills.length > 0 ? loadedSkills.join(", ") : "(nenhuma ainda)"}
+              </Text>
+            </Text>
+          </Box>
+        </Box>
+      ) : null}
     </Box>
   );
 };

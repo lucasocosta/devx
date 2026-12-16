@@ -65,7 +65,7 @@ export function classifyTaskComplexity(task: string): {
     if (normalized.includes(keyword)) {
       return {
         complexity: "complex",
-        reason: `Matched complex keyword "${keyword}"`,
+        reason: `Palavra-chave de alta complexidade "${keyword}"`,
       };
     }
   }
@@ -74,7 +74,7 @@ export function classifyTaskComplexity(task: string): {
   if (wordCount >= 35) {
     return {
       complexity: "complex",
-      reason: `Long multi-part specification (${wordCount} words)`,
+      reason: `Especificação extensa (${wordCount} palavras)`,
     };
   }
 
@@ -82,7 +82,7 @@ export function classifyTaskComplexity(task: string): {
     if (normalized.includes(keyword)) {
       return {
         complexity: "simple",
-        reason: `Matched simple keyword "${keyword}"`,
+        reason: `Palavra-chave de baixa complexidade "${keyword}"`,
       };
     }
   }
@@ -90,14 +90,26 @@ export function classifyTaskComplexity(task: string): {
   if (wordCount <= 8 && /\b(fix|corrigir|ajustar|trocar)\b/.test(normalized)) {
     return {
       complexity: "simple",
-      reason: "Short targeted fix request",
+      reason: "Pedido curto de correção pontual",
     };
   }
 
   return {
     complexity: "standard",
-    reason: "Default standard feature/task complexity",
+    reason: "Complexidade padrão",
   };
+}
+
+export function scoreRoute(
+  task: string,
+  complexity: TaskComplexity,
+  routing: { complexities: TaskComplexity[]; keywords?: string[]; priority?: number },
+) {
+  const normalized = task.toLowerCase();
+  const matchedKeywords = routing.keywords?.filter((word) => normalized.includes(word.toLowerCase())) ?? [];
+  const score = (routing.priority ?? 0) + (routing.complexities.includes(complexity) ? 100 : 0)
+    + matchedKeywords.length * 25;
+  return { score, matchedKeywords };
 }
 
 export class WorkflowRegistry {
@@ -163,21 +175,21 @@ export class WorkflowRegistry {
 
     for (const stage of workflow.stages) {
       if (!agentRegistry.has(stage.agent)) {
-        errors.push(`Stage "${stage.id}" references missing agent "${stage.agent}"`);
+        errors.push(`A etapa "${stage.id}" referencia um agente inexistente "${stage.agent}"`);
       }
       for (const sub of stage.subagents) {
         if (!agentRegistry.has(sub)) {
-          errors.push(`Stage "${stage.id}" references missing subagent "${sub}"`);
+          errors.push(`A etapa "${stage.id}" referencia um subagente inexistente "${sub}"`);
         }
       }
       for (const skill of stage.skills) {
         if (!skillRegistry.has(skill)) {
-          errors.push(`Stage "${stage.id}" references missing required skill "${skill}"`);
+          errors.push(`A etapa "${stage.id}" referencia uma skill obrigatória inexistente "${skill}"`);
         }
       }
       for (const optSkill of stage.optional_skills) {
         if (!skillRegistry.has(optSkill)) {
-          errors.push(`Stage "${stage.id}" references missing optional skill "${optSkill}"`);
+          errors.push(`A etapa "${stage.id}" referencia uma skill opcional inexistente "${optSkill}"`);
         }
       }
     }
@@ -201,7 +213,7 @@ export class WorkflowRegistry {
     await this.ensureDiscovered();
 
     const classified = options.complexityOverride
-      ? { complexity: options.complexityOverride, reason: "Explicit complexity override" }
+      ? { complexity: options.complexityOverride, reason: "Complexidade definida explicitamente" }
       : classifyTaskComplexity(task);
 
     if (options.workflowId) {
@@ -210,19 +222,18 @@ export class WorkflowRegistry {
         const available = this.list()
           .map((w) => w.id)
           .join(", ");
-        throw new Error(`Unknown workflow "${options.workflowId}". Available: ${available || "(none)"}`);
+        throw new Error(`Workflow desconhecido "${options.workflowId}". Disponíveis: ${available || "(nenhum)"}`);
       }
       return {
         workflow: explicit,
         complexity: classified.complexity,
-        reason: `Explicitly selected workflow "${explicit.id}"`,
+        reason: `Workflow selecionado explicitamente "${explicit.id}"`,
       };
     }
 
-    const normalizedTask = task.toLowerCase();
     const candidates = this.list();
     if (candidates.length === 0) {
-      throw new Error("No TOML workflows discovered");
+      throw new Error("Nenhum workflow TOML encontrado");
     }
 
     let bestWorkflow: WorkflowDefinition | undefined;
@@ -230,24 +241,14 @@ export class WorkflowRegistry {
     let bestReason = classified.reason;
 
     for (const wf of candidates) {
-      let score = wf.routing.priority;
-      const matchesComplexity = wf.routing.complexities.includes(classified.complexity);
-      if (matchesComplexity) {
-        score += 100;
-      }
-
-      const matchedKeywords = wf.routing.keywords.filter((kw) =>
-        normalizedTask.includes(kw.toLowerCase()),
-      );
-      score += matchedKeywords.length * 25;
-
+      const { score, matchedKeywords } = scoreRoute(task, classified.complexity, wf.routing);
       if (score > bestScore) {
         bestScore = score;
         bestWorkflow = wf;
         bestReason =
           matchedKeywords.length > 0
-            ? `${classified.reason}; workflow keywords matched: ${matchedKeywords.join(", ")}`
-            : `${classified.reason}; routed by complexity "${classified.complexity}"`;
+            ? `${classified.reason}. Palavras-chave encontradas: ${matchedKeywords.join(", ")}`
+            : `${classified.reason}. Rota por complexidade "${classified.complexity}"`;
       }
     }
 

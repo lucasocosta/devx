@@ -5,6 +5,7 @@ import {
   CopilotSdkRuntime,
   SkillRegistry,
   buildCopilotSessionOptions,
+  createHarness,
   resolveDefaultDirectories,
   type HarnessEvent,
   type StageRunRequest,
@@ -53,6 +54,7 @@ describe("Copilot SDK 2.0 runtime contract adapter", () => {
     const options = buildCopilotSessionOptions(request);
 
     expect(options.clientName).toBe("devx-harness");
+    expect(options.events?.streaming).toBe(true);
     expect(options.model).toBe("gpt-5.4");
     expect(options.workingDirectory).toBe(REPO_ROOT);
     expect(options.enableConfigDiscovery).toBe(false);
@@ -64,6 +66,7 @@ describe("Copilot SDK 2.0 runtime contract adapter", () => {
     expect(options.skills?.includedBuiltinSkills).toEqual([]);
     expect(options.skills?.provider).toBe(skillProvider);
     expect(options.permissions?.onRequest).toBeTypeOf("function");
+    expect(options.systemMessage?.content).toContain("português do Brasil (PT-BR)");
 
     const listed = await options.skills!.provider!.listSkills({
       signal: new AbortController().signal,
@@ -179,6 +182,7 @@ describe("Copilot SDK 2.0 runtime contract adapter", () => {
     await runtime.stop();
 
     expect(capturedSessionOptions?.agents?.selected).toBe("planner");
+    expect(capturedSessionOptions?.agents?.definitions?.[0]?.model).toBe("gpt-5.4");
     expect(response.status).toBe("passed");
     expect(response.output).toBe("Plan: Add feature cleanly.");
     expect(response.invokedSkills).toContain("repo-analysis");
@@ -189,7 +193,42 @@ describe("Copilot SDK 2.0 runtime contract adapter", () => {
       "agent.delta",
       "agent.delta",
     ]);
+    expect(emitted.find((e) => e.type === "tool.completed")).toMatchObject({ toolName: "glob" });
     expect(disconnectSpy).toHaveBeenCalledTimes(1);
     expect(stopSpy).toHaveBeenCalledTimes(1);
   });
+});
+
+it("reutiliza o cliente da consulta, cancela a sessão ativa e limpa os listeners", async () => {
+  const controller = new AbortController();
+  const unsubscribe = vi.fn();
+  const session = {
+    on: () => unsubscribe,
+    abort: vi.fn(async () => {}),
+    disconnect: vi.fn(async () => {}),
+    sendAndWait: vi.fn(async () => { controller.abort(); }),
+  };
+  const client = {
+    start: vi.fn(async () => {}), stop: vi.fn(async () => []),
+    listModels: vi.fn(async () => []), createSession: vi.fn(async () => session),
+  };
+  const runtime = new CopilotSdkRuntime({ clientFactory: () => client as unknown as CopilotClient });
+  await runtime.listModels();
+  const { engine } = createHarness({ workingDirectory: REPO_ROOT, runtime });
+  await expect(engine.run({
+    task: "teste", workingDirectory: REPO_ROOT, signal: controller.signal, autoApprove: true,
+  })).rejects.toMatchObject({ name: "AbortError" });
+  for (const spy of [client.start, client.stop, session.abort, session.disconnect, unsubscribe]) {
+    expect(spy).toHaveBeenCalledOnce();
+  }
+});
+
+it("não aprova uma resposta vazia do SDK", async () => {
+  const session = { on: () => () => {}, sendAndWait: async () => undefined, disconnect: async () => {} };
+  const client = { start: async () => {}, stop: async () => [], createSession: async () => session };
+  const runtime = new CopilotSdkRuntime({ clientFactory: () => client as unknown as CopilotClient });
+  const { engine } = createHarness({ workingDirectory: REPO_ROOT, runtime });
+  const result = await engine.run({ task: "teste", workingDirectory: REPO_ROOT, autoApprove: true });
+  expect(result.status).toBe("failed");
+  expect(result.stageResults[0]?.error).toContain("não retornou");
 });

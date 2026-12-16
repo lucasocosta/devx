@@ -1,3 +1,4 @@
+import { statusLabels, decisionLabels, complexityLabels, triggerLabel } from "../core/labels.js";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Box, Text, useApp, useInput } from "ink";
 import type { WorkflowEngine, WorkflowRunOptions } from "../core/workflow-engine.js";
@@ -9,17 +10,28 @@ import type {
   WorkflowRunState,
 } from "../core/types.js";
 import { classifyTaskComplexity } from "../core/workflow-registry.js";
+import type { RuntimeModelInfo } from "../runtime/agent-runtime.js";
+import { FALLBACK_COPILOT_MODELS } from "../runtime/copilot-runtime.js";
+import { eraseLast, useVisibleRows } from "./input.js";
 import { Header } from "./components/Header.js";
 import { StagePipeline, type StageSummaryItem } from "./components/StagePipeline.js";
-import { ActivityFeed, type ActivityEntry } from "./components/ActivityFeed.js";
+import {
+  ActivityFeed,
+  type ActivityEntry,
+  type StageArtifactItem,
+} from "./components/ActivityFeed.js";
 import { ApprovalPrompt } from "./components/ApprovalPrompt.js";
+import {
+  ComposeView,
+  type TuiWorkflowStagePreview,
+  type TuiWorkflowSummary,
+} from "./components/ComposeView.js";
+import { InteractiveComposer } from "./components/InteractiveComposer.js";
+import { ModelPicker } from "./components/ModelPicker.js";
 
-export interface TuiWorkflowSummary {
-  id: string;
-  name: string;
-  complexities: TaskComplexity[];
-  stageCount: number;
-}
+export type { TuiWorkflowStagePreview, TuiWorkflowSummary };
+
+const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 export interface HarnessAppProps {
   engine: WorkflowEngine;
@@ -31,8 +43,11 @@ export interface HarnessAppProps {
   availableWorkflows?: TuiWorkflowSummary[];
   availableAgentsCount?: number;
   availableSkillsCount?: number;
+  availableModels?: RuntimeModelInfo[];
+  loadModels?: () => Promise<RuntimeModelInfo[]>;
+  onSaveDefaultModel?: (modelId: string | null) => Promise<void | { defaultModel?: string }> | void;
   /**
-   * When true, the TUI stays open on completion until the user presses [n] (new task) or [q] (quit).
+   * When true, the TUI stays open on completion until the user starts a new task or presses [Esc].
    */
   interactiveLoop?: boolean;
   onComplete?: (state: WorkflowRunState) => void;
@@ -47,6 +62,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   availableWorkflows = [],
   availableAgentsCount = 0,
   availableSkillsCount = 0,
+  availableModels,
+  loadModels,
+  onSaveDefaultModel,
   interactiveLoop = false,
   onComplete,
   onError,
@@ -60,8 +78,12 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [taskDraft, setTaskDraft] = useState(runOptions.task ?? "");
   const [activeTask, setActiveTask] = useState(runOptions.task ?? "");
   const workflowChoices = useMemo(
-    () => ["auto", ...availableWorkflows.map((w) => w.id)],
-    [availableWorkflows],
+    () => {
+      const ids = availableWorkflows.map((w) => w.id);
+      if (runOptions.workflowId && !ids.includes(runOptions.workflowId)) ids.push(runOptions.workflowId);
+      return ["auto", ...ids];
+    },
+    [availableWorkflows, runOptions.workflowId],
   );
   const initialChoiceIdx = runOptions.workflowId
     ? Math.max(0, workflowChoices.indexOf(runOptions.workflowId))
@@ -70,7 +92,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
 
   const [workflowId, setWorkflowId] = useState(runOptions.workflowId ?? "auto");
   const [workflowName, setWorkflowName] = useState(
-    hasInitialTask ? "Selecting workflow..." : "Ready — enter a task",
+    hasInitialTask ? "Selecionando workflow..." : "orquestrador interativo",
   );
   const [complexity, setComplexity] = useState<TaskComplexity | undefined>(
     runOptions.complexityOverride,
@@ -80,16 +102,59 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [loadedAgents, setLoadedAgents] = useState<string[]>([]);
   const [loadedSkills, setLoadedSkills] = useState<string[]>([]);
   const [entries, setEntries] = useState<ActivityEntry[]>([]);
+  const [artifacts, setArtifacts] = useState<StageArtifactItem[]>([]);
+  const [activeTab, setActiveTab] = useState<"feed" | "artifacts">("feed");
+  const [scrollOffset, setScrollOffset] = useState(0);
+  const [showDetails, setShowDetails] = useState(false);
   const [streamingText, setStreamingText] = useState<string>("");
   const [activeAgent, setActiveAgent] = useState<string | undefined>(undefined);
+  const [activeStageModel, setActiveStageModel] = useState<string | undefined>(
+    runOptions.modelOverride ?? runOptions.defaultModel,
+  );
+  const [defaultModel, setDefaultModel] = useState(runOptions.defaultModel);
+  // null means an explicit, single-run "auto" choice.
+  const [override, setOverride] = useState<string | null | undefined>(runOptions.modelOverride);
+  const selectedModel = override === null ? undefined : override ?? defaultModel;
+  const runController = useRef<AbortController | null>(null);
+  const saveVersion = useRef(0);
+  const visibleRows = useVisibleRows(12, showDetails ? 23 + stages.length : 19);
+  const gateRows = useVisibleRows(14, 22);
+  const artifactLines = useMemo(() => artifacts.reduce(
+    (count, item) => count + item.content.split("\n").length + 2, 0,
+  ), [artifacts]);
+  const maxOffset = Math.max(0, (activeTab === "feed" ? entries.length : artifactLines) - visibleRows);
+  const maxOffsetRef = useRef(maxOffset);
+  maxOffsetRef.current = maxOffset;
+  useEffect(() => {
+    setScrollOffset((offset) => Math.min(offset, maxOffset));
+  }, [maxOffset]);
+
+  useEffect(() => () => {
+    saveVersion.current++;
+    runController.current?.abort();
+    gateResolverRef.current?.({ action: "abort" });
+    gateResolverRef.current = null;
+  }, []);
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [modelsCatalog, setModelsCatalog] = useState<RuntimeModelInfo[]>(
+    availableModels && availableModels.length > 0 ? availableModels : FALLBACK_COPILOT_MODELS,
+  );
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [modelStatusNote, setModelStatusNote] = useState<string | null>(null);
   const [pendingGate, setPendingGate] = useState<HumanApprovalRequest | null>(null);
-  const [interventionMode, setInterventionMode] = useState(false);
-  const [interventionInput, setInterventionInput] = useState("");
+  const [composerInput, setComposerInput] = useState("");
+  const [lastSentNote, setLastSentNote] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [runStartedAtMs, setRunStartedAtMs] = useState<number | null>(
+    hasInitialTask ? Date.now() : null,
+  );
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [spinnerIdx, setSpinnerIdx] = useState(0);
 
   const gateResolverRef = useRef<((decision: GateDecision) => void) | null>(null);
   const entryCounterRef = useRef(0);
   const initialStartedRef = useRef(false);
+  const stageTitlesRef = useRef<Record<string, string>>({});
 
   // Refs for stable useInput handler (avoids Ink 5 listener detach/reattach races)
   const modeRef = useRef(mode);
@@ -102,17 +167,51 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   workflowChoicesRef.current = workflowChoices;
   const pendingGateRef = useRef(pendingGate);
   pendingGateRef.current = pendingGate;
-  const interventionModeRef = useRef(interventionMode);
-  interventionModeRef.current = interventionMode;
-  const interventionInputRef = useRef(interventionInput);
-  interventionInputRef.current = interventionInput;
+  const modelPickerOpenRef = useRef(modelPickerOpen);
+  modelPickerOpenRef.current = modelPickerOpen;
+  const composerInputRef = useRef(composerInput);
+  composerInputRef.current = composerInput;
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+  const artifactsCountRef = useRef(artifacts.length);
+  artifactsCountRef.current = artifacts.length;
+
+  // Load live models catalog asynchronously on mount if provided
+  useEffect(() => {
+    if (!loadModels) return;
+    let cancelled = false;
+    setLoadingModels(true);
+    Promise.resolve().then(loadModels)
+      .then((list) => {
+        if (!cancelled && list.length > 0) {
+          setModelsCatalog(list);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoadingModels(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadModels]);
+
+  // Lightweight live timer + spinner while a workflow is running
+  useEffect(() => {
+    if (mode !== "running") return;
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+      setSpinnerIdx((prev) => (prev + 1) % SPINNER_FRAMES.length);
+    }, 180);
+    return () => clearInterval(timer);
+  }, [mode]);
 
   const pushEntry = useCallback(
-    (kind: ActivityEntry["kind"], label: string, detail: string) => {
-      entryCounterRef.current += 1;
+    (kind: ActivityEntry["kind"], label: string, detail: string, meta?: string) => {
+      const id = `e-${++entryCounterRef.current}`;
       setEntries((prev) => [
-        ...prev.slice(-40),
-        { id: `e-${entryCounterRef.current}`, kind, label, detail },
+        ...prev.slice(-119),
+        { id, kind, label, detail, meta },
       ]);
     },
     [],
@@ -123,22 +222,41 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       const trimmed = taskText.trim();
       if (!trimmed) return;
 
+      const controller = new AbortController();
+      runController.current = controller;
+      setActiveStageModel(selectedModel);
+      setActiveAgent(undefined);
+      setOverride(undefined);
+      setModelStatusNote(null);
+      const startedNow = Date.now();
       setActiveTask(trimmed);
       setMode("running");
       setStatus("running");
       setWorkflowId(explicitWorkflowId ?? "auto");
-      setWorkflowName("Selecting workflow...");
+      setWorkflowName("Selecionando workflow...");
       setErrorMessage(null);
       setStages([]);
       setEntries([]);
+      setArtifacts([]);
+      setActiveTab("feed");
+      setScrollOffset(0);
       setStreamingText("");
+      setComposerInput("");
+      composerInputRef.current = "";
+      setLastSentNote(null);
+      setRunStartedAtMs(startedNow);
+      setNowMs(startedNow);
 
       engine
         .run({
           ...runOptions,
           task: trimmed,
           workflowId: explicitWorkflowId,
+          signal: runOptions.signal ? AbortSignal.any([runOptions.signal, controller.signal]) : controller.signal,
+          defaultModel: override === null ? undefined : defaultModel,
+          modelOverride: override ?? undefined,
           approvalHandler: async (request) => {
+            if (controller.signal.aborted) return { action: "abort" };
             if (runOptions.autoApprove) {
               return { action: "approve" };
             }
@@ -149,18 +267,24 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           },
         })
         .then((finalState) => {
+          if (controller.signal.aborted) return;
+          setNowMs(Date.now());
           setMode("finished");
           onComplete?.(finalState);
         })
         .catch((err: unknown) => {
+          if (controller.signal.aborted) return;
+          setStreamingText("");
+          setActiveAgent(undefined);
           const error = err instanceof Error ? err : new Error(String(err));
           setErrorMessage(error.message);
           setStatus("failed");
+          setNowMs(Date.now());
           setMode("finished");
           onError?.(error);
         });
     },
-    [engine, onComplete, onError, runOptions],
+    [engine, onComplete, onError, runOptions, override, defaultModel, selectedModel],
   );
 
   const startWorkflowRunRef = useRef(startWorkflowRun);
@@ -175,22 +299,36 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         tab: boolean;
         backspace: boolean;
         delete: boolean;
+        upArrow: boolean;
+        downArrow: boolean;
+        pageUp: boolean;
+        pageDown: boolean;
         ctrl: boolean;
         meta: boolean;
       },
     ) => {
-      if (pendingGateRef.current) {
+      if (pendingGateRef.current || modelPickerOpenRef.current) {
+        return;
+      }
+
+      if (key.ctrl && input === "c") {
+        exit();
         return;
       }
 
       if (modeRef.current === "compose") {
+        if (key.ctrl && input === "p") {
+          modelPickerOpenRef.current = true;
+          setModelPickerOpen(true);
+          return;
+        }
         if (key.tab) {
           const next = (workflowChoiceIdxRef.current + 1) % workflowChoicesRef.current.length;
           workflowChoiceIdxRef.current = next;
           setWorkflowChoiceIdx(next);
           return;
         }
-        if (key.escape || (key.ctrl && input === "c")) {
+        if (key.escape) {
           exit();
           return;
         }
@@ -202,7 +340,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           return;
         }
         if (key.backspace || key.delete) {
-          taskDraftRef.current = taskDraftRef.current.slice(0, -1);
+          taskDraftRef.current = eraseLast(taskDraftRef.current);
           setTaskDraft(taskDraftRef.current);
           return;
         }
@@ -213,58 +351,97 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         return;
       }
 
-      if (modeRef.current === "finished") {
-        const lower = input.toLowerCase();
-        if (lower === "q" || key.escape) {
-          exit();
-        } else if (lower === "n") {
-          taskDraftRef.current = "";
-          setTaskDraft("");
-          setMode("compose");
-          setStatus("idle");
-          setWorkflowName("Ready — enter a task");
-        }
+      // Shared navigation shortcuts in running & finished modes
+      if (key.ctrl && input === "d") {
+        setShowDetails((prev) => !prev);
+        return;
+      }
+      if (key.tab && artifactsCountRef.current > 0) {
+        const nextTab = activeTabRef.current === "feed" ? "artifacts" : "feed";
+        activeTabRef.current = nextTab;
+        setActiveTab(nextTab);
+        setScrollOffset(0);
+        return;
+      }
+      if (key.upArrow || key.downArrow || key.pageUp || key.pageDown) {
+        const amount = key.pageUp || key.pageDown ? 6 : 1;
+        const increase = (key.upArrow || key.pageUp) === (activeTabRef.current === "feed");
+        setScrollOffset((prev) => Math.max(0, Math.min(maxOffsetRef.current, prev + (increase ? amount : -amount))));
         return;
       }
 
-      // Running mode: mid-run developer intervention
-      if (interventionModeRef.current) {
+      if (modeRef.current === "finished") {
+        if (!interactiveLoop) return;
         if (key.escape) {
-          interventionInputRef.current = "";
-          interventionModeRef.current = false;
-          setInterventionInput("");
-          setInterventionMode(false);
+          if (composerInputRef.current.length > 0) {
+            composerInputRef.current = "";
+            setComposerInput("");
+          } else {
+            exit();
+          }
           return;
         }
         if (key.return) {
-          engine.intervene(interventionInputRef.current);
-          interventionInputRef.current = "";
-          interventionModeRef.current = false;
-          setInterventionInput("");
-          setInterventionMode(false);
+          const nextTask = composerInputRef.current.trim();
+          if (nextTask) {
+            composerInputRef.current = "";
+            setComposerInput("");
+            const selected = workflowChoicesRef.current[workflowChoiceIdxRef.current];
+            startWorkflowRunRef.current(nextTask, selected === "auto" ? undefined : selected);
+          }
           return;
         }
         if (key.backspace || key.delete) {
-          interventionInputRef.current = interventionInputRef.current.slice(0, -1);
-          setInterventionInput(interventionInputRef.current);
+          composerInputRef.current = eraseLast(composerInputRef.current);
+          setComposerInput(composerInputRef.current);
+          return;
+        }
+        if (key.ctrl && input === "n") {
+          taskDraftRef.current = composerInputRef.current;
+          setTaskDraft(taskDraftRef.current);
+          setActiveTask("");
+          setMode("compose");
+          setStatus("idle");
+          setWorkflowName("orquestrador interativo");
           return;
         }
         if (!key.ctrl && !key.meta && input) {
-          interventionInputRef.current += input;
-          setInterventionInput(interventionInputRef.current);
+          composerInputRef.current += input;
+          setComposerInput(composerInputRef.current);
         }
         return;
       }
 
-      if (input.toLowerCase() === "i") {
-        interventionModeRef.current = true;
-        setInterventionMode(true);
+      // Running mode: always-visible interactive composer (type directly + Enter)
+      if (key.escape) {
+        composerInputRef.current = "";
+        setComposerInput("");
+        return;
+      }
+      if (key.return) {
+        const msg = composerInputRef.current.trim();
+        if (msg) {
+          engine.intervene(msg);
+          setLastSentNote(msg);
+          composerInputRef.current = "";
+          setComposerInput("");
+        }
+        return;
+      }
+      if (key.backspace || key.delete) {
+        composerInputRef.current = eraseLast(composerInputRef.current);
+        setComposerInput(composerInputRef.current);
+        return;
+      }
+      if (!key.ctrl && !key.meta && input) {
+        composerInputRef.current += input;
+        setComposerInput(composerInputRef.current);
       }
     },
-    [engine, exit],
+    [engine, exit, interactiveLoop],
   );
 
-  useInput(handleGlobalInput, { isActive: !pendingGate });
+  useInput(handleGlobalInput, { isActive: !pendingGate && !modelPickerOpen });
 
   useEffect(() => {
     const unsubscribe = engine.subscribe((event: HarnessEvent) => {
@@ -274,6 +451,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           setWorkflowName(event.workflowName);
           setComplexity(event.complexity);
           setStatus("running");
+          stageTitlesRef.current = Object.fromEntries(
+            event.stages.map((s) => [s.id, s.title]),
+          );
           setStages(
             event.stages.map((s) => ({
               ...s,
@@ -283,22 +463,38 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           pushEntry(
             "info",
             "workflow",
-            `Started "${event.workflowName}" (${event.complexity})`,
+            `Iniciado "${event.workflowName}" (${complexityLabels[event.complexity]})`,
           );
           break;
 
-        case "stage.started":
+        case "stage.started": {
+          const startedAtMs = Date.now();
           setActiveAgent(event.agentId);
+          setActiveStageModel(event.model);
           setStreamingText("");
           setStages((prev) =>
-            prev.map((s) => (s.id === event.stageId ? { ...s, status: "running" } : s)),
+            prev.map((s) =>
+              s.id === event.stageId
+                ? {
+                    ...s,
+                    status: "running",
+                    model: event.model,
+                    attempt: event.attempt,
+                    startedAtMs,
+                    durationMs: undefined,
+                  }
+                : s,
+            ),
           );
           pushEntry(
             "info",
-            `stage:${event.stageId}`,
-            `Running with agent "${event.agentId}" (attempt ${event.attempt})`,
+            "etapa",
+            `Iniciando "${event.stageTitle}" com agente ${event.agentId}${
+              event.model ? ` [${event.model}]` : ""
+            } (tentativa #${event.attempt})`,
           );
           break;
+        }
 
         case "resource.loaded": {
           const r = event.resource;
@@ -309,14 +505,15 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           }
           pushEntry(
             r.kind === "skill" ? "skill" : "info",
-            `load:${r.kind}`,
-            `${r.id} (${r.trigger}${r.fromCache ? ", cached" : ", on-demand"})`,
+            r.kind === "skill" ? "skill" : "agente",
+            `${r.id} (${r.fromCache ? "cache" : "sob demanda"})`,
+            triggerLabel(r.trigger),
           );
           break;
         }
 
         case "agent.delta":
-          setStreamingText((prev) => prev + event.content);
+          setStreamingText((prev) => (prev + event.content).slice(-500));
           break;
 
         case "agent.message":
@@ -329,18 +526,15 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           break;
 
         case "tool.started":
-          pushEntry(
-            "tool",
-            `tool:${event.toolName}`,
-            event.argsSummary ?? "executing...",
-          );
+          pushEntry("tool", "ferramenta", `${event.toolName} ${event.argsSummary ?? ""}`.trim());
           break;
 
         case "tool.completed":
           pushEntry(
             event.success ? "tool" : "error",
-            `tool:${event.toolName}`,
-            event.success ? "completed" : `failed: ${event.error ?? "error"}`,
+            "ferramenta",
+            event.toolName,
+            event.success ? "ok" : `erro: ${event.error ?? "falhou"}`,
           );
           break;
 
@@ -348,18 +542,19 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           setLoadedSkills((prev) =>
             prev.includes(event.skillName) ? prev : [...prev, event.skillName],
           );
-          pushEntry("skill", `skill:${event.skillName}`, `invoked (${event.trigger})`);
+          pushEntry("skill", "skill", `${event.skillName} invocada`, triggerLabel(event.trigger));
           break;
 
         case "subagent.started":
-          pushEntry("info", `subagent:${event.agentName}`, `delegated (${event.displayName})`);
+          pushEntry("info", "subagent", `Delegado para ${event.displayName} (${event.agentName})`);
           break;
 
         case "subagent.completed":
           pushEntry(
             event.success ? "info" : "error",
-            `subagent:${event.agentName}`,
-            event.success ? "finished" : "cancelled/failed",
+            "subagente",
+            event.agentName,
+            event.success ? "concluído" : "cancelado/falhou",
           );
           break;
 
@@ -372,22 +567,26 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           );
           pushEntry(
             "decision",
-            `gate:${event.request.stageId}`,
-            "Awaiting developer approval",
+            "aprovação",
+            `${event.request.stageTitle} aguardando aprovação humana`,
           );
           break;
 
         case "gate.resolved":
+          gateResolverRef.current = null;
+          setPendingGate(null);
           setStatus("running");
           pushEntry(
             "decision",
-            `gate:${event.stageId}`,
-            `Decision: ${event.decision.action}${event.decision.feedback ? ` (${event.decision.feedback})` : ""}`,
+            "aprovação",
+            `${stageTitlesRef.current[event.stageId] ?? event.stageId}: ${decisionLabels[event.decision.action]}${
+              event.decision.feedback ? ` (${event.decision.feedback})` : ""
+            }`,
           );
           break;
 
         case "human.intervention":
-          pushEntry("intervention", "developer", event.message);
+          pushEntry("intervention", "você", event.message, "injetado");
           break;
 
         case "stage.completed":
@@ -400,19 +599,42 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
                   : event.result.status === "skipped"
                     ? "skipped"
                     : "failed";
-              return { ...s, status: nextStatus };
+              return {
+                ...s,
+                status: nextStatus,
+                durationMs: event.result.durationMs,
+                attempt: event.result.attempt,
+              };
             }),
           );
+          if (event.result.error) pushEntry("error", "etapa", event.result.error);
+          if (event.result.output.trim()) {
+            const stageTitle =
+              stageTitlesRef.current[event.result.stageId] ?? event.result.stageId;
+            setArtifacts((prev) => [
+              ...prev.filter((a) => a.stageId !== event.result.stageId),
+              {
+                stageId: event.result.stageId,
+                stageTitle,
+                agentId: event.result.agentId,
+                attempt: event.result.attempt,
+                content: event.result.output,
+              },
+            ]);
+          }
           break;
 
         case "workflow.completed":
           setStatus(event.state.status);
+          setStages((prev) => prev.map((stage) => ({
+            ...stage, status: event.state.stageStatuses[stage.id] ?? stage.status,
+          })));
           setActiveAgent(undefined);
           setStreamingText("");
           pushEntry(
             event.state.status === "completed" ? "decision" : "error",
             "workflow",
-            `Finished with status: ${event.state.status}`,
+            `Finalizado com status: ${statusLabels[event.state.status]}`,
           );
           break;
       }
@@ -435,119 +657,127 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     resolver?.(decision);
   };
 
+  const handleSelectModel = (modelId: string | undefined, persist: boolean) => {
+    const version = ++saveVersion.current;
+    setOverride(persist ? undefined : modelId ?? null);
+    modelPickerOpenRef.current = false;
+    setModelPickerOpen(false);
+    if (persist) {
+      setDefaultModel(modelId);
+    }
+    if (persist && onSaveDefaultModel) {
+      setModelStatusNote("salvando...");
+      Promise.resolve().then(() => onSaveDefaultModel(modelId ?? null))
+        .then((result) => {
+          if (version !== saveVersion.current) return;
+          if (result) setDefaultModel(result.defaultModel);
+          setModelStatusNote("salvo em .devx/config.toml");
+        })
+        .catch(() => {
+          if (version === saveVersion.current) setModelStatusNote("falha ao salvar, aplicado nesta sessão");
+        });
+    } else {
+      setModelStatusNote(persist ? "aplicado nesta sessão" : "somente esta execução");
+    }
+  };
+
   const selectedWorkflowChoice = workflowChoices[workflowChoiceIdx] ?? "auto";
   const adaptivePreview = useMemo(() => {
+    if (runOptions.complexityOverride) return { complexity: runOptions.complexityOverride };
     if (!taskDraft.trim()) return null;
     return classifyTaskComplexity(taskDraft);
-  }, [taskDraft]);
+  }, [taskDraft, runOptions.complexityOverride]);
+
+  const elapsedSeconds =
+    runStartedAtMs !== null ? Math.max(0, Math.floor((nowMs - runStartedAtMs) / 1000)) : undefined;
+
+  const displayedModel = mode === "compose" ? selectedModel ?? "auto" : activeStageModel ?? "auto";
 
   return (
-    <Box flexDirection="column" padding={1}>
+    <Box flexDirection="column" paddingX={1} paddingY={1}>
       <Header
         workflowName={workflowName}
         workflowId={mode === "compose" ? selectedWorkflowChoice : workflowId}
         complexity={mode === "compose" ? adaptivePreview?.complexity : complexity}
         runtimeName={runtimeName}
+        modelName={displayedModel}
         sandboxKind={sandboxKind}
         status={status}
-        task={activeTask || taskDraft || "(waiting for developer task)"}
+        task={activeTask || taskDraft || "(aguardando tarefa do desenvolvedor)"}
+        elapsedSeconds={mode === "compose" ? undefined : elapsedSeconds}
       />
 
       {mode === "compose" ? (
-        <Box flexDirection="column" marginTop={1}>
-          <Box flexDirection="column" borderStyle="double" borderColor="cyan" paddingX={1}>
-            <Text bold color="cyan">
-              Descreva a tarefa em linguagem natural (Enter para iniciar):
-            </Text>
-            <Box marginY={1}>
-              <Text>{`> ${taskDraft}▌`}</Text>
-            </Box>
-            <Text dimColor>
-              Workflow selecionado:{" "}
-              <Text bold color="yellow">
-                {selectedWorkflowChoice}
-              </Text>
-              {selectedWorkflowChoice === "auto" && adaptivePreview
-                ? ` (complexidade detectada: ${adaptivePreview.complexity})`
-                : ""}{" "}
-              | [Tab] trocar workflow | [Esc] sair
-            </Text>
-          </Box>
-
-          <Box flexDirection="column" borderStyle="single" borderColor="gray" paddingX={1} marginTop={1}>
-            <Text bold>TOML Workflows disponíveis (agentes e skills carregados sob demanda)</Text>
-            {availableWorkflows.map((wf) => (
-              <Text key={wf.id}>
-                {selectedWorkflowChoice === wf.id ? (
-                  <Text color="yellow" bold>
-                    ▶ {wf.id}
-                  </Text>
-                ) : (
-                  <Text>  {wf.id}</Text>
-                )}{" "}
-                — {wf.name}{" "}
-                <Text dimColor>
-                  [{wf.complexities.join(", ")}, {wf.stageCount} stages]
-                </Text>
-              </Text>
-            ))}
-            <Box marginTop={1}>
-              <Text dimColor>
-                Descobertos (lazy, 0 carregados em memória): {availableAgentsCount} agentes |{" "}
-                {availableSkillsCount} skills
-              </Text>
-            </Box>
-          </Box>
-        </Box>
+        modelPickerOpen ? (
+          <ModelPicker
+            models={modelsCatalog}
+            currentModel={selectedModel}
+            loading={loadingModels}
+            onSelect={handleSelectModel}
+            onCancel={() => {
+              modelPickerOpenRef.current = false;
+              setModelPickerOpen(false);
+            }}
+          />
+        ) : (
+          <ComposeView
+            taskDraft={taskDraft}
+            workflowChoices={workflowChoices}
+            selectedWorkflowChoice={selectedWorkflowChoice}
+            selectedModel={selectedModel}
+            modelStatusNote={modelStatusNote}
+            agentModelOverrides={runOptions.agentModelOverrides}
+            availableWorkflows={availableWorkflows}
+            detectedComplexity={adaptivePreview?.complexity}
+            loadedCount={loadedAgents.length + loadedSkills.length}
+            availableAgentsCount={availableAgentsCount}
+            availableSkillsCount={availableSkillsCount}
+            workingDirectory={runOptions.workingDirectory}
+          />
+        )
       ) : (
         <>
           <StagePipeline
             stages={stages}
             loadedAgents={loadedAgents}
             loadedSkills={loadedSkills}
-          />
-
-          <ActivityFeed
-            entries={entries}
-            streamingText={streamingText}
-            activeAgent={activeAgent}
+            totalAgentsCount={availableAgentsCount}
+            totalSkillsCount={availableSkillsCount}
+            spinnerFrame={SPINNER_FRAMES[spinnerIdx]}
+            nowMs={nowMs}
+            showDetails={showDetails}
           />
 
           {pendingGate ? (
-            <ApprovalPrompt request={pendingGate} onResolve={handleResolveGate} />
-          ) : null}
-
-          {interventionMode ? (
-            <Box
-              flexDirection="column"
-              borderStyle="round"
-              borderColor="cyan"
-              paddingX={1}
-              marginTop={1}
-            >
-              <Text color="cyan">Developer intervention (Enter to send, Esc to cancel):</Text>
-              <Text>{`> ${interventionInput}▌`}</Text>
-            </Box>
-          ) : null}
+            <ApprovalPrompt maxPreviewLines={gateRows} request={pendingGate} onResolve={handleResolveGate} />
+          ) : (
+            <ActivityFeed
+              maxVisible={visibleRows}
+              entries={entries}
+              streamingText={streamingText}
+              activeAgent={activeAgent}
+              artifacts={artifacts}
+              activeTab={activeTab}
+              scrollOffset={scrollOffset}
+            />
+          )}
 
           {errorMessage ? (
-            <Box borderStyle="single" borderColor="red" paddingX={1} marginTop={1}>
-              <Text color="red">Error: {errorMessage}</Text>
+            <Box borderStyle="round" borderColor="red" paddingX={1} marginTop={1}>
+              <Text color="red">Erro: {errorMessage}</Text>
             </Box>
           ) : null}
 
-          {!pendingGate && !interventionMode && mode === "running" ? (
-            <Box marginTop={1}>
-              <Text dimColor>Press [i] anytime to send developer guidance/intervention.</Text>
-            </Box>
-          ) : null}
-
-          {mode === "finished" && interactiveLoop ? (
-            <Box marginTop={1}>
-              <Text bold color="green">
-                Done! Press [n] for a new task or [q] to quit.
-              </Text>
-            </Box>
+          {!pendingGate ? (
+            <InteractiveComposer
+              mode={mode}
+              value={composerInput}
+              interactiveLoop={interactiveLoop}
+              lastSentNote={lastSentNote}
+              hasArtifacts={artifacts.length > 0}
+              activeTab={activeTab}
+              showDetails={showDetails}
+            />
           ) : null}
         </>
       )}

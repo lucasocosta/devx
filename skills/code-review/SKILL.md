@@ -1,14 +1,15 @@
 ---
 name: code-review
-description: Structured code review checklist focusing on correctness, edge cases, typing safety, and test coverage.
+description: Lista estruturada de revisão de código focada em corretude, casos extremos, segurança de tipos e cobertura de testes.
 tags: [review, quality]
 allowed-tools: [view, grep, glob]
 ---
 
-# Code Review Skill
+# Skill de Revisão de Código
 
-Evaluate the change against:
-1. **Correctness**: Does the implementation satisfy every requirement in the approved plan?
-2. **Edge cases**: Error paths, missing files, invalid TOML, retries/abort handling, cross-platform paths.
-3. **Modularity**: Are SDK, sandbox, UI, and orchestration concerns cleanly decoupled?
-4. **Tests**: Do automated tests prove the new behavior without slowing down CI or requiring manual clicks?
+Avalie a alteração considerando:
+1. **Corretude**: a implementação atende todos os requisitos do plano aprovado?
+2. **Casos extremos**: caminhos de erro, arquivos ausentes, TOML inválido, tratamento de novas tentativas e cancelamento e caminhos multiplataforma.
+3. **Modularidade**: as responsabilidades de SDK, sandbox, UI e orquestração estão bem desacopladas?
+4. **Testes**: os testes automatizados comprovam o novo comportamento sem desacelerar o CI nem exigir cliques manuais?
+5. **Idioma**: apresente o parecer e as recomendações sempre em português do Brasil (PT-BR).

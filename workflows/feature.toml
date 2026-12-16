@@ -1,38 +1,38 @@
 id = "feature"
-name = "Feature Delivery"
-description = "Balanced workflow: repository analysis, human-approved plan, implementation, automated testing loop, and code review."
+name = "Entrega de Funcionalidade"
+description = "Fluxo balanceado: análise do repositório, plano aprovado pelo humano, implementação, ciclo de testes automatizados e code review."
 version = "1.0"
 
 [routing]
 complexities = ["standard"]
-keywords = ["feature", "implement", "add", "criar", "endpoint", "component"]
+keywords = ["feature", "funcionalidade", "implement", "implementar", "add", "adicionar", "criar", "endpoint", "component", "componente"]
 priority = 5
 
 [[stages]]
 id = "plan"
-title = "Analyze & Plan"
-description = "Investigate the repository and propose an actionable implementation plan."
+title = "Analisar e Planejar"
+description = "Investiga o repositório e propõe um plano de implementação claro e acionável."
 agent = "planner"
 skills = ["repo-analysis", "implementation-planning"]
 artifact_key = "plan"
 gate = "approval"
-gate_message = "Review the proposed plan. Approve to start coding, or provide feedback to refine it."
+gate_message = "Revise o plano proposto. Aprove para iniciar a implementação ou envie feedback para refiná-lo."
 on_reject = "plan"
 max_attempts = 4
 prompt_template = """
-Investigate the repository and propose a clear, step-by-step implementation plan for:
+Investigue o repositório e proponha um plano de implementação passo a passo, em português do Brasil (PT-BR), para:
 {{task}}
 
-Developer feedback from previous revision (if any):
+Feedback do desenvolvedor na revisão anterior (se houver):
 {{feedback}}
 
-Include impacted files, architectural trade-offs, test plan, and risks.
+Inclua: objetivo, arquivos impactados, trade-offs arquiteturais, plano de testes e riscos.
 """
 
 [[stages]]
 id = "implement"
-title = "Develop"
-description = "Implement the approved plan with modular, well-typed code."
+title = "Desenvolver"
+description = "Implementa o plano aprovado com código modular e tipagem estrita."
 agent = "developer"
 skills = ["typescript-engineering"]
 optional_skills = ["repo-analysis"]
@@ -40,20 +40,20 @@ artifact_key = "implementation"
 gate = "none"
 max_attempts = 3
 prompt_template = """
-Implement the approved plan for:
+Implemente o plano aprovado abaixo (relate suas alterações em português do Brasil):
 {{task}}
 
-Approved Plan:
+Plano Aprovado:
 {{artifacts.plan}}
 
-Feedback or test failures to fix (if any):
+Feedback ou falhas de teste para corrigir (se houver):
 {{feedback}}
 """
 
 [[stages]]
 id = "test"
-title = "Test & Verify"
-description = "Author and execute automated tests against the implementation."
+title = "Testar e Verificar"
+description = "Cria e executa testes automatizados para validar a implementação."
 agent = "tester"
 skills = ["automated-testing"]
 artifact_key = "test_report"
@@ -61,37 +61,37 @@ gate = "none"
 max_attempts = 3
 on_fail = "implement"
 prompt_template = """
-Validate the implementation with fast, deterministic automated tests.
+Valide a implementação com testes automatizados rápidos e determinísticos (relatório em português do Brasil).
 
-Task: {{task}}
-Plan: {{artifacts.plan}}
-Implementation: {{artifacts.implementation}}
+Tarefa: {{task}}
+Plano: {{artifacts.plan}}
+Implementação: {{artifacts.implementation}}
 
-If any tests fail or coverage is missing, report concrete diagnostics and include STATUS: FAIL.
+Se algum teste falhar ou faltar cobertura relevante, reporte diagnósticos concretos e inclua STATUS: FAIL.
 """
 
 [[stages]]
 id = "review"
-title = "Code Review"
-description = "Inspect correctness, maintainability, edge cases, and security."
+title = "Revisão de Código"
+description = "Inspeciona corretude, manutenibilidade, casos extremos e segurança."
 agent = "reviewer"
 skills = ["code-review"]
 optional_skills = ["security-audit"]
 artifact_key = "review"
 gate = "approval"
-gate_message = "Approve final review to complete the workflow, or request fixes."
+gate_message = "Aprove a revisão final para concluir o fluxo ou solicite correções."
 on_reject = "implement"
 max_attempts = 3
 prompt_template = """
-Perform a thorough code review of the changes for:
+Realize uma revisão criteriosa de código em português do Brasil (PT-BR) para:
 {{task}}
 
-Plan:
+Plano:
 {{artifacts.plan}}
 
-Implementation:
+Implementação:
 {{artifacts.implementation}}
 
-Test Report:
+Relatório de Testes:
 {{artifacts.test_report}}
 """

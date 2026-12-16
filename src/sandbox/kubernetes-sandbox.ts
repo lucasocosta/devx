@@ -23,7 +23,7 @@ export class KubernetesSandbox implements ExecutionSandbox {
 
   async prepare(_workingDirectory: string): Promise<SandboxContext> {
     throw new Error(
-      `KubernetesSandbox (namespace=${this.config.namespace}, image=${this.config.image}) is a planned extension point and requires a cluster driver.`,
+      `KubernetesSandbox (namespace=${this.config.namespace}, image=${this.config.image}) é uma extensão planejada e exige um driver de cluster.`,
     );
   }
 

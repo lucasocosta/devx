@@ -4,12 +4,15 @@ export const ComplexitySchema = z.enum(["simple", "standard", "complex"]);
 
 export const GateModeSchema = z.enum(["none", "approval"]).default("none");
 
+export const AgentIdSchema = z.string().regex(/^[a-z0-9-]+$/, "O ID do agente deve usar kebab-case");
+export const ModelIdSchema = z.string().trim().regex(/^[^\s\p{Cc}=]+$/u, "ID de modelo inválido");
+
 export const AgentDefinitionSchema = z.object({
-  id: z.string().min(1).regex(/^[a-z0-9-]+$/, "Agent id must be kebab-case"),
+  id: AgentIdSchema,
   name: z.string().min(1),
   role: z.string().min(1),
   description: z.string().min(1),
-  model: z.string().min(1).optional(),
+  model: ModelIdSchema.optional(),
   reasoning_effort: z.enum(["low", "medium", "high", "xhigh"]).optional(),
   max_tool_turns: z.number().int().positive().optional(),
   tools: z.array(z.string().min(1)).optional(),
@@ -26,7 +29,7 @@ export const WorkflowRoutingSchema = z.object({
 });
 
 export const WorkflowStageSchema = z.object({
-  id: z.string().min(1).regex(/^[a-z0-9-]+$/, "Stage id must be kebab-case"),
+  id: z.string().min(1).regex(/^[a-z0-9-]+$/, "O ID da etapa deve usar kebab-case"),
   title: z.string().min(1),
   description: z.string().optional(),
   agent: z.string().min(1),
@@ -41,18 +44,18 @@ export const WorkflowStageSchema = z.object({
   on_fail: z.string().min(1).optional(),
   on_reject: z.string().min(1).optional(),
   when_complexity: z.array(ComplexitySchema).optional(),
-  model: z.string().min(1).optional(),
+  model: ModelIdSchema.optional(),
 });
 
 export type WorkflowStageDefinition = z.infer<typeof WorkflowStageSchema>;
 
 export const WorkflowDefinitionSchema = z
   .object({
-    id: z.string().min(1).regex(/^[a-z0-9-]+$/, "Workflow id must be kebab-case"),
+    id: z.string().min(1).regex(/^[a-z0-9-]+$/, "O ID do workflow deve usar kebab-case"),
     name: z.string().min(1),
     description: z.string().min(1),
     version: z.string().default("1.0"),
-    default_model: z.string().min(1).optional(),
+    default_model: ModelIdSchema.optional(),
     routing: WorkflowRoutingSchema,
     stages: z.array(WorkflowStageSchema).min(1),
   })
@@ -64,7 +67,7 @@ export const WorkflowDefinitionSchema = z
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ["stages", i, "id"],
-          message: `Duplicate stage id "${stage.id}"`,
+          message: `ID de etapa duplicado "${stage.id}"`,
         });
       }
       stageIds.add(stage.id);
@@ -76,14 +79,14 @@ export const WorkflowDefinitionSchema = z
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ["stages", i, "on_fail"],
-          message: `Stage "${stage.id}" references unknown on_fail target "${stage.on_fail}"`,
+          message: `A etapa "${stage.id}" indica um destino on_fail desconhecido "${stage.on_fail}"`,
         });
       }
       if (stage.on_reject && !stageIds.has(stage.on_reject)) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ["stages", i, "on_reject"],
-          message: `Stage "${stage.id}" references unknown on_reject target "${stage.on_reject}"`,
+          message: `A etapa "${stage.id}" indica um destino on_reject desconhecido "${stage.on_reject}"`,
         });
       }
     }
@@ -92,7 +95,7 @@ export const WorkflowDefinitionSchema = z
 export type WorkflowDefinition = z.infer<typeof WorkflowDefinitionSchema>;
 
 export const SkillMetadataSchema = z.object({
-  name: z.string().min(1).regex(/^[a-z0-9-]+$/, "Skill name must be kebab-case"),
+  name: z.string().min(1).regex(/^[a-z0-9-]+$/, "O nome da skill deve usar kebab-case"),
   description: z.string().min(1),
   tags: z.array(z.string()).default([]),
   allowed_tools: z.array(z.string()).optional(),

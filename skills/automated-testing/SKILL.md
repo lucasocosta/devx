@@ -1,12 +1,13 @@
 ---
 name: automated-testing
-description: Fast, deterministic Vitest test authoring using fakes, contract tests, cassette replays, and ink-testing-library.
+description: Criação de testes Vitest rápidos e determinísticos usando fakes, testes de contrato, replay de cassettes e ink-testing-library.
 tags: [testing, vitest, quality]
 ---
 
-# Automated Testing Skill
+# Skill de Testes Automatizados
 
-- Keep the default test suite under a few seconds and 100% deterministic (zero live LLM/network calls).
-- Test behavior through public contracts: TOML schema validation, lazy loading invariants, workflow state transitions, and Ink TUI interactions.
-- Use scripted `MockAgentRuntime` for multi-stage loops (reject/revise, test-fail -> dev-fix) and `RecordReplayRuntime` for replaying captured SDK traces.
-- Gate live SDK smoke tests behind an explicit opt-in flag (`DEVX_LIVE_TESTS=1`).
+- Mantenha a suíte de testes padrão rodando em poucos segundos e 100% determinística (zero chamadas reais de LLM ou rede).
+- Teste o comportamento pelos contratos públicos: validação de schema TOML, invariantes de carregamento sob demanda, transições de estado do workflow e interações na TUI Ink.
+- Use `MockAgentRuntime` roteirizado para ciclos multi-etapa (rejeitar/revisar, falha de teste -> correção do dev) e `RecordReplayRuntime` para reproduzir rastros capturados do SDK.
+- Proteja testes smoke ao vivo do SDK atrás de uma flag explícita de opt-in (`DEVX_LIVE_TESTS=1`).
+- Escreva os relatórios e diagnósticos sempre em português do Brasil (PT-BR).

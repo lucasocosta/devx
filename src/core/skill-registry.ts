@@ -42,7 +42,7 @@ export function parseSkillMarkdown(rawContent: string, fallbackName: string): Sk
   }
 
   if (closingIdx === -1) {
-    throw new Error(`Unclosed frontmatter in skill "${fallbackName}"`);
+    throw new Error(`Cabeçalho não encerrado na skill "${fallbackName}"`);
   }
 
   const frontmatterLines = lines.slice(1, closingIdx);
@@ -188,6 +188,8 @@ export class SkillRegistry {
    * Later directories take precedence over earlier ones (project overrides built-in).
    */
   async discover(): Promise<void> {
+    this.loadedCache.clear();
+    this.descriptorCache.clear();
     this.index.clear();
     for (const rootDir of this.directories) {
       let entries;
@@ -259,7 +261,7 @@ export class SkillRegistry {
 
     const entry = this.index.get(id);
     if (!entry) {
-      throw new Error(`Unknown skill "${id}". Available skills: ${this.listAvailableIds().join(", ") || "(none)"}`);
+      throw new Error(`Skill desconhecida "${id}". Skills disponíveis: ${this.listAvailableIds().join(", ") || "(nenhuma)"}`);
     }
 
     const metadata = await readFrontmatterOnly(entry.filePath, entry.id);
@@ -281,7 +283,7 @@ export class SkillRegistry {
     await this.ensureDiscovered();
     const entry = this.index.get(id);
     if (!entry) {
-      throw new Error(`Unknown skill "${id}". Available skills: ${this.listAvailableIds().join(", ") || "(none)"}`);
+      throw new Error(`Skill desconhecida "${id}". Skills disponíveis: ${this.listAvailableIds().join(", ") || "(nenhuma)"}`);
     }
 
     const cached = this.loadedCache.get(id);

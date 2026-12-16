@@ -1,17 +1,17 @@
 id = "quick-fix"
-name = "Quick Fix"
-description = "Streamlined workflow for small bug fixes, typos, and targeted edits."
+name = "Correção Rápida"
+description = "Fluxo enxuto para correções pequenas de bugs, typos e ajustes pontuais."
 version = "1.0"
 
 [routing]
 complexities = ["simple"]
-keywords = ["typo", "hotfix", "quick fix", "rename", "corrigir texto"]
+keywords = ["typo", "hotfix", "quick fix", "rename", "renomear", "corrigir texto", "correção rápida", "ajuste rápido"]
 priority = 10
 
 [[stages]]
 id = "implement"
-title = "Implement Fix"
-description = "Locate the target code and apply a minimal, clean fix."
+title = "Aplicar Correção"
+description = "Localiza o código alvo e aplica uma correção mínima e segura."
 agent = "developer"
 skills = ["typescript-engineering"]
 optional_skills = ["repo-analysis"]
@@ -19,17 +19,19 @@ artifact_key = "implementation"
 gate = "none"
 max_attempts = 2
 prompt_template = """
-Apply a minimal, safe fix for the following developer task:
+Aplique uma correção mínima e segura para a seguinte tarefa do desenvolvedor:
 {{task}}
 
-If revision or test failure feedback was provided, address it directly:
+Se houver feedback de revisão ou falha de teste, resolva diretamente:
 {{feedback}}
+
+Responda sempre em português do Brasil (PT-BR).
 """
 
 [[stages]]
 id = "test"
-title = "Verify Fix"
-description = "Run targeted tests to validate the fix without regressions."
+title = "Verificar Correção"
+description = "Executa testes direcionados para validar a correção sem regressões."
 agent = "tester"
 skills = ["automated-testing"]
 artifact_key = "test_report"
@@ -37,31 +39,31 @@ gate = "none"
 max_attempts = 2
 on_fail = "implement"
 prompt_template = """
-Verify the quick fix for:
+Verifique a correção rápida para:
 {{task}}
 
-Implementation summary:
+Resumo da implementação:
 {{artifacts.implementation}}
 
-Run relevant tests and report STATUS: PASS or STATUS: FAIL with details.
+Execute os testes relevantes e informe STATUS: PASS ou STATUS: FAIL com detalhes em português do Brasil (PT-BR).
 """
 
 [[stages]]
 id = "review"
-title = "Final Check"
-description = "Quick diff review before handing off to the developer."
+title = "Revisão Final"
+description = "Revisão rápida do diff antes de entregar ao desenvolvedor."
 agent = "reviewer"
 skills = ["code-review"]
 artifact_key = "review"
 gate = "approval"
-gate_message = "Approve quick-fix changes or request adjustments."
+gate_message = "Aprove as alterações da correção rápida ou solicite ajustes."
 on_reject = "implement"
 prompt_template = """
-Review the quick fix and test report:
+Revise a correção rápida e o relatório de testes (responda em português do Brasil):
 
-Implementation:
+Implementação:
 {{artifacts.implementation}}
 
-Tests:
+Testes:
 {{artifacts.test_report}}
 """

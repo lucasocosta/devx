@@ -1,21 +1,31 @@
 #!/usr/bin/env node
+import { existsSync, realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { stdin as inputStream, stdout as outputStream } from "node:process";
 import {
   createHarness,
+  AgentIdSchema,
+  ModelIdSchema,
+  loadDevxConfig,
+  saveDevxConfig,
+  FALLBACK_COPILOT_MODELS,
   RecordReplayRuntime,
   CopilotSdkRuntime,
   MockAgentRuntime,
   type AgentRuntime,
   type GateDecision,
   type HumanApprovalRequest,
+  type RuntimeModelInfo,
   type TaskComplexity,
 } from "./index.js";
+import { statusLabels, complexityLabels, triggerLabel } from "./core/labels.js";
 import { runHarnessTui } from "./tui/run-tui.js";
 
 export interface ParsedCliArgs {
-  command: "tui" | "run" | "list" | "validate" | "help";
+  command: "tui" | "run" | "list" | "validate" | "models" | "help";
+  subArgs?: string[];
   task?: string;
   workflowId?: string;
   complexity?: TaskComplexity;
@@ -41,22 +51,31 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
 
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i]!;
+    const valueFor = () => {
+      const value = argv[++i]?.trim();
+      if (!value || value.startsWith("-")) throw new Error(`Falta o valor de ${token}.`);
+      return value;
+    };
+    if (token === "--") {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
     if (token === "--help" || token === "-h") {
       result.command = "help";
       return result;
     } else if (token === "--workflow" || token === "-w") {
-      result.workflowId = argv[++i];
+      result.workflowId = valueFor();
     } else if (token === "--complexity" || token === "-c") {
-      const value = argv[++i];
+      const value = valueFor();
       if (value === "simple" || value === "standard" || value === "complex") {
         result.complexity = value;
       } else {
-        throw new Error(`Invalid --complexity "${value}". Expected simple, standard, or complex.`);
+        throw new Error(`Valor inválido para --complexity: "${value}". Use simple, standard ou complex.`);
       }
     } else if (token === "--model" || token === "-m") {
-      result.model = argv[++i];
+      result.model = ModelIdSchema.parse(valueFor());
     } else if (token === "--cwd") {
-      result.cwd = path.resolve(argv[++i] ?? defaultCwd);
+      result.cwd = path.resolve(defaultCwd, valueFor());
     } else if (token === "--mock") {
       result.mock = true;
     } else if (token === "--headless") {
@@ -64,14 +83,17 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
     } else if (token === "--auto-approve" || token === "-y") {
       result.autoApprove = true;
     } else if (token === "--record") {
-      result.recordPath = argv[++i];
+      result.recordPath = valueFor();
     } else if (token === "--replay") {
-      result.replayPath = argv[++i];
+      result.replayPath = valueFor();
+    } else if (token.startsWith("-")) {
+      throw new Error(`Opção desconhecida: ${token}.`);
     } else {
       positionals.push(token);
     }
   }
 
+  if (result.recordPath && result.replayPath) throw new Error("Use apenas --record ou --replay.");
   if (positionals.length === 0) {
     return result;
   }
@@ -79,6 +101,12 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
   const first = positionals[0]!;
   if (first === "list" || first === "validate" || first === "help") {
     result.command = first;
+    return result;
+  }
+
+  if (first === "models") {
+    result.command = "models";
+    result.subArgs = positionals.slice(1);
     return result;
   }
 
@@ -94,55 +122,62 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
 }
 
 function printHelp(): void {
-  console.log(`devx - AI Software Development Orchestration Harness (Copilot SDK 2.0 + TOML Workflows)
+  console.log(`devx - Orquestrador CLI/TUI para desenvolvimento assistido por IA (Copilot SDK 2.0 + TOML)
 
-Usage:
-  devx [options]              Launch the interactive Ink + React TUI directly
-  devx run "<task>" [options] Launch TUI (or --headless) directly with a task
-  devx "<task>" [options]     Shorthand for \`devx run "<task>"\`
-  devx list [--cwd <dir>]     List discovered TOML workflows, agents, and skills
-  devx validate [--cwd <dir>] Validate TOML workflows & cross-references
+Uso:
+  devx [opções]                        Abre a TUI interativa (Ink + React)
+  devx run "<tarefa>" [opções]         Executa uma tarefa na TUI (ou --headless)
+  devx "<tarefa>" [opções]             Atalho para \`devx run "<tarefa>"\`
+  devx models [--mock]                 Lista modelos disponíveis na conta Copilot e config atual
+  devx models set <modelo>             Salva o modelo padrão em .devx/config.toml
+  devx models set <agente>=<modelo>    Define modelo específico por agente (ex: planner=claude-opus-4.5)
+  devx models reset [agente]           Remove o modelo local e herda a configuração global
+  devx list [--cwd <dir>]              Lista workflows TOML, agentes e skills descobertos
+  devx validate [--cwd <dir>]          Valida workflows TOML e referências cruzadas
 
-Options:
-  -w, --workflow <id>         Explicit TOML workflow ID (default: adaptive routing)
-  -c, --complexity <level>    Override complexity: simple | standard | complex
-  -m, --model <model>         Override Copilot model for the run
-      --cwd <dir>             Target repository working directory
-      --mock                  Run with fast deterministic mock runtime (no LLM calls)
-      --headless              Run without Ink TUI (plain structured console output)
-  -y, --auto-approve          Automatically approve HITL gates (CI / scripting)
-      --record <cassette.json> Record Copilot SDK session events for instant replay tests
-      --replay <cassette.json> Replay a previously recorded cassette offline
-  -h, --help                  Show this help message
+Opções:
+  -w, --workflow <id>                  Workflow TOML explícito (padrão: roteamento adaptativo)
+  -c, --complexity <nível>             Força complexidade: simple | standard | complex
+  -m, --model <modelo>                 Modelo explícito para a execução atual
+      --cwd <dir>                      Diretório alvo do repositório
+      --mock                           Usa runtime mock determinístico (sem chamadas LLM)
+      --headless                       Executa sem TUI (saída estruturada em texto)
+  -y, --auto-approve                   Aprova etapas automaticamente (CI / scripts)
+      --record <cassette.json>         Grava eventos do Copilot SDK para replay offline
+      --replay <cassette.json>         Reproduz uma gravação local
+  -h, --help                           Exibe esta ajuda
 `);
 }
 
-async function promptCliApproval(request: HumanApprovalRequest): Promise<GateDecision> {
-  const rl = createInterface({ input: inputStream, output: outputStream });
-  try {
-    console.log(`\n=== Approval Gate: ${request.stageTitle} ===`);
-    console.log(request.summary);
-    console.log(request.output);
-    const answer = (
-      await rl.question("Action ([a]pprove / [r]evise / [s]kip / [q]uit): ")
-    )
-      .trim()
-      .toLowerCase();
-
-    if (answer === "r" || answer === "revise") {
-      const feedback = await rl.question("Revision feedback: ");
-      return { action: "revise", feedback };
+function createApprovalPrompt() {
+  let rl: ReturnType<typeof createInterface> | undefined;
+  let lines: AsyncIterator<string> | undefined;
+  async function read(prompt: string) {
+    if (!rl) {
+      rl = createInterface({ input: inputStream, output: outputStream });
+      rl.on("SIGINT", () => rl?.close());
+      lines = rl[Symbol.asyncIterator]();
     }
-    if (answer === "s" || answer === "skip") {
-      return { action: "skip" };
-    }
-    if (answer === "q" || answer === "quit" || answer === "abort") {
-      return { action: "abort", feedback: "Aborted by user" };
-    }
-    return { action: "approve" };
-  } finally {
-    rl.close();
+    outputStream.write(prompt);
+    const line = await lines!.next();
+    return line.done ? undefined : line.value.trim();
   }
+  return {
+    close: () => rl?.close(),
+    async ask(request: HumanApprovalRequest): Promise<GateDecision> {
+      console.log(`\n=== Aprovação: ${request.stageTitle} ===`);
+      console.log(request.summary);
+      console.log(request.output);
+      const answer = (await read("[a] Aprovar / [r] Revisar / [s] Pular / [q] Abortar: "))?.toLowerCase();
+      if (answer === "a" || answer === "aprovar" || answer === "approve") return { action: "approve" };
+      if (answer === "r" || answer === "revisar" || answer === "revise") {
+        const feedback = await read("Ajustes solicitados: ");
+        if (feedback !== undefined) return { action: "revise", feedback };
+      }
+      if (answer === "s" || answer === "pular" || answer === "skip") return { action: "skip" };
+      return { action: "abort", feedback: "Execução encerrada sem aprovação." };
+    },
+  };
 }
 
 export async function runCli(argv: string[]): Promise<number> {
@@ -153,9 +188,12 @@ export async function runCli(argv: string[]): Promise<number> {
     return 0;
   }
 
+  const loadedConfig = await loadDevxConfig(parsed.cwd);
+  const devxConfig = loadedConfig.config;
+
   let runtime: AgentRuntime = parsed.mock
     ? new MockAgentRuntime({ defaultDelayMs: parsed.headless ? 0 : 30 })
-    : new CopilotSdkRuntime({ defaultModel: parsed.model });
+    : new CopilotSdkRuntime();
 
   if (parsed.replayPath) {
     runtime = new RecordReplayRuntime({
@@ -168,6 +206,110 @@ export async function runCli(argv: string[]): Promise<number> {
       cassettePath: parsed.recordPath,
       innerRuntime: runtime,
     });
+  }
+
+  if (parsed.command === "models") {
+    const sub = parsed.subArgs ?? [];
+    const action = sub[0];
+
+    if (action === "set") {
+      const arg = sub[1]?.trim();
+      if (!arg || sub.length !== 2) {
+        console.error(
+          "Uso: devx models set <modelo> ou devx models set <agente>=<modelo>",
+        );
+        return 1;
+      }
+      if (arg.includes("=")) {
+        const [agentId, modelId, extra] = arg.split("=");
+        if (extra !== undefined || !agentId || !modelId || !AgentIdSchema.safeParse(agentId.trim()).success || !ModelIdSchema.safeParse(modelId).success) {
+          console.error("Formato inválido. Exemplo: devx models set planner=claude-opus-4.5");
+          return 1;
+        }
+        const saved = await saveDevxConfig(parsed.cwd, {
+          agent_models: { [agentId.trim()]: modelId.trim() },
+        });
+        console.log(
+          `✓ Modelo do agente "${agentId.trim()}" salvo como "${modelId.trim()}" em ${saved.filePath}`,
+        );
+        return 0;
+      }
+      if (!ModelIdSchema.safeParse(arg).success) {
+        console.error("ID de modelo inválido.");
+        return 1;
+      }
+      const saved = await saveDevxConfig(parsed.cwd, {
+        default_model: arg === "auto" ? null : arg.trim(),
+      });
+      console.log(
+        arg === "auto"
+          ? `✓ Modelo padrão local removido de ${saved.filePath}`
+          : `✓ Modelo padrão salvo como "${arg.trim()}" em ${saved.filePath}`,
+      );
+      return 0;
+    }
+
+    if (action === "reset") {
+      const targetAgent = sub[1]?.trim();
+      if (sub.length > 2 || (sub.length === 2 && !AgentIdSchema.safeParse(targetAgent).success)) {
+        console.error("Uso: devx models reset [agente]");
+        return 1;
+      }
+      if (targetAgent) {
+        const saved = await saveDevxConfig(parsed.cwd, {
+          agent_models: { [targetAgent]: null },
+        });
+        console.log(`✓ Modelo específico do agente "${targetAgent}" removido em ${saved.filePath}`);
+        return 0;
+      }
+      const saved = await saveDevxConfig(parsed.cwd, { default_model: null });
+      console.log(`✓ Modelo padrão local removido de ${saved.filePath}`);
+      return 0;
+    }
+
+    if (action !== undefined) {
+      console.error("Uso: devx models [set <modelo> | reset [agente]]");
+      return 1;
+    }
+    let models: RuntimeModelInfo[] = [];
+    let fromFallback = false;
+    try {
+      models = (await runtime.listModels?.()) ?? [];
+    } catch (err) {
+      fromFallback = true;
+      models = FALLBACK_COPILOT_MODELS;
+      const reason = err instanceof Error ? err.message : String(err);
+      console.error(`Aviso: não foi possível consultar listModels() no Copilot SDK (${reason}).`);
+      console.error("Exibindo lista de referência local:\n");
+    } finally {
+      await runtime.stop?.();
+    }
+
+    console.log(
+      `Modelos disponíveis (${fromFallback ? "referência local" : runtime.name}):`,
+    );
+    for (const m of models) {
+      const isDefault = devxConfig.default_model === m.id;
+      const marker = isDefault ? "★ " : "  ";
+      const vendor = m.vendor ? ` [${m.vendor}]` : "";
+      const reasoning = m.supportsReasoningEffort ? " · raciocínio" : "";
+      console.log(`${marker}${m.id.padEnd(26)} ${m.name}${vendor}${reasoning}`);
+    }
+
+    console.log(
+      `\nModelo padrão atual: ${devxConfig.default_model ?? "auto (padrão do agente / Copilot)"}`,
+    );
+    const agentEntries = Object.entries(devxConfig.agent_models);
+    if (agentEntries.length > 0) {
+      console.log("Modelos por agente (.devx/config.toml):");
+      for (const [agentId, modelId] of agentEntries) {
+        console.log(`  - ${agentId}: ${modelId}`);
+      }
+    }
+    console.log(
+      '\nDicas: use `devx models set <id>`, `devx models set planner=<id>`, `devx --model <id>` ou `[Ctrl+P]` na TUI.',
+    );
+    return 0;
   }
 
   const harness = createHarness({
@@ -185,12 +327,12 @@ export async function runCli(argv: string[]): Promise<number> {
     console.log("Workflows (TOML):");
     for (const wf of harness.workflowRegistry.list()) {
       console.log(
-        `  - ${wf.id}: ${wf.name} [complexities: ${wf.routing.complexities.join(", ")}] (${wf.stages.length} stages)`,
+        `  - ${wf.id}: ${wf.name} [complexidades: ${wf.routing.complexities.map((c) => complexityLabels[c]).join(", ")}] (${wf.stages.length} etapas)`,
       );
     }
-    console.log("\nAgents (discovered lazily — 0 parsed yet):");
+    console.log("\nAgentes (sob demanda, nenhum arquivo lido):");
     console.log(`  ${harness.agentRegistry.listAvailableIds().join(", ")}`);
-    console.log("\nSkills (discovered lazily — 0 bodies read yet):");
+    console.log("\nSkills (sob demanda, nenhum conteúdo lido):");
     console.log(`  ${harness.skillRegistry.listAvailableIds().join(", ")}`);
     return 0;
   }
@@ -210,10 +352,10 @@ export async function runCli(argv: string[]): Promise<number> {
         harness.skillRegistry,
       );
       if (check.valid) {
-        console.log(`✓ ${wf.id} (${wf.stages.length} stages) — valid`);
+        console.log(`✓ ${wf.id} (${wf.stages.length} etapas) — válido`);
       } else {
         hasErrors = true;
-        console.error(`✗ ${wf.id} — invalid:\n  - ${check.errors.join("\n  - ")}`);
+        console.error(`✗ ${wf.id} — inválido:\n  - ${check.errors.join("\n  - ")}`);
       }
     }
     return hasErrors ? 1 : 0;
@@ -226,7 +368,7 @@ export async function runCli(argv: string[]): Promise<number> {
       harness.skillRegistry.discover(),
     ]);
 
-    if (parsed.headless || !process.stdout.isTTY) {
+    if (parsed.headless || !process.stdout.isTTY || !process.stdin.isTTY) {
       printHelp();
       return 0;
     }
@@ -238,6 +380,8 @@ export async function runCli(argv: string[]): Promise<number> {
         workflowId: parsed.workflowId,
         complexityOverride: parsed.complexity,
         modelOverride: parsed.model,
+        defaultModel: devxConfig.default_model,
+        agentModelOverrides: devxConfig.agent_models,
         autoApprove: parsed.autoApprove,
       },
       runtimeName: harness.runtime.name,
@@ -246,63 +390,91 @@ export async function runCli(argv: string[]): Promise<number> {
         id: w.id,
         name: w.name,
         complexities: w.routing.complexities,
+        priority: w.routing.priority,
+        keywords: w.routing.keywords,
         stageCount: w.stages.length,
+        stages: w.stages.map((s) => ({
+          id: s.id,
+          title: s.title,
+          gate: s.gate,
+        })),
       })),
       availableAgentsCount: harness.agentRegistry.listAvailableIds().length,
       availableSkillsCount: harness.skillRegistry.listAvailableIds().length,
+      availableModels: parsed.mock ? await runtime.listModels?.() : undefined,
+      loadModels: parsed.mock
+        ? undefined
+        : async () => {
+            try {
+              const live = await runtime.listModels?.();
+              return live && live.length > 0 ? live : FALLBACK_COPILOT_MODELS;
+            } catch {
+              return FALLBACK_COPILOT_MODELS;
+            }
+          },
+      onSaveDefaultModel: async (modelId) => {
+        await saveDevxConfig(parsed.cwd, { default_model: modelId });
+        return { defaultModel: modelId ?? (await loadDevxConfig(parsed.cwd)).config.default_model };
+      },
       interactiveLoop: true,
-    });
-
+    }).finally(() => runtime.stop?.());
     return state && state.status !== "completed" ? 1 : 0;
   }
 
   if (!parsed.task) {
-    console.error("Missing task description. Run `devx --help` for usage.");
+    console.error("Informe a tarefa. Consulte `devx --help`.");
     return 1;
   }
 
-  const useHeadless = parsed.headless || !process.stdout.isTTY;
+  const useHeadless = parsed.headless || !process.stdout.isTTY || !process.stdin.isTTY;
 
   if (useHeadless) {
-    harness.engine.subscribe((event) => {
+    const unsubscribe = harness.engine.subscribe((event) => {
       switch (event.type) {
         case "workflow.started":
           console.log(
-            `[workflow] ${event.workflowName} (${event.workflowId}) | complexity=${event.complexity}`,
+            `[workflow] ${event.workflowName} (${event.workflowId}) | complexidade=${complexityLabels[event.complexity]}`,
           );
           break;
         case "stage.started":
           console.log(
-            `[stage] ${event.stageId} (agent=${event.agentId}, attempt=${event.attempt}, skills=[${event.requiredSkills.join(",")}])`,
+            `[etapa] ${event.stageId} (agente=${event.agentId}, modelo=${event.model ?? "auto"}, tentativa=${event.attempt}, skills=[${event.requiredSkills.join(",")}])`,
           );
           break;
         case "resource.loaded":
           console.log(
-            `  [on-demand] loaded ${event.resource.kind} "${event.resource.id}" (${event.resource.trigger})`,
+            `  [sob demanda] ${event.resource.kind === "agent" ? "agente" : "skill"} "${event.resource.id}" (${triggerLabel(event.resource.trigger)})`,
           );
           break;
         case "skill.invoked":
-          console.log(`  [skill] invoked "${event.skillName}" (${event.trigger})`);
+          console.log(`  [skill] invocada "${event.skillName}" (${triggerLabel(event.trigger)})`);
           break;
         case "stage.completed":
           console.log(
-            `[stage:${event.result.stageId}] ${event.result.status} (${event.result.durationMs}ms)`,
+            `[etapa:${event.result.stageId}] ${statusLabels[event.result.status]} (${event.result.durationMs}ms)`,
           );
+          if (event.result.error) console.error(event.result.error);
           break;
         case "workflow.completed":
-          console.log(`[done] workflow status=${event.state.status}`);
+          console.log(`[fim] workflow ${statusLabels[event.state.status]}`);
           break;
       }
     });
 
+    const approval = createApprovalPrompt();
     const state = await harness.engine.run({
       task: parsed.task,
       workingDirectory: parsed.cwd,
       workflowId: parsed.workflowId,
       complexityOverride: parsed.complexity,
       modelOverride: parsed.model,
+      defaultModel: devxConfig.default_model,
+      agentModelOverrides: devxConfig.agent_models,
       autoApprove: parsed.autoApprove,
-      approvalHandler: parsed.autoApprove ? undefined : promptCliApproval,
+      approvalHandler: parsed.autoApprove ? undefined : approval.ask,
+    }).finally(() => {
+      unsubscribe();
+      approval.close();
     });
 
     return state?.status === "completed" ? 0 : 1;
@@ -316,6 +488,8 @@ export async function runCli(argv: string[]): Promise<number> {
       workflowId: parsed.workflowId,
       complexityOverride: parsed.complexity,
       modelOverride: parsed.model,
+      defaultModel: devxConfig.default_model,
+      agentModelOverrides: devxConfig.agent_models,
       autoApprove: parsed.autoApprove,
     },
     runtimeName: harness.runtime.name,
@@ -325,10 +499,8 @@ export async function runCli(argv: string[]): Promise<number> {
   return state?.status === "completed" ? 0 : 1;
 }
 
-const isDirectExecution =
-  process.argv[1] &&
-  path.resolve(process.argv[1]).endsWith(path.join("cli.ts")) ||
-  (process.argv[1] && path.resolve(process.argv[1]).endsWith(path.join("cli.js")));
+const isDirectExecution = process.argv[1] && existsSync(process.argv[1]) &&
+  realpathSync.native(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isDirectExecution) {
   runCli(process.argv.slice(2))

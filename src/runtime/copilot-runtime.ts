@@ -8,7 +8,19 @@ import {
   type SessionEvent,
 } from "@microsoft/copilot-sdk";
 import type { AgentDefinition } from "../core/schemas.js";
-import type { AgentRuntime, StageRunRequest, StageRunResponse } from "./agent-runtime.js";
+import type {
+  AgentRuntime,
+  RuntimeModelInfo,
+  StageRunRequest,
+  StageRunResponse,
+} from "./agent-runtime.js";
+
+export const FALLBACK_COPILOT_MODELS: RuntimeModelInfo[] = [
+  { id: "claude-sonnet-4.5", name: "Claude Sonnet 4.5", vendor: "Anthropic", supportsReasoningEffort: true },
+  { id: "claude-opus-4.5", name: "Claude Opus 4.5", vendor: "Anthropic", supportsReasoningEffort: true },
+  { id: "gpt-5.4", name: "GPT-5.4", vendor: "OpenAI", supportsReasoningEffort: true },
+  { id: "gpt-5-mini", name: "GPT-5 mini", vendor: "OpenAI", supportsReasoningEffort: false },
+];
 
 export interface CopilotSdkRuntimeOptions {
   clientOptions?: CopilotClientOptions;
@@ -24,6 +36,7 @@ export interface CopilotSdkRuntimeOptions {
 export function mapAgentToCopilotCustomAgent(
   agent: AgentDefinition,
   preloadSkillNames: string[],
+  modelOverride?: string,
 ): CustomAgentConfig {
   return {
     name: agent.id,
@@ -32,7 +45,7 @@ export function mapAgentToCopilotCustomAgent(
     prompt: agent.prompt,
     tools: agent.tools ?? null,
     skills: preloadSkillNames.length > 0 ? preloadSkillNames : undefined,
-    model: agent.model,
+    model: modelOverride ?? agent.model,
     reasoningEffort: agent.reasoning_effort,
     maxToolTurns: agent.max_tool_turns,
   };
@@ -54,14 +67,19 @@ export function buildCopilotSessionOptions(
 ): CreateSessionOptions {
   const requiredSkillNames = request.requiredSkills.map((s) => s.metadata.name);
 
-  const primaryAgentConfig = mapAgentToCopilotCustomAgent(request.agent, requiredSkillNames);
+  const effectiveModel = request.model ?? request.agent.model ?? options.defaultModel;
+
+  const primaryAgentConfig = mapAgentToCopilotCustomAgent(
+    request.agent,
+    requiredSkillNames,
+    effectiveModel,
+  );
   const subagentConfigs = request.subagents.map((sub) =>
     mapAgentToCopilotCustomAgent(sub, sub.default_skills),
   );
 
-  const effectiveModel = request.model ?? request.agent.model ?? options.defaultModel;
-
   return {
+    events: { streaming: true },
     clientName: "devx-harness",
     model: effectiveModel,
     workingDirectory: request.sandbox.workingDirectory,
@@ -82,12 +100,13 @@ export function buildCopilotSessionOptions(
     systemMessage: {
       mode: "append",
       content: [
-        `You are executing stage "${request.stageId}" of workflow "${request.workflowId}" (attempt ${request.attempt}).`,
+        `Você está executando a etapa "${request.stageId}" do workflow "${request.workflowId}" (tentativa ${request.attempt}).`,
+        "Responda sempre em português do Brasil (PT-BR) — incluindo planos, resumos, análises, comentários de revisão e relatórios de teste — mantendo caminhos de arquivos, símbolos de código e comandos exatamente como existem no repositório.",
         requiredSkillNames.length > 0
-          ? `Stage skills preloaded on demand: ${requiredSkillNames.join(", ")}.`
-          : "No preloaded skills for this stage.",
+          ? `Skills pré-carregadas sob demanda para esta etapa: ${requiredSkillNames.join(", ")}.`
+          : "Nenhuma skill pré-carregada para esta etapa.",
         request.optionalSkillIds.length > 0
-          ? `Additional optional skills available on demand via the skill tool: ${request.optionalSkillIds.join(", ")}.`
+          ? `Skills opcionais adicionais disponíveis sob demanda via ferramenta de skill: ${request.optionalSkillIds.join(", ")}.`
           : "",
       ]
         .filter(Boolean)
@@ -99,26 +118,62 @@ export function buildCopilotSessionOptions(
 export class CopilotSdkRuntime implements AgentRuntime {
   readonly name = "copilot-sdk-2.0";
   private readonly options: CopilotSdkRuntimeOptions;
-  private client: CopilotClient | null = null;
+  private client?: Promise<CopilotClient>;
+  private stopping?: Promise<void>;
+  private readonly active = new Set<Promise<unknown>>();
 
   constructor(options: CopilotSdkRuntimeOptions = {}) {
     this.options = options;
   }
 
-  async start(): Promise<void> {
-    if (this.client) return;
-    this.client = this.options.clientFactory
+  private async connect(): Promise<CopilotClient> {
+    const client = this.options.clientFactory
       ? this.options.clientFactory()
       : new CopilotClient(this.options.clientOptions ?? { mode: "coding-agent" });
-    await this.client.start();
+    try {
+      await client.start();
+      return client;
+    } catch (error) {
+      await client.stop().catch(() => {});
+      throw error;
+    }
   }
 
-  async executeStage(request: StageRunRequest): Promise<StageRunResponse> {
-    if (!this.client) {
-      await this.start();
+  private async withClient<T>(operation: (client: CopilotClient) => Promise<T>): Promise<T> {
+    while (this.stopping) await this.stopping;
+    const ready = this.client ??= this.connect().catch((error) => {
+      this.client = undefined;
+      throw error;
+    });
+    const pending = ready.then(operation);
+    this.active.add(pending);
+    try {
+      return await pending;
+    } finally {
+      this.active.delete(pending);
     }
-    const client = this.client!;
+  }
 
+  start(): Promise<void> {
+    return this.withClient(async () => {});
+  }
+
+  async listModels(): Promise<RuntimeModelInfo[]> {
+    const models = await this.withClient((client) => client.listModels());
+    return models.map((m) => ({
+      id: m.id,
+      name: m.name || m.id,
+      vendor: m.vendor,
+      supportsReasoningEffort: Boolean(m.capabilities?.supports?.reasoningEffort),
+    }));
+  }
+
+  executeStage(request: StageRunRequest): Promise<StageRunResponse> {
+    return this.withClient((client) => this.runSession(client, request));
+  }
+
+  private async runSession(client: CopilotClient, request: StageRunRequest): Promise<StageRunResponse> {
+    request.signal?.throwIfAborted();
     const sessionOptions = buildCopilotSessionOptions(request, {
       defaultModel: this.options.defaultModel,
       permissionHandler: this.options.permissionHandler,
@@ -126,10 +181,11 @@ export class CopilotSdkRuntime implements AgentRuntime {
 
     const session = await client.createSession(sessionOptions);
     const invokedSkills = new Set<string>(request.requiredSkills.map((s) => s.metadata.name));
+    const toolNames = new Map<string, string>();
     let streamedOutput = "";
     let sessionError: string | undefined;
 
-    const unsubscribe = session.on((event: SessionEvent) => {
+    const onEvent = (event: SessionEvent) => {
       const now = event.timestamp || new Date().toISOString();
       switch (event.type) {
         case "assistant.message_delta": {
@@ -155,6 +211,7 @@ export class CopilotSdkRuntime implements AgentRuntime {
           break;
         }
         case "tool.execution_start": {
+          toolNames.set(event.data.toolCallId, event.data.toolName);
           request.emit({
             type: "tool.started",
             timestamp: now,
@@ -176,7 +233,7 @@ export class CopilotSdkRuntime implements AgentRuntime {
             stageId: request.stageId,
             agentId: request.agent.id,
             toolCallId: event.data.toolCallId,
-            toolName: "tool",
+            toolName: toolNames.get(event.data.toolCallId) ?? "ferramenta",
             success: event.data.success,
             error: event.data.error?.message,
           });
@@ -220,19 +277,24 @@ export class CopilotSdkRuntime implements AgentRuntime {
         default:
           break;
       }
-    });
+    };
 
+    let unsubscribe: (() => void) | undefined;
+    const abort = () => { void session.abort().catch(() => {}); };
+    request.signal?.addEventListener("abort", abort, { once: true });
     try {
+      unsubscribe = session.on(onEvent);
+      request.signal?.throwIfAborted();
       const timeoutMs = request.timeoutMs ?? this.options.stageTimeoutMs ?? 120_000;
       const response = await session.sendAndWait({ prompt: request.prompt }, timeoutMs);
       const finalContent = response?.data.content ?? streamedOutput;
 
-      if (sessionError) {
+      if (sessionError || !finalContent.trim()) {
         return {
           status: "failed",
           output: finalContent,
           invokedSkills: Array.from(invokedSkills),
-          error: sessionError,
+          error: sessionError ?? "O agente não retornou uma resposta.",
         };
       }
 
@@ -241,7 +303,7 @@ export class CopilotSdkRuntime implements AgentRuntime {
         status: explicitFail ? "failed" : "passed",
         output: finalContent,
         invokedSkills: Array.from(invokedSkills),
-        error: explicitFail ? "Agent reported stage failure (STATUS: FAIL)" : undefined,
+        error: explicitFail ? "O agente informou falha na etapa (STATUS: FAIL)" : undefined,
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -252,16 +314,28 @@ export class CopilotSdkRuntime implements AgentRuntime {
         error: message,
       };
     } finally {
-      unsubscribe();
-      await session.disconnect().catch(() => {});
+      request.signal?.removeEventListener("abort", abort);
+      try {
+        unsubscribe?.();
+      } finally {
+        await session.disconnect().catch(() => {});
+      }
     }
   }
 
   async stop(): Promise<void> {
+    if (this.stopping) return this.stopping;
     if (!this.client) return;
-    const client = this.client;
-    this.client = null;
-    await client.stop();
+    this.stopping = this.closeClient().finally(() => { this.stopping = undefined; });
+    return this.stopping;
+  }
+
+  private async closeClient(): Promise<void> {
+    await Promise.allSettled(this.active);
+    const client = await this.client;
+    this.client = undefined;
+    const errors = await client?.stop();
+    if (errors?.length) throw new AggregateError(errors, "Erro ao encerrar o cliente Copilot.");
   }
 }
 

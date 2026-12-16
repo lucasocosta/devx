@@ -1,55 +1,63 @@
 # devx
 
-CLI/TUI orchestration harness for AI-assisted software development using **Node.js 22+**, **TypeScript**, **Ink + React**, **Microsoft Copilot SDK 2.0** (`@microsoft/copilot-sdk`), and **TOML workflows** with on-demand loading of agents and skills.
+Orquestrador CLI/TUI para desenvolvimento de software assistido por IA com **Node.js 22+**, **TypeScript**, **Ink + React**, **Microsoft Copilot SDK 2.0** (`@microsoft/copilot-sdk`) e **TOML workflows** com carregamento estritamente sob demanda de agentes e skills (100% em PT-BR).
 
-## Highlights
+## Destaques
 
-- **TOML Workflows** (`workflows/*.toml` and project overrides in `.devx/workflows/*.toml`):
-  - `quick-fix.toml` (`simple`)
-  - `feature.toml` (`standard` — plan + HITL approval -> implement -> test <-> fix -> review + HITL approval)
-  - `architecture.toml` (`complex` — deep design + subagents + security audit + critical approval gates)
-- **Adaptive Routing**: Automatically classifies task complexity (`simple` | `standard` | `complex`) and selects the matching TOML workflow (or accepts `--workflow <id>`).
-- **Strict On-Demand Loading (Agents & Skills)**:
-  - `AgentRegistry` (`agents/*.toml`) and `SkillRegistry` (`skills/<id>/SKILL.md`) discover IDs without reading full files eagerly.
-  - Each stage loads **only** the agents and skills declared for that stage.
-  - Optional skills stay unloaded and are exposed via Microsoft Copilot SDK 2.0's `SkillProvider` (`listSkills` + lazy `readSkill`), loading only when invoked at runtime and isolating out-of-scope skills.
-- **Human-in-the-Loop TUI (Ink + React)**: Live stage pipeline, on-demand loaded resources, streaming conversations/tool calls, `[a]` Approve / `[r]` Revise with feedback / `[s]` Skip / `[q]` Abort gates, and `[i]` mid-run developer interventions.
-- **Extensible Architecture**: Ready for isolated Kubernetes sandboxes (`src/sandbox/kubernetes-sandbox.ts`) and GitLab/Jira integrations (`src/integrations/provider.ts`).
+- **Workflows TOML em PT-BR** (`workflows/*.toml` e overrides por projeto em `.devx/workflows/*.toml`):
+  - `quick-fix.toml` (`simple` — Correção Rápida)
+  - `feature.toml` (`standard` — Entrega de Feature: analisar e planejar + gate HITL -> desenvolver -> testar <-> corrigir -> revisão de código + gate HITL)
+  - `architecture.toml` (`complex` — Arquitetura e Alto Risco: plano arquitetural + subagentes + auditoria de segurança + gates críticos)
+- **Roteamento Adaptativo**: classifica automaticamente a complexidade da tarefa (`simple` | `standard` | `complex`) e seleciona o workflow TOML correspondente (ou aceita `--workflow <id>`).
+- **Carregamento Estritamente sob Demanda (Agentes e Skills)**:
+  - `AgentRegistry` (`agents/*.toml`) e `SkillRegistry` (`skills/<id>/SKILL.md`) descobrem IDs sem ler os corpos completos antecipadamente.
+  - Cada etapa carrega **apenas** os agentes e skills declarados para ela; skills opcionais ficam descarregadas e são expostas via `SkillProvider` do Copilot SDK 2.0.
+- **TUI Stream-First (Ink + React)**:
+  - Stepper horizontal em 1 linha com spinner e tempo por etapa, drawer expansível de detalhes (`[Ctrl+D]`), streaming ao vivo, abas `[Tab]` (`Atividade` / `Artefatos`) com scroll real (`↑/↓`, `PgUp/PgDn`).
+  - **Canal interativo fixo** na base para enviar ajustes/orientações ao agente ao vivo durante a execução (`Enter`).
+  - **Gates HITL** com leitura completa com scroll, revisão inline (`[r]`), aprovação (`[a]`), pular (`[s]`) e abortar (`[q]`).
+  - **Seletor de Modelo interativo** (`[Ctrl+P]`) na tela inicial com persistência em `.devx/config.toml` / `~/.devx/config.toml` e suporte a modelos por papel (`[agent_models]`).
+- **Arquitetura Extensível**: pronta para sandboxes isolados em Kubernetes (`src/sandbox/kubernetes-sandbox.ts`) e integrações GitLab/Jira (`src/integrations/provider.ts`).
 
-## Usage
+## Uso
 
 ```bash
-# Validate all TOML workflows and cross-references (lazy, zero body reads)
+# Abrir a TUI interativa (Tab troca workflow, Ctrl+P troca modelo)
+npm run dev
+
+# Pré-visualização interativa de todas as cenas da TUI sem chamadas LLM
+npm run ui:preview
+
+# Listar modelos disponíveis na conta Copilot e configuração ativa
+npm run dev -- models
+npm run dev -- models set claude-sonnet-4.5
+npm run dev -- models set planner=claude-opus-4.5
+npm run dev -- models reset
+
+# Validar workflows TOML e referências cruzadas (lazy, zero leituras de corpo)
 npm run dev -- validate
 
-# List discovered workflows, agents, and skills
+# Listar workflows, agentes e skills descobertos
 npm run dev -- list
 
-# Run interactively in TUI with Copilot SDK 2.0
-npm run dev -- run "Add CSV export feature to reports"
+# Executar tarefa diretamente na TUI com Copilot SDK 2.0 (ou override de modelo)
+npm run dev -- run "Adicionar exportação CSV nos relatórios" --model claude-sonnet-4.5
 
-# Fast local preview / demo without LLM calls
-npm run dev -- run "Add CSV export feature to reports" --mock
+# Preview local rápido sem chamadas LLM
+npm run dev -- run "Adicionar exportação CSV nos relatórios" --mock
 
-# Headless CI/scripting mode
-npm run dev -- run "Fix typo in README" --mock --headless --auto-approve
+# Modo headless para CI / scripts
+npm run dev -- run "Corrigir typo no README" --mock --headless --auto-approve
 
-# Record a real Copilot SDK run to a cassette and replay it offline in ms
-npm run dev -- run "Fix typo in README" --record .devx/cassettes/quick-fix.json
-npm run dev -- run "Fix typo in README" --replay .devx/cassettes/quick-fix.json
+# Gravar sessão real em cassette e reproduzir offline em ms
+npm run dev -- run "Corrigir typo no README" --record .devx/cassettes/quick-fix.json
+npm run dev -- run "Corrigir typo no README" --replay .devx/cassettes/quick-fix.json
 ```
 
-## Fast Automated Testing Strategy (4 Tiers, < 2s default)
-
-Run everything automatically with zero manual approval clicking:
+## Testes Automatizados (4 Camadas)
 
 ```bash
-npm test          # Tiers 1-3: Unit + Engine/Mock + Record/Replay + Ink TUI (~1.8s)
-npm run typecheck # Strict TypeScript verification
-npm run test:live # Tier 4 (opt-in): Live Microsoft Copilot SDK 2.0 smoke test
+npm test          # Camadas 1-3: Unit + Engine/Mock + Record/Replay + Ink TUI (51 testes)
+npm run typecheck # Verificação estrita de TypeScript
+npm run test:live # Camada 4 (opt-in): Smoke test real no Copilot SDK 2.0
 ```
-
-1. **Unit & Contract Tests (`tests/unit/`)**: TOML schemas, cross-reference checks, strict lazy-loading invariants (`diskReadCount === 0` before stage run), adaptive routing, and Copilot SDK 2.0 `CreateSessionOptions` + event translation contract tests.
-2. **Engine & Cassette Integration Tests (`tests/integration/`)**: Deterministic multi-stage orchestration (`plan -> revise -> approve -> implement -> test fail -> dev fix -> pass -> review`), mid-run interventions, abort isolation, and offline Record & Replay cassettes.
-3. **Interactive Ink TUI Tests (`tests/tui/`)**: Renders the real React+Ink TUI in memory via `ink-testing-library` and drives real keypresses (`r`, feedback text, `Enter`, `a`) to validate UI + HITL gates automatically.
-4. **Opt-in Live Smoke Test (`tests/live/`)**: Runs against real `@microsoft/copilot-sdk` 2.0 only when `DEVX_LIVE_TESTS=1` (`npm run test:live`).

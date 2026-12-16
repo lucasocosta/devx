@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   MockAgentRuntime,
   createHarness,
+  renderPromptTemplate,
   type GateDecision,
   type HumanApprovalRequest,
 } from "../../src/index.js";
@@ -147,4 +148,56 @@ describe("WorkflowEngine full orchestration flows", () => {
       "repo-analysis",
     ]);
   });
+});
+
+it("mantém cifrões e marcadores literais dentro da tarefa", () => {
+  const task = "$& $$ {{feedback}} {{artifacts.plan}}";
+  expect(renderPromptTemplate("{{task}} {{artifacts.plan}}", {
+    task, workflowName: "teste", complexity: "simple", artifacts: { plan: "plano" }, interventions: [],
+  })).toBe(task + " plano");
+});
+
+it("libera o sandbox mesmo com falhas ao iniciar e encerrar o runtime", async () => {
+  const runtime = {
+    name: "teste",
+    start: vi.fn(async () => { throw new Error("início"); }),
+    stop: vi.fn(async () => { throw new Error("fim"); }),
+    executeStage: vi.fn(),
+  };
+  const harness = createHarness({ workingDirectory: REPO_ROOT, runtime });
+  const dispose = vi.spyOn(harness.sandbox, "dispose");
+  await expect(harness.engine.run({ task: "teste", workingDirectory: REPO_ROOT })).rejects.toThrow();
+  expect(runtime.stop).toHaveBeenCalledOnce();
+  expect(dispose).toHaveBeenCalledOnce();
+  expect(runtime.executeStage).not.toHaveBeenCalled();
+});
+
+it("limita revisões, evita execuções simultâneas e descarta orientações pendentes ao terminar", async () => {
+  const runtime = new MockAgentRuntime();
+  const { engine } = createHarness({ workingDirectory: REPO_ROOT, runtime });
+  const options = { task: "teste", workingDirectory: REPO_ROOT, workflowId: "feature" };
+  const first = engine.run({ ...options, approvalHandler: () => {
+    engine.intervene("somente nesta tarefa");
+    return { action: "revise" };
+  } });
+  await expect(engine.run(options)).rejects.toThrow("em andamento");
+  expect((await first).status).toBe("failed");
+  expect(runtime.calls).toHaveLength(4);
+  await engine.run({ ...options, autoApprove: true });
+  expect(runtime.calls[4]?.prompt).not.toContain("somente nesta tarefa");
+});
+
+it("cancela uma aprovação sem resposta e não inicia a próxima etapa", async () => {
+  const runtime = new MockAgentRuntime();
+  const { engine } = createHarness({ workingDirectory: REPO_ROOT, runtime });
+  const controller = new AbortController();
+  const state = await engine.run({
+    task: "teste", workflowId: "feature", workingDirectory: REPO_ROOT, signal: controller.signal,
+    approvalHandler: () => {
+      controller.abort();
+      return new Promise<GateDecision>(() => {});
+    },
+  });
+  expect(state.status).toBe("aborted");
+  expect(runtime.calls).toHaveLength(1);
 });

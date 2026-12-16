@@ -14,6 +14,7 @@ import type { IntegrationProvider } from "./integrations/provider.js";
 export * from "./core/types.js";
 export * from "./core/schemas.js";
 export * from "./core/toml.js";
+export * from "./core/config.js";
 export * from "./core/skill-registry.js";
 export * from "./core/agent-registry.js";
 export * from "./core/workflow-registry.js";

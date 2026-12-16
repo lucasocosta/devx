@@ -1,7 +1,12 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { HarnessEvent } from "../core/types.js";
-import type { AgentRuntime, StageRunRequest, StageRunResponse } from "./agent-runtime.js";
+import type {
+  AgentRuntime,
+  RuntimeModelInfo,
+  StageRunRequest,
+  StageRunResponse,
+} from "./agent-runtime.js";
 
 export interface RecordedStageInteraction {
   key: string;
@@ -48,7 +53,7 @@ export class RecordReplayRuntime implements AgentRuntime {
     this.name = `cassette-${options.mode}`;
 
     if (this.mode === "record" && !this.innerRuntime) {
-      throw new Error('RecordReplayRuntime in "record" mode requires an innerRuntime');
+      throw new Error('RecordReplayRuntime exige innerRuntime para gravar');
     }
   }
 
@@ -56,6 +61,7 @@ export class RecordReplayRuntime implements AgentRuntime {
     if (this.mode === "record") {
       this.recordedInteractions = [];
       await this.innerRuntime?.start?.();
+      this.loaded = true;
       return;
     }
 
@@ -66,6 +72,13 @@ export class RecordReplayRuntime implements AgentRuntime {
       this.replayMap.set(item.key, item);
     }
     this.loaded = true;
+  }
+
+  async listModels(): Promise<RuntimeModelInfo[]> {
+    if (this.innerRuntime?.listModels) {
+      return this.innerRuntime.listModels();
+    }
+    return [];
   }
 
   async executeStage(request: StageRunRequest): Promise<StageRunResponse> {
@@ -102,7 +115,7 @@ export class RecordReplayRuntime implements AgentRuntime {
     const recorded = this.replayMap.get(key);
     if (!recorded) {
       throw new Error(
-        `Cassette miss for "${key}" in ${this.cassettePath}. Available keys: ${Array.from(this.replayMap.keys()).join(", ")}`,
+        `Gravação ausente para "${key}" em ${this.cassettePath}. Chaves disponíveis: ${Array.from(this.replayMap.keys()).join(", ")}`,
       );
     }
 
@@ -122,6 +135,8 @@ export class RecordReplayRuntime implements AgentRuntime {
   async stop(): Promise<void> {
     if (this.mode === "record") {
       await this.innerRuntime?.stop?.();
+      if (!this.loaded || !this.recordedInteractions.length) return;
+      this.loaded = false;
       await mkdir(path.dirname(this.cassettePath), { recursive: true });
       const cassette: CassetteFile = {
         version: 1,

@@ -1,6 +1,6 @@
 {
   "name": "devx",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "AI-assisted software development orchestration harness (CLI/TUI) powered by Microsoft Copilot SDK 2.0",
   "type": "module",
   "bin": {
@@ -8,6 +8,7 @@
   },
   "scripts": {
     "dev": "tsx src/cli.ts",
+    "ui:preview": "tsx src/tui/preview.tsx",
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

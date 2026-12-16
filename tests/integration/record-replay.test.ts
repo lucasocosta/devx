@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -86,4 +86,18 @@ describe("Record & Replay cassette testing harness", () => {
       await rm(tmpDir, { recursive: true, force: true });
     }
   });
+});
+
+it("uma consulta de modelos não sobrescreve uma gravação preexistente", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "devx-cassette-"));
+  try {
+    const cassettePath = path.join(dir, "original.json");
+    await writeFile(cassettePath, "original");
+    const runtime = new RecordReplayRuntime({ mode: "record", cassettePath, innerRuntime: new MockAgentRuntime() });
+    await runtime.listModels();
+    await runtime.stop();
+    expect(await readFile(cassettePath, "utf8")).toBe("original");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
