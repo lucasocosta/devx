@@ -24,40 +24,51 @@ export function enterFullScreen(stdout = process.stdout) {
     process.on("exit", restore);
     return restore;
 }
+export async function renderTui(view, fullScreen) {
+    const restore = fullScreen ? enterFullScreen() : () => { };
+    let instance;
+    let timer;
+    const finish = () => {
+        timer ??= setTimeout(() => instance?.unmount(), 50);
+    };
+    const interrupt = () => {
+        process.exitCode = 130;
+        instance?.unmount();
+    };
+    const terminate = () => {
+        process.exitCode = 143;
+        instance?.unmount();
+    };
+    try {
+        instance = render(view(finish));
+        process.on("SIGINT", interrupt);
+        process.on("SIGTERM", terminate);
+        await instance.waitUntilExit();
+    }
+    finally {
+        clearTimeout(timer);
+        process.off("SIGINT", interrupt);
+        process.off("SIGTERM", terminate);
+        restore();
+    }
+}
 export async function runHarnessTui(options) {
     const useFullScreen = options.fullScreen ?? Boolean(process.stdout.isTTY);
-    const restoreScreen = useFullScreen ? enterFullScreen(process.stdout) : () => { };
-    return new Promise((resolve, reject) => {
-        let resolvedState;
-        let failure;
-        const stayOpen = options.interactiveLoop ?? !options.runOptions.task;
-        let timer;
-        const finish = () => {
+    const stayOpen = options.interactiveLoop ?? !options.runOptions.task;
+    let resolvedState;
+    let failure;
+    await renderTui((finish) => _jsx(HarnessApp, { engine: options.engine, runOptions: options.runOptions, runtimeName: options.runtimeName, sandboxKind: options.sandboxKind, availableWorkflows: options.availableWorkflows, availableAgentsCount: options.availableAgentsCount, availableSkillsCount: options.availableSkillsCount, availableModels: options.availableModels, loadModels: options.loadModels, onSaveDefaultModel: options.onSaveDefaultModel, interactiveLoop: stayOpen, fullScreen: useFullScreen, onComplete: (state) => {
+            failure = undefined;
+            resolvedState = state;
             if (!stayOpen)
-                timer = setTimeout(() => instance.unmount(), 50);
-        };
-        const instance = render(_jsx(HarnessApp, { engine: options.engine, runOptions: options.runOptions, runtimeName: options.runtimeName, sandboxKind: options.sandboxKind, availableWorkflows: options.availableWorkflows, availableAgentsCount: options.availableAgentsCount, availableSkillsCount: options.availableSkillsCount, availableModels: options.availableModels, loadModels: options.loadModels, onSaveDefaultModel: options.onSaveDefaultModel, interactiveLoop: stayOpen, fullScreen: useFullScreen, onComplete: (state) => {
-                failure = undefined;
-                resolvedState = state;
                 finish();
-            }, onError: (err) => {
-                failure = err;
+        }, onError: (err) => {
+            failure = err;
+            if (!stayOpen)
                 finish();
-            } }));
-        instance
-            .waitUntilExit()
-            .then(() => {
-            if (failure) {
-                reject(failure);
-            }
-            else {
-                resolve(resolvedState);
-            }
-        }, reject)
-            .finally(() => {
-            clearTimeout(timer);
-            restoreScreen();
-        });
-    });
+        } }), useFullScreen);
+    if (failure)
+        throw failure;
+    return resolvedState;
 }
 //# sourceMappingURL=run-tui.js.map

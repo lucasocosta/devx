@@ -430,13 +430,12 @@ export class WorkflowEngine {
           reasoningEffort,
           emit: (event) => {
             if (event.type === "usage.recorded") {
-              if (!event.usageId || !seenUsageIds.has(event.usageId)) {
-                if (event.usageId) seenUsageIds.add(event.usageId);
-                state.usage = accumulateUsage(
-                  state.usage ?? createEmptyUsageMetrics(),
-                  event,
-                );
+              if (event.usageId) {
+                const key = JSON.stringify([event.sourceSessionId, event.usageId]);
+                if (seenUsageIds.has(key)) return;
+                seenUsageIds.add(key);
               }
+              state.usage = accumulateUsage(state.usage ?? createEmptyUsageMetrics(), event);
             }
             this.emit(event);
           },

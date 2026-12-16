@@ -60,7 +60,7 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
   const start = Math.max(0, Math.min(cursor - Math.floor(maxVisible / 2), entries.length - maxVisible));
   return (
     <Box flexDirection="column" borderStyle="round" borderColor="magenta" paddingX={1} marginTop={1}>
-      <Text bold color="magenta">Selecionar Modelo · {loading ? "carregando catálogo..." : `${entries.length - 1} modelos disponíveis`}</Text>
+      <Text bold color="magenta" wrap="truncate-end">Selecionar Modelo · {loading ? "carregando catálogo..." : `${entries.length - 1} modelos disponíveis`}</Text>
       <Box flexDirection="column" marginY={1}>
         {entries.slice(start, start + maxVisible).map((model, i) => {
           const active = cursor === start + i;
@@ -75,7 +75,7 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
         })}
       </Box>
       <Text color="cyan" wrap="truncate">
-        [←/→] Effort: {levels.length ? selected ?? "auto" : "n/a (não suportado)"}
+        [←/→] Esforço: {levels.length ? selected ?? "auto" : "n/a (não suportado)"}
         {levels.length ? ` · auto, ${levels.join(", ")}` : ""}
         {focused?.defaultReasoningEffort ? ` · padrão: ${focused.defaultReasoningEffort}` : ""}
       </Text>

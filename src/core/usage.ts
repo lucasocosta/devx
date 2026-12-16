@@ -24,18 +24,24 @@ export function createEmptyUsageMetrics(): UsageMetrics {
   };
 }
 
+function isNonNegativeFinite(value: number | undefined): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function sum(current: number, value?: number): number {
+  return Math.min(Number.MAX_VALUE, (isNonNegativeFinite(current) ? current : 0) + (isNonNegativeFinite(value) ? value : 0));
+}
+
 export function accumulateUsage(
   current: UsageMetrics,
   record: UsageRecordInput,
 ): UsageMetrics {
   const calls = current.calls + 1;
   const hasCredits =
-    typeof record.aiCredits === "number" &&
-    Number.isFinite(record.aiCredits) &&
-    record.aiCredits >= 0 &&
+    isNonNegativeFinite(record.aiCredits) &&
     record.aiCreditsStatus !== "unavailable";
 
-  const aiCredits = hasCredits ? current.aiCredits + record.aiCredits! : current.aiCredits;
+  const aiCredits = hasCredits ? sum(current.aiCredits, record.aiCredits) : current.aiCredits;
   const aiCreditsReportedCalls = hasCredits
     ? current.aiCreditsReportedCalls + 1
     : current.aiCreditsReportedCalls;
@@ -53,37 +59,37 @@ export function accumulateUsage(
     aiCreditsStatus = "partial";
   }
 
-  const premiumCost =
-    typeof record.premiumCost === "number" && Number.isFinite(record.premiumCost)
-      ? current.premiumCost + record.premiumCost
-      : current.premiumCost;
-
   return {
     aiCredits,
     aiCreditsReportedCalls,
     aiCreditsStatus,
-    premiumCost,
-    inputTokens: current.inputTokens + Math.max(0, Math.floor(record.inputTokens ?? 0)),
-    outputTokens: current.outputTokens + Math.max(0, Math.floor(record.outputTokens ?? 0)),
-    cacheReadTokens: current.cacheReadTokens + Math.max(0, Math.floor(record.cacheReadTokens ?? 0)),
-    reasoningTokens: current.reasoningTokens + Math.max(0, Math.floor(record.reasoningTokens ?? 0)),
+    premiumCost: sum(current.premiumCost, record.premiumCost),
+    inputTokens: sum(current.inputTokens, Math.floor(record.inputTokens ?? 0)),
+    outputTokens: sum(current.outputTokens, Math.floor(record.outputTokens ?? 0)),
+    cacheReadTokens: sum(current.cacheReadTokens, Math.floor(record.cacheReadTokens ?? 0)),
+    reasoningTokens: sum(current.reasoningTokens, Math.floor(record.reasoningTokens ?? 0)),
     calls,
   };
 }
 
 export function formatPtBrNumber(value: number, decimals: number): string {
+  if (!isNonNegativeFinite(value)) return "0";
+  if (value >= 1e9) return value.toExponential(2).replace(".", ",");
   return value.toFixed(decimals).replace(".", ",");
 }
 
 export function formatAiCreditsNumber(credits: number): string {
-  if (credits <= 0) return "0";
+  if (!isNonNegativeFinite(credits) || credits === 0) return "0";
+  if (credits < 0.0001) return "<0,0001";
   if (credits < 0.01) return formatPtBrNumber(credits, 4);
   if (credits < 1) return formatPtBrNumber(credits, 3);
   return formatPtBrNumber(credits, 2);
 }
 
 export function formatCompactTokens(tokens: number): string {
-  if (tokens < 1_000) return String(tokens);
+  if (!isNonNegativeFinite(tokens)) return "0";
+  if (tokens < 1_000) return String(Math.floor(tokens));
+  if (tokens >= 1e15) return formatPtBrNumber(tokens, 2);
   if (tokens < 1_000_000) return `${formatPtBrNumber(tokens / 1_000, 1)}k`;
   return `${formatPtBrNumber(tokens / 1_000_000, 2)}M`;
 }
@@ -92,27 +98,27 @@ export function formatAiCreditsBadge(usage: UsageMetrics): string {
   if (usage.calls === 0) {
     return "0 AI credits";
   }
-  if (usage.aiCreditsStatus === "complete" || usage.aiCreditsStatus === "partial") {
+  if (isNonNegativeFinite(usage.aiCredits) && usage.aiCreditsStatus !== "unavailable") {
     const prefix = usage.aiCreditsStatus === "partial" ? "~" : "";
     return `${prefix}${formatAiCreditsNumber(usage.aiCredits)} AI credits`;
   }
-  const totalTokens = usage.inputTokens + usage.outputTokens;
-  if (usage.premiumCost > 0) {
+  const totalTokens = sum(usage.inputTokens, usage.outputTokens);
+  if (isNonNegativeFinite(usage.premiumCost) && usage.premiumCost > 0) {
     const reqPart = `${formatPtBrNumber(usage.premiumCost, 2)}x req`;
     return totalTokens > 0 ? `${reqPart} · ${formatCompactTokens(totalTokens)} tok` : reqPart;
   }
   if (totalTokens > 0) {
     return `${formatCompactTokens(totalTokens)} tok`;
   }
-  return "0 AI credits";
+  return "AI credits indisponíveis";
 }
 
 export function formatUsageDetails(usage: UsageMetrics): string {
   const creditsLabel = formatAiCreditsBadge(usage);
-  const totalTokens = usage.inputTokens + usage.outputTokens;
+  const calls = isNonNegativeFinite(usage.calls) ? usage.calls : 0;
   const parts = [
     creditsLabel,
-    `${usage.calls} ${usage.calls === 1 ? "chamada" : "chamadas"}`,
+    `${calls} ${calls === 1 ? "chamada" : "chamadas"}`,
     `entrada ${formatCompactTokens(usage.inputTokens)}`,
     `saída ${formatCompactTokens(usage.outputTokens)}`,
   ];
@@ -122,7 +128,8 @@ export function formatUsageDetails(usage: UsageMetrics): string {
   if (usage.reasoningTokens > 0) {
     parts.push(`raciocínio ${formatCompactTokens(usage.reasoningTokens)}`);
   }
-  if (usage.aiCreditsStatus === "unavailable" && totalTokens > 0 && usage.premiumCost === 0) {
+  if (usage.aiCreditsStatus === "unavailable" && calls > 0 &&
+      (sum(usage.inputTokens, usage.outputTokens) > 0 || sum(0, usage.premiumCost) > 0)) {
     parts.push("AI credits não informados pelo provedor");
   }
   return parts.join(" · ");

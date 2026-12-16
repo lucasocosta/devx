@@ -1,6 +1,7 @@
 import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
 import React from "react";
-import { Box, Text } from "ink";
+import wrapAnsi from "wrap-ansi";
+import { Box, Text, useStdout } from "ink";
 import { formatUsageDetails } from "../../core/usage.js";
 function formatCompactElapsed(ms) {
     const secs = Math.max(0, Math.floor(ms / 1000));
@@ -33,14 +34,20 @@ function summarizeList(items, maxShown = 2) {
         return items.join(", ");
     return `${items.slice(0, maxShown).join(", ")}, +${items.length - maxShown}`;
 }
-export const StagePipeline = ({ stages, loadedAgents, loadedSkills, totalAgentsCount, totalSkillsCount, spinnerFrame = "⠋", nowMs, showDetails = false, usage, }) => {
+export const StagePipeline = ({ stages, loadedAgents, loadedSkills, totalAgentsCount, totalSkillsCount, spinnerFrame = "⠋", nowMs, showDetails = false, usage, detailRows = stages.length + 4, }) => {
+    const { stdout } = useStdout();
+    const usageLines = showDetails && usage
+        ? wrapAnsi(`Consumo da sessão: ${formatUsageDetails(usage)}`, Math.max(1, (stdout.columns || 80) - 3), { hard: true })
+            .split("\n").slice(0, Math.min(2, detailRows))
+        : [];
+    const contextRows = detailRows - usageLines.length;
     const agentRatio = typeof totalAgentsCount === "number" && totalAgentsCount > 0
         ? `${loadedAgents.length}/${totalAgentsCount}`
         : String(loadedAgents.length);
     const skillRatio = typeof totalSkillsCount === "number" && totalSkillsCount > 0
         ? `${loadedSkills.length}/${totalSkillsCount}`
         : String(loadedSkills.length);
-    return (_jsxs(Box, { flexDirection: "column", marginTop: 1, borderStyle: "single", borderTop: true, borderBottom: true, borderLeft: false, borderRight: false, borderColor: "gray", children: [_jsx(Box, { flexWrap: "wrap", gap: 1, children: stages.length === 0 ? (_jsx(Text, { dimColor: true, children: "Preparando etapas do workflow..." })) : (stages.map((stage, idx) => {
+    return (_jsxs(Box, { flexDirection: "column", flexShrink: 0, marginTop: 1, borderStyle: "single", borderTop: true, borderBottom: true, borderLeft: false, borderRight: false, borderColor: "gray", children: [_jsx(Text, { wrap: "truncate-end", children: stages.length === 0 ? (_jsx(Text, { dimColor: true, children: "Preparando etapas do workflow..." })) : (stages.map((stage, idx) => {
                     const badge = stageBadge(stage.status, spinnerFrame);
                     const active = stage.status === "running" || stage.status === "awaiting_approval";
                     const elapsedMs = typeof stage.durationMs === "number"
@@ -56,10 +63,10 @@ export const StagePipeline = ({ stages, loadedAgents, loadedSkills, totalAgentsC
                                                     ? "red"
                                                     : active
                                                         ? "white"
-                                                        : "gray", children: stage.title }), typeof elapsedMs === "number" && stage.status !== "pending" ? (_jsx(Text, { dimColor: true, children: ` (${formatCompactElapsed(elapsedMs)})` })) : null] }), idx < stages.length - 1 ? _jsx(Text, { dimColor: true, children: "\u2192" }) : null] }, stage.id));
-                })) }), _jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["Sob demanda: ", _jsxs(Text, { color: "green", children: [agentRatio, " agentes"] }), " (", summarizeList(loadedAgents, 2), ") \u00B7", " ", _jsxs(Text, { color: "yellow", children: [skillRatio, " skills"] }), " (", summarizeList(loadedSkills, 2), ")"] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { dimColor: true, children: ["[Ctrl+D] ", showDetails ? "ocultar" : "detalhes"] }) })] }), showDetails ? (_jsxs(Box, { flexDirection: "column", marginTop: 1, paddingLeft: 1, children: [stages.map((stage) => {
+                                                        : "gray", children: stage.title }), typeof elapsedMs === "number" && stage.status !== "pending" ? (_jsx(Text, { dimColor: true, children: ` (${formatCompactElapsed(elapsedMs)})` })) : null] }), idx < stages.length - 1 ? _jsx(Text, { dimColor: true, children: " \u2192 " }) : null] }, stage.id));
+                })) }), _jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["Sob demanda: ", _jsxs(Text, { color: "green", children: [agentRatio, " agentes"] }), " (", summarizeList(loadedAgents, 2), ") \u00B7", " ", _jsxs(Text, { color: "yellow", children: [skillRatio, " skills"] }), " (", summarizeList(loadedSkills, 2), ")"] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { dimColor: true, children: ["[Ctrl+D] ", showDetails ? "ocultar" : "detalhes"] }) })] }), showDetails ? (_jsxs(Box, { flexDirection: "column", paddingLeft: 1, children: [stages.slice(0, Math.max(0, contextRows - 2)).map((stage) => {
                         const badge = stageBadge(stage.status, spinnerFrame);
-                        return (_jsxs(Text, { children: [_jsx(Text, { color: badge.color, children: badge.icon }), " ", _jsx(Text, { bold: stage.status === "running" || stage.status === "awaiting_approval", children: stage.title }), " ", _jsxs(Text, { dimColor: true, children: ["(agente: ", stage.agent, stage.model || stage.reasoningEffort ? `, modelo: ${stage.model ?? "auto"}` : "", stage.reasoningEffort ? ` (${stage.reasoningEffort})` : "", stage.attempt ? `, tentativa #${stage.attempt}` : "", stage.gate === "approval" ? ", aprovação humana" : "", ")"] })] }, `detail-${stage.id}`));
-                    }), _jsxs(Box, { marginTop: 1, flexDirection: "column", children: [_jsxs(Text, { dimColor: true, children: ["Agentes carregados:", " ", _jsx(Text, { color: "green", children: loadedAgents.length > 0 ? loadedAgents.join(", ") : "(nenhum ainda)" })] }), _jsxs(Text, { dimColor: true, children: ["Skills carregadas:", " ", _jsx(Text, { color: "yellow", children: loadedSkills.length > 0 ? loadedSkills.join(", ") : "(nenhuma ainda)" })] }), usage ? (_jsxs(Text, { dimColor: true, children: ["Consumo da sess\u00E3o:", " ", _jsx(Text, { color: "yellow", children: formatUsageDetails(usage) })] })) : null] })] })) : null] }));
+                        return (_jsxs(Text, { wrap: "truncate-end", children: [_jsx(Text, { color: badge.color, children: badge.icon }), " ", _jsx(Text, { bold: stage.status === "running" || stage.status === "awaiting_approval", children: stage.title }), " ", _jsxs(Text, { dimColor: true, children: ["(agente: ", stage.agent, stage.model || stage.reasoningEffort ? `, modelo: ${stage.model ?? "auto"}` : "", stage.reasoningEffort ? ` (${stage.reasoningEffort})` : "", stage.attempt ? `, tentativa #${stage.attempt}` : "", stage.gate === "approval" ? ", aprovação humana" : "", ")"] })] }, `detail-${stage.id}`));
+                    }), _jsxs(Box, { flexDirection: "column", children: [contextRows >= 2 && _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["Agentes carregados:", " ", _jsx(Text, { color: "green", children: loadedAgents.length > 0 ? loadedAgents.join(", ") : "(nenhum ainda)" })] }), contextRows >= 1 && _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["Skills carregadas:", " ", _jsx(Text, { color: "yellow", children: loadedSkills.length > 0 ? loadedSkills.join(", ") : "(nenhuma ainda)" })] }), usageLines.map((line, index) => (_jsx(Text, { color: "yellow", wrap: "truncate-end", children: line }, index)))] })] })) : null] }));
 };
 //# sourceMappingURL=StagePipeline.js.map

@@ -1,7 +1,7 @@
 import { decisionLabels } from "../core/labels.js";
 import type { ReasoningEffort } from "../core/schemas.js";
 import React, { useEffect, useState } from "react";
-import { Box, Text, render, useApp, useInput } from "ink";
+import { Box, Text, useApp, useInput } from "ink";
 import type { HumanApprovalRequest, UsageMetrics } from "../core/types.js";
 import { Header } from "./components/Header.js";
 import { StagePipeline, type StageSummaryItem } from "./components/StagePipeline.js";
@@ -14,8 +14,8 @@ import { ApprovalPrompt } from "./components/ApprovalPrompt.js";
 import { ComposeView, type TuiWorkflowSummary } from "./components/ComposeView.js";
 import { InteractiveComposer } from "./components/InteractiveComposer.js";
 import { ModelPicker } from "./components/ModelPicker.js";
-import { enterFullScreen } from "./run-tui.js";
-import { useTerminalSize } from "./input.js";
+import { renderTui } from "./run-tui.js";
+import { feedLayout, frameHeight, useTerminalSize } from "./input.js";
 import { FALLBACK_COPILOT_MODELS } from "../runtime/copilot-runtime.js";
 
 const MOCK_USAGE: UsageMetrics = {
@@ -73,13 +73,6 @@ const MOCK_WORKFLOWS: TuiWorkflowSummary[] = [
 const MOCK_RUNNING_STAGES: StageSummaryItem[] = [
   { id: "plan", title: "Analisar e Planejar", agent: "planner", gate: "approval", status: "completed", durationMs: 12000, attempt: 1 },
   { id: "implement", title: "Desenvolver", agent: "developer", gate: "none", status: "running", durationMs: 30000, attempt: 1 },
-  { id: "test", title: "Testar e Verificar", agent: "tester", gate: "none", status: "pending" },
-  { id: "review", title: "Revisão de Código", agent: "reviewer", gate: "approval", status: "pending" },
-];
-
-const MOCK_GATE_STAGES: StageSummaryItem[] = [
-  { id: "plan", title: "Analisar e Planejar", agent: "planner", gate: "approval", status: "awaiting_approval", durationMs: 12000, attempt: 1 },
-  { id: "implement", title: "Desenvolver", agent: "developer", gate: "none", status: "pending" },
   { id: "test", title: "Testar e Verificar", agent: "tester", gate: "none", status: "pending" },
   { id: "review", title: "Revisão de Código", agent: "reviewer", gate: "approval", status: "pending" },
 ];
@@ -171,6 +164,7 @@ const UiPreviewApp: React.FC = () => {
     return () => clearInterval(t);
   }, []);
 
+  const layout = feedLayout((rows || 24) - 1, MOCK_RUNNING_STAGES.length, showDetails, sceneIdx === 2, false);
   const isGateScene = sceneIdx === 3 || sceneIdx === 4;
   const isModelScene = sceneIdx === 1;
 
@@ -225,40 +219,14 @@ const UiPreviewApp: React.FC = () => {
     <Box
       flexDirection="column"
       width={columns}
-      height={rows}
+      height={rows ? frameHeight(rows) : undefined}
       overflow="hidden"
       paddingX={1}
       paddingY={0}
     >
-      {/* Preview switcher ribbon */}
-      <Box
-        justifyContent="space-between"
-        marginBottom={1}
-        borderStyle="single"
-        borderTop={false}
-        borderLeft={false}
-        borderRight={false}
-        borderBottom={true}
-        borderColor="gray"
-      >
-        <Box gap={1} flexWrap="wrap">
-          <Text bold color="magenta">
-            PRÉVIA DA INTERFACE
-          </Text>
-          {SCENES.map((label, idx) =>
-            idx === sceneIdx ? (
-              <Text key={label} bold color="black" backgroundColor="magenta">
-                {` ${label} `}
-              </Text>
-            ) : (
-              <Text key={label} dimColor>
-                {label}
-              </Text>
-            ),
-          )}
-        </Box>
-        <Text dimColor>[←/→] {isModelScene ? "effort" : "cena"} · [Ctrl+C] sair</Text>
-      </Box>
+      <Text color="magenta" bold wrap="truncate-end">
+        PRÉVIA · {SCENES[sceneIdx]} · [1–7] cena · [←/→] {isModelScene ? "esforço" : "cena"} · [Ctrl+C] sair
+      </Text>
 
       {sceneIdx === 0 ? (
         <>
@@ -271,10 +239,10 @@ const UiPreviewApp: React.FC = () => {
             reasoningEffort={effort}
             sandboxKind="local"
             status="idle"
-            task="Add CSV export feature to reports"
+            task="Adicionar exportação CSV aos relatórios"
           />
           <ComposeView
-            taskDraft="Add CSV export feature to reports"
+            taskDraft="Adicionar exportação CSV aos relatórios"
             workflowChoices={["auto", "quick-fix", "feature", "architecture"]}
             selectedWorkflowChoice="auto"
             selectedModel={selectedModel}
@@ -300,7 +268,7 @@ const UiPreviewApp: React.FC = () => {
             reasoningEffort={effort}
             sandboxKind="local"
             status="idle"
-            task="Add CSV export feature to reports"
+            task="Adicionar exportação CSV aos relatórios"
           />
           <ModelPicker
             models={FALLBACK_COPILOT_MODELS}
@@ -327,11 +295,12 @@ const UiPreviewApp: React.FC = () => {
             reasoningEffort={effort}
             sandboxKind="local"
             status="running"
-            task="Add CSV export feature to reports"
+            task="Adicionar exportação CSV aos relatórios"
             elapsedSeconds={42}
             usage={MOCK_USAGE}
           />
           <StagePipeline
+            detailRows={layout.detailRows}
             stages={MOCK_RUNNING_STAGES}
             loadedAgents={["planner", "developer"]}
             loadedSkills={["repo-analysis", "implementation-planning", "typescript-engineering"]}
@@ -342,6 +311,8 @@ const UiPreviewApp: React.FC = () => {
             usage={MOCK_USAGE}
           />
           <ActivityFeed
+            maxVisible={layout.visibleRows}
+            streamRows={layout.streamRows}
             entries={MOCK_ENTRIES}
             streamingText='Entendido! Ajustando o delimitador padrão para ";" (mantendo opção configurável) e adicionando BOM UTF-8 para abrir corretamente no Excel...'
             activeAgent="developer"
@@ -370,19 +341,12 @@ const UiPreviewApp: React.FC = () => {
             reasoningEffort={effort}
             sandboxKind="local"
             status="awaiting_approval"
-            task="Add CSV export feature to reports"
+            task="Adicionar exportação CSV aos relatórios"
+            usage={MOCK_USAGE}
             elapsedSeconds={12}
           />
-          <StagePipeline
-            stages={MOCK_GATE_STAGES}
-            loadedAgents={["planner"]}
-            loadedSkills={["repo-analysis", "implementation-planning"]}
-            totalAgentsCount={4}
-            totalSkillsCount={6}
-            spinnerFrame={SPINNER_FRAMES[spinnerIdx]}
-            showDetails={showDetails}
-          />
           <ApprovalPrompt
+            maxPreviewLines={Math.max(1, (rows || 24) - 16)}
             key={`gate-scene-${sceneIdx}`}
             request={MOCK_GATE_REQUEST}
             initialFeedbackMode={sceneIdx === 4}
@@ -401,7 +365,7 @@ const UiPreviewApp: React.FC = () => {
           />
           {gateNotice ? (
             <Box marginTop={1} paddingX={1}>
-              <Text color="green" bold>
+              <Text color="green" bold wrap="truncate-end">
                 ✓ {gateNotice}
               </Text>
             </Box>
@@ -420,11 +384,12 @@ const UiPreviewApp: React.FC = () => {
             reasoningEffort={effort}
             sandboxKind="local"
             status="running"
-            task="Add CSV export feature to reports"
+            task="Adicionar exportação CSV aos relatórios"
             elapsedSeconds={42}
             usage={MOCK_USAGE}
           />
           <StagePipeline
+            detailRows={layout.detailRows}
             stages={MOCK_RUNNING_STAGES}
             loadedAgents={["planner", "developer"]}
             loadedSkills={["repo-analysis", "implementation-planning", "typescript-engineering"]}
@@ -435,6 +400,8 @@ const UiPreviewApp: React.FC = () => {
             usage={MOCK_USAGE}
           />
           <ActivityFeed
+            maxVisible={layout.visibleRows}
+            streamRows={layout.streamRows}
             entries={MOCK_ENTRIES}
             streamingText=""
             artifacts={MOCK_ARTIFACTS}
@@ -462,11 +429,12 @@ const UiPreviewApp: React.FC = () => {
             reasoningEffort={effort}
             sandboxKind="local"
             status="completed"
-            task="Add CSV export feature to reports"
+            task="Adicionar exportação CSV aos relatórios"
             elapsedSeconds={77}
             usage={MOCK_USAGE}
           />
           <StagePipeline
+            detailRows={layout.detailRows}
             stages={MOCK_DONE_STAGES}
             loadedAgents={["planner", "developer", "tester", "reviewer"]}
             loadedSkills={[
@@ -482,6 +450,8 @@ const UiPreviewApp: React.FC = () => {
             usage={MOCK_USAGE}
           />
           <ActivityFeed
+            maxVisible={layout.visibleRows}
+            streamRows={layout.streamRows}
             entries={[
               ...MOCK_ENTRIES,
               { id: "7", kind: "decision", label: "workflow", detail: "Finalizado com status: concluído" },
@@ -505,8 +475,4 @@ const UiPreviewApp: React.FC = () => {
   );
 };
 
-const restoreScreen = enterFullScreen(process.stdout);
-const previewInstance = render(<UiPreviewApp />);
-previewInstance.waitUntilExit().finally(() => {
-  restoreScreen();
-});
+await renderTui(() => <UiPreviewApp />, true);

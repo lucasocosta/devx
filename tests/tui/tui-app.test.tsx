@@ -1,8 +1,15 @@
 import React from "react";
+import stringWidth from "string-width";
 import { render } from "ink-testing-library";
 import { describe, expect, it, vi } from "vitest";
 import { MockAgentRuntime, createHarness, type WorkflowRunState } from "../../src/index.js";
 import { HarnessApp } from "../../src/tui/App.js";
+
+function checkViewport(frame: string, columns: number, rows: number) {
+  const lines = frame.split("\n");
+  expect(lines).toHaveLength(rows - 1);
+  expect(lines.filter((line) => stringWidth(line) > columns)).toEqual([]);
+}
 
 async function waitForFrame(
   getFrame: () => string | undefined,
@@ -540,7 +547,7 @@ it("seleciona effort sem auto duplicado e avança com Enter em duas aprovações
   const { engine } = createHarness({ workingDirectory: process.cwd(), runtime });
   const save = vi.fn(async () => {});
   const subscribe = vi.spyOn(engine, "subscribe");
-  const app = render(<HarnessApp engine={engine} runtimeName="mock" sandboxKind="local" interactiveLoop
+  const app = render(<HarnessApp engine={engine} runtimeName="mock" sandboxKind="local" interactiveLoop fullScreen
     runOptions={{ workingDirectory: process.cwd(), workflowId: "feature" }}
     availableModels={[{ id: "auto", name: "Auto" }, { id: "luna", name: "Luna",
       supportedReasoningEfforts: ["low", "high"], defaultReasoningEffort: "low" }]}
@@ -551,18 +558,27 @@ it("seleciona effort sem auto duplicado e avança com Enter em duas aprovações
     await wait("escolher modelo");
     Object.defineProperties(app.stdout, { rows: { value: 24 }, columns: { value: 80 } });
     app.stdout.emit("resize");
+    app.stdin.write("界".repeat(200) + "FINAL");
+    checkViewport(await wait("FINAL"), 80, 24);
+    expect(app.lastFrame()).toContain("[Esc] Sair");
     app.stdin.write("\x10");
-    await wait("Selecionar Modelo");
+    checkViewport(await wait("Selecionar Modelo"), 80, 24);
+    expect(app.lastFrame()).toContain("[Esc] Cancelar");
     app.stdin.write("\x1b[B");
     app.stdin.write("\x1b[D");
-    await wait("Effort: high");
+    await wait("Esforço: high");
     app.stdin.write("\r");
     await wait("luna (high)");
     expect(save).toHaveBeenCalledWith("luna", "high");
     app.stdin.write("teste");
     app.stdin.write("\r");
     const gate = await wait("[a/Enter] Aprovar");
-    expect(gate.split("\n").length).toBeLessThanOrEqual(24);
+    checkViewport(gate, 80, 24);
+    expect(gate).toContain("0,015 AI credits");
+    app.stdin.write("r");
+    checkViewport(await wait("Enter envia · Esc cancela"), 80, 24);
+    app.stdin.write("\x1b");
+    await wait("[a/Enter] Aprovar");
     expect(gate).not.toContain("FIM");
     for (let i = 0; i < 4; i++) app.stdin.write("\x1b[6~");
     await wait("FIM");
@@ -644,10 +660,10 @@ it("renderiza em fullScreen ocupando a viewport e exibe AI credits gastos na ses
 
     const doneFrame = await waitForFrame(
       app.lastFrame,
-      (f) => f.includes("CONCLUÍDO") && f.includes("0,045 AI credits") && f.split("\n").length === 36,
+      (f) => f.includes("CONCLUÍDO") && f.includes("0,045 AI credits") && f.split("\n").length === 35,
     );
     expect(doneFrame).toContain("⚡ 0,045 AI credits");
-    expect(doneFrame.split("\n").length).toBe(36);
+    expect(doneFrame.split("\n").length).toBe(35);
     // In 36-row full-screen mode, ActivityFeed expands beyond the old 12-row cap
     expect(doneFrame).toContain("1-16 / 16");
 
@@ -658,7 +674,57 @@ it("renderiza em fullScreen ocupando a viewport e exibe AI credits gastos na ses
       (f) => f.includes("Consumo da sessão:") && f.includes("3 chamadas"),
     );
     expect(detailsFrame).toContain("0,045 AI credits");
+    for (const [columns, rows] of [[160, 45], [80, 24]] as const) {
+      Object.defineProperties(app.stdout, { rows: { value: rows }, columns: { value: columns } });
+      app.stdout.emit("resize");
+      const frame = await waitForFrame(app.lastFrame, (f) => f.split("\n").length === rows - 1);
+      checkViewport(frame, columns, rows);
+      expect(frame).toContain("3 chamadas");
+      expect(frame).toContain("saída 450");
+      expect(frame).toContain("[Esc] Sair");
+    }
+    app.stdin.write("\t");
+    const artifacts = await waitForFrame(app.lastFrame, (f) => f.includes("linhas 1-"));
+    checkViewport(artifacts, 80, 24);
+    expect(artifacts).toContain("[Esc] Sair");
+    app.stdin.write("segunda tarefa");
+    app.stdin.write("\r");
+    const second = await waitForFrame(app.lastFrame, (f) => f.includes("CONCLUÍDO") && f.includes("0,090 AI credits"));
+    checkViewport(second, 80, 24);
+    expect(second).toContain("⚡ 0,090 AI credits");
+    expect(second).toContain("6 chamadas");
   } finally {
+    app.unmount();
+  }
+});
+
+it("mantém o fim da transmissão, os detalhes e o rodapé após reduzir para 80×24", async () => {
+  const release = Promise.withResolvers<void>();
+  const runtime = new MockAgentRuntime({ scripts: {
+    implement: async (request) => {
+      request.emit({ type: "agent.delta", stageId: request.stageId, agentId: request.agent.id,
+        timestamp: new Date().toISOString(), content: "saída longa 界\n".repeat(100) + "FIM" });
+      await release.promise;
+      return { output: "pronto" };
+    },
+  } });
+  const { engine } = createHarness({ workingDirectory: process.cwd(), runtime });
+  const app = render(<HarnessApp engine={engine} runtimeName="mock" sandboxKind="local" interactiveLoop fullScreen
+    runOptions={{ workingDirectory: process.cwd(), task: "teste", workflowId: "quick-fix", autoApprove: true }} />);
+  try {
+    await waitForFrame(app.lastFrame, (f) => f.includes("FIM"));
+    app.stdin.write("\x04");
+    for (const [columns, rows] of [[160, 45], [80, 24]] as const) {
+      Object.defineProperties(app.stdout, { rows: { value: rows, configurable: true }, columns: { value: columns, configurable: true } });
+      app.stdout.emit("resize");
+      const frame = await waitForFrame(app.lastFrame, (f) => f.split("\n").length === rows - 1);
+      checkViewport(frame, columns, rows);
+      expect(frame).toContain("FIM▌");
+      expect(frame).toContain("Consumo da sessão");
+      expect(frame).toContain("[Ctrl+C] Sair");
+    }
+  } finally {
+    release.resolve();
     app.unmount();
   }
 });

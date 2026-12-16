@@ -1,5 +1,5 @@
 import { useInput, useStdout } from "ink";
-import { useEffect, useLayoutEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 const segmenter = new Intl.Segmenter("pt-BR", { granularity: "grapheme" });
 export function eraseLast(value) {
     const last = segmenter.segment(value).containing(value.length - 1);
@@ -8,12 +8,13 @@ export function eraseLast(value) {
 export function useTerminalSize() {
     const { stdout } = useStdout();
     const [size, setSize] = useState({ rows: stdout.rows, columns: stdout.columns });
-    useEffect(() => {
+    useLayoutEffect(() => {
         const resize = () => setSize((prev) => prev.rows === stdout.rows && prev.columns === stdout.columns
             ? prev
             : { rows: stdout.rows, columns: stdout.columns });
         resize();
-        stdout.on("resize", resize);
+        // Update dimensions before Ink redraws the old layout on a shrinking terminal.
+        stdout.prependListener("resize", resize);
         return () => { stdout.off("resize", resize); };
     }, [stdout]);
     return size;
@@ -30,5 +31,17 @@ export function useModalInput(handler, target) {
         target.current = handler;
         return () => { target.current = null; };
     }, [handler, target]);
+}
+// Ink 5 clears the terminal for frames >= stdout.rows. Its normal renderer
+// appends one newline, so keep the last physical row for the cursor.
+export function frameHeight(rows) {
+    return Math.max(1, rows - 1);
+}
+export function feedLayout(rows, stages, details, streaming, error) {
+    // Header (2), pipeline (5), tabs and margins (3), composer (6).
+    const available = frameHeight(rows) - 16 - (error ? 4 : 0);
+    const streamRows = streaming ? Math.min(2, Math.max(0, available - 1)) : 0;
+    const detailRows = details ? Math.max(1, Math.min(stages + 4, available - streamRows - 1)) : 0;
+    return { streamRows, detailRows, visibleRows: Math.max(1, available - streamRows - detailRows) };
 }
 //# sourceMappingURL=input.js.map

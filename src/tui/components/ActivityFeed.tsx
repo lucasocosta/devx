@@ -25,6 +25,7 @@ export interface ActivityFeedProps {
   activeTab?: "feed" | "artifacts";
   scrollOffset?: number;
   maxVisible?: number;
+  streamRows?: number;
 }
 
 function entryVisual(kind: ActivityEntry["kind"]): { icon: string; color: string } {
@@ -54,6 +55,7 @@ export const ActivityFeed: React.FC<ActivityFeedProps> = ({
   activeTab = "feed",
   scrollOffset = 0,
   maxVisible = 12,
+  streamRows = 2,
 }) => {
   const showTabs = artifacts.length > 0 || activeTab === "artifacts";
 
@@ -115,7 +117,7 @@ export const ActivityFeed: React.FC<ActivityFeedProps> = ({
             dimColor={item.dim}
             wrap="truncate-end"
           >
-            {item.text}
+            {item.text.replaceAll("\t", "    ").replaceAll("\r", "")}
           </Text>
         ))}
       </Box>
@@ -174,13 +176,13 @@ export const ActivityFeed: React.FC<ActivityFeedProps> = ({
                     {tag}
                   </Text>{" "}
                   <Text color={entry.kind === "intervention" ? "magenta" : entry.kind === "error" ? "red" : "white"}>
-                    {entry.detail}
+                    {entry.detail.replace(/\s+/g, " ")}
                   </Text>
                 </Text>
               </Box>
               {entry.meta ? (
-                <Box flexShrink={0}>
-                  <Text dimColor>{entry.meta}</Text>
+                <Box flexShrink={1}>
+                  <Text dimColor wrap="truncate-end">{entry.meta.replace(/\s+/g, " ")}</Text>
                 </Box>
               ) : null}
             </Box>
@@ -188,22 +190,12 @@ export const ActivityFeed: React.FC<ActivityFeedProps> = ({
         })
       )}
 
-      {streamingText ? (
-        <Box
-          flexDirection="column"
-          marginTop={1}
-          paddingLeft={2}
-          borderStyle="single"
-          borderLeft={true}
-          borderRight={false}
-          borderTop={false}
-          borderBottom={false}
-          borderColor="cyan"
-        >
-          <Text color="cyan" bold>
+      {streamingText && streamRows > 0 ? (
+        <Box flexDirection="column" flexShrink={0} paddingLeft={2}>
+          {streamRows > 1 && <Text color="cyan" bold wrap="truncate-end">
             {activeAgent ? `▸ ${activeAgent} (ao vivo)` : "▸ Ao vivo"}
-          </Text>
-          <Text color="white">{`${streamingText.slice(-500)}▌`}</Text>
+          </Text>}
+          <Text color="white" wrap="truncate-start">{`${streamingText.slice(-500).replace(/\s+/g, " ")}▌`}</Text>
         </Box>
       ) : null}
     </Box>

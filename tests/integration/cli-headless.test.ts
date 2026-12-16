@@ -73,6 +73,7 @@ describe("CLI argument parsing and headless execution", () => {
       ]);
       expect(code).toBe(0);
       expect(logSpy).toHaveBeenCalledWith(expect.stringContaining("workflow concluído"));
+      expect(logSpy).toHaveBeenCalledWith(expect.stringContaining("[uso] 0,045 AI credits · 3 chamadas"));
     } finally {
       logSpy.mockRestore();
     }

@@ -193,6 +193,7 @@ export type HarnessEvent =
       agentId: string;
       model?: string;
       usageId?: string;
+      sourceSessionId?: string;
       aiCredits?: number;
       aiCreditsStatus: AiCreditsStatus;
       premiumCost?: number;

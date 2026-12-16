@@ -1,5 +1,6 @@
 import React from "react";
-import { Box, Text } from "ink";
+import wrapAnsi from "wrap-ansi";
+import { Box, Text, useStdout } from "ink";
 import { formatUsageDetails } from "../../core/usage.js";
 import type { GateMode, StageStatus, UsageMetrics } from "../../core/types.js";
 
@@ -26,6 +27,7 @@ export interface StagePipelineProps {
   nowMs?: number;
   showDetails?: boolean;
   usage?: UsageMetrics;
+  detailRows?: number;
 }
 
 function formatCompactElapsed(ms: number): string {
@@ -72,7 +74,14 @@ export const StagePipeline: React.FC<StagePipelineProps> = ({
   nowMs,
   showDetails = false,
   usage,
+  detailRows = stages.length + 4,
 }) => {
+  const { stdout } = useStdout();
+  const usageLines = showDetails && usage
+    ? wrapAnsi(`Consumo da sessão: ${formatUsageDetails(usage)}`, Math.max(1, (stdout.columns || 80) - 3), { hard: true })
+        .split("\n").slice(0, Math.min(2, detailRows))
+    : [];
+  const contextRows = detailRows - usageLines.length;
   const agentRatio =
     typeof totalAgentsCount === "number" && totalAgentsCount > 0
       ? `${loadedAgents.length}/${totalAgentsCount}`
@@ -85,6 +94,7 @@ export const StagePipeline: React.FC<StagePipelineProps> = ({
   return (
     <Box
       flexDirection="column"
+      flexShrink={0}
       marginTop={1}
       borderStyle="single"
       borderTop={true}
@@ -94,7 +104,7 @@ export const StagePipeline: React.FC<StagePipelineProps> = ({
       borderColor="gray"
     >
       {/* 1-line horizontal stepper */}
-      <Box flexWrap="wrap" gap={1}>
+      <Text wrap="truncate-end">
         {stages.length === 0 ? (
           <Text dimColor>Preparando etapas do workflow...</Text>
         ) : (
@@ -135,12 +145,12 @@ export const StagePipeline: React.FC<StagePipelineProps> = ({
                     <Text dimColor>{` (${formatCompactElapsed(elapsedMs)})`}</Text>
                   ) : null}
                 </Text>
-                {idx < stages.length - 1 ? <Text dimColor>→</Text> : null}
+                {idx < stages.length - 1 ? <Text dimColor> → </Text> : null}
               </React.Fragment>
             );
           })
         )}
-      </Box>
+      </Text>
 
       {/* Compact on-demand context summary */}
       <Box justifyContent="space-between" gap={2} width="100%">
@@ -158,11 +168,11 @@ export const StagePipeline: React.FC<StagePipelineProps> = ({
 
       {/* Optional expanded details drawer */}
       {showDetails ? (
-        <Box flexDirection="column" marginTop={1} paddingLeft={1}>
-          {stages.map((stage) => {
+        <Box flexDirection="column" paddingLeft={1}>
+          {stages.slice(0, Math.max(0, contextRows - 2)).map((stage) => {
             const badge = stageBadge(stage.status, spinnerFrame);
             return (
-              <Text key={`detail-${stage.id}`}>
+              <Text wrap="truncate-end" key={`detail-${stage.id}`}>
                 <Text color={badge.color}>{badge.icon}</Text>{" "}
                 <Text bold={stage.status === "running" || stage.status === "awaiting_approval"}>
                   {stage.title}
@@ -177,25 +187,22 @@ export const StagePipeline: React.FC<StagePipelineProps> = ({
               </Text>
             );
           })}
-          <Box marginTop={1} flexDirection="column">
-            <Text dimColor>
+          <Box flexDirection="column">
+            {contextRows >= 2 && <Text dimColor wrap="truncate-end">
               Agentes carregados:{" "}
               <Text color="green">
                 {loadedAgents.length > 0 ? loadedAgents.join(", ") : "(nenhum ainda)"}
               </Text>
-            </Text>
-            <Text dimColor>
+            </Text>}
+            {contextRows >= 1 && <Text dimColor wrap="truncate-end">
               Skills carregadas:{" "}
               <Text color="yellow">
                 {loadedSkills.length > 0 ? loadedSkills.join(", ") : "(nenhuma ainda)"}
               </Text>
-            </Text>
-            {usage ? (
-              <Text dimColor>
-                Consumo da sessão:{" "}
-                <Text color="yellow">{formatUsageDetails(usage)}</Text>
-              </Text>
-            ) : null}
+            </Text>}
+            {usageLines.map((line, index) => (
+              <Text key={index} color="yellow" wrap="truncate-end">{line}</Text>
+            ))}
           </Box>
         </Box>
       ) : null}

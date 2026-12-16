@@ -154,9 +154,9 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
           <Text bold color="yellow" wrap="truncate">
             APROVAÇÃO · {request.stageTitle} (tentativa {request.attempt})
           </Text>
-          <Text color="yellow">
+          <Box flexShrink={0}><Text color="yellow">
             linhas {startLine}-{endLine} / {allLines.length} ▲▼
-          </Text>
+          </Text></Box>
         </Box>
         <Text dimColor wrap="truncate">{request.summary.replace(/\s+/g, " ")}</Text>
 

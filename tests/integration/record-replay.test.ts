@@ -45,6 +45,8 @@ describe("Record & Replay cassette testing harness", () => {
         runtime: recorder,
       });
 
+      const recordedEvents: HarnessEvent[] = [];
+      recordHarness.engine.subscribe((event) => recordedEvents.push(event));
       const recordedState = await recordHarness.engine.run({
         task: "Fix typo in README",
         workflowId: "quick-fix",
@@ -52,6 +54,12 @@ describe("Record & Replay cassette testing harness", () => {
         autoApprove: true,
       });
       expect(recordedState.status).toBe("completed");
+
+      // A duplicate in a historical cassette must not reach subscribers twice.
+      const cassette = JSON.parse(await readFile(cassettePath, "utf8"));
+      const events: HarnessEvent[] = cassette.interactions[0].events;
+      events.push(events.find((event) => event.type === "usage.recorded")!);
+      await writeFile(cassettePath, JSON.stringify(cassette));
 
       // 2. Replay pass (100% offline, zero LLM calls, deterministic events)
       const replayer = new RecordReplayRuntime({
@@ -77,6 +85,11 @@ describe("Record & Replay cassette testing harness", () => {
       const elapsedMs = Date.now() - t0;
 
       expect(replayedState.status).toBe("completed");
+      const usage = (events: HarnessEvent[]) => events.filter((event) => event.type === "usage.recorded");
+      expect(usage(recordedEvents)).toHaveLength(3);
+      expect(usage(replayedEvents)).toEqual(usage(recordedEvents));
+      expect(replayedState.usage).toEqual(recordedState.usage);
+      expect(replayedState.usage?.calls).toBe(3);
       expect(replayedState.artifacts).toEqual(recordedState.artifacts);
       expect(replayHarness.skillRegistry.getLoadedIds()).toContain("repo-analysis");
       expect(replayedEvents.some((e) => e.type === "skill.invoked")).toBe(true);

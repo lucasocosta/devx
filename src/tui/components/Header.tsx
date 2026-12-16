@@ -60,7 +60,7 @@ export const Header: React.FC<HeaderProps> = ({
   const creditsLabel = usage ? formatAiCreditsBadge(usage) : undefined;
 
   return (
-    <Box flexDirection="column" width="100%">
+    <Box flexDirection="column" flexShrink={0} width="100%">
       <Box justifyContent="space-between" gap={2} width="100%">
         <Box flexShrink={1}>
           <Text wrap="truncate-end">
@@ -104,7 +104,7 @@ export const Header: React.FC<HeaderProps> = ({
       </Box>
       <Box width="100%">
         <Text dimColor wrap="truncate-end">
-          Tarefa: {task}
+          Tarefa: {task.replace(/\s+/g, " ")}
         </Text>
       </Box>
     </Box>

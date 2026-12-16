@@ -54,3 +54,24 @@ describe("AI Credits & Usage metrics tracking", () => {
     expect(formatAiCreditsBadge(tokensOnly)).toBe("1,2k tok");
   });
 });
+
+it("distingue zero informado, subtotal, valores ausentes e créditos muito pequenos", () => {
+  const empty = createEmptyUsageMetrics();
+  expect(formatAiCreditsBadge(accumulateUsage(empty, { aiCredits: 0, premiumCost: 2 }))).toBe("0 AI credits");
+  expect(formatAiCreditsBadge(accumulateUsage(empty, { aiCredits: 0, aiCreditsStatus: "unavailable" }))).toBe("AI credits indisponíveis");
+  expect(formatAiCreditsBadge(accumulateUsage(empty, { aiCredits: 1e-9 }))).toBe("<0,0001 AI credits");
+  const partial = accumulateUsage(empty, { aiCredits: 0, aiCreditsStatus: "partial" });
+  expect(formatAiCreditsBadge(accumulateUsage(partial, { aiCredits: 1 }))).toBe("~1,00 AI credits");
+});
+
+it("descarta métricas inválidas e mantém o resumo finito e compacto", () => {
+  const usage = accumulateUsage(createEmptyUsageMetrics(), {
+    aiCredits: -1, premiumCost: -2, inputTokens: NaN, outputTokens: Infinity,
+    reasoningTokens: -5, cacheReadTokens: 1.9,
+  });
+  expect(usage).toMatchObject({ aiCreditsStatus: "unavailable", premiumCost: 0, inputTokens: 0,
+    outputTokens: 0, reasoningTokens: 0, cacheReadTokens: 1 });
+  const huge = accumulateUsage(usage, { premiumCost: 1e20, inputTokens: Number.MAX_VALUE, outputTokens: Number.MAX_VALUE });
+  expect(formatUsageDetails(huge)).not.toMatch(/NaN|Infinity/);
+  expect(formatAiCreditsBadge(huge).length).toBeLessThan(40);
+});

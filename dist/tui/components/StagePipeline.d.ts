@@ -22,5 +22,6 @@ export interface StagePipelineProps {
     nowMs?: number;
     showDetails?: boolean;
     usage?: UsageMetrics;
+    detailRows?: number;
 }
 export declare const StagePipeline: React.FC<StagePipelineProps>;

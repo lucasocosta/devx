@@ -71,56 +71,34 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         borderStyle="round"
         borderColor="cyan"
         paddingX={2}
-        paddingY={1}
+        paddingY={0}
       >
         <Text bold color="cyan">
           O que vamos construir ou corrigir agora?
         </Text>
         <Box marginY={1}>
-          <Text bold color="cyan">
-            {"❯ "}
+          <Box flexShrink={0}><Text bold color="cyan">{"❯ "}</Text></Box>
+          <Text bold={!!taskDraft} dimColor={!taskDraft} wrap="truncate-start">
+            {taskDraft ? taskDraft.replace(/\s+/g, " ") : "Descreva a tarefa em linguagem natural..."}
+            <Text color="cyan">▌</Text>
           </Text>
-          {taskDraft ? (
-            <>
-              <Text bold color="white">
-                {taskDraft}
-              </Text>
-              <Text color="cyan">▌</Text>
-            </>
-          ) : (
-            <>
-              <Text dimColor>Descreva a tarefa em linguagem natural...</Text>
-              <Text color="cyan">▌</Text>
-            </>
-          )}
         </Box>
         <Box justifyContent="space-between" gap={2}>
-          <Box gap={1} flexWrap="wrap">
-            <Text dimColor>Workflow:</Text>
-            {workflowChoices.map((id) =>
-              id === selectedWorkflowChoice ? (
-                <Text key={id} bold color="black" backgroundColor="cyan">
-                  {` ${id} `}
-                </Text>
-              ) : (
-                <Text key={id} dimColor>
-                  {id}
-                </Text>
-              ),
-            )}
-          </Box>
-          <Text dimColor>[Tab] trocar</Text>
+          <Text wrap="truncate-end">
+            Workflow: <Text bold color="black" backgroundColor="cyan">{` ${selectedWorkflowChoice} `}</Text>
+            <Text dimColor> {workflowChoices.filter((id) => id !== selectedWorkflowChoice).join(" ")}</Text>
+          </Text>
+          <Box flexShrink={0}><Text dimColor>[Tab] trocar</Text></Box>
         </Box>
 
-        <Box justifyContent="space-between" gap={2} marginTop={0}>
-          <Box gap={1}>
-            <Text dimColor>Modelo:</Text>
-            <Text bold color={selectedModel ? "magenta" : "white"}>
+        <Box justifyContent="space-between" gap={2}>
+          <Text wrap="truncate-end">
+            Modelo: <Text bold color={selectedModel ? "magenta" : "white"}>
               {selectedModel ?? "auto (padrão do agente/Copilot)"}{reasoningEffort ? ` (${reasoningEffort})` : ""}
             </Text>
-            {modelStatusNote ? <Text color="green">· {modelStatusNote}</Text> : null}
-          </Box>
-          <Text dimColor>[Ctrl+P] escolher modelo</Text>
+            {modelStatusNote ? <Text color="green"> · {modelStatusNote}</Text> : null}
+          </Text>
+          <Box flexShrink={0}><Text dimColor>[Ctrl+P] escolher modelo</Text></Box>
         </Box>
       </Box>
 
@@ -130,13 +108,13 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         borderStyle="round"
         borderColor="gray"
         paddingX={2}
-        paddingY={1}
+        paddingY={0}
         marginTop={1}
       >
         {matchedWorkflow ? (
           <>
             <Box justifyContent="space-between" gap={2}>
-              <Box gap={1}>
+              <Text wrap="truncate-end">
                 <Text bold color="white">
                   {selectedWorkflowChoice === "auto"
                     ? detectedComplexity
@@ -145,37 +123,39 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                     : "Workflow selecionado:"}
                 </Text>
                 <Text bold color="yellow">
-                  {matchedWorkflow.id}
+                  {" "}{matchedWorkflow.id}{" "}
                 </Text>
                 <Text color="magenta">
                   ({detectedComplexity ? complexityLabels[detectedComplexity] : matchedWorkflow.complexities.map((c) => complexityLabels[c]).join("/")})
                 </Text>
-              </Box>
-              <Text dimColor>
+              </Text>
+              <Text dimColor wrap="truncate-end">
                 {matchedWorkflow.stageCount} etapas
                 {matchedWorkflow.stages ? ` · ${gateCount} aprovações` : ""}
               </Text>
             </Box>
 
             {matchedWorkflow.stages && matchedWorkflow.stages.length > 0 ? (
-              <Box marginTop={1} gap={1} flexWrap="wrap">
-                {matchedWorkflow.stages.map((st, idx) => (
-                  <React.Fragment key={st.id}>
-                    <Text>
-                      <Text color={st.gate === "approval" ? "yellow" : "white"}>
-                        {idx + 1}. {st.title}
+              <Box marginTop={1}>
+                <Text wrap="truncate-end">
+                  {matchedWorkflow.stages.map((st, idx) => (
+                    <React.Fragment key={st.id}>
+                      <Text>
+                        <Text color={st.gate === "approval" ? "yellow" : "white"}>
+                          {idx + 1}. {st.title}
+                        </Text>
+                        {st.gate === "approval" ? <Text dimColor> [aprovação]</Text> : null}
                       </Text>
-                      {st.gate === "approval" ? <Text dimColor> [aprovação]</Text> : null}
-                    </Text>
-                    {idx < matchedWorkflow.stages!.length - 1 ? (
-                      <Text dimColor>→</Text>
-                    ) : null}
-                  </React.Fragment>
-                ))}
+                      {idx < matchedWorkflow.stages!.length - 1 ? (
+                        <Text dimColor> → </Text>
+                      ) : null}
+                    </React.Fragment>
+                  ))}
+                </Text>
               </Box>
             ) : (
               <Box marginTop={1}>
-                <Text dimColor>{matchedWorkflow.name}</Text>
+                <Text dimColor wrap="truncate-end">{matchedWorkflow.name}</Text>
               </Box>
             )}
           </>
@@ -184,16 +164,16 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         )}
 
         <Box marginTop={1} justifyContent="space-between" gap={2}>
-          <Text dimColor>
+          <Text dimColor wrap="truncate-end">
             Catálogo sob demanda: <Text color="white">{availableAgentsCount} agentes</Text> ·{" "}
             <Text color="white">{availableSkillsCount} skills</Text> descobertos
           </Text>
-          <Text color="green">{loadedCount} carregados em memória</Text>
+          <Box flexShrink={0}><Text color="green">{loadedCount} carregados em memória</Text></Box>
         </Box>
 
         {Object.keys(agentModelOverrides).length > 0 ? (
           <Box marginTop={0}>
-            <Text dimColor>
+            <Text dimColor wrap="truncate-end">
               Modelos por papel (.devx/config.toml):{" "}
               <Text color="magenta">
                 {Object.entries(agentModelOverrides)
@@ -206,8 +186,8 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
       </Box>
 
       {/* Footer Keybindings */}
-      <Box marginTop={1} justifyContent="space-between" paddingX={1}>
-        <Box gap={2}>
+      <Box marginTop={1} justifyContent="space-between" gap={2} paddingX={1}>
+        <Box gap={2} flexShrink={0}>
           <Text>
             <Text bold color="cyan">[Enter]</Text> <Text dimColor>Iniciar workflow</Text>
           </Text>
@@ -221,7 +201,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
             <Text bold color="cyan">[Esc]</Text> <Text dimColor>Sair</Text>
           </Text>
         </Box>
-        {workingDirectory ? <Text dimColor>{workingDirectory}</Text> : null}
+        {workingDirectory ? <Text dimColor wrap="truncate-start">{workingDirectory}</Text> : null}
       </Box>
     </Box>
   );

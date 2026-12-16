@@ -21,5 +21,6 @@ export interface ActivityFeedProps {
     activeTab?: "feed" | "artifacts";
     scrollOffset?: number;
     maxVisible?: number;
+    streamRows?: number;
 }
 export declare const ActivityFeed: React.FC<ActivityFeedProps>;

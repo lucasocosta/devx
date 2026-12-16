@@ -30,6 +30,34 @@ export function enterFullScreen(stdout: NodeJS.WriteStream = process.stdout): ()
   return restore;
 }
 
+export async function renderTui(view: (finish: () => void) => React.ReactElement, fullScreen: boolean) {
+  const restore = fullScreen ? enterFullScreen() : () => {};
+  let instance: ReturnType<typeof render> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const finish = () => {
+    timer ??= setTimeout(() => instance?.unmount(), 50);
+  };
+  const interrupt = () => {
+    process.exitCode = 130;
+    instance?.unmount();
+  };
+  const terminate = () => {
+    process.exitCode = 143;
+    instance?.unmount();
+  };
+  try {
+    instance = render(view(finish));
+    process.on("SIGINT", interrupt);
+    process.on("SIGTERM", terminate);
+    await instance.waitUntilExit();
+  } finally {
+    clearTimeout(timer);
+    process.off("SIGINT", interrupt);
+    process.off("SIGTERM", terminate);
+    restore();
+  }
+}
+
 export async function runHarnessTui(options: {
   engine: WorkflowEngine;
   runOptions: Omit<WorkflowRunOptions, "approvalHandler" | "task"> & { task?: string };
@@ -45,55 +73,35 @@ export async function runHarnessTui(options: {
   fullScreen?: boolean;
 }): Promise<WorkflowRunState | undefined> {
   const useFullScreen = options.fullScreen ?? Boolean(process.stdout.isTTY);
-  const restoreScreen = useFullScreen ? enterFullScreen(process.stdout) : () => {};
-
-  return new Promise<WorkflowRunState | undefined>((resolve, reject) => {
-    let resolvedState: WorkflowRunState | undefined;
-    let failure: Error | undefined;
-    const stayOpen = options.interactiveLoop ?? !options.runOptions.task;
-
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const finish = () => {
-      if (!stayOpen) timer = setTimeout(() => instance.unmount(), 50);
-    };
-    const instance = render(
-      <HarnessApp
-        engine={options.engine}
-        runOptions={options.runOptions}
-        runtimeName={options.runtimeName}
-        sandboxKind={options.sandboxKind}
-        availableWorkflows={options.availableWorkflows}
-        availableAgentsCount={options.availableAgentsCount}
-        availableSkillsCount={options.availableSkillsCount}
-        availableModels={options.availableModels}
-        loadModels={options.loadModels}
-        onSaveDefaultModel={options.onSaveDefaultModel}
-        interactiveLoop={stayOpen}
-        fullScreen={useFullScreen}
-        onComplete={(state) => {
-          failure = undefined;
-          resolvedState = state;
-          finish();
-        }}
-        onError={(err) => {
-          failure = err;
-          finish();
-        }}
-      />,
-    );
-
-    instance
-      .waitUntilExit()
-      .then(() => {
-        if (failure) {
-          reject(failure);
-        } else {
-          resolve(resolvedState);
-        }
-      }, reject)
-      .finally(() => {
-        clearTimeout(timer);
-        restoreScreen();
-      });
-  });
+  const stayOpen = options.interactiveLoop ?? !options.runOptions.task;
+  let resolvedState: WorkflowRunState | undefined;
+  let failure: Error | undefined;
+  await renderTui(
+    (finish) => <HarnessApp
+      engine={options.engine}
+      runOptions={options.runOptions}
+      runtimeName={options.runtimeName}
+      sandboxKind={options.sandboxKind}
+      availableWorkflows={options.availableWorkflows}
+      availableAgentsCount={options.availableAgentsCount}
+      availableSkillsCount={options.availableSkillsCount}
+      availableModels={options.availableModels}
+      loadModels={options.loadModels}
+      onSaveDefaultModel={options.onSaveDefaultModel}
+      interactiveLoop={stayOpen}
+      fullScreen={useFullScreen}
+      onComplete={(state) => {
+        failure = undefined;
+        resolvedState = state;
+        if (!stayOpen) finish();
+      }}
+      onError={(err) => {
+        failure = err;
+        if (!stayOpen) finish();
+      }}
+    />,
+    useFullScreen,
+  );
+  if (failure) throw failure;
+  return resolvedState;
 }

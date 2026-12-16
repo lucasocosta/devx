@@ -477,7 +477,7 @@ const isDirectExecution = Boolean(process.argv[1]) &&
 if (isDirectExecution) {
     runCli(process.argv.slice(2))
         .then((code) => {
-        process.exitCode = code;
+        process.exitCode ??= code;
     })
         .catch((err) => {
         console.error(err instanceof Error ? err.message : String(err));

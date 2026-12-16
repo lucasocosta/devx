@@ -15,7 +15,7 @@ import type {
 import { classifyTaskComplexity } from "../core/workflow-registry.js";
 import type { RuntimeModelInfo } from "../runtime/agent-runtime.js";
 import { FALLBACK_COPILOT_MODELS } from "../runtime/copilot-runtime.js";
-import { eraseLast, useTerminalSize, type ModalInput } from "./input.js";
+import { feedLayout, frameHeight, eraseLast, useTerminalSize, type ModalInput } from "./input.js";
 import { Header } from "./components/Header.js";
 import { StagePipeline, type StageSummaryItem } from "./components/StagePipeline.js";
 import {
@@ -133,15 +133,15 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const modalInput: ModalInput = useRef(null);
   const runController = useRef<AbortController | null>(null);
   const saveVersion = useRef(0);
-  const reservedFeedRows = showDetails ? 21 + stages.length : 15;
-  const visibleRows = termRows
-    ? Math.max(1, Math.min(isFullScreen ? 200 : 12, termRows - (isFullScreen ? reservedFeedRows : showDetails ? 23 + stages.length : 19)))
-    : 12;
-  const gateRows = termRows
-    ? Math.max(1, Math.min(isFullScreen ? 200 : 14, termRows - (isFullScreen ? 12 : 14)))
-    : 14;
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const layout = feedLayout(
+    termRows || 24, stages.length, showDetails, activeTab === "feed" && !!streamingText, !!errorMessage,
+  );
+  const visibleRows = isFullScreen ? layout.visibleRows
+    : termRows ? Math.max(1, Math.min(12, termRows - (showDetails ? 23 + stages.length : 19))) : 12;
+  const gateRows = termRows ? Math.max(1, isFullScreen ? frameHeight(termRows) - 12 : Math.min(14, termRows - 14)) : 14;
   const [sessionUsage, setSessionUsage] = useState<UsageMetrics>(() => createEmptyUsageMetrics());
-  const seenUsageIdsRef = useRef<Set<string>>(new Set());
+
   const artifactLines = useMemo(() => artifacts.reduce(
     (count, item) => count + item.content.split("\n").length + 2, 0,
   ), [artifacts]);
@@ -167,7 +167,6 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [pendingGate, setPendingGate] = useState<HumanApprovalRequest | null>(null);
   const [composerInput, setComposerInput] = useState("");
   const [lastSentNote, setLastSentNote] = useState<string | null>(null);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [runStartedAtMs, setRunStartedAtMs] = useState<number | null>(
     hasInitialTask ? Date.now() : null,
   );
@@ -610,10 +609,6 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           break;
 
         case "usage.recorded": {
-          if (event.usageId) {
-            if (seenUsageIdsRef.current.has(event.usageId)) break;
-            seenUsageIdsRef.current.add(event.usageId);
-          }
           setSessionUsage((prev) => accumulateUsage(prev, event));
           break;
         }
@@ -741,7 +736,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const rootBoxProps = isFullScreen
     ? {
         width: termColumns,
-        height: termRows,
+        height: frameHeight(termRows),
         overflow: "hidden" as const,
         paddingX: 1,
         paddingY: 0,
@@ -752,20 +747,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       };
 
   if (pendingGate) {
-    const gateRootProps = isFullScreen
-      ? {
-          width: termColumns,
-          height: termRows,
-          overflow: "hidden" as const,
-          paddingX: 1,
-          paddingY: 0,
-        }
-      : {
-          paddingX: 1,
-          paddingY: 0,
-        };
     return (
-      <Box flexDirection="column" {...gateRootProps}>
+      <Box flexDirection="column" {...rootBoxProps} paddingY={0}>
         <Box justifyContent="space-between" gap={2} width="100%">
           <Box flexShrink={1}>
             <Text wrap="truncate-end">
@@ -782,7 +765,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         <Text dimColor wrap="truncate-end">
           Sob demanda: {pendingGate.loadedSkills.join(", ")}
         </Text>
-        <Box flexDirection="column" flexGrow={isFullScreen ? 1 : 0} overflow="hidden">
+        <Box flexDirection="column" flexGrow={isFullScreen ? 1 : 0} flexBasis={isFullScreen ? 0 : undefined} overflow="hidden">
           <ApprovalPrompt
             modalInput={modalInput}
             maxPreviewLines={gateRows}
@@ -811,7 +794,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       />
 
       {mode === "compose" ? (
-        <Box flexDirection="column" flexGrow={isFullScreen ? 1 : 0} overflow="hidden">
+        <Box flexDirection="column" flexGrow={isFullScreen ? 1 : 0} flexBasis={isFullScreen ? 0 : undefined} overflow="hidden">
           {modelPickerOpen ? (
             <ModelPicker
               models={modelsCatalog}
@@ -846,6 +829,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       ) : (
         <>
           <StagePipeline
+            detailRows={isFullScreen ? layout.detailRows : undefined}
             stages={stages}
             loadedAgents={loadedAgents}
             loadedSkills={loadedSkills}
@@ -857,8 +841,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             usage={sessionUsage}
           />
 
-          <Box flexDirection="column" flexGrow={isFullScreen ? 1 : 0} overflow="hidden">
+          <Box flexDirection="column" flexGrow={isFullScreen ? 1 : 0} flexBasis={isFullScreen ? 0 : undefined} overflow="hidden">
             <ActivityFeed
+              streamRows={isFullScreen ? layout.streamRows : undefined}
               maxVisible={visibleRows}
               entries={entries}
               streamingText={streamingText}

@@ -291,6 +291,17 @@ it("traduz assistant.usage (totalNanoAiu) para AI credits com deduplicação por
       // Emit twice with same usageId inside the same stage to prove deduplication
       handler?.(usageEvent);
       handler?.(usageEvent);
+      if (stageCalls === 1) {
+        const extra = (id: string, data: object) => handler?.({
+          ...usageEvent, id, agentId: "auxiliar", data: { model: "luna", ...data },
+        } as SessionEvent);
+        extra("zero", { accounting: { usageId: "call-1", sourceSessionId: "sub", sequence: 1 },
+          copilotUsage: { totalNanoAiu: 0 } });
+        extra("parcial", { aiCreditsStatus: "partial", copilotUsage: { totalNanoAiu: 1_000_000 } });
+        extra("sem-custo", { apiCallId: "api", aiCreditsStatus: "unavailable", copilotUsage: { totalNanoAiu: 0 }, cost: 1.5 });
+        extra("cópia", { apiCallId: "api", cost: 1.5 });
+        extra("inválido", { aiCreditsStatus: "complete", copilotUsage: { totalNanoAiu: -1 } });
+      }
       return { type: "assistant.message", data: { content: "Plano pronto." } };
     },
     disconnect: async () => {},
@@ -299,6 +310,8 @@ it("traduz assistant.usage (totalNanoAiu) para AI credits com deduplicação por
   const runtime = new CopilotSdkRuntime({ clientFactory: () => client as unknown as CopilotClient });
   const { engine } = createHarness({ workingDirectory: REPO_ROOT, runtime });
 
+  const events: HarnessEvent[] = [];
+  engine.subscribe((event) => events.push(event));
   const state = await engine.run({
     task: "Corrigir typo no README",
     workingDirectory: REPO_ROOT,
@@ -307,10 +320,14 @@ it("traduz assistant.usage (totalNanoAiu) para AI credits com deduplicação por
   });
 
   expect(state.status).toBe("completed");
-  // 3 stages × 0.025 AI credits each = 0.075 AI credits (deduplicated per stage)
-  expect(state.usage?.calls).toBe(3);
-  expect(state.usage?.aiCredits).toBeCloseTo(0.075, 6);
-  expect(state.usage?.aiCreditsStatus).toBe("complete");
+  const usage = events.filter((event) => event.type === "usage.recorded");
+  expect(usage).toHaveLength(7);
+  expect(usage[1]).toMatchObject({ agentId: "auxiliar", aiCredits: 0, aiCreditsStatus: "complete" });
+  expect(usage[2]).toMatchObject({ aiCredits: 0.001, aiCreditsStatus: "partial" });
+  expect(usage[3]).toMatchObject({ premiumCost: 1.5, aiCreditsStatus: "unavailable" });
+  expect(usage[4]).toMatchObject({ aiCredits: undefined, aiCreditsStatus: "unavailable" });
+  expect(state.usage).toMatchObject({ calls: 7, aiCreditsReportedCalls: 5, premiumCost: 1.5, aiCreditsStatus: "partial" });
+  expect(state.usage?.aiCredits).toBeCloseTo(0.076, 6);
   expect(state.usage?.inputTokens).toBe(3000);
   expect(state.usage?.outputTokens).toBe(750);
 });

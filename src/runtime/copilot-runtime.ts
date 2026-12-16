@@ -294,26 +294,28 @@ export class CopilotSdkRuntime implements AgentRuntime {
         }
         case "assistant.usage": {
           const usageId =
-            event.data.accounting?.usageId ?? event.data.apiCallId ?? event.id;
+            event.data.accounting?.usageId || event.data.apiCallId || event.id;
+          const sourceSessionId = event.data.accounting?.sourceSessionId || session.sessionId;
           if (usageId) {
-            if (seenUsageIds.has(usageId)) break;
-            seenUsageIds.add(usageId);
+            const key = JSON.stringify([sourceSessionId, usageId]);
+            if (seenUsageIds.has(key)) break;
+            seenUsageIds.add(key);
           }
           const nanoAiu = event.data.copilotUsage?.totalNanoAiu;
           const aiCredits =
-            typeof nanoAiu === "number" && Number.isFinite(nanoAiu)
+            typeof nanoAiu === "number" && Number.isFinite(nanoAiu) && nanoAiu >= 0
               ? nanoAiu / 1_000_000_000
               : undefined;
           const aiCreditsStatus =
-            event.data.aiCreditsStatus ??
-            (aiCredits !== undefined ? "complete" : "unavailable");
+            aiCredits === undefined ? "unavailable" : event.data.aiCreditsStatus ?? "complete";
           request.emit({
             type: "usage.recorded",
             timestamp: now,
             stageId: request.stageId,
-            agentId: request.agent.id,
+            agentId: event.agentId ?? request.agent.id,
             model: event.data.responseModel ?? event.data.model ?? request.model,
             usageId,
+            sourceSessionId,
             aiCredits,
             aiCreditsStatus,
             premiumCost: event.data.cost,
