@@ -44,6 +44,7 @@ export interface RuntimeModelInfo {
   supportsReasoningEffort?: boolean;
   supportedReasoningEfforts?: string[];
   defaultReasoningEffort?: string;
+  maxContextWindowTokens?: number;
 }
 
 export interface AgentRuntime {

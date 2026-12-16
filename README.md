@@ -23,7 +23,7 @@ Para instalar uma versão específica, atualizar ou remover:
 
 ```bash
 # Fixar uma versão específica:
-npm install -g https://github.com/lucasocosta/devx/releases/download/v0.2.5/devx.tgz
+npm install -g https://github.com/lucasocosta/devx/releases/download/v0.2.6/devx.tgz
 
 # Atualizar para a versão mais recente:
 npm install -g https://github.com/lucasocosta/devx/releases/latest/download/devx.tgz
@@ -63,6 +63,9 @@ npm link                 # opcional: aponta o comando global `devx` para este re
 - **TUI Full-Screen Stream-First (Ink + React)**:
   - Modo tela cheia em alternate screen buffer (usa a largura do terminal, mantém a barra de comunicação no rodapé, reserva a última linha para a quebra de linha do Ink e restaura o shell ao sair).
   - Contador ao vivo de **AI Credits gastos na sessão** (`⚡ X AI credits`, lido de `assistant.usage` do Copilot SDK 2.0) no cabeçalho e resumo de chamadas e tokens em `[Ctrl+D]`.
+  - **Feed agrupado por agente/etapa (accordion inline)** com chamadas de ferramentas unificadas e legíveis em PT-BR (`leu`, `editou`, `buscou`, `comando`), preview inline de ações, badge de pressão de contexto (`[XX% ctx]`) e linha viva para o agente em andamento.
+  - **Modal do Agente (`[Ctrl+O]` ou clique na etapa / badge `[XX% ctx]`)** com 3 abas (`Visão Geral`, `Ações`, `Saída`), barra e detalhamento da **janela de contexto real** (`session.usage_info` / `session.compaction_complete`), consumo isolado da etapa, skills carregadas e arquivos modificados.
+  - **Suporte a cliques e rolagem de mouse SGR** (com `[Ctrl+T]` para pausar/reativar captura de mouse e restauração garantida ao sair).
   - Stepper horizontal em 1 linha com spinner e tempo por etapa, drawer expansível de detalhes (`[Ctrl+D]`), streaming ao vivo, abas `[Tab]` (`Atividade` / `Artefatos`) com scroll real (`↑/↓`, `PgUp/PgDn`).
   - **Canal interativo fixo** na base para enviar ajustes/orientações ao agente ao vivo durante a execução (`Enter`).
   - **Gates HITL** com leitura completa com scroll, revisão inline (`[r]`), aprovação (`[a/Enter]`), pular (`[s]`) e abortar (`[q]`).

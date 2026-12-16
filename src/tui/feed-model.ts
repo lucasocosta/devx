@@ -1,0 +1,426 @@
+import stringWidth from "string-width";
+import type {
+  ContextWindowUsage,
+  GateMode,
+  StageStatus,
+  ToolFileEdit,
+  UsageMetrics,
+} from "../core/types.js";
+import { createEmptyUsageMetrics } from "../core/usage.js";
+import {
+  buildToolPreviewLines,
+  formatContextBadge,
+  formatDurationMs,
+  formatToolAction,
+  summarizeToolCounts,
+} from "./tool-format.js";
+import type { StageSummaryItem } from "./components/StagePipeline.js";
+
+export interface ToolCallRecord {
+  toolCallId: string;
+  stageKey: string;
+  stageId: string;
+  agentId: string;
+  toolName: string;
+  toolTitle?: string;
+  args?: unknown;
+  argsSummary?: string;
+  displayCommand?: string;
+  readOnly?: boolean;
+  mcpServer?: string;
+  status: "running" | "ok" | "error";
+  startedAtMs: number;
+  durationMs?: number;
+  resultSummary?: string;
+  detailedOutput?: string;
+  fileEdits?: ToolFileEdit[];
+  error?: string;
+}
+
+export interface SubagentRunRecord {
+  toolCallId?: string;
+  name: string;
+  displayName: string;
+  status: "running" | "ok" | "error";
+}
+
+export interface StageRunRecord {
+  key: string;
+  stageId: string;
+  stageTitle: string;
+  agentId: string;
+  attempt: number;
+  gate: GateMode;
+  model?: string;
+  reasoningEffort?: string;
+  status: StageStatus;
+  startedAtMs: number;
+  durationMs?: number;
+  requiredSkills: string[];
+  optionalSkills: string[];
+  loadedSkills: Array<{ id: string; trigger: string; fromCache: boolean }>;
+  invokedSkills: string[];
+  subagents: SubagentRunRecord[];
+  tools: ToolCallRecord[];
+  omittedTools?: number;
+  outputSummary?: string;
+  output?: string;
+  error?: string;
+  usage: UsageMetrics;
+  compactions?: number;
+  lastInputTokens?: number;
+  contextWindow?: ContextWindowUsage;
+}
+
+export type FeedTimelineItem =
+  | { kind: "stage"; id: string; stageKey: string }
+  | {
+      kind: "event";
+      id: string;
+      entryKind: "info" | "decision" | "intervention" | "error";
+      label: string;
+      detail: string;
+      meta?: string;
+    };
+
+export type FeedRow =
+  | {
+      id: string;
+      kind: "stage";
+      stageKey: string;
+      stage: StageRunRecord;
+      expanded: boolean;
+      selectable: true;
+      summaryText: string;
+      badgeText?: string;
+      badgeColor?: "gray" | "green" | "yellow" | "red";
+      durationText: string;
+    }
+  | {
+      id: string;
+      kind: "stage_summary";
+      stageKey: string;
+      text: string;
+      isError?: boolean;
+      selectable: false;
+    }
+  | {
+      id: string;
+      kind: "live_tool";
+      stageKey: string;
+      text: string;
+      selectable: false;
+    }
+  | {
+      id: string;
+      kind: "tool";
+      stageKey: string;
+      toolCallId: string;
+      tool: ToolCallRecord;
+      verb: string;
+      target: string;
+      durationText: string;
+      expanded: boolean;
+      selectable: true;
+    }
+  | {
+      id: string;
+      kind: "tool_detail";
+      stageKey: string;
+      toolCallId: string;
+      text: string;
+      isHint?: boolean;
+      selectable: false;
+    }
+  | {
+      id: string;
+      kind: "event";
+      entryKind: "info" | "decision" | "intervention" | "error";
+      label: string;
+      detail: string;
+      meta?: string;
+      selectable: false;
+    };
+
+export function createStageRunRecord(params: {
+  stageId: string;
+  stageTitle: string;
+  agentId: string;
+  attempt: number;
+  gate: GateMode;
+  model?: string;
+  reasoningEffort?: string;
+  requiredSkills: string[];
+  optionalSkills: string[];
+  startedAtMs?: number;
+}): StageRunRecord {
+  return {
+    key: `${params.stageId}#${params.attempt}`,
+    stageId: params.stageId,
+    stageTitle: params.stageTitle,
+    agentId: params.agentId,
+    attempt: params.attempt,
+    gate: params.gate,
+    model: params.model,
+    reasoningEffort: params.reasoningEffort,
+    status: "running",
+    startedAtMs: params.startedAtMs ?? Date.now(),
+    requiredSkills: [...params.requiredSkills],
+    optionalSkills: [...params.optionalSkills],
+    loadedSkills: [],
+    invokedSkills: [],
+    subagents: [],
+    tools: [],
+    usage: createEmptyUsageMetrics(),
+  };
+}
+
+export function buildFeedRows(params: {
+  timeline: FeedTimelineItem[];
+  stageRuns: Record<string, StageRunRecord>;
+  expandedStages: ReadonlySet<string>;
+  expandedTools: ReadonlySet<string>;
+  workingDirectory?: string;
+  nowMs?: number;
+}): FeedRow[] {
+  const { timeline, stageRuns, expandedStages, expandedTools, workingDirectory, nowMs } = params;
+  const rows: FeedRow[] = [];
+
+  for (const item of timeline) {
+    if (item.kind === "event") {
+      rows.push({
+        id: item.id,
+        kind: "event",
+        entryKind: item.entryKind,
+        label: item.label,
+        detail: item.detail,
+        meta: item.meta,
+        selectable: false,
+      });
+      continue;
+    }
+
+    const stage = stageRuns[item.stageKey];
+    if (!stage) continue;
+
+    const expanded = expandedStages.has(stage.key);
+    const badge = formatContextBadge(stage.contextWindow);
+    const elapsedMs =
+      typeof stage.durationMs === "number"
+        ? stage.durationMs
+        : stage.status === "running" && nowMs
+          ? Math.max(0, nowMs - stage.startedAtMs)
+          : undefined;
+    const durationText = formatDurationMs(elapsedMs);
+    const summaryText = stageToolSummary(stage);
+
+    rows.push({
+      id: `stage:${stage.key}`,
+      kind: "stage",
+      stageKey: stage.key,
+      stage,
+      expanded,
+      selectable: true,
+      summaryText,
+      badgeText: badge?.text ?? "[info]",
+      badgeColor: badge?.color ?? "gray",
+      durationText,
+    });
+
+    if (expanded) {
+      if (stage.tools.length === 0) {
+        rows.push({
+          id: `stage-empty:${stage.key}`,
+          kind: "stage_summary",
+          stageKey: stage.key,
+          text: stage.status === "running" ? "Aguardando primeira ação do agente..." : "Nenhuma chamada de ferramenta nesta etapa.",
+          selectable: false,
+        });
+      } else {
+        for (const tool of stage.tools) {
+          const formatted = formatToolAction(tool, workingDirectory);
+          const id = `tool:${stage.key}:${tool.toolCallId}`;
+          const toolExpanded = expandedTools.has(id);
+          rows.push({
+            id,
+            kind: "tool",
+            stageKey: stage.key,
+            toolCallId: tool.toolCallId,
+            tool,
+            verb: formatted.verb,
+            target: formatted.target,
+            durationText: tool.status === "running" ? "..." : formatDurationMs(tool.durationMs),
+            expanded: toolExpanded,
+            selectable: true,
+          });
+
+          if (toolExpanded) {
+            const previewLines = buildToolPreviewLines(tool, workingDirectory, 4);
+            previewLines.forEach((line, idx) => {
+              rows.push({
+                id: `tool-detail:${id}:${idx}`,
+                kind: "tool_detail",
+                stageKey: stage.key,
+                toolCallId: tool.toolCallId,
+                text: line,
+                selectable: false,
+              });
+            });
+            rows.push({
+              id: `tool-hint:${id}`,
+              kind: "tool_detail",
+              stageKey: stage.key,
+              toolCallId: tool.toolCallId,
+              text: "[Ctrl+O] abrir saída completa na modal do agente",
+              isHint: true,
+              selectable: false,
+            });
+          }
+        }
+      }
+
+      if (stage.error) {
+        rows.push({
+          id: `stage-err:${stage.key}`,
+          kind: "stage_summary",
+          stageKey: stage.key,
+          text: `Erro: ${stage.error.replace(/\s+/g, " ")}`,
+          isError: true,
+          selectable: false,
+        });
+      } else if (stage.outputSummary) {
+        rows.push({
+          id: `stage-out:${stage.key}`,
+          kind: "stage_summary",
+          stageKey: stage.key,
+          text: `Saída: ${stage.outputSummary}`,
+          selectable: false,
+        });
+      }
+    } else {
+      // Collapsed view: show live running tool OR error OR compact output summary (1 line max!)
+      const runningTool = [...stage.tools].reverse().find((t) => t.status === "running");
+      const failedTool = [...stage.tools].reverse().find((t) => t.status === "error");
+      if (stage.status === "running" && runningTool) {
+        const formatted = formatToolAction(runningTool, workingDirectory);
+        rows.push({
+          id: `live-tool:${stage.key}`,
+          kind: "live_tool",
+          stageKey: stage.key,
+          text: formatted.liveText,
+          selectable: false,
+        });
+      } else if (stage.error) {
+        rows.push({
+          id: `stage-err:${stage.key}`,
+          kind: "stage_summary",
+          stageKey: stage.key,
+          text: `Erro: ${stage.error.replace(/\s+/g, " ")}`,
+          isError: true,
+          selectable: false,
+        });
+      } else if (failedTool) {
+        const formatted = formatToolAction(failedTool, workingDirectory);
+        rows.push({
+          id: `stage-tool-err:${stage.key}`,
+          kind: "stage_summary",
+          stageKey: stage.key,
+          text: `✗ ${formatted.verb} ${formatted.target}${failedTool.error ? ` — ${failedTool.error}` : ""}`,
+          isError: true,
+          selectable: false,
+        });
+      } else if (stage.outputSummary) {
+        rows.push({
+          id: `stage-out:${stage.key}`,
+          kind: "stage_summary",
+          stageKey: stage.key,
+          text: stage.outputSummary,
+          selectable: false,
+        });
+      }
+    }
+  }
+
+  return rows;
+}
+
+export interface StageHitRegion {
+  stageId: string;
+  /** 1-based inclusive start column */
+  startCol: number;
+  /** 1-based inclusive end column */
+  endCol: number;
+}
+
+function formatCompactStageElapsed(ms: number): string {
+  const secs = Math.max(0, Math.floor(ms / 1000));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return `${mins}m${String(rem).padStart(2, "0")}s`;
+}
+
+/**
+ * Computes exact 1-based terminal column ranges for each stage in the
+ * 1-line StagePipeline stepper so mouse clicks open the exact clicked stage.
+ */
+export function computeStagePipelineHitRegions(
+  stages: StageSummaryItem[],
+  nowMs?: number,
+  leftPadding = 1,
+  width = Infinity,
+): StageHitRegion[] {
+  const regions: StageHitRegion[] = [];
+  let col = 1 + leftPadding; // 1-based column after root paddingX
+
+  for (let idx = 0; idx < stages.length; idx++) {
+    const stage = stages[idx]!;
+    const elapsedMs =
+      typeof stage.durationMs === "number"
+        ? stage.durationMs
+        : stage.startedAtMs && nowMs
+          ? Math.max(0, nowMs - stage.startedAtMs)
+          : undefined;
+    const elapsedStr =
+      typeof elapsedMs === "number" && stage.status !== "pending"
+        ? ` (${formatCompactStageElapsed(elapsedMs)})`
+        : "";
+    // icon (1 col) + space (1 col) + title + elapsed
+    const labelText = `✓ ${stage.title}${elapsedStr}`;
+    const width = stringWidth(labelText);
+    regions.push({
+      stageId: stage.id,
+      startCol: col,
+      endCol: col + width - 1,
+    });
+    col += width;
+    if (idx < stages.length - 1) {
+      col += stringWidth(" → ");
+    }
+  }
+
+  const last = leftPadding + width;
+  if (col - 1 <= last) return regions;
+  // The last visible column belongs to Ink's truncation ellipsis.
+  return regions.filter((r) => r.startCol < last).map((r) => ({
+    ...r, endCol: Math.min(r.endCol, last - 1),
+  }));
+}
+
+
+// Each retained call can contain several kilobytes of output. Prefer evicting
+// completed calls and make omissions visible instead of reporting a false total.
+export function withToolHistory(stage: StageRunRecord, tools: ToolCallRecord[], limit = 200): StageRunRecord {
+  if (tools.length <= limit) return { ...stage, tools };
+  const oldestFinished = tools.findIndex((tool) => tool.status !== "running");
+  return {
+    ...stage,
+    omittedTools: (stage.omittedTools ?? 0) + 1,
+    tools: tools.toSpliced(Math.max(0, oldestFinished), 1),
+  };
+}
+
+export function stageToolSummary(stage: StageRunRecord): string {
+  const summary = summarizeToolCounts(stage.tools);
+  return stage.omittedTools ? `+${stage.omittedTools} anteriores omitidas · ${summary}` : summary;
+}

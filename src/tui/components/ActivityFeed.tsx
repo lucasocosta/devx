@@ -1,5 +1,7 @@
 import React from "react";
 import { Box, Text } from "ink";
+import type { FeedRow } from "../feed-model.js";
+import type { StageStatus } from "../../core/types.js";
 
 export interface ActivityEntry {
   id: string;
@@ -18,9 +20,11 @@ export interface StageArtifactItem {
 }
 
 export interface ActivityFeedProps {
-  entries: ActivityEntry[];
+  rows: FeedRow[];
+  selectedRowId?: string;
   streamingText: string;
   activeAgent?: string;
+  spinnerFrame?: string;
   artifacts?: StageArtifactItem[];
   activeTab?: "feed" | "artifacts";
   scrollOffset?: number;
@@ -28,14 +32,8 @@ export interface ActivityFeedProps {
   streamRows?: number;
 }
 
-function entryVisual(kind: ActivityEntry["kind"]): { icon: string; color: string } {
+function eventVisual(kind: "info" | "decision" | "intervention" | "error"): { icon: string; color: string } {
   switch (kind) {
-    case "agent":
-      return { icon: "▸", color: "white" };
-    case "tool":
-      return { icon: "⚙", color: "blue" };
-    case "skill":
-      return { icon: "✦", color: "yellow" };
     case "decision":
       return { icon: "✓", color: "green" };
     case "intervention":
@@ -47,16 +45,43 @@ function entryVisual(kind: ActivityEntry["kind"]): { icon: string; color: string
   }
 }
 
+function stageIconVisual(
+  status: StageStatus,
+  spinnerFrame: string,
+): { icon: string; color: string } {
+  switch (status) {
+    case "completed":
+      return { icon: "✓", color: "green" };
+    case "running":
+      return { icon: spinnerFrame, color: "cyan" };
+    case "awaiting_approval":
+      return { icon: "?", color: "yellow" };
+    case "failed":
+      return { icon: "✗", color: "red" };
+    case "skipped":
+      return { icon: "–", color: "gray" };
+    default:
+      return { icon: "○", color: "gray" };
+  }
+}
+
+export function feedTabLabels(tab: "feed" | "artifacts", count: number) {
+  return tab === "feed" ? [" Atividade ", `[Tab] Artefatos (${count})`] : ["[Tab] Atividade", ` Artefatos (${count}) `];
+}
+
 export const ActivityFeed: React.FC<ActivityFeedProps> = ({
-  entries,
+  rows,
+  selectedRowId,
   streamingText,
   activeAgent,
+  spinnerFrame = "⠋",
   artifacts = [],
   activeTab = "feed",
   scrollOffset = 0,
   maxVisible = 12,
   streamRows = 2,
 }) => {
+  const labels = feedTabLabels(activeTab, artifacts.length);
   const showTabs = artifacts.length > 0 || activeTab === "artifacts";
 
   if (activeTab === "artifacts") {
@@ -97,9 +122,9 @@ export const ActivityFeed: React.FC<ActivityFeedProps> = ({
       <Box flexDirection="column" flexGrow={1} overflow="hidden" marginTop={1} paddingX={1} width="100%">
         <Box justifyContent="space-between" gap={2} marginBottom={1} width="100%">
           <Box gap={2} flexShrink={1}>
-            <Text dimColor>[Tab] Atividade</Text>
+            <Text dimColor>{labels[0]}</Text>
             <Text bold color="black" backgroundColor="cyanBright">
-              {` Artefatos (${artifacts.length}) `}
+              {labels[1]}
             </Text>
           </Box>
           <Box flexShrink={0}>
@@ -124,65 +149,189 @@ export const ActivityFeed: React.FC<ActivityFeedProps> = ({
     );
   }
 
-  // Feed mode: scrollOffset counts lines scrolled UP from the bottom (0 = pinned to latest)
-  const totalEntries = entries.length;
-  const maxOffset = Math.max(0, totalEntries - maxVisible);
+  // Feed mode: scrollOffset counts rows scrolled UP from the bottom (0 = pinned to latest)
+  const totalRows = rows.length;
+  const maxOffset = Math.max(0, totalRows - maxVisible);
   const clampedOffset = Math.min(Math.max(0, scrollOffset), maxOffset);
-  const endIdx = totalEntries - clampedOffset;
+  const endIdx = totalRows - clampedOffset;
   const startIdx = Math.max(0, endIdx - maxVisible);
-  const visible = entries.slice(startIdx, endIdx);
+  const visible = rows.slice(startIdx, endIdx);
 
   return (
     <Box flexDirection="column" flexGrow={1} overflow="hidden" marginTop={1} paddingX={1} width="100%">
-      {showTabs || totalEntries > maxVisible ? (
-        <Box justifyContent="space-between" gap={2} marginBottom={1} width="100%">
-          <Box gap={2} flexShrink={1}>
-            {showTabs ? (
-              <>
-                <Text bold color="black" backgroundColor="cyanBright">
-                  {" Atividade "}
-                </Text>
-                <Text dimColor>[Tab] Artefatos ({artifacts.length})</Text>
-              </>
-            ) : (
-              <Text bold dimColor>
-                Atividade ao vivo
+      {/* Always render header bar so row coordinates remain stable for mouse hit-testing */}
+      <Box justifyContent="space-between" gap={2} marginBottom={1} width="100%">
+        <Box gap={2} flexShrink={1}>
+          {showTabs ? (
+            <>
+              <Text bold color="black" backgroundColor="cyanBright">
+                {labels[0]}
               </Text>
-            )}
-          </Box>
-          {totalEntries > 0 ? (
-            <Box flexShrink={0}>
-              <Text dimColor>
-                {startIdx + 1}-{endIdx} / {totalEntries}
-                {clampedOffset > 0 ? " (pausado ▲▼)" : " ▲▼"}
-              </Text>
-            </Box>
-          ) : null}
+              <Text dimColor>{labels[1]}</Text>
+            </>
+          ) : (
+            <Text bold dimColor>
+              Atividade por agente
+            </Text>
+          )}
         </Box>
-      ) : null}
+        <Box flexShrink={0}>
+          <Text dimColor>
+            {totalRows > 0
+              ? `${startIdx + 1}-${endIdx} / ${totalRows}${clampedOffset > 0 ? " (pausado ▲▼)" : " ▲▼"}`
+              : "aguardando..."}
+          </Text>
+        </Box>
+      </Box>
 
       {visible.length === 0 && !streamingText ? (
         <Text dimColor>Aguardando eventos do workflow...</Text>
       ) : (
-        visible.map((entry) => {
-          const vis = entryVisual(entry.kind);
-          const tag = entry.label.slice(0, 12).padEnd(11);
-          return (
-            <Box key={entry.id} justifyContent="space-between" gap={2} width="100%">
-              <Box flexShrink={1}>
+        visible.map((row) => {
+          const isSelected = Boolean(selectedRowId && row.id === selectedRowId);
+
+          if (row.kind === "stage") {
+            const vis = stageIconVisual(row.stage.status, spinnerFrame);
+            const arrow = row.expanded ? "▾" : "▸";
+            const attemptTag = row.stage.attempt > 1 ? ` #${row.stage.attempt}` : "";
+            return (
+              <Box key={row.id} justifyContent="space-between" gap={2} width="100%">
+                <Box flexShrink={1}>
+                  <Text wrap="truncate-end">
+                    <Text color={isSelected ? "cyan" : "gray"} bold={isSelected}>
+                      {isSelected ? "❯ " : "  "}
+                    </Text>
+                    <Text color={isSelected ? "cyan" : "gray"}>{`${arrow} `}</Text>
+                    <Text color={vis.color} bold>
+                      {`${vis.icon} `}
+                    </Text>
+                    <Text bold={isSelected || row.stage.status === "running"} color="white">
+                      {row.stage.stageTitle}
+                    </Text>
+                    <Text color="cyan">{` · ${row.stage.agentId}${attemptTag}`}</Text>
+                    <Text dimColor>{`  ${row.summaryText}`}</Text>
+                  </Text>
+                </Box>
+                <Box flexShrink={0} gap={1}>
+                  {row.badgeText ? (
+                    <Text color={row.badgeColor} bold={row.badgeColor === "red" || row.badgeColor === "yellow"}>
+                      {row.badgeText}
+                    </Text>
+                  ) : null}
+                  {row.durationText ? (
+                    <Text dimColor>{row.durationText.padStart(5)}</Text>
+                  ) : null}
+                </Box>
+              </Box>
+            );
+          }
+
+          if (row.kind === "live_tool") {
+            return (
+              <Box key={row.id} width="100%">
                 <Text wrap="truncate-end">
-                  <Text color={vis.color}>{`${vis.icon}  `}</Text>
-                  <Text color={vis.color} bold>
-                    {tag}
-                  </Text>{" "}
-                  <Text color={entry.kind === "intervention" ? "magenta" : entry.kind === "error" ? "red" : "white"}>
-                    {entry.detail.replace(/\s+/g, " ")}
+                  <Text dimColor>{"      └ "}</Text>
+                  <Text color="cyan">{`${spinnerFrame} ${row.text.replace(/\s+/g, " ")}`}</Text>
+                </Text>
+              </Box>
+            );
+          }
+
+          if (row.kind === "stage_summary") {
+            return (
+              <Box key={row.id} width="100%">
+                <Text wrap="truncate-end">
+                  <Text dimColor>{"      └ "}</Text>
+                  <Text color={row.isError ? "red" : undefined} dimColor={!row.isError}>
+                    {row.text.replace(/\s+/g, " ")}
                   </Text>
                 </Text>
               </Box>
-              {entry.meta ? (
+            );
+          }
+
+          if (row.kind === "tool") {
+            const statusIcon =
+              row.tool.status === "running"
+                ? spinnerFrame
+                : row.tool.status === "error"
+                  ? "✗"
+                  : "✓";
+            const statusColor =
+              row.tool.status === "running"
+                ? "cyan"
+                : row.tool.status === "error"
+                  ? "red"
+                  : "green";
+            return (
+              <Box key={row.id} justifyContent="space-between" gap={2} width="100%">
                 <Box flexShrink={1}>
-                  <Text dimColor wrap="truncate-end">{entry.meta.replace(/\s+/g, " ")}</Text>
+                  <Text wrap="truncate-end">
+                    <Text color={isSelected ? "cyan" : "gray"} bold={isSelected}>
+                      {isSelected ? "    ❯ " : "      "}
+                    </Text>
+                    <Text color={statusColor} bold={row.tool.status === "error"}>
+                      {`${statusIcon} `}
+                    </Text>
+                    <Text color={row.tool.status === "error" ? "red" : "blue"} bold={isSelected}>
+                      {row.verb.padEnd(10)}
+                    </Text>{" "}
+                    <Text color={row.tool.status === "error" ? "red" : "white"} bold={isSelected}>
+                      {row.target.replace(/\s+/g, " ")}
+                    </Text>
+                  </Text>
+                </Box>
+                {row.durationText ? (
+                  <Box flexShrink={0}>
+                    <Text dimColor>{row.durationText}</Text>
+                  </Box>
+                ) : null}
+              </Box>
+            );
+          }
+
+          if (row.kind === "tool_detail") {
+            return (
+              <Box key={row.id} width="100%">
+                <Text wrap="truncate-end">
+                  <Text dimColor>{"        │ "}</Text>
+                  <Text color={row.isHint ? "cyan" : undefined} dimColor={!row.isHint}>
+                    {row.text.replace(/\s+/g, " ")}
+                  </Text>
+                </Text>
+              </Box>
+            );
+          }
+
+          // Standalone important workflow events (approval, human intervention, completion, error)
+          const vis = eventVisual(row.entryKind);
+          const tag = row.label.slice(0, 12).padEnd(11);
+          return (
+            <Box key={row.id} justifyContent="space-between" gap={2} width="100%">
+              <Box flexShrink={1}>
+                <Text wrap="truncate-end">
+                  <Text color={vis.color}>{`  ${vis.icon}  `}</Text>
+                  <Text color={vis.color} bold>
+                    {tag}
+                  </Text>{" "}
+                  <Text
+                    color={
+                      row.entryKind === "intervention"
+                        ? "magenta"
+                        : row.entryKind === "error"
+                          ? "red"
+                          : "white"
+                    }
+                  >
+                    {row.detail.replace(/\s+/g, " ")}
+                  </Text>
+                </Text>
+              </Box>
+              {row.meta ? (
+                <Box flexShrink={0}>
+                  <Text dimColor wrap="truncate-end">
+                    {row.meta.replace(/\s+/g, " ")}
+                  </Text>
                 </Box>
               ) : null}
             </Box>
@@ -192,9 +341,11 @@ export const ActivityFeed: React.FC<ActivityFeedProps> = ({
 
       {streamingText && streamRows > 0 ? (
         <Box flexDirection="column" flexShrink={0} paddingLeft={2}>
-          {streamRows > 1 && <Text color="cyan" bold wrap="truncate-end">
-            {activeAgent ? `▸ ${activeAgent} (ao vivo)` : "▸ Ao vivo"}
-          </Text>}
+          {streamRows > 1 && (
+            <Text color="cyan" bold wrap="truncate-end">
+              {activeAgent ? `▸ ${activeAgent} (ao vivo)` : "▸ Ao vivo"}
+            </Text>
+          )}
           <Text color="white" wrap="truncate-start">{`${streamingText.slice(-500).replace(/\s+/g, " ")}▌`}</Text>
         </Box>
       ) : null}

@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
+import { DISABLE_MOUSE_TRACKING, ENABLE_MOUSE_TRACKING } from "../../src/tui/mouse.js";
 import { enterFullScreen } from "../../src/tui/run-tui.js";
 
 describe("tela alternativa do Ink", () => {
@@ -18,7 +19,6 @@ describe("tela alternativa do Ink", () => {
     const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
       import { renderTui } from "./src/tui/run-tui.tsx";
       import React from "react";
-      import { Text } from "ink";
       import { PassThrough } from "node:stream";
       import { HarnessApp } from "./src/tui/App.tsx";
       import { createHarness } from "./src/index.ts";
@@ -27,19 +27,16 @@ describe("tela alternativa do Ink", () => {
       try {
         await renderTui((finish) => {
           if (reason === "erro") throw Error("falha de montagem");
-          if (reason === "Esc" || reason === "Ctrl+C") {
-            const stdin = Object.assign(new PassThrough(), { isTTY: true, setRawMode() {}, ref() {}, unref() {} });
-            Object.defineProperty(process, "stdin", {value: stdin});
-            const { engine } = createHarness({ workingDirectory: process.cwd(), mock: true });
-            setTimeout(() => stdin.write(reason === "Esc" ? "\\x1b" : "\\x03"), 100);
-            return React.createElement(HarnessApp, {
-              engine, runtimeName: "mock", sandboxKind: "local", interactiveLoop: true,
-              fullScreen: true, runOptions: { workingDirectory: process.cwd() },
-            });
-          }
+          const stdin = Object.assign(new PassThrough(), { isTTY: true, setRawMode() {}, ref() {}, unref() {} });
+          Object.defineProperty(process, "stdin", {value: stdin});
+          const { engine } = createHarness({ workingDirectory: process.cwd(), mock: true });
           if (reason === "normal") finish();
-          else setImmediate(() => process.emit(reason));
-          return React.createElement(Text, {}, "pronto");
+          else if (reason.startsWith("SIG")) setTimeout(() => process.emit(reason), 100);
+          else setTimeout(() => stdin.write(reason === "Esc" ? "\\x1b" : "\\x03"), 100);
+          return React.createElement(HarnessApp, {
+            engine, runtimeName: "mock", sandboxKind: "local", interactiveLoop: true,
+            fullScreen: true, runOptions: { workingDirectory: process.cwd() },
+          });
         }, true);
       } catch (error) {
         if (error.message !== "falha de montagem") throw error;
@@ -50,6 +47,10 @@ describe("tela alternativa do Ink", () => {
     expect(child.stdout).toContain("\x1b[?1049h");
     expect(child.stdout.split("\x1b[2J")).toHaveLength(2);
     expect(child.stdout.split("\x1b[?1049l")).toHaveLength(2);
+    if (reason !== "erro") expect(child.stdout).toContain(ENABLE_MOUSE_TRACKING);
+    const disable = child.stdout.indexOf(DISABLE_MOUSE_TRACKING);
+    expect(disable).toBeGreaterThan(child.stdout.lastIndexOf(ENABLE_MOUSE_TRACKING));
+    expect(disable).toBeLessThan(child.stdout.indexOf("\x1b[?1049l"));
     if (reason === "erro") expect(child.stdout).toContain("\x1b[?1049lfalha capturada");
   });
 });

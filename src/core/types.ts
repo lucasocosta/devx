@@ -57,6 +57,22 @@ export interface StageExecutionResult {
 
 export type AiCreditsStatus = "complete" | "partial" | "unavailable";
 
+export interface ToolFileEdit {
+  kind: string;
+  path: string;
+}
+
+export interface ContextWindowUsage {
+  currentTokens: number;
+  tokenLimit: number;
+  systemTokens?: number;
+  toolDefinitionsTokens?: number;
+  conversationTokens?: number;
+  messagesLength?: number;
+  compactions?: number;
+  estimated?: boolean;
+}
+
 export interface UsageMetrics {
   aiCredits: number;
   aiCreditsReportedCalls: number;
@@ -136,7 +152,12 @@ export type HarnessEvent =
       agentId: string;
       toolCallId: string;
       toolName: string;
+      toolTitle?: string;
+      args?: unknown;
       argsSummary?: string;
+      displayCommand?: string;
+      readOnly?: boolean;
+      mcpServer?: string;
     }
   | {
       type: "tool.completed";
@@ -145,6 +166,34 @@ export type HarnessEvent =
       agentId: string;
       toolCallId: string;
       toolName: string;
+      success: boolean;
+      durationMs?: number;
+      resultSummary?: string;
+      detailedOutput?: string;
+      fileEdits?: ToolFileEdit[];
+      error?: string;
+    }
+  | {
+      type: "context.updated";
+      timestamp: string;
+      stageId: string;
+      agentId: string;
+      currentTokens: number;
+      tokenLimit: number;
+      systemTokens?: number;
+      toolDefinitionsTokens?: number;
+      conversationTokens?: number;
+      messagesLength?: number;
+    }
+  | {
+      type: "context.compacted";
+      timestamp: string;
+      stageId: string;
+      agentId: string;
+      currentTokens?: number;
+      tokenLimit?: number;
+      conversationTokens?: number;
+      systemTokens?: number;
       success: boolean;
       error?: string;
     }
@@ -160,6 +209,7 @@ export type HarnessEvent =
       timestamp: string;
       stageId: string;
       agentName: string;
+      toolCallId?: string;
       displayName: string;
     }
   | {
@@ -167,6 +217,7 @@ export type HarnessEvent =
       timestamp: string;
       stageId: string;
       agentName: string;
+      toolCallId?: string;
       success: boolean;
     }
   | {

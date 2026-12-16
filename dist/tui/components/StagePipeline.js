@@ -34,13 +34,18 @@ function summarizeList(items, maxShown = 2) {
         return items.join(", ");
     return `${items.slice(0, maxShown).join(", ")}, +${items.length - maxShown}`;
 }
+export function pipelineDetails(count, limit, columns, usage) {
+    const usageLines = usage && limit > 0
+        ? wrapAnsi(`Consumo da sessão: ${formatUsageDetails(usage)}`, Math.max(1, columns - 3), { hard: true })
+            .split("\n").slice(0, Math.min(2, limit))
+        : [];
+    const contextRows = limit - usageLines.length;
+    const stageCount = Math.min(count, Math.max(0, contextRows - 2));
+    return { usageLines, contextRows, stageCount, height: stageCount + Math.min(2, contextRows) + usageLines.length };
+}
 export const StagePipeline = ({ stages, loadedAgents, loadedSkills, totalAgentsCount, totalSkillsCount, spinnerFrame = "⠋", nowMs, showDetails = false, usage, detailRows = stages.length + 4, }) => {
     const { stdout } = useStdout();
-    const usageLines = showDetails && usage
-        ? wrapAnsi(`Consumo da sessão: ${formatUsageDetails(usage)}`, Math.max(1, (stdout.columns || 80) - 3), { hard: true })
-            .split("\n").slice(0, Math.min(2, detailRows))
-        : [];
-    const contextRows = detailRows - usageLines.length;
+    const { usageLines, contextRows, stageCount } = pipelineDetails(stages.length, detailRows, stdout.columns || 80, showDetails ? usage : undefined);
     const agentRatio = typeof totalAgentsCount === "number" && totalAgentsCount > 0
         ? `${loadedAgents.length}/${totalAgentsCount}`
         : String(loadedAgents.length);
@@ -64,7 +69,7 @@ export const StagePipeline = ({ stages, loadedAgents, loadedSkills, totalAgentsC
                                                     : active
                                                         ? "white"
                                                         : "gray", children: stage.title }), typeof elapsedMs === "number" && stage.status !== "pending" ? (_jsx(Text, { dimColor: true, children: ` (${formatCompactElapsed(elapsedMs)})` })) : null] }), idx < stages.length - 1 ? _jsx(Text, { dimColor: true, children: " \u2192 " }) : null] }, stage.id));
-                })) }), _jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["Sob demanda: ", _jsxs(Text, { color: "green", children: [agentRatio, " agentes"] }), " (", summarizeList(loadedAgents, 2), ") \u00B7", " ", _jsxs(Text, { color: "yellow", children: [skillRatio, " skills"] }), " (", summarizeList(loadedSkills, 2), ")"] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { dimColor: true, children: ["[Ctrl+D] ", showDetails ? "ocultar" : "detalhes"] }) })] }), showDetails ? (_jsxs(Box, { flexDirection: "column", paddingLeft: 1, children: [stages.slice(0, Math.max(0, contextRows - 2)).map((stage) => {
+                })) }), _jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["Sob demanda: ", _jsxs(Text, { color: "green", children: [agentRatio, " agentes"] }), " (", summarizeList(loadedAgents, 2), ") \u00B7", " ", _jsxs(Text, { color: "yellow", children: [skillRatio, " skills"] }), " (", summarizeList(loadedSkills, 2), ")"] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { dimColor: true, children: ["[Ctrl+D] ", showDetails ? "ocultar" : "detalhes"] }) })] }), showDetails ? (_jsxs(Box, { flexDirection: "column", paddingLeft: 1, children: [stages.slice(0, stageCount).map((stage) => {
                         const badge = stageBadge(stage.status, spinnerFrame);
                         return (_jsxs(Text, { wrap: "truncate-end", children: [_jsx(Text, { color: badge.color, children: badge.icon }), " ", _jsx(Text, { bold: stage.status === "running" || stage.status === "awaiting_approval", children: stage.title }), " ", _jsxs(Text, { dimColor: true, children: ["(agente: ", stage.agent, stage.model || stage.reasoningEffort ? `, modelo: ${stage.model ?? "auto"}` : "", stage.reasoningEffort ? ` (${stage.reasoningEffort})` : "", stage.attempt ? `, tentativa #${stage.attempt}` : "", stage.gate === "approval" ? ", aprovação humana" : "", ")"] })] }, `detail-${stage.id}`));
                     }), _jsxs(Box, { flexDirection: "column", children: [contextRows >= 2 && _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["Agentes carregados:", " ", _jsx(Text, { color: "green", children: loadedAgents.length > 0 ? loadedAgents.join(", ") : "(nenhum ainda)" })] }), contextRows >= 1 && _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["Skills carregadas:", " ", _jsx(Text, { color: "yellow", children: loadedSkills.length > 0 ? loadedSkills.join(", ") : "(nenhuma ainda)" })] }), usageLines.map((line, index) => (_jsx(Text, { color: "yellow", wrap: "truncate-end", children: line }, index)))] })] })) : null] }));

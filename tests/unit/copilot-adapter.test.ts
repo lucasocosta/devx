@@ -331,3 +331,130 @@ it("traduz assistant.usage (totalNanoAiu) para AI credits com deduplicação por
   expect(state.usage?.inputTokens).toBe(3000);
   expect(state.usage?.outputTokens).toBe(750);
 });
+
+it("traduz session.usage_info, session.compaction_complete, metadados de tools e maxContextWindowTokens", async () => {
+  let handler: ((event: SessionEvent) => void) | undefined;
+  const session = {
+    on: (fn: (event: SessionEvent) => void) => {
+      handler = fn;
+      return () => { handler = undefined; };
+    },
+    sendAndWait: async () => {
+      const now = new Date().toISOString();
+      handler?.({
+        id: "ctx-1",
+        parentId: null,
+        timestamp: now,
+        ephemeral: true,
+        type: "session.usage_info",
+        data: {
+          currentTokens: 48_200,
+          tokenLimit: 200_000,
+          systemTokens: 4_100,
+          toolDefinitionsTokens: 12_800,
+          conversationTokens: 31_300,
+          messagesLength: 14,
+        },
+      } as unknown as SessionEvent);
+      handler?.({
+        id: "t-1",
+        parentId: "ctx-1",
+        timestamp: now,
+        type: "tool.execution_start",
+        data: {
+          toolCallId: "tc-edit-1",
+          toolName: "edit",
+          toolTitle: "Editar arquivo",
+          arguments: { password: "private-value", path: "/tmp/a.ts", old_str: "x", new_str: "y" },
+          readOnly: false,
+        },
+      } as unknown as SessionEvent);
+      handler?.({
+        id: "t-2",
+        parentId: "t-1",
+        timestamp: now,
+        type: "tool.execution_complete",
+        data: {
+          toolCallId: "tc-edit-1",
+          success: true,
+          fileEdits: [{ kind: "edit", path: "/tmp/a.ts" }],
+          result: { content: "Arquivo editado", detailedContent: "-x\n+y" },
+        },
+      } as unknown as SessionEvent);
+      handler?.({
+        id: "cmp-1",
+        parentId: "t-2",
+        timestamp: now,
+        type: "session.compaction_complete",
+        data: {
+          success: true,
+          postCompactionTokens: 22_000,
+          conversationTokens: 14_000,
+          systemTokens: 4_100,
+          targetPromptTokenLimit: 200_000,
+        },
+      } as unknown as SessionEvent);
+      for (const type of ["subagent.started", "subagent.failed"]) {
+        handler?.({ type, data: { agentName: "worker", agentDisplayName: "Worker", toolCallId: "sub-1", error: "falha" } } as SessionEvent);
+      }
+      handler?.({ type: "assistant.message_delta", agentId: "sub-1", data: { deltaContent: "private-delta" } } as SessionEvent);
+      return { type: "assistant.message", data: { content: "Tudo certo." } };
+    },
+    disconnect: async () => {},
+  };
+  const client = {
+    start: async () => {},
+    stop: async () => [],
+    listModels: async () => [
+      {
+        id: "claude-sonnet-4.5",
+        name: "Claude Sonnet 4.5",
+        vendor: "Anthropic",
+        capabilities: { supports: { reasoningEffort: true }, limits: { max_context_window_tokens: 200_000 } },
+      },
+    ],
+    createSession: async () => session,
+  };
+  const runtime = new CopilotSdkRuntime({ clientFactory: () => client as unknown as CopilotClient });
+  const models = await runtime.listModels();
+  expect(models[0]?.maxContextWindowTokens).toBe(200_000);
+
+  const { engine } = createHarness({ workingDirectory: REPO_ROOT, runtime });
+  const events: HarnessEvent[] = [];
+  engine.subscribe((e) => events.push(e));
+  await engine.run({
+    task: "Ajuste rápido",
+    workingDirectory: REPO_ROOT,
+    workflowId: "quick-fix",
+    autoApprove: true,
+  });
+
+  expect(JSON.stringify(events)).not.toContain("private-value");
+  expect(JSON.stringify(events)).not.toContain("private-delta");
+  expect(events.find((e) => e.type === "subagent.started")).toMatchObject({ toolCallId: "sub-1" });
+  expect(events.find((e) => e.type === "subagent.completed")).toMatchObject({ toolCallId: "sub-1", success: false });
+  expect(events.find((e) => e.type === "context.updated")).toMatchObject({
+    currentTokens: 48_200,
+    tokenLimit: 200_000,
+    systemTokens: 4_100,
+    toolDefinitionsTokens: 12_800,
+    conversationTokens: 31_300,
+    messagesLength: 14,
+  });
+  expect(events.find((e) => e.type === "tool.started")).toMatchObject({
+    toolName: "edit",
+    toolTitle: "Editar arquivo",
+    readOnly: false,
+  });
+  expect(events.find((e) => e.type === "tool.completed")).toMatchObject({
+    toolName: "edit",
+    success: true,
+    detailedOutput: "-x\n+y",
+    fileEdits: [{ kind: "edit", path: "/tmp/a.ts" }],
+  });
+  expect(events.find((e) => e.type === "context.compacted")).toMatchObject({
+    success: true,
+    currentTokens: 22_000,
+    tokenLimit: 200_000,
+  });
+});

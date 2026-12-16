@@ -9,11 +9,11 @@ const extendedEfforts = {
     supportedReasoningEfforts: [...standardEfforts.supportedReasoningEfforts, "xhigh"],
 };
 export const FALLBACK_COPILOT_MODELS = [
-    { id: "claude-sonnet-4.5", name: "Claude Sonnet 4.5", vendor: "Anthropic", ...standardEfforts },
-    { id: "claude-opus-4.5", name: "Claude Opus 4.5", vendor: "Anthropic", ...standardEfforts },
-    { id: "gpt-5.4", name: "GPT-5.4", vendor: "OpenAI", ...extendedEfforts },
-    { id: "gpt-6-luna", name: "GPT-6 Luna", vendor: "OpenAI", ...extendedEfforts },
-    { id: "gpt-5-mini", name: "GPT-5 mini", vendor: "OpenAI", supportsReasoningEffort: false },
+    { id: "claude-sonnet-4.5", name: "Claude Sonnet 4.5", vendor: "Anthropic", maxContextWindowTokens: 200_000, ...standardEfforts },
+    { id: "claude-opus-4.5", name: "Claude Opus 4.5", vendor: "Anthropic", maxContextWindowTokens: 200_000, ...standardEfforts },
+    { id: "gpt-5.4", name: "GPT-5.4", vendor: "OpenAI", maxContextWindowTokens: 256_000, ...extendedEfforts },
+    { id: "gpt-6-luna", name: "GPT-6 Luna", vendor: "OpenAI", maxContextWindowTokens: 256_000, ...extendedEfforts },
+    { id: "gpt-5-mini", name: "GPT-5 mini", vendor: "OpenAI", maxContextWindowTokens: 128_000, supportsReasoningEffort: false },
 ];
 export function mapAgentToCopilotCustomAgent(agent, preloadSkillNames, modelOverride) {
     return {
@@ -133,6 +133,10 @@ export class CopilotSdkRuntime {
             supportsReasoningEffort: m.capabilities?.supports?.reasoningEffort ?? Boolean(m.supportedReasoningEfforts?.length),
             supportedReasoningEfforts: m.supportedReasoningEfforts,
             defaultReasoningEffort: m.defaultReasoningEffort,
+            maxContextWindowTokens: typeof m.capabilities?.limits?.max_context_window_tokens === "number" &&
+                m.capabilities.limits.max_context_window_tokens > 0
+                ? m.capabilities.limits.max_context_window_tokens
+                : undefined,
         }));
     }
     executeStage(request) {
@@ -146,7 +150,7 @@ export class CopilotSdkRuntime {
         });
         const session = await client.createSession(sessionOptions);
         const invokedSkills = new Set(request.requiredSkills.map((s) => s.metadata.name));
-        const toolNames = new Map();
+        const toolStarts = new Map();
         const seenUsageIds = new Set();
         let streamedOutput = "";
         let sessionError;
@@ -154,6 +158,8 @@ export class CopilotSdkRuntime {
             const now = event.timestamp || new Date().toISOString();
             switch (event.type) {
                 case "assistant.message_delta": {
+                    if (event.agentId)
+                        break;
                     const chunk = event.data.deltaContent;
                     streamedOutput += chunk;
                     request.emit({
@@ -166,6 +172,8 @@ export class CopilotSdkRuntime {
                     break;
                 }
                 case "assistant.message": {
+                    if (event.agentId)
+                        break;
                     request.emit({
                         type: "agent.message",
                         timestamp: now,
@@ -176,30 +184,89 @@ export class CopilotSdkRuntime {
                     break;
                 }
                 case "tool.execution_start": {
-                    toolNames.set(event.data.toolCallId, event.data.toolName);
+                    const args = sanitizeToolArgs(event.data.arguments);
+                    toolStarts.set(event.data.toolCallId, {
+                        name: event.data.toolName,
+                        startedAtMs: Date.now(),
+                    });
                     request.emit({
                         type: "tool.started",
                         timestamp: now,
                         stageId: request.stageId,
-                        agentId: request.agent.id,
+                        agentId: event.agentId ?? request.agent.id,
                         toolCallId: event.data.toolCallId,
                         toolName: event.data.toolName,
-                        argsSummary: event.data.arguments !== undefined
-                            ? summarizeArgs(event.data.arguments)
-                            : undefined,
+                        toolTitle: event.data.toolTitle,
+                        args,
+                        argsSummary: args === undefined ? undefined : summarizeArgs(args),
+                        displayCommand: event.data.shellToolInfo?.displayCommand,
+                        readOnly: event.data.readOnly,
+                        mcpServer: event.data.mcpServerDisplayName ?? event.data.mcpServerName,
                     });
                     break;
                 }
                 case "tool.execution_complete": {
+                    const started = toolStarts.get(event.data.toolCallId);
+                    toolStarts.delete(event.data.toolCallId);
+                    const durationMs = started ? Math.max(0, Date.now() - started.startedAtMs) : undefined;
+                    const fileEdits = event.data.fileEdits?.map((e) => ({
+                        kind: String(e.kind),
+                        path: e.path,
+                    }));
+                    const rawDetailed = event.data.result?.detailedContent ??
+                        event.data.result?.content ??
+                        event.data.error?.message;
+                    const detailedOutput = typeof rawDetailed === "string" && rawDetailed.trim()
+                        ? truncateOutput(rawDetailed, 8_000)
+                        : undefined;
+                    const resultSummary = summarizeToolResult(event.data.success, event.data.result?.content, fileEdits, event.data.error?.message);
                     request.emit({
                         type: "tool.completed",
                         timestamp: now,
                         stageId: request.stageId,
-                        agentId: request.agent.id,
+                        agentId: event.agentId ?? request.agent.id,
                         toolCallId: event.data.toolCallId,
-                        toolName: toolNames.get(event.data.toolCallId) ?? "ferramenta",
+                        toolName: started?.name ?? "ferramenta",
                         success: event.data.success,
+                        durationMs,
+                        resultSummary,
+                        detailedOutput,
+                        fileEdits,
                         error: event.data.error?.message,
+                    });
+                    break;
+                }
+                case "session.usage_info": {
+                    if (Number.isFinite(event.data.currentTokens) && event.data.currentTokens >= 0 &&
+                        Number.isFinite(event.data.tokenLimit) &&
+                        event.data.tokenLimit > 0) {
+                        request.emit({
+                            type: "context.updated",
+                            timestamp: now,
+                            stageId: request.stageId,
+                            agentId: event.agentId ?? request.agent.id,
+                            currentTokens: event.data.currentTokens,
+                            tokenLimit: event.data.tokenLimit,
+                            systemTokens: event.data.systemTokens,
+                            toolDefinitionsTokens: event.data.toolDefinitionsTokens,
+                            conversationTokens: event.data.conversationTokens,
+                            messagesLength: event.data.messagesLength,
+                        });
+                    }
+                    break;
+                }
+                case "session.compaction_complete": {
+                    request.emit({
+                        type: "context.compacted",
+                        timestamp: now,
+                        stageId: request.stageId,
+                        agentId: event.agentId ?? request.agent.id,
+                        currentTokens: event.data.postCompactionTokens,
+                        tokenLimit: event.data.targetPromptTokenLimit,
+                        conversationTokens: event.data.conversationTokens,
+                        systemTokens: event.data.systemTokens,
+                        success: event.data.success,
+                        error: event.data.error,
                     });
                     break;
                 }
@@ -220,17 +287,20 @@ export class CopilotSdkRuntime {
                         timestamp: now,
                         stageId: request.stageId,
                         agentName: event.data.agentName,
+                        toolCallId: event.data.toolCallId,
                         displayName: event.data.agentDisplayName,
                     });
                     break;
                 }
+                case "subagent.failed":
                 case "subagent.completed": {
                     request.emit({
                         type: "subagent.completed",
                         timestamp: now,
                         stageId: request.stageId,
                         agentName: event.data.agentName,
-                        success: !event.data.cancelled,
+                        toolCallId: event.data.toolCallId,
+                        success: event.type === "subagent.completed" && !event.data.cancelled,
                     });
                     break;
                 }
@@ -267,6 +337,8 @@ export class CopilotSdkRuntime {
                     break;
                 }
                 case "session.error": {
+                    if (event.agentId)
+                        break;
                     sessionError = event.data.message;
                     break;
                 }
@@ -348,5 +420,54 @@ function summarizeArgs(args) {
     catch {
         return "[args]";
     }
+}
+function sanitizeToolArgs(value, depth = 0) {
+    if (value === null || value === undefined)
+        return value;
+    if (typeof value === "string") {
+        return value.length > 400 ? `${value.slice(0, 397)}...` : value;
+    }
+    if (typeof value === "number" || typeof value === "boolean")
+        return value;
+    if (depth >= 3)
+        return "[...]";
+    if (Array.isArray(value)) {
+        return value.slice(0, 20).map((item) => sanitizeToolArgs(item, depth + 1));
+    }
+    if (typeof value === "object") {
+        const out = {};
+        const entries = Object.entries(value).slice(0, 16);
+        for (const [k, v] of entries) {
+            out[k] = /password|passwd|secret|api[_-]?key|authorization|access[_-]?token|^token$/i.test(k)
+                ? "[redacted]" : sanitizeToolArgs(v, depth + 1);
+        }
+        return out;
+    }
+    return String(value);
+}
+function truncateOutput(text, maxChars) {
+    if (text.length <= maxChars)
+        return text;
+    return `${text.slice(0, maxChars)}\n… (truncado, ${text.length} caracteres no total)`;
+}
+function summarizeToolResult(success, content, fileEdits, error) {
+    if (!success) {
+        return error ? error.replace(/\s+/g, " ").slice(0, 120) : "falhou";
+    }
+    if (fileEdits && fileEdits.length > 0) {
+        return fileEdits.length === 1
+            ? `${fileEdits[0].kind}: ${fileEdits[0].path}`
+            : `${fileEdits.length} arquivos alterados`;
+    }
+    if (content) {
+        const firstLine = content
+            .split("\n")
+            .map((l) => l.trim())
+            .find((l) => l.length > 0);
+        if (firstLine) {
+            return firstLine.length > 120 ? `${firstLine.slice(0, 117)}...` : firstLine;
+        }
+    }
+    return undefined;
 }
 //# sourceMappingURL=copilot-runtime.js.map

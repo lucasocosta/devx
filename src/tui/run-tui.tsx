@@ -4,6 +4,7 @@ import type { WorkflowEngine, WorkflowRunOptions } from "../core/workflow-engine
 import type { WorkflowRunState } from "../core/types.js";
 import type { RuntimeModelInfo } from "../runtime/agent-runtime.js";
 import { HarnessApp, type HarnessAppProps, type TuiWorkflowSummary } from "./App.js";
+import { writeMouseTracking } from "./mouse.js";
 
 const ENTER_ALT_SCREEN = "\x1b[?1049h\x1b[2J\x1b[H";
 const EXIT_ALT_SCREEN = "\x1b[?1049l";
@@ -54,6 +55,9 @@ export async function renderTui(view: (finish: () => void) => React.ReactElement
     clearTimeout(timer);
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", terminate);
+    if (fullScreen) {
+      writeMouseTracking(false);
+    }
     restore();
   }
 }

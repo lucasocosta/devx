@@ -1,4 +1,5 @@
 import React from "react";
+import type { FeedRow } from "../feed-model.js";
 export interface ActivityEntry {
     id: string;
     kind: "info" | "agent" | "tool" | "skill" | "decision" | "intervention" | "error";
@@ -14,13 +15,16 @@ export interface StageArtifactItem {
     content: string;
 }
 export interface ActivityFeedProps {
-    entries: ActivityEntry[];
+    rows: FeedRow[];
+    selectedRowId?: string;
     streamingText: string;
     activeAgent?: string;
+    spinnerFrame?: string;
     artifacts?: StageArtifactItem[];
     activeTab?: "feed" | "artifacts";
     scrollOffset?: number;
     maxVisible?: number;
     streamRows?: number;
 }
+export declare function feedTabLabels(tab: "feed" | "artifacts", count: number): string[];
 export declare const ActivityFeed: React.FC<ActivityFeedProps>;

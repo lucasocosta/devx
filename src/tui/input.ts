@@ -54,6 +54,6 @@ export function feedLayout(rows: number, stages: number, details: boolean, strea
   // Header (2), pipeline (5), tabs and margins (3), composer (6).
   const available = frameHeight(rows) - 16 - (error ? 4 : 0);
   const streamRows = streaming ? Math.min(2, Math.max(0, available - 1)) : 0;
-  const detailRows = details ? Math.max(1, Math.min(stages + 4, available - streamRows - 1)) : 0;
+  const detailRows = details ? Math.max(0, Math.min(stages + 4, available - streamRows - 1)) : 0;
   return { streamRows, detailRows, visibleRows: Math.max(1, available - streamRows - detailRows) };
 }

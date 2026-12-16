@@ -1,6 +1,7 @@
 import { jsx as _jsx } from "react/jsx-runtime";
 import { render } from "ink";
 import { HarnessApp } from "./App.js";
+import { writeMouseTracking } from "./mouse.js";
 const ENTER_ALT_SCREEN = "\x1b[?1049h\x1b[2J\x1b[H";
 const EXIT_ALT_SCREEN = "\x1b[?1049l";
 export function enterFullScreen(stdout = process.stdout) {
@@ -49,6 +50,9 @@ export async function renderTui(view, fullScreen) {
         clearTimeout(timer);
         process.off("SIGINT", interrupt);
         process.off("SIGTERM", terminate);
+        if (fullScreen) {
+            writeMouseTracking(false);
+        }
         restore();
     }
 }

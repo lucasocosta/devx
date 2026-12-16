@@ -9,6 +9,7 @@ export interface InteractiveComposerProps {
   hasArtifacts?: boolean;
   activeTab?: "feed" | "artifacts";
   showDetails?: boolean;
+  mouseEnabled?: boolean;
 }
 
 export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
@@ -19,6 +20,7 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
   hasArtifacts = false,
   activeTab = "feed",
   showDetails = false,
+  mouseEnabled = true,
 }) => {
   const isTyping = value.length > 0;
 
@@ -62,8 +64,9 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
           </Box>
         </Box>
         <Text dimColor wrap="truncate-end">
-          [Enter] Rodar · [Ctrl+N] Início · [Esc] Sair · [↑/↓] Rolar
+          [Enter] {isTyping ? "Rodar" : "Abrir"} · [Ctrl+O] Agente · [Ctrl+N] Início · [Esc] Sair
           {hasArtifacts ? ` · [Tab] ${activeTab === "feed" ? "Artefatos" : "Atividade"}` : ""}
+          {` · [Ctrl+T] Mouse:${mouseEnabled ? "on" : "off"}`}
         </Text>
       </Box>
     );
@@ -112,8 +115,9 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
       </Box>
 
       <Text dimColor wrap="truncate-end">
-        [Enter] Enviar · [↑/↓] Rolar · [Ctrl+D] {showDetails ? "Ocultar" : "Detalhes"} · [Ctrl+C] Sair
+        [Enter] {isTyping ? "Enviar" : "Abrir"} · [Ctrl+O] Agente · [Ctrl+D] {showDetails ? "Ocultar" : "Detalhes"} · [Ctrl+C] Sair
         {hasArtifacts ? " · [Tab]" : ""}
+        {` · [Ctrl+T] Mouse:${mouseEnabled ? "on" : "off"}`}
       </Text>
     </Box>
   );

@@ -64,6 +64,16 @@ function summarizeList(items: string[], maxShown = 2): string {
   return `${items.slice(0, maxShown).join(", ")}, +${items.length - maxShown}`;
 }
 
+export function pipelineDetails(count: number, limit: number, columns: number, usage?: UsageMetrics) {
+  const usageLines = usage && limit > 0
+    ? wrapAnsi(`Consumo da sessão: ${formatUsageDetails(usage)}`, Math.max(1, columns - 3), { hard: true })
+        .split("\n").slice(0, Math.min(2, limit))
+    : [];
+  const contextRows = limit - usageLines.length;
+  const stageCount = Math.min(count, Math.max(0, contextRows - 2));
+  return { usageLines, contextRows, stageCount, height: stageCount + Math.min(2, contextRows) + usageLines.length };
+}
+
 export const StagePipeline: React.FC<StagePipelineProps> = ({
   stages,
   loadedAgents,
@@ -77,11 +87,9 @@ export const StagePipeline: React.FC<StagePipelineProps> = ({
   detailRows = stages.length + 4,
 }) => {
   const { stdout } = useStdout();
-  const usageLines = showDetails && usage
-    ? wrapAnsi(`Consumo da sessão: ${formatUsageDetails(usage)}`, Math.max(1, (stdout.columns || 80) - 3), { hard: true })
-        .split("\n").slice(0, Math.min(2, detailRows))
-    : [];
-  const contextRows = detailRows - usageLines.length;
+  const { usageLines, contextRows, stageCount } = pipelineDetails(
+    stages.length, detailRows, stdout.columns || 80, showDetails ? usage : undefined,
+  );
   const agentRatio =
     typeof totalAgentsCount === "number" && totalAgentsCount > 0
       ? `${loadedAgents.length}/${totalAgentsCount}`
@@ -169,7 +177,7 @@ export const StagePipeline: React.FC<StagePipelineProps> = ({
       {/* Optional expanded details drawer */}
       {showDetails ? (
         <Box flexDirection="column" paddingLeft={1}>
-          {stages.slice(0, Math.max(0, contextRows - 2)).map((stage) => {
+          {stages.slice(0, stageCount).map((stage) => {
             const badge = stageBadge(stage.status, spinnerFrame);
             return (
               <Text wrap="truncate-end" key={`detail-${stage.id}`}>

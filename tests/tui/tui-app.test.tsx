@@ -564,6 +564,9 @@ it("seleciona effort sem auto duplicado e avança com Enter em duas aprovações
     app.stdin.write("\x10");
     checkViewport(await wait("Selecionar Modelo"), 80, 24);
     expect(app.lastFrame()).toContain("[Esc] Cancelar");
+    app.stdin.write("\x1b");
+    app.stdin.write("[<0;1");
+    app.stdin.write("2;5M");
     app.stdin.write("\x1b[B");
     app.stdin.write("\x1b[D");
     await wait("Esforço: high");
@@ -577,6 +580,10 @@ it("seleciona effort sem auto duplicado e avança com Enter em duas aprovações
     expect(gate).toContain("0,015 AI credits");
     app.stdin.write("r");
     checkViewport(await wait("Enter envia · Esc cancela"), 80, 24);
+    app.stdin.write("\x1b[");
+    app.stdin.write("<0;8;");
+    app.stdin.write("12Mtexto");
+    expect(await wait("texto▌")).not.toContain("<0;8;");
     app.stdin.write("\x1b");
     await wait("[a/Enter] Aprovar");
     expect(gate).not.toContain("FIM");
@@ -664,8 +671,8 @@ it("renderiza em fullScreen ocupando a viewport e exibe AI credits gastos na ses
     );
     expect(doneFrame).toContain("⚡ 0,045 AI credits");
     expect(doneFrame.split("\n").length).toBe(35);
-    // In 36-row full-screen mode, ActivityFeed expands beyond the old 12-row cap
-    expect(doneFrame).toContain("1-16 / 16");
+    // Clean grouped feed keeps collapsed stages concise instead of flooding with raw tool lines
+    expect(doneFrame).toContain("1-8 / 8");
 
     // Expand details drawer via Ctrl+D to verify detailed session usage breakdown
     app.stdin.write("\x04");
@@ -725,6 +732,270 @@ it("mantém o fim da transmissão, os detalhes e o rodapé após reduzir para 80
     }
   } finally {
     release.resolve();
+    app.unmount();
+  }
+});
+
+it("agrupa chamadas de tools por agente (accordion inline) e abre a modal do agente com janela de contexto por teclado e clique", async () => {
+  const runtime = new MockAgentRuntime({
+    scripts: {
+      implement: {
+        tools: [
+          {
+            name: "view",
+            args: { path: `${process.cwd()}/src/tui/App.tsx`, view_range: [1, 80] },
+            durationMs: 18,
+            resultSummary: "80 linhas lidas",
+          },
+          {
+            name: "edit",
+            args: {
+              path: `${process.cwd()}/src/tui/App.tsx`,
+              old_str: "const a = 1;",
+              new_str: "const a = 2;\nconst b = 3;",
+            },
+            durationMs: 42,
+            fileEdits: [{ kind: "edit", path: `${process.cwd()}/src/tui/App.tsx` }],
+            detailedOutput: "@@ -1,1 +1,2 @@\n-const a = 1;\n+const a = 2;\n+const b = 3;",
+          },
+          {
+            name: "bash",
+            displayCommand: "npm test",
+            durationMs: 1200,
+            detailedOutput: "✓ 75 testes passaram",
+          },
+        ],
+        contextWindow: {
+          currentTokens: 48_200,
+          tokenLimit: 200_000,
+          systemTokens: 4_100,
+          toolDefinitionsTokens: 12_800,
+          conversationTokens: 31_300,
+          messagesLength: 14,
+        },
+        aiCredits: 0.024,
+        inputTokens: 48_200,
+        outputTokens: 2_400,
+        output: "## Resumo\nImplementação concluída com sucesso.",
+      },
+      test: {
+        tools: [
+          { name: "bash", displayCommand: "npx vitest run", durationMs: 850, resultSummary: "ok" },
+        ],
+        contextWindow: {
+          currentTokens: 18_000,
+          tokenLimit: 200_000,
+          messagesLength: 6,
+        },
+        output: "Todos os testes passaram.",
+      },
+      review: {
+        tools: [],
+        output: "Revisão aprovada.",
+      },
+    },
+  });
+
+  const { engine } = createHarness({ workingDirectory: process.cwd(), runtime });
+  const app = render(
+    <HarnessApp
+      engine={engine}
+      runtimeName="copilot-sdk-2.0"
+      sandboxKind="local"
+      fullScreen={true}
+      interactiveLoop={true}
+      runOptions={{
+        workingDirectory: process.cwd(),
+        task: "Refatorar feed da TUI",
+        workflowId: "quick-fix",
+        autoApprove: true,
+      }}
+    />,
+  );
+  const wait = (pred: (f: string) => boolean) => waitForFrame(app.lastFrame, pred);
+
+  try {
+    await vi.waitFor(() => expect(app.stdout.listenerCount("resize")).toBeGreaterThan(0));
+    Object.defineProperties(app.stdout, {
+      rows: { value: 30, configurable: true },
+      columns: { value: 110, configurable: true },
+    });
+    app.stdout.emit("resize");
+
+    // 1. Default collapsed view: clean summary per agent, no raw JSON tool spam
+    const collapsed = await wait((f) => f.includes("CONCLUÍDO") && f.includes("[24% ctx]"));
+    checkViewport(collapsed, 110, 30);
+    expect(collapsed).toContain("Aplicar Correção · developer");
+    expect(collapsed).toContain("3 ações (1 leitura, 1 edição, 1 cmd)");
+    expect(collapsed).not.toContain("old_str");
+    expect(collapsed).not.toContain("view_range");
+
+    // 2. Click on first stage row (row 11 in full-screen) to expand inline accordion
+    //    Ensure SGR mouse bytes never leak into composer input.
+    app.stdin.write("\x1b[<0;20;11M\x1b[<0;20;11m");
+    const expanded = await wait(
+      (f) => f.includes("leu") && f.includes("src/tui/App.tsx (L1-80)") && f.includes("editou") && f.includes("npm test"),
+    );
+    checkViewport(expanded, 110, 30);
+    expect(expanded).not.toContain("[<0;");
+
+    // 3. Click on the expanded "editou" tool row (row 13 = row 11 stage + row 12 view + row 13 edit)
+    app.stdin.write("\x1b[<0;20;13M");
+    const toolPreview = await wait((f) => f.includes("arquivos: src/tui/App.tsx (edit)") && f.includes("[Ctrl+O] abrir saída completa"));
+    checkViewport(toolPreview, 110, 30);
+
+    // 4. Click on stage in the top StagePipeline stepper (row 5, col 10 -> "Aplicar Correção") to open Agent Modal
+    app.stdin.write("\x1b[<0;10;5M");
+    const modalOverview = await wait(
+      (f) => f.includes("Agente · Aplicar Correção (developer)") && f.includes("Janela de Contexto") && f.includes("48,2k / 200,0k tokens"),
+    );
+    checkViewport(modalOverview, 110, 30);
+    expect(modalOverview).toContain("24%");
+    expect(modalOverview).toContain("Sistema 4,1k");
+    expect(modalOverview).toContain("Tools 12,8k");
+    expect(modalOverview).toContain("Conversa/resultados 31,3k");
+    expect(modalOverview).toContain("src/tui/App.tsx (edit)");
+
+    // 5. Resize to 80x24 while modal is open — must stay strictly inside viewport
+    Object.defineProperties(app.stdout, { rows: { value: 24, configurable: true }, columns: { value: 80, configurable: true } });
+    app.stdout.emit("resize");
+    const compactModal = await wait((f) => f.split("\n").length === 23 && f.includes("Janela de Contexto"));
+    checkViewport(compactModal, 80, 24);
+
+    // Restore 110x30 and switch to Ações tab via keyboard ('2') and expand a tool
+    Object.defineProperties(app.stdout, { rows: { value: 30, configurable: true }, columns: { value: 110, configurable: true } });
+    app.stdout.emit("resize");
+    await wait((f) => f.split("\n").length === 29);
+
+    app.stdin.write("2");
+    const actionsTab = await wait((f) => f.includes("Ações (3)") && f.includes("npm test"));
+    checkViewport(actionsTab, 110, 30);
+
+    // Move to second tool (edit) and expand with Enter to inspect full diff
+    app.stdin.write("\x1b[B");
+    app.stdin.write("\r");
+    const expandedModalTool = await wait((f) => f.includes("+const b = 3;"));
+    checkViewport(expandedModalTool, 110, 30);
+
+    // Switch to Saída tab via mouse click on tab bar (topRow=4 -> tabBar is row 6, x=42)
+    app.stdin.write("\x1b[<0;42;6M");
+    const outputTab = await wait((f) => f.includes("Implementação concluída com sucesso."));
+    checkViewport(outputTab, 110, 30);
+
+    // Close modal with Esc, scroll up with mouse wheel, toggle mouse with Ctrl+T, and reopen via Ctrl+O
+    app.stdin.write("\x1b");
+    await wait((f) => f.includes("Verificar Correção · tester") && f.includes("Mouse:on"));
+    app.stdin.write("\x1b[<64;20;15M");
+    await wait((f) => f.includes("Aplicar Correção · developer") && f.includes("1-13 / 16"));
+    app.stdin.write("\x14");
+    await wait((f) => f.includes("Mouse:off"));
+    app.stdin.write("\x0f");
+    const reopenedViaShortcut = await wait((f) => f.includes("Agente · Aplicar Correção (developer)") && f.includes("Ações (3)"));
+    checkViewport(reopenedViaShortcut, 110, 30);
+  } finally {
+    app.unmount();
+  }
+});
+
+it.each([true, false])("acerta badge, abas e linha após detalhes e rolagem (fullScreen=%s)", async (fullScreen) => {
+  const { engine } = createHarness({ workingDirectory: process.cwd(), runtime: new MockAgentRuntime({ scripts: { implement: { output: "## resultado" } } }) });
+  const subscribe = vi.spyOn(engine, "subscribe");
+  const catalog = Promise.withResolvers<Array<{id: string; name: string; maxContextWindowTokens: number}>>();
+  const app = render(<HarnessApp engine={engine} runtimeName="mock" sandboxKind="local" interactiveLoop
+    fullScreen={fullScreen} loadModels={() => catalog.promise}
+    runOptions={{ workingDirectory: process.cwd(), task: "teste", workflowId: "quick-fix", autoApprove: true }} />);
+  const wait = (text: string) => waitForFrame(app.lastFrame, (f) => f.includes(text));
+  const click = (frame: string, label: string) => {
+    const lines = frame.split("\n");
+    const index = lines.findIndex((line) => line.includes(label));
+    expect(index, frame).toBeGreaterThanOrEqual(0);
+    const line = lines[index]!;
+    const x = stringWidth(line.slice(0, line.indexOf(label))) + 1;
+    app.stdin.write(`\x1b[<0;${x};${index + 1}M`);
+  };
+  try {
+    await wait("CONCLUÍDO");
+    Object.defineProperties(app.stdout, { rows: { value: 36, configurable: true }, columns: { value: 115, configurable: true } });
+    app.stdout.emit("resize");
+    if (!fullScreen) app.stdin.write("\x14");
+    await wait("Mouse:on");
+    const emit = subscribe.mock.calls[0]![0];
+    const common = { stageId: "implement", agentId: "developer", timestamp: new Date().toISOString() };
+    const usage = { ...common, type: "usage.recorded", usageId: "u", sourceSessionId: "main",
+      model: "custom", inputTokens: 2500, outputTokens: 0, reasoningTokens: 0, cacheReadTokens: 0,
+      aiCredits: 0.1, aiCreditsStatus: "complete" } as const;
+    emit(usage);
+    emit(usage);
+    emit({ ...usage, sourceSessionId: "child", agentId: "child", inputTokens: 9000, model: "child" });
+    emit({ ...common, type: "context.updated", agentId: "child", currentTokens: 9900, tokenLimit: 10000 });
+    for (const id of ["one", "two"]) emit({ ...common, type: "subagent.started", agentName: "worker", displayName: id, toolCallId: id });
+    emit({ ...common, type: "subagent.completed", agentName: "worker", toolCallId: "two", success: false });
+    catalog.resolve([{ id: "custom", name: "Custom", maxContextWindowTokens: 10000 }]);
+    const estimated = await wait("[~25% ctx]");
+    expect(estimated).toContain("0,245 AI credits");
+    click(estimated, "[Ctrl+D] detalhes");
+    const details = await wait("Consumo da sessão:");
+    click(details, "[~25% ctx]");
+    const overview = await wait("Janela de Contexto");
+    expect(overview).toContain("3 chamadas");
+    expect(overview).toContain("one (running), two (error)");
+    click(overview, "[3] Saída");
+    await wait("##");
+    app.stdin.write("\x1b");
+    const feed = await wait("Consumo da sessão:");
+    click(feed, "Aplicar Correção · developer");
+    await wait("Nenhuma chamada de ferramenta");
+    Object.defineProperties(app.stdout, { rows: { value: 24 }, columns: { value: 80 } });
+    app.stdout.emit("resize");
+    const compact = await waitForFrame(app.lastFrame, (f) => f.split("\n").length === 23 && f.includes("[~25% ctx]"));
+    checkViewport(compact, 80, 24);
+    expect(compact).toContain("pausado");
+    click(compact, "[~25% ctx]");
+    checkViewport(await wait("Janela de Contexto"), 80, 24);
+  } finally {
+    app.unmount();
+  }
+});
+
+it("mantém o erro, o feed e a ação selecionada ao navegar em terminal pequeno", async () => {
+  const runtime = new MockAgentRuntime({ scripts: {
+    implement: {
+      status: "failed", error: "erro visível", output: "falhou",
+      tools: [
+        { name: "bash", displayCommand: "primeiro", detailedOutput: "detalhe\n".repeat(55) + "fim da saída" },
+        { name: "bash", displayCommand: "seguinte" },
+      ],
+      contextWindow: { currentTokens: 20, tokenLimit: 100 },
+    },
+  } });
+  const { engine } = createHarness({ workingDirectory: process.cwd(), runtime });
+  const app = render(<HarnessApp engine={engine} runtimeName="mock" sandboxKind="local" interactiveLoop fullScreen
+    runOptions={{ workingDirectory: process.cwd(), task: "teste", workflowId: "quick-fix", autoApprove: true }} />);
+  try {
+    await waitForFrame(app.lastFrame, (f) => f.includes("Execução encerrada"));
+    Object.defineProperties(app.stdout, { rows: { value: 24, configurable: true }, columns: { value: 80, configurable: true } });
+    app.stdout.emit("resize");
+    app.stdin.write("\x04");
+    app.stdin.write("\x1b[A");
+    const feed = await waitForFrame(app.lastFrame, (f) => f.includes("[20% ctx]") && f.includes("Consumo da sessão:"));
+    checkViewport(feed, 80, 24);
+    expect(feed).toContain("Erro: erro visível");
+    const row = feed.split("\n").findIndex((line) => line.includes("[20% ctx]"));
+    app.stdin.write(`\x1b[<0;10;${row + 1}M`);
+    await waitForFrame(app.lastFrame, (f) => f.includes("▾"));
+    app.stdin.write("\x0f");
+    await waitForFrame(app.lastFrame, (f) => f.includes("Janela de Contexto"));
+    app.stdin.write("2");
+    await waitForFrame(app.lastFrame, (f) => f.includes("primeiro"));
+    app.stdin.write("\r");
+    await waitForFrame(app.lastFrame, (f) => f.includes("detalhe"));
+    app.stdin.write("\x1b[B");
+    const actions = await waitForFrame(app.lastFrame, (f) => f.includes("seguinte") && f.includes("fim da saída"));
+    checkViewport(actions, 80, 24);
+    Object.defineProperties(app.stdout, { rows: { value: 18 }, columns: { value: 60 } });
+    app.stdout.emit("resize");
+    checkViewport(await waitForFrame(app.lastFrame, (f) => f.split("\n").length === 17 && f.includes("seguinte")), 60, 18);
+  } finally {
     app.unmount();
   }
 });

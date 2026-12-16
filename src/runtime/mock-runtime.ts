@@ -19,7 +19,32 @@ export interface ScriptedStageBehavior {
   /**
    * Simulates tool execution events during the stage.
    */
-  tools?: Array<{ name: string; argsSummary?: string; success?: boolean; error?: string }>;
+  tools?: Array<{
+    name: string;
+    toolTitle?: string;
+    args?: unknown;
+    argsSummary?: string;
+    displayCommand?: string;
+    readOnly?: boolean;
+    mcpServer?: string;
+    success?: boolean;
+    durationMs?: number;
+    resultSummary?: string;
+    detailedOutput?: string;
+    fileEdits?: Array<{ kind: string; path: string }>;
+    error?: string;
+  }>;
+  /**
+   * Optional simulated context window usage emitted during the stage.
+   */
+  contextWindow?: {
+    currentTokens: number;
+    tokenLimit: number;
+    systemTokens?: number;
+    toolDefinitionsTokens?: number;
+    conversationTokens?: number;
+    messagesLength?: number;
+  };
   /**
    * Simulates subagent delegation events during the stage.
    */
@@ -107,7 +132,12 @@ export class MockAgentRuntime implements AgentRuntime {
         agentId: request.agent.id,
         toolCallId,
         toolName: tool.name,
+        toolTitle: tool.toolTitle,
+        args: tool.args,
         argsSummary: tool.argsSummary,
+        displayCommand: tool.displayCommand,
+        readOnly: tool.readOnly,
+        mcpServer: tool.mcpServer,
       });
       if (delayMs > 0) await sleep(delayMs);
       request.emit({
@@ -118,6 +148,10 @@ export class MockAgentRuntime implements AgentRuntime {
         toolCallId,
         toolName: tool.name,
         success: tool.success ?? true,
+        durationMs: tool.durationMs ?? (delayMs > 0 ? delayMs : 12),
+        resultSummary: tool.resultSummary,
+        detailedOutput: tool.detailedOutput,
+        fileEdits: tool.fileEdits,
         error: tool.error,
       });
     }
@@ -176,6 +210,16 @@ export class MockAgentRuntime implements AgentRuntime {
       cacheReadTokens: 0,
       reasoningTokens: 0,
     });
+
+    if (behavior.contextWindow) {
+      request.emit({
+        type: "context.updated",
+        timestamp: new Date().toISOString(),
+        stageId: request.stageId,
+        agentId: request.agent.id,
+        ...behavior.contextWindow,
+      });
+    }
 
     return {
       status: behavior.status ?? "passed",

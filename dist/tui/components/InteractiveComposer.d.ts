@@ -7,5 +7,6 @@ export interface InteractiveComposerProps {
     hasArtifacts?: boolean;
     activeTab?: "feed" | "artifacts";
     showDetails?: boolean;
+    mouseEnabled?: boolean;
 }
 export declare const InteractiveComposer: React.FC<InteractiveComposerProps>;

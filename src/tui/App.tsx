@@ -1,11 +1,13 @@
-import { statusLabels, decisionLabels, complexityLabels, triggerLabel } from "../core/labels.js";
+import { statusLabels, decisionLabels } from "../core/labels.js";
 import { accumulateUsage, createEmptyUsageMetrics, formatAiCreditsBadge } from "../core/usage.js";
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useLayoutEffect, useRef, useState } from "react";
+import stringWidth from "string-width";
 import type { ReasoningEffort } from "../core/schemas.js";
-import { Box, Text, useApp, useInput, type Key } from "ink";
+import { Box, Text, useApp, useInput, useStdout, type Key } from "ink";
 import type { WorkflowEngine, WorkflowRunOptions } from "../core/workflow-engine.js";
 import type {
   GateDecision,
+  GateMode,
   HarnessEvent,
   HumanApprovalRequest,
   TaskComplexity,
@@ -16,13 +18,27 @@ import { classifyTaskComplexity } from "../core/workflow-registry.js";
 import type { RuntimeModelInfo } from "../runtime/agent-runtime.js";
 import { FALLBACK_COPILOT_MODELS } from "../runtime/copilot-runtime.js";
 import { feedLayout, frameHeight, eraseLast, useTerminalSize, type ModalInput } from "./input.js";
-import { Header } from "./components/Header.js";
-import { StagePipeline, type StageSummaryItem } from "./components/StagePipeline.js";
 import {
-  ActivityFeed,
-  type ActivityEntry,
+  buildFeedRows,
+  computeStagePipelineHitRegions,
+  createStageRunRecord,
+  withToolHistory,
+  type FeedRow,
+  type FeedTimelineItem,
+  type StageRunRecord,
+} from "./feed-model.js";
+import { clickedLabel, createMouseInput, writeMouseTracking, type MouseEvent } from "./mouse.js";
+import { Header } from "./components/Header.js";
+import { StagePipeline, pipelineDetails, type StageSummaryItem } from "./components/StagePipeline.js";
+import {
+  ActivityFeed, feedTabLabels,
   type StageArtifactItem,
 } from "./components/ActivityFeed.js";
+import {
+  AgentModal,
+  type AgentModalTab,
+  type ModalMouseHandler,
+} from "./components/AgentModal.js";
 import { ApprovalPrompt } from "./components/ApprovalPrompt.js";
 import {
   ComposeView,
@@ -35,6 +51,12 @@ import { ModelPicker } from "./components/ModelPicker.js";
 export type { TuiWorkflowStagePreview, TuiWorkflowSummary };
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+interface InspectedAgentState {
+  stageKey: string;
+  tab: AgentModalTab;
+  toolCallId?: string;
+}
 
 export interface HarnessAppProps {
   engine: WorkflowEngine;
@@ -62,6 +84,15 @@ export interface HarnessAppProps {
   onError?: (error: Error) => void;
 }
 
+function summarizeMessageText(content: string): string | undefined {
+  const cleaned = content
+    .split("\n")
+    .map((l) => l.trim().replace(/^#+\s*/, ""))
+    .find((l) => l.length > 0);
+  if (!cleaned) return undefined;
+  return cleaned.length > 130 ? `${cleaned.slice(0, 127)}...` : cleaned;
+}
+
 export const HarnessApp: React.FC<HarnessAppProps> = ({
   engine,
   runOptions,
@@ -79,6 +110,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   onError,
 }) => {
   const { exit } = useApp();
+  const { stdout } = useStdout();
   const hasInitialTask = Boolean(runOptions.task?.trim());
 
   const [mode, setMode] = useState<"compose" | "running" | "finished">(
@@ -110,7 +142,14 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [stages, setStages] = useState<StageSummaryItem[]>([]);
   const [loadedAgents, setLoadedAgents] = useState<string[]>([]);
   const [loadedSkills, setLoadedSkills] = useState<string[]>([]);
-  const [entries, setEntries] = useState<ActivityEntry[]>([]);
+  const [recordedRuns, setStageRuns] = useState<Record<string, StageRunRecord>>({});
+  const [timeline, setTimeline] = useState<FeedTimelineItem[]>([]);
+  const [expandedStages, setExpandedStages] = useState<ReadonlySet<string>>(() => new Set());
+  const [expandedTools, setExpandedTools] = useState<ReadonlySet<string>>(() => new Set());
+  const [selectedRowId, setSelectedRowId] = useState<string | undefined>(undefined);
+  const [inspectedAgent, setInspectedAgent] = useState<InspectedAgentState | null>(null);
+  const [mouseEnabled, setMouseEnabled] = useState(Boolean(fullScreen));
+
   const [artifacts, setArtifacts] = useState<StageArtifactItem[]>([]);
   const [activeTab, setActiveTab] = useState<"feed" | "artifacts">("feed");
   const [scrollOffset, setScrollOffset] = useState(0);
@@ -131,33 +170,11 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const { rows: termRows, columns: termColumns } = useTerminalSize();
   const isFullScreen = Boolean(fullScreen && termRows && termColumns);
   const modalInput: ModalInput = useRef(null);
+  const modalMouse = useRef<ModalMouseHandler | null>(null);
   const runController = useRef<AbortController | null>(null);
   const saveVersion = useRef(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const layout = feedLayout(
-    termRows || 24, stages.length, showDetails, activeTab === "feed" && !!streamingText, !!errorMessage,
-  );
-  const visibleRows = isFullScreen ? layout.visibleRows
-    : termRows ? Math.max(1, Math.min(12, termRows - (showDetails ? 23 + stages.length : 19))) : 12;
-  const gateRows = termRows ? Math.max(1, isFullScreen ? frameHeight(termRows) - 12 : Math.min(14, termRows - 14)) : 14;
   const [sessionUsage, setSessionUsage] = useState<UsageMetrics>(() => createEmptyUsageMetrics());
-
-  const artifactLines = useMemo(() => artifacts.reduce(
-    (count, item) => count + item.content.split("\n").length + 2, 0,
-  ), [artifacts]);
-  const maxOffset = Math.max(0, (activeTab === "feed" ? entries.length : artifactLines) - visibleRows);
-  const maxOffsetRef = useRef(maxOffset);
-  maxOffsetRef.current = maxOffset;
-  useEffect(() => {
-    setScrollOffset((offset) => Math.min(offset, maxOffset));
-  }, [maxOffset]);
-
-  useEffect(() => () => {
-    saveVersion.current++;
-    runController.current?.abort();
-    gateResolverRef.current?.({ action: "abort" });
-    gateResolverRef.current = null;
-  }, []);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [modelsCatalog, setModelsCatalog] = useState<RuntimeModelInfo[]>(
     availableModels && availableModels.length > 0 ? availableModels : FALLBACK_COPILOT_MODELS,
@@ -177,6 +194,98 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const entryCounterRef = useRef(0);
   const initialStartedRef = useRef(false);
   const stageTitlesRef = useRef<Record<string, string>>({});
+  const stageGatesRef = useRef<Record<string, GateMode>>({});
+  const latestStageKeyByIdRef = useRef<Record<string, string>>({});
+  const seenUsage = useRef(new Set<string>());
+  const activeStageKeys = useRef(new Map<string, string>());
+  const pendingStageSkillsRef = useRef<Record<string, Array<{ id: string; trigger: string; fromCache: boolean }>>>({});
+
+  // The model catalogue may finish loading after the first usage event.
+  const stageRuns = useMemo(() => {
+    const runs = { ...recordedRuns };
+    for (const stage of Object.values(runs)) {
+      if (!stage.lastInputTokens || stage.contextWindow) continue;
+      const limit = modelsCatalog.find((model) => model.id === stage.model)?.maxContextWindowTokens;
+      if (limit && limit > 0) {
+        runs[stage.key] = { ...stage, contextWindow: {
+          currentTokens: stage.lastInputTokens, tokenLimit: limit,
+          compactions: stage.compactions ?? 0, estimated: true,
+        } };
+      }
+    }
+    return runs;
+  }, [modelsCatalog, recordedRuns]);
+
+  // Inline mode can opt into tracking with Ctrl+T.
+  useEffect(() => {
+    if (!mouseEnabled || !stdout.isTTY) return;
+    writeMouseTracking(true, stdout);
+    const cleanup = () => writeMouseTracking(false, stdout);
+    process.prependListener("exit", cleanup);
+    return () => {
+      process.off("exit", cleanup);
+      writeMouseTracking(false, stdout);
+    };
+  }, [mouseEnabled, stdout]);
+
+  const bounded = Boolean(termRows && termColumns);
+  const layout = feedLayout(
+    (termRows || 24) - (isFullScreen ? 0 : 2),
+    stages.length,
+    showDetails,
+    activeTab === "feed" && !!streamingText,
+    !!errorMessage,
+  );
+  const visibleRows = isFullScreen ? layout.visibleRows : bounded ? Math.min(12, layout.visibleRows) : 12;
+  const detailRows = bounded ? layout.detailRows : stages.length + 4;
+  const details = pipelineDetails(stages.length, detailRows, termColumns || 80, sessionUsage);
+  const gateRows = termRows
+    ? Math.max(1, isFullScreen ? frameHeight(termRows) - 12 : Math.min(14, termRows - 14))
+    : 14;
+  const agentModalRows = termRows
+    ? Math.max(1, isFullScreen ? frameHeight(termRows) - 10 : Math.min(16, termRows - 13))
+    : 14;
+
+  const feedRows = useMemo(
+    () =>
+      buildFeedRows({
+        timeline,
+        stageRuns,
+        expandedStages,
+        expandedTools,
+        workingDirectory: runOptions.workingDirectory,
+        nowMs,
+      }),
+    [timeline, stageRuns, expandedStages, expandedTools, runOptions.workingDirectory, nowMs],
+  );
+
+  const artifactLines = useMemo(
+    () =>
+      artifacts.reduce(
+        (count, item) => count + item.content.split("\n").length + 2,
+        0,
+      ),
+    [artifacts],
+  );
+  const maxOffset = Math.max(
+    0,
+    (activeTab === "feed" ? feedRows.length : artifactLines) - visibleRows,
+  );
+  const maxOffsetRef = useRef(maxOffset);
+  maxOffsetRef.current = maxOffset;
+  useEffect(() => {
+    setScrollOffset((offset) => Math.min(offset, maxOffset));
+  }, [maxOffset]);
+
+  useEffect(
+    () => () => {
+      saveVersion.current++;
+      runController.current?.abort();
+      gateResolverRef.current?.({ action: "abort" });
+      gateResolverRef.current = null;
+    },
+    [],
+  );
 
   // Refs for stable useInput handler (avoids Ink 5 listener detach/reattach races)
   const modeRef = useRef(mode);
@@ -191,19 +300,46 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   pendingGateRef.current = pendingGate;
   const modelPickerOpenRef = useRef(modelPickerOpen);
   modelPickerOpenRef.current = modelPickerOpen;
+  const inspectedAgentRef = useRef(inspectedAgent);
+  inspectedAgentRef.current = inspectedAgent;
   const composerInputRef = useRef(composerInput);
   composerInputRef.current = composerInput;
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
   const artifactsCountRef = useRef(artifacts.length);
   artifactsCountRef.current = artifacts.length;
+  const feedRowsRef = useRef(feedRows);
+  feedRowsRef.current = feedRows;
+  const selectedRowIdRef = useRef(selectedRowId);
+  selectedRowIdRef.current = selectedRowId;
+  const expandedToolsRef = useRef(expandedTools);
+  expandedToolsRef.current = expandedTools;
+  const stagesRef = useRef(stages);
+  stagesRef.current = stages;
+  const stageRunsRef = useRef(stageRuns);
+  stageRunsRef.current = stageRuns;
+  const scrollOffsetRef = useRef(scrollOffset);
+  scrollOffsetRef.current = scrollOffset;
+  const visibleRowsRef = useRef(visibleRows);
+  visibleRowsRef.current = visibleRows;
+  const showDetailsRef = useRef(showDetails);
+  showDetailsRef.current = showDetails;
+  const detailsRef = useRef(details);
+  detailsRef.current = details;
+  const isFullScreenRef = useRef(isFullScreen);
+  isFullScreenRef.current = isFullScreen;
+  const termColumnsRef = useRef(termColumns || 80);
+  termColumnsRef.current = termColumns || 80;
+  const nowMsRef = useRef(nowMs);
+  nowMsRef.current = nowMs;
 
   // Load live models catalog asynchronously on mount if provided
   useEffect(() => {
     if (!loadModels) return;
     let cancelled = false;
     setLoadingModels(true);
-    Promise.resolve().then(loadModels)
+    Promise.resolve()
+      .then(loadModels)
       .then((list) => {
         if (!cancelled && list.length > 0) {
           setModelsCatalog(list);
@@ -228,15 +364,235 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     return () => clearInterval(timer);
   }, [mode]);
 
-  const pushEntry = useCallback(
-    (kind: ActivityEntry["kind"], label: string, detail: string, meta?: string) => {
-      const id = `e-${++entryCounterRef.current}`;
-      setEntries((prev) => [
-        ...prev.slice(-119),
-        { id, kind, label, detail, meta },
-      ]);
+  const pushTimelineEvent = useCallback(
+    (
+      entryKind: "info" | "decision" | "intervention" | "error",
+      label: string,
+      detail: string,
+      meta?: string,
+    ) => {
+      const id = `ev-${++entryCounterRef.current}`;
+      setTimeline((prev) => [...prev.slice(-199), { kind: "event", id, entryKind, label, detail, meta }]);
     },
     [],
+  );
+
+  const toggleStageExpanded = useCallback((stageKey: string) => {
+    setExpandedStages((prev) => {
+      const next = new Set(prev);
+      if (next.has(stageKey)) next.delete(stageKey);
+      else next.add(stageKey);
+      return next;
+    });
+  }, []);
+
+  const toggleToolExpanded = useCallback((toolCallId: string) => {
+    setExpandedTools((prev) => {
+      const next = new Set(prev);
+      if (next.has(toolCallId)) next.delete(toolCallId);
+      else next.add(toolCallId);
+      return next;
+    });
+  }, []);
+
+  const openAgentModalForStageKey = useCallback(
+    (stageKey: string, tab: AgentModalTab = "overview", toolCallId?: string) => {
+      const next: InspectedAgentState = { stageKey, tab, toolCallId };
+      inspectedAgentRef.current = next;
+      setInspectedAgent(next);
+    },
+    [],
+  );
+
+  const openAgentModalForStageId = useCallback(
+    (stageId: string, tab: AgentModalTab = "overview") => {
+      const latestKey = latestStageKeyByIdRef.current[stageId];
+      if (latestKey && stageRunsRef.current[latestKey]) {
+        openAgentModalForStageKey(latestKey, tab);
+        return;
+      }
+      // Stage hasn't started yet (pending) — create a transient read-only key referencing stageId
+      const summary = stagesRef.current.find((s) => s.id === stageId);
+      if (!summary) return;
+      const pendingKey = `${stageId}#0`;
+      setStageRuns((prev) => {
+        if (prev[pendingKey]) return prev;
+        return {
+          ...prev,
+          [pendingKey]: {
+            ...createStageRunRecord({
+              stageId: summary.id,
+              stageTitle: summary.title,
+              agentId: summary.agent,
+              attempt: 0,
+              gate: summary.gate,
+              model: summary.model,
+              reasoningEffort: summary.reasoningEffort,
+              requiredSkills: [],
+              optionalSkills: [],
+            }),
+            status: summary.status,
+          },
+        };
+      });
+      openAgentModalForStageKey(pendingKey, tab);
+    },
+    [openAgentModalForStageKey],
+  );
+
+  const ensureRowVisible = useCallback((rowIdx: number, totalCount: number) => {
+    const visible = visibleRowsRef.current;
+    const maxOff = Math.max(0, totalCount - visible);
+    setScrollOffset((prev) => {
+      const clamped = Math.min(Math.max(0, prev), maxOff);
+      const endIdx = totalCount - clamped;
+      const startIdx = Math.max(0, endIdx - visible);
+      if (rowIdx < startIdx) {
+        return Math.min(maxOff, totalCount - (rowIdx + visible));
+      }
+      if (rowIdx >= endIdx) {
+        return Math.max(0, totalCount - (rowIdx + 1));
+      }
+      return clamped;
+    });
+  }, []);
+
+  // Keep a selected row in view when expansion, telemetry or resizing moves it.
+  const selectedIndex = feedRows.findIndex((row) => row.id === selectedRowId);
+  useLayoutEffect(() => {
+    if (activeTab === "feed" && selectedIndex >= 0) ensureRowVisible(selectedIndex, feedRows.length);
+  }, [activeTab, selectedIndex, selectedRowId, feedRows.length, visibleRows, ensureRowVisible]);
+
+  const tracking = useRef(mouseEnabled);
+  tracking.current = mouseEnabled;
+  const handleMouseEvent = useCallback(
+    (ev: MouseEvent) => {
+      if (!tracking.current || pendingGateRef.current || modelPickerOpenRef.current) return;
+      if (inspectedAgentRef.current) {
+        modalMouse.current?.(ev);
+        return;
+      }
+      if (modeRef.current === "compose") return;
+
+      if (ev.kind === "wheel_up" || ev.kind === "wheel_down") {
+        const increase = (ev.kind === "wheel_up") === (activeTabRef.current === "feed");
+        setScrollOffset((prev) =>
+          Math.max(0, Math.min(maxOffsetRef.current, prev + (increase ? 3 : -3))),
+        );
+        return;
+      }
+
+      if (ev.kind !== "left_press") return;
+
+      const topOffset = isFullScreenRef.current ? 0 : 1;
+      const stepperRow = 5 + topOffset;
+      const summaryRow = 6 + topOffset;
+      const detailsHeight = showDetailsRef.current ? detailsRef.current.height : 0;
+      const feedTabRow = 9 + topOffset + detailsHeight;
+      const feedStartRow = 11 + topOffset + detailsHeight;
+
+      // 1. Click on StagePipeline stepper bar → open Agent Modal for clicked stage
+      if (ev.y === stepperRow) {
+        const regions = computeStagePipelineHitRegions(stagesRef.current, nowMsRef.current, 1, termColumnsRef.current - 2);
+        const hit = regions.find((r) => ev.x >= r.startCol && ev.x <= r.endCol);
+        if (hit) {
+          openAgentModalForStageId(hit.stageId, "overview");
+        }
+        return;
+      }
+
+      // 2. Click on "[Ctrl+D] detalhes" on StagePipeline summary row
+      if (ev.y === summaryRow && ev.x < termColumnsRef.current && ev.x >= termColumnsRef.current - stringWidth(showDetailsRef.current ? "[Ctrl+D] ocultar" : "[Ctrl+D] detalhes")) {
+        setShowDetails((prev) => !prev);
+        return;
+      }
+
+      // 3. Click on a stage row inside the expanded StagePipeline details drawer
+      if (showDetailsRef.current && ev.y >= summaryRow + 1 && ev.y < summaryRow + 1 + detailsRef.current.stageCount) {
+        const stageItem = stagesRef.current[ev.y - (summaryRow + 1)];
+        if (stageItem) {
+          openAgentModalForStageId(stageItem.id, "overview");
+        }
+        return;
+      }
+
+      // 4. Click on ActivityFeed tabs ("Atividade" / "Artefatos")
+      if (ev.y === feedTabRow && artifactsCountRef.current > 0) {
+        const tab = clickedLabel(ev.x, 3, feedTabLabels(activeTabRef.current, artifactsCountRef.current));
+        if (tab === 0) {
+          activeTabRef.current = "feed";
+          setActiveTab("feed");
+          setScrollOffset(0);
+        } else if (tab === 1) {
+          activeTabRef.current = "artifacts";
+          setActiveTab("artifacts");
+          setScrollOffset(0);
+        }
+        return;
+      }
+
+      // 5. Click inside ActivityFeed rows
+      if (
+        activeTabRef.current === "feed" &&
+        ev.x >= 3 && ev.x <= termColumnsRef.current - 2 &&
+        ev.y >= feedStartRow &&
+        ev.y < feedStartRow + visibleRowsRef.current
+      ) {
+        const rows = feedRowsRef.current;
+        const maxOff = Math.max(0, rows.length - visibleRowsRef.current);
+        const clamped = Math.min(Math.max(0, scrollOffsetRef.current), maxOff);
+        const endIdx = rows.length - clamped;
+        const startIdx = Math.max(0, endIdx - visibleRowsRef.current);
+        const visibleSlice = rows.slice(startIdx, endIdx);
+        const clickedRow = visibleSlice[ev.y - feedStartRow];
+        if (!clickedRow) return;
+
+        if (clickedRow.kind === "stage") {
+          selectedRowIdRef.current = clickedRow.id;
+          setSelectedRowId(clickedRow.id);
+          const badgeWidth = clickedRow.badgeText ? stringWidth(clickedRow.badgeText) : 0;
+          const durWidth = clickedRow.durationText ? Math.max(5, stringWidth(clickedRow.durationText)) : 0;
+          const rightEdge = termColumnsRef.current - 2; // root paddingX(1) + feed paddingX(1)
+          const badgeEnd = rightEdge - (durWidth > 0 ? durWidth + 1 : 0);
+          const badgeStart = badgeEnd - badgeWidth + 1;
+          if (badgeWidth > 0 && ev.x >= badgeStart && ev.x <= badgeEnd) {
+            openAgentModalForStageKey(clickedRow.stageKey, "overview");
+          } else {
+            toggleStageExpanded(clickedRow.stageKey);
+          }
+          return;
+        }
+
+        if (clickedRow.kind === "stage_summary" || clickedRow.kind === "live_tool") {
+          const parentId = `stage:${clickedRow.stageKey}`;
+          selectedRowIdRef.current = parentId;
+          setSelectedRowId(parentId);
+          toggleStageExpanded(clickedRow.stageKey);
+          return;
+        }
+
+        if (clickedRow.kind === "tool") {
+          selectedRowIdRef.current = clickedRow.id;
+          setSelectedRowId(clickedRow.id);
+          toggleToolExpanded(`tool:${clickedRow.stageKey}:${clickedRow.toolCallId}`);
+          return;
+        }
+
+        if (clickedRow.kind === "tool_detail") {
+          if (clickedRow.isHint) {
+            openAgentModalForStageKey(clickedRow.stageKey, "actions", clickedRow.toolCallId);
+          } else {
+            toggleToolExpanded(`tool:${clickedRow.stageKey}:${clickedRow.toolCallId}`);
+          }
+        }
+      }
+    },
+    [
+      openAgentModalForStageId,
+      openAgentModalForStageKey,
+      toggleStageExpanded,
+      toggleToolExpanded,
+    ],
   );
 
   const startWorkflowRun = useCallback(
@@ -260,7 +616,16 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       setWorkflowName("Selecionando workflow...");
       setErrorMessage(null);
       setStages([]);
-      setEntries([]);
+      setStageRuns({});
+      setTimeline([]);
+      setExpandedStages(new Set());
+      setExpandedTools(new Set());
+      setSelectedRowId(undefined);
+      selectedRowIdRef.current = undefined;
+      setInspectedAgent(null);
+      inspectedAgentRef.current = null;
+      latestStageKeyByIdRef.current = {};
+      pendingStageSkillsRef.current = {};
       setArtifacts([]);
       setActiveTab("feed");
       setScrollOffset(0);
@@ -276,7 +641,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           ...runOptions,
           task: trimmed,
           workflowId: explicitWorkflowId,
-          signal: runOptions.signal ? AbortSignal.any([runOptions.signal, controller.signal]) : controller.signal,
+          signal: runOptions.signal
+            ? AbortSignal.any([runOptions.signal, controller.signal])
+            : controller.signal,
           defaultModel: override === null ? undefined : defaultModel,
           modelOverride: override ?? undefined,
           defaultReasoningEffort: defaultEffort,
@@ -312,23 +679,35 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           onError?.(error);
         });
     },
-    [engine, onComplete, onError, runOptions, override, defaultModel, selectedModel, effortOverride, defaultEffort, selectedEffort],
+    [
+      engine,
+      onComplete,
+      onError,
+      runOptions,
+      override,
+      defaultModel,
+      selectedModel,
+      effortOverride,
+      defaultEffort,
+      selectedEffort,
+    ],
   );
 
   const startWorkflowRunRef = useRef(startWorkflowRun);
   startWorkflowRunRef.current = startWorkflowRun;
 
   const handleGlobalInput = useCallback(
-    (
-      input: string,
-      key: Key,
-    ) => {
+    (input: string, key: Key) => {
       if (key.ctrl && input === "c") {
         exit();
         return;
       }
 
-      if (pendingGateRef.current || modelPickerOpenRef.current) {
+      if (key.ctrl && input === "t") {
+        setMouseEnabled((prev) => !prev);
+        return;
+      }
+      if (pendingGateRef.current || modelPickerOpenRef.current || inspectedAgentRef.current) {
         modalInput.current?.(input, key);
         return;
       }
@@ -373,6 +752,23 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         setShowDetails((prev) => !prev);
         return;
       }
+      if (key.ctrl && input === "o") {
+        const rows = feedRowsRef.current;
+        const selected = rows.find((r) => r.id === selectedRowIdRef.current);
+        if (selected && (selected.kind === "tool" || selected.kind === "tool_detail")) {
+          openAgentModalForStageKey(selected.stageKey, "actions", selected.toolCallId);
+          return;
+        }
+        if (selected && (selected.kind === "stage" || selected.kind === "stage_summary" || selected.kind === "live_tool")) {
+          openAgentModalForStageKey(selected.stageKey, "overview");
+          return;
+        }
+        const latestStageRow = [...rows].reverse().find((r): r is Extract<FeedRow, { kind: "stage" }> => r.kind === "stage");
+        if (latestStageRow) {
+          openAgentModalForStageKey(latestStageRow.stageKey, "overview");
+        }
+        return;
+      }
       if (key.tab && artifactsCountRef.current > 0) {
         const nextTab = activeTabRef.current === "feed" ? "artifacts" : "feed";
         activeTabRef.current = nextTab;
@@ -380,14 +776,116 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         setScrollOffset(0);
         return;
       }
-      if (key.upArrow || key.downArrow || key.pageUp || key.pageDown) {
+
+      // Feed selection & scrolling
+      if (activeTabRef.current === "feed") {
+        if (key.upArrow || key.downArrow) {
+          const rows = feedRowsRef.current;
+          const selectableIndices: number[] = [];
+          rows.forEach((r, idx) => {
+            if (r.selectable) selectableIndices.push(idx);
+          });
+          if (selectableIndices.length > 0) {
+            const curSelPos = selectableIndices.findIndex(
+              (idx) => rows[idx]!.id === selectedRowIdRef.current,
+            );
+            let nextSelPos: number;
+            if (curSelPos === -1) {
+              nextSelPos = key.upArrow ? selectableIndices.length - 1 : 0;
+            } else {
+              nextSelPos = Math.max(
+                0,
+                Math.min(selectableIndices.length - 1, curSelPos + (key.downArrow ? 1 : -1)),
+              );
+            }
+            const targetRowIdx = selectableIndices[nextSelPos]!;
+            const targetId = rows[targetRowIdx]!.id;
+            selectedRowIdRef.current = targetId;
+            setSelectedRowId(targetId);
+            ensureRowVisible(targetRowIdx, rows.length);
+            return;
+          }
+          setScrollOffset((prev) =>
+            Math.max(0, Math.min(maxOffsetRef.current, prev + (key.upArrow ? 1 : -1))),
+          );
+          return;
+        }
+        if (key.pageUp || key.pageDown) {
+          setScrollOffset((prev) =>
+            Math.max(0, Math.min(maxOffsetRef.current, prev + (key.pageUp ? 6 : -6))),
+          );
+          return;
+        }
+        if ((key.rightArrow || key.leftArrow) && composerInputRef.current.length === 0) {
+          const rows = feedRowsRef.current;
+          const selected = rows.find((r) => r.id === selectedRowIdRef.current);
+          if (!selected) {
+            const lastStage = [...rows].reverse().find((r): r is Extract<FeedRow, { kind: "stage" }> => r.kind === "stage");
+            if (lastStage && key.rightArrow) {
+              selectedRowIdRef.current = lastStage.id;
+              setSelectedRowId(lastStage.id);
+              setExpandedStages((prev) => new Set(prev).add(lastStage.stageKey));
+            }
+            return;
+          }
+          if (selected.kind === "stage") {
+            if (key.rightArrow) {
+              setExpandedStages((prev) => new Set(prev).add(selected.stageKey));
+            } else {
+              setExpandedStages((prev) => {
+                const next = new Set(prev);
+                next.delete(selected.stageKey);
+                return next;
+              });
+            }
+            return;
+          }
+          if (selected.kind === "tool") {
+            if (key.rightArrow) {
+              setExpandedTools((prev) => new Set(prev).add(selected.id));
+            } else if (expandedToolsRef.current.has(selected.id)) {
+              setExpandedTools((prev) => {
+                const next = new Set(prev);
+                next.delete(selected.id);
+                return next;
+              });
+            } else {
+              setExpandedStages((prev) => {
+                const next = new Set(prev);
+                next.delete(selected.stageKey);
+                return next;
+              });
+              const parentId = `stage:${selected.stageKey}`;
+              selectedRowIdRef.current = parentId;
+              setSelectedRowId(parentId);
+            }
+            return;
+          }
+        }
+      } else if (key.upArrow || key.downArrow || key.pageUp || key.pageDown) {
         const amount = key.pageUp || key.pageDown ? 6 : 1;
-        const increase = (key.upArrow || key.pageUp) === (activeTabRef.current === "feed");
-        setScrollOffset((prev) => Math.max(0, Math.min(maxOffsetRef.current, prev + (increase ? amount : -amount))));
+        const increase = key.downArrow || key.pageDown;
+        setScrollOffset((prev) =>
+          Math.max(0, Math.min(maxOffsetRef.current, prev + (increase ? amount : -amount))),
+        );
         return;
       }
 
       if (modeRef.current === "finished") {
+        if (key.return && composerInputRef.current.trim().length === 0 && activeTabRef.current === "feed") {
+          const rows = feedRowsRef.current;
+          const selected =
+            rows.find((r) => r.id === selectedRowIdRef.current) ??
+            [...rows].reverse().find((r): r is Extract<FeedRow, { kind: "stage" }> => r.kind === "stage");
+          if (selected?.kind === "stage") {
+            selectedRowIdRef.current = selected.id;
+            setSelectedRowId(selected.id);
+            toggleStageExpanded(selected.stageKey);
+          } else if (selected?.kind === "tool") {
+            toggleToolExpanded(selected.id);
+          }
+          return;
+        }
         if (!interactiveLoop) return;
         if (key.escape) {
           if (composerInputRef.current.length > 0) {
@@ -442,6 +940,18 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           setLastSentNote(msg);
           composerInputRef.current = "";
           setComposerInput("");
+        } else if (activeTabRef.current === "feed") {
+          const rows = feedRowsRef.current;
+          const selected =
+            rows.find((r) => r.id === selectedRowIdRef.current) ??
+            [...rows].reverse().find((r): r is Extract<FeedRow, { kind: "stage" }> => r.kind === "stage");
+          if (selected?.kind === "stage") {
+            selectedRowIdRef.current = selected.id;
+            setSelectedRowId(selected.id);
+            toggleStageExpanded(selected.stageKey);
+          } else if (selected?.kind === "tool") {
+            toggleToolExpanded(selected.id);
+          }
         }
         return;
       }
@@ -455,37 +965,50 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         setComposerInput(composerInputRef.current);
       }
     },
-    [engine, exit, interactiveLoop],
+    [
+      engine,
+      ensureRowVisible,
+      exit,
+      interactiveLoop,
+      openAgentModalForStageKey,
+      toggleStageExpanded,
+      toggleToolExpanded,
+    ],
   );
 
-  useInput(handleGlobalInput);
+  const mouseInput = useMemo(() => createMouseInput(handleGlobalInput, handleMouseEvent),
+    [handleGlobalInput, handleMouseEvent]);
+  useEffect(() => mouseInput.dispose, [mouseInput]);
+  useInput(mouseInput.handle);
 
   useEffect(() => {
     const unsubscribe = engine.subscribe((event: HarnessEvent) => {
       switch (event.type) {
         case "workflow.started":
+          seenUsage.current.clear();
+          activeStageKeys.current.clear();
           setWorkflowId(event.workflowId);
           setWorkflowName(event.workflowName);
           setComplexity(event.complexity);
           setStatus("running");
-          stageTitlesRef.current = Object.fromEntries(
-            event.stages.map((s) => [s.id, s.title]),
-          );
+          stageTitlesRef.current = Object.fromEntries(event.stages.map((s) => [s.id, s.title]));
+          stageGatesRef.current = Object.fromEntries(event.stages.map((s) => [s.id, s.gate]));
           setStages(
             event.stages.map((s) => ({
               ...s,
               status: "pending",
             })),
           );
-          pushEntry(
-            "info",
-            "workflow",
-            `Iniciado "${event.workflowName}" (${complexityLabels[event.complexity]})`,
-          );
           break;
 
         case "stage.started": {
           const startedAtMs = Date.now();
+          const stageKey = `${event.stageId}#${event.attempt}`;
+          latestStageKeyByIdRef.current[event.stageId] = stageKey;
+          activeStageKeys.current.set(event.stageId, stageKey);
+          const bufferedSkills = pendingStageSkillsRef.current[event.stageId] ?? [];
+          delete pendingStageSkillsRef.current[event.stageId];
+
           setActiveAgent(event.agentId);
           setActiveStageModel(event.model);
           setActiveEffort(event.reasoningEffort);
@@ -505,13 +1028,25 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
                 : s,
             ),
           );
-          pushEntry(
-            "info",
-            "etapa",
-            `Iniciando "${event.stageTitle}" com agente ${event.agentId}${
-              event.model ? ` [${event.model}]` : ""
-            } (tentativa #${event.attempt})`,
-          );
+          const record = createStageRunRecord({
+            stageId: event.stageId,
+            stageTitle: event.stageTitle,
+            agentId: event.agentId,
+            attempt: event.attempt,
+            gate: stageGatesRef.current[event.stageId] ?? "none",
+            model: event.model,
+            reasoningEffort: event.reasoningEffort,
+            requiredSkills: event.requiredSkills,
+            optionalSkills: event.optionalSkills,
+            startedAtMs,
+          });
+          record.loadedSkills = bufferedSkills;
+          if (inspectedAgentRef.current?.stageKey === `${event.stageId}#0`) {
+            openAgentModalForStageKey(stageKey, inspectedAgentRef.current.tab);
+          }
+          setStageRuns((prev) => ({ ...prev, [stageKey]: record }));
+          const tlId = `tl-${++entryCounterRef.current}`;
+          setTimeline((prev) => [...prev.slice(-199), { kind: "stage", id: tlId, stageKey }]);
           break;
         }
 
@@ -521,13 +1056,28 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             setLoadedAgents((prev) => (prev.includes(r.id) ? prev : [...prev, r.id]));
           } else {
             setLoadedSkills((prev) => (prev.includes(r.id) ? prev : [...prev, r.id]));
+            const stageKey = activeStageKeys.current.get(r.stageId);
+            const skillEntry = { id: r.id, trigger: r.trigger, fromCache: r.fromCache };
+            if (stageKey) {
+              setStageRuns((prev) => {
+                const current = prev[stageKey];
+                if (!current || current.loadedSkills.some((s) => s.id === r.id)) return prev;
+                return {
+                  ...prev,
+                  [stageKey]: {
+                    ...current,
+                    loadedSkills: [...current.loadedSkills, skillEntry],
+                  },
+                };
+              });
+            } else {
+              const list = pendingStageSkillsRef.current[r.stageId] ?? [];
+              if (!list.some((s) => s.id === r.id)) {
+                list.push(skillEntry);
+                pendingStageSkillsRef.current[r.stageId] = list;
+              }
+            }
           }
-          pushEntry(
-            r.kind === "skill" ? "skill" : "info",
-            r.kind === "skill" ? "skill" : "agente",
-            `${r.id} (${r.fromCache ? "cache" : "sob demanda"})`,
-            triggerLabel(r.trigger),
-          );
           break;
         }
 
@@ -535,67 +1085,254 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           setStreamingText((prev) => (prev + event.content).slice(-500));
           break;
 
-        case "agent.message":
+        case "agent.message": {
           setStreamingText("");
-          pushEntry(
-            "agent",
-            event.agentId,
-            event.content.replace(/\s+/g, " ").slice(0, 110),
-          );
+          const stageKey = latestStageKeyByIdRef.current[event.stageId];
+          const summary = summarizeMessageText(event.content);
+          if (stageKey && summary) {
+            setStageRuns((prev) => {
+              const current = prev[stageKey];
+              if (!current) return prev;
+              return {
+                ...prev,
+                [stageKey]: {
+                  ...current,
+                  outputSummary: summary,
+                },
+              };
+            });
+          }
           break;
+        }
 
-        case "tool.started":
-          pushEntry("tool", "ferramenta", `${event.toolName} ${event.argsSummary ?? ""}`.trim());
+        case "tool.started": {
+          const stageKey = latestStageKeyByIdRef.current[event.stageId];
+          if (!stageKey) break;
+          setStageRuns((prev) => {
+            const current = prev[stageKey];
+            if (!current) return prev;
+            const nextTool = {
+              toolCallId: event.toolCallId,
+              stageKey,
+              stageId: event.stageId,
+              agentId: event.agentId,
+              toolName: event.toolName,
+              toolTitle: event.toolTitle,
+              args: event.args,
+              argsSummary: event.argsSummary,
+              displayCommand: event.displayCommand,
+              readOnly: event.readOnly,
+              mcpServer: event.mcpServer,
+              status: "running" as const,
+              startedAtMs: Date.now(),
+            };
+            const existingIdx = current.tools.findIndex((t) => t.toolCallId === event.toolCallId);
+            if (existingIdx >= 0) return prev;
+            const tools = [...current.tools, nextTool];
+            return {
+              ...prev,
+              [stageKey]: withToolHistory(current, tools),
+            };
+          });
           break;
+        }
 
-        case "tool.completed":
-          pushEntry(
-            event.success ? "tool" : "error",
-            "ferramenta",
-            event.toolName,
-            event.success ? "ok" : `erro: ${event.error ?? "falhou"}`,
-          );
+        case "tool.completed": {
+          const stageKey = latestStageKeyByIdRef.current[event.stageId];
+          if (!stageKey) break;
+          setStageRuns((prev) => {
+            const current = prev[stageKey];
+            if (!current) return prev;
+            const now = Date.now();
+            const existingIdx = current.tools.findIndex((t) => t.toolCallId === event.toolCallId);
+            if (existingIdx >= 0 && current.tools[existingIdx]?.status !== "running") return prev;
+            const tools =
+              existingIdx >= 0
+                ? current.tools.map((t, idx) =>
+                    idx === existingIdx
+                      ? {
+                          ...t,
+                          status: event.success ? ("ok" as const) : ("error" as const),
+                          durationMs: event.durationMs ?? Math.max(0, now - t.startedAtMs),
+                          resultSummary: event.resultSummary ?? t.resultSummary,
+                          detailedOutput: event.detailedOutput ?? t.detailedOutput,
+                          fileEdits: event.fileEdits ?? t.fileEdits,
+                          error: event.error,
+                        }
+                      : t,
+                  )
+                : [
+                    ...current.tools,
+                    {
+                      toolCallId: event.toolCallId,
+                      stageKey,
+                      stageId: event.stageId,
+                      agentId: event.agentId,
+                      toolName: event.toolName,
+                      status: event.success ? ("ok" as const) : ("error" as const),
+                      startedAtMs: now,
+                      durationMs: event.durationMs,
+                      resultSummary: event.resultSummary,
+                      detailedOutput: event.detailedOutput,
+                      fileEdits: event.fileEdits,
+                      error: event.error,
+                    },
+                  ];
+            return {
+              ...prev,
+              [stageKey]: withToolHistory(current, tools),
+            };
+          });
           break;
+        }
 
-        case "skill.invoked":
+        case "context.updated": {
+          const stageKey = latestStageKeyByIdRef.current[event.stageId];
+          if (!stageKey) break;
+          setStageRuns((prev) => {
+            const current = prev[stageKey];
+            if (!current || event.agentId !== current.agentId) return prev;
+            return {
+              ...prev,
+              [stageKey]: {
+                ...current,
+                contextWindow: {
+                  currentTokens: event.currentTokens,
+                  tokenLimit: event.tokenLimit,
+                  systemTokens: event.systemTokens,
+                  toolDefinitionsTokens: event.toolDefinitionsTokens,
+                  conversationTokens: event.conversationTokens,
+                  messagesLength: event.messagesLength,
+                  compactions: current.compactions ?? 0,
+                  estimated: false,
+                },
+              },
+            };
+          });
+          break;
+        }
+
+        case "context.compacted": {
+          const stageKey = latestStageKeyByIdRef.current[event.stageId];
+          if (!stageKey) break;
+          setStageRuns((prev) => {
+            const current = prev[stageKey];
+            if (!current || event.agentId !== current.agentId) return prev;
+            const prevCtx = current.contextWindow;
+            const nextCompactions = (current.compactions ?? 0) + 1;
+            const nextLimit = prevCtx?.tokenLimit ?? event.tokenLimit ?? 0;
+            if (!event.success) return prev;
+            const nextTokens = event.currentTokens ?? prevCtx?.currentTokens;
+            return {
+              ...prev,
+              [stageKey]: {
+                ...current,
+                compactions: nextCompactions,
+                contextWindow:
+                  nextLimit > 0 && nextTokens !== undefined
+                    ? {
+                        ...prevCtx,
+                        currentTokens: nextTokens,
+                        tokenLimit: nextLimit,
+                        systemTokens: event.systemTokens ?? prevCtx?.systemTokens,
+                        conversationTokens: event.conversationTokens ?? prevCtx?.conversationTokens,
+                        compactions: nextCompactions,
+                        estimated: false,
+                      }
+                    : prevCtx,
+              },
+            };
+          });
+          break;
+        }
+
+        case "skill.invoked": {
           setLoadedSkills((prev) =>
             prev.includes(event.skillName) ? prev : [...prev, event.skillName],
           );
-          pushEntry("skill", "skill", `${event.skillName} invocada`, triggerLabel(event.trigger));
+          const stageKey = latestStageKeyByIdRef.current[event.stageId];
+          if (stageKey) {
+            setStageRuns((prev) => {
+              const current = prev[stageKey];
+              if (!current || current.invokedSkills.includes(event.skillName)) return prev;
+              return {
+                ...prev,
+                [stageKey]: {
+                  ...current,
+                  invokedSkills: [...current.invokedSkills, event.skillName],
+                },
+              };
+            });
+          }
           break;
+        }
 
-        case "subagent.started":
-          pushEntry("info", "subagent", `Delegado para ${event.displayName} (${event.agentName})`);
+        case "subagent.started": {
+          const stageKey = latestStageKeyByIdRef.current[event.stageId];
+          if (!stageKey) break;
+          setStageRuns((prev) => {
+            const current = prev[stageKey];
+            if (!current) return prev;
+            return {
+              ...prev,
+              [stageKey]: {
+                ...current,
+                subagents: [
+                  ...current.subagents,
+                  { toolCallId: event.toolCallId, name: event.agentName, displayName: event.displayName, status: "running" },
+                ],
+              },
+            };
+          });
           break;
+        }
 
-        case "subagent.completed":
-          pushEntry(
-            event.success ? "info" : "error",
-            "subagente",
-            event.agentName,
-            event.success ? "concluído" : "cancelado/falhou",
-          );
+        case "subagent.completed": {
+          const stageKey = latestStageKeyByIdRef.current[event.stageId];
+          if (!stageKey) break;
+          setStageRuns((prev) => {
+            const current = prev[stageKey];
+            if (!current) return prev;
+            const index = current.subagents.findIndex((sub) =>
+              sub.status === "running" && (event.toolCallId ? sub.toolCallId === event.toolCallId : sub.name === event.agentName));
+            return {
+              ...prev,
+              [stageKey]: {
+                ...current,
+                subagents: current.subagents.map((s, i) =>
+                  i === index
+                    ? { ...s, status: event.success ? "ok" : "error" }
+                    : s,
+                ),
+              },
+            };
+          });
           break;
+        }
 
-        case "gate.requested":
+        case "gate.requested": {
           setStatus("awaiting_approval");
           setStages((prev) =>
             prev.map((s) =>
               s.id === event.request.stageId ? { ...s, status: "awaiting_approval" } : s,
             ),
           );
-          pushEntry(
-            "decision",
-            "aprovação",
-            `${event.request.stageTitle} aguardando aprovação humana`,
-          );
+          const stageKey = latestStageKeyByIdRef.current[event.request.stageId];
+          if (stageKey) {
+            setStageRuns((prev) => {
+              const current = prev[stageKey];
+              if (!current) return prev;
+              return { ...prev, [stageKey]: { ...current, status: "awaiting_approval" } };
+            });
+          }
           break;
+        }
 
         case "gate.resolved":
           gateResolverRef.current = null;
           setPendingGate(null);
           setStatus("running");
-          pushEntry(
+          pushTimelineEvent(
             "decision",
             "aprovação",
             `${stageTitlesRef.current[event.stageId] ?? event.stageId}: ${decisionLabels[event.decision.action]}${
@@ -605,34 +1342,79 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           break;
 
         case "human.intervention":
-          pushEntry("intervention", "você", event.message, "injetado");
+          pushTimelineEvent("intervention", "você", event.message, "injetado");
           break;
 
         case "usage.recorded": {
+          if (event.usageId) {
+            const id = JSON.stringify([event.sourceSessionId, event.usageId]);
+            if (seenUsage.current.has(id)) break;
+            seenUsage.current.add(id);
+          }
           setSessionUsage((prev) => accumulateUsage(prev, event));
+          const stageKey = latestStageKeyByIdRef.current[event.stageId];
+          if (stageKey) {
+            setStageRuns((prev) => {
+              const current = prev[stageKey];
+              if (!current) return prev;
+              const nextUsage = accumulateUsage(current.usage, event);
+              return {
+                ...prev,
+                [stageKey]: {
+                  ...current,
+                  model: event.agentId === current.agentId ? event.model ?? current.model : current.model,
+                  usage: nextUsage,
+                  lastInputTokens: event.agentId === current.agentId && event.inputTokens > 0
+                    ? event.inputTokens : current.lastInputTokens,
+                },
+              };
+            });
+          }
           break;
         }
 
-        case "stage.completed":
+        case "stage.completed": {
+          const nextStatus =
+            event.result.status === "passed"
+              ? "completed"
+              : event.result.status === "skipped"
+                ? "skipped"
+                : "failed";
           setStages((prev) =>
-            prev.map((s) => {
-              if (s.id !== event.result.stageId) return s;
-              const nextStatus =
-                event.result.status === "passed"
-                  ? "completed"
-                  : event.result.status === "skipped"
-                    ? "skipped"
-                    : "failed";
-              return {
-                ...s,
+            prev.map((s) =>
+              s.id === event.result.stageId
+                ? {
+                    ...s,
+                    status: nextStatus,
+                    durationMs: event.result.durationMs,
+                    attempt: event.result.attempt,
+                  }
+                : s,
+            ),
+          );
+          const stageKey = `${event.result.stageId}#${event.result.attempt}`;
+          if (activeStageKeys.current.get(event.result.stageId) === stageKey) {
+            activeStageKeys.current.delete(event.result.stageId);
+          }
+          setStageRuns((prev) => {
+            const current = prev[stageKey];
+            if (!current) return prev;
+            return {
+              ...prev,
+              [stageKey]: {
+                ...current,
                 status: nextStatus,
                 durationMs: event.result.durationMs,
-                attempt: event.result.attempt,
-              };
-            }),
-          );
+                invokedSkills: Array.from(
+                  new Set([...current.invokedSkills, ...event.result.invokedSkills]),
+                ),
+                output: event.result.output,
+                outputSummary: current.outputSummary ?? summarizeMessageText(event.result.output),
+                error: event.result.error,
+              },
+            };
+          });
           if (event.result.error) {
-            pushEntry("error", "etapa", event.result.error);
             setErrorMessage(event.result.error);
           } else {
             setErrorMessage(null);
@@ -652,20 +1434,27 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             ]);
           }
           break;
+        }
 
         case "workflow.completed":
           setStatus(event.state.status);
           if (event.state.status === "failed") {
             const last = event.state.stageResults.at(-1);
-            setErrorMessage(last?.error || (last?.status === "failed" && last.output) ||
-              "Limite de etapas ou tentativas atingido. Revise o workflow e tente novamente.");
+            setErrorMessage(
+              last?.error ||
+                (last?.status === "failed" && last.output) ||
+                "Limite de etapas ou tentativas atingido. Revise o workflow e tente novamente.",
+            );
           }
-          setStages((prev) => prev.map((stage) => ({
-            ...stage, status: event.state.stageStatuses[stage.id] ?? stage.status,
-          })));
+          setStages((prev) =>
+            prev.map((stage) => ({
+              ...stage,
+              status: event.state.stageStatuses[stage.id] ?? stage.status,
+            })),
+          );
           setActiveAgent(undefined);
           setStreamingText("");
-          pushEntry(
+          pushTimelineEvent(
             event.state.status === "completed" ? "decision" : "error",
             "workflow",
             `Finalizado com status: ${statusLabels[event.state.status]}`,
@@ -682,7 +1471,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     return () => {
       unsubscribe();
     };
-  }, [engine, hasInitialTask, pushEntry, runOptions.task, runOptions.workflowId]);
+  }, [engine, hasInitialTask, openAgentModalForStageKey, pushTimelineEvent, runOptions.task, runOptions.workflowId]);
 
   const handleResolveGate = (decision: GateDecision) => {
     const resolver = gateResolverRef.current;
@@ -703,9 +1492,10 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     }
     if (persist && onSaveDefaultModel) {
       setModelStatusNote("salvando...");
-      Promise.resolve().then(() => effort
-        ? onSaveDefaultModel(modelId ?? null, effort)
-        : onSaveDefaultModel(modelId ?? null))
+      Promise.resolve()
+        .then(() =>
+          effort ? onSaveDefaultModel(modelId ?? null, effort) : onSaveDefaultModel(modelId ?? null),
+        )
         .then((result) => {
           if (version !== saveVersion.current) return;
           if (result) {
@@ -715,7 +1505,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           setModelStatusNote("salvo em .devx/config.toml");
         })
         .catch(() => {
-          if (version === saveVersion.current) setModelStatusNote("falha ao salvar, aplicado nesta sessão");
+          if (version === saveVersion.current)
+            setModelStatusNote("falha ao salvar, aplicado nesta sessão");
         });
     } else {
       setModelStatusNote(persist ? "aplicado nesta sessão" : "somente esta execução");
@@ -744,6 +1535,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     : {
         paddingX: 1,
         paddingY: 1,
+        ...(bounded && mouseEnabled ? { height: frameHeight(termRows), overflow: "hidden" as const } : {}),
       };
 
   if (pendingGate) {
@@ -765,7 +1557,12 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         <Text dimColor wrap="truncate-end">
           Sob demanda: {pendingGate.loadedSkills.join(", ")}
         </Text>
-        <Box flexDirection="column" flexGrow={isFullScreen ? 1 : 0} flexBasis={isFullScreen ? 0 : undefined} overflow="hidden">
+        <Box
+          flexDirection="column"
+          flexGrow={isFullScreen ? 1 : 0}
+          flexBasis={isFullScreen ? 0 : undefined}
+          overflow="hidden"
+        >
           <ApprovalPrompt
             modalInput={modalInput}
             maxPreviewLines={gateRows}
@@ -776,6 +1573,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       </Box>
     );
   }
+
+  const inspectedStageRun = inspectedAgent ? stageRuns[inspectedAgent.stageKey] : undefined;
 
   return (
     <Box flexDirection="column" {...rootBoxProps}>
@@ -794,7 +1593,12 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       />
 
       {mode === "compose" ? (
-        <Box flexDirection="column" flexGrow={isFullScreen ? 1 : 0} flexBasis={isFullScreen ? 0 : undefined} overflow="hidden">
+        <Box
+          flexDirection="column"
+          flexGrow={isFullScreen ? 1 : 0}
+          flexBasis={isFullScreen ? 0 : undefined}
+          overflow="hidden"
+        >
           {modelPickerOpen ? (
             <ModelPicker
               models={modelsCatalog}
@@ -826,10 +1630,34 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             />
           )}
         </Box>
+      ) : inspectedAgent && inspectedStageRun ? (
+        <Box
+          flexDirection="column"
+          flexGrow={isFullScreen ? 1 : 0}
+          flexBasis={isFullScreen ? 0 : undefined}
+          overflow="hidden"
+        >
+          <AgentModal
+            stageRun={inspectedStageRun}
+            initialTab={inspectedAgent.tab}
+            initialToolCallId={inspectedAgent.toolCallId}
+            workingDirectory={runOptions.workingDirectory}
+            spinnerFrame={SPINNER_FRAMES[spinnerIdx]}
+            nowMs={nowMs}
+            maxContentLines={agentModalRows}
+            modalInput={modalInput}
+            modalMouse={modalMouse}
+            topRow={isFullScreen ? 4 : 5}
+            onClose={() => {
+              inspectedAgentRef.current = null;
+              setInspectedAgent(null);
+            }}
+          />
+        </Box>
       ) : (
         <>
           <StagePipeline
-            detailRows={isFullScreen ? layout.detailRows : undefined}
+            detailRows={detailRows}
             stages={stages}
             loadedAgents={loadedAgents}
             loadedSkills={loadedSkills}
@@ -841,13 +1669,20 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             usage={sessionUsage}
           />
 
-          <Box flexDirection="column" flexGrow={isFullScreen ? 1 : 0} flexBasis={isFullScreen ? 0 : undefined} overflow="hidden">
+          <Box
+            flexDirection="column"
+            flexGrow={isFullScreen ? 1 : 0}
+            flexBasis={isFullScreen ? 0 : undefined}
+            overflow="hidden"
+          >
             <ActivityFeed
-              streamRows={isFullScreen ? layout.streamRows : undefined}
+              streamRows={bounded ? layout.streamRows : undefined}
               maxVisible={visibleRows}
-              entries={entries}
+              rows={feedRows}
+              selectedRowId={selectedRowId}
               streamingText={streamingText}
               activeAgent={activeAgent}
+              spinnerFrame={SPINNER_FRAMES[spinnerIdx]}
               artifacts={artifacts}
               activeTab={activeTab}
               scrollOffset={scrollOffset}
@@ -870,6 +1705,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             hasArtifacts={artifacts.length > 0}
             activeTab={activeTab}
             showDetails={showDetails}
+            mouseEnabled={mouseEnabled}
           />
         </>
       )}

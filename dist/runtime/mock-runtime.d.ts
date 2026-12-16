@@ -14,10 +14,33 @@ export interface ScriptedStageBehavior {
      */
     tools?: Array<{
         name: string;
+        toolTitle?: string;
+        args?: unknown;
         argsSummary?: string;
+        displayCommand?: string;
+        readOnly?: boolean;
+        mcpServer?: string;
         success?: boolean;
+        durationMs?: number;
+        resultSummary?: string;
+        detailedOutput?: string;
+        fileEdits?: Array<{
+            kind: string;
+            path: string;
+        }>;
         error?: string;
     }>;
+    /**
+     * Optional simulated context window usage emitted during the stage.
+     */
+    contextWindow?: {
+        currentTokens: number;
+        tokenLimit: number;
+        systemTokens?: number;
+        toolDefinitionsTokens?: number;
+        conversationTokens?: number;
+        messagesLength?: number;
+    };
     /**
      * Simulates subagent delegation events during the stage.
      */

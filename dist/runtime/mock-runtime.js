@@ -49,7 +49,12 @@ export class MockAgentRuntime {
                 agentId: request.agent.id,
                 toolCallId,
                 toolName: tool.name,
+                toolTitle: tool.toolTitle,
+                args: tool.args,
                 argsSummary: tool.argsSummary,
+                displayCommand: tool.displayCommand,
+                readOnly: tool.readOnly,
+                mcpServer: tool.mcpServer,
             });
             if (delayMs > 0)
                 await sleep(delayMs);
@@ -61,6 +66,10 @@ export class MockAgentRuntime {
                 toolCallId,
                 toolName: tool.name,
                 success: tool.success ?? true,
+                durationMs: tool.durationMs ?? (delayMs > 0 ? delayMs : 12),
+                resultSummary: tool.resultSummary,
+                detailedOutput: tool.detailedOutput,
+                fileEdits: tool.fileEdits,
                 error: tool.error,
             });
         }
@@ -117,6 +126,15 @@ export class MockAgentRuntime {
             cacheReadTokens: 0,
             reasoningTokens: 0,
         });
+        if (behavior.contextWindow) {
+            request.emit({
+                type: "context.updated",
+                timestamp: new Date().toISOString(),
+                stageId: request.stageId,
+                agentId: request.agent.id,
+                ...behavior.contextWindow,
+            });
+        }
         return {
             status: behavior.status ?? "passed",
             output,

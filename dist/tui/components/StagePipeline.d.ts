@@ -24,4 +24,10 @@ export interface StagePipelineProps {
     usage?: UsageMetrics;
     detailRows?: number;
 }
+export declare function pipelineDetails(count: number, limit: number, columns: number, usage?: UsageMetrics): {
+    usageLines: string[];
+    contextRows: number;
+    stageCount: number;
+    height: number;
+};
 export declare const StagePipeline: React.FC<StagePipelineProps>;

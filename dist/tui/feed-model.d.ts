@@ -1,0 +1,157 @@
+import type { ContextWindowUsage, GateMode, StageStatus, ToolFileEdit, UsageMetrics } from "../core/types.js";
+import type { StageSummaryItem } from "./components/StagePipeline.js";
+export interface ToolCallRecord {
+    toolCallId: string;
+    stageKey: string;
+    stageId: string;
+    agentId: string;
+    toolName: string;
+    toolTitle?: string;
+    args?: unknown;
+    argsSummary?: string;
+    displayCommand?: string;
+    readOnly?: boolean;
+    mcpServer?: string;
+    status: "running" | "ok" | "error";
+    startedAtMs: number;
+    durationMs?: number;
+    resultSummary?: string;
+    detailedOutput?: string;
+    fileEdits?: ToolFileEdit[];
+    error?: string;
+}
+export interface SubagentRunRecord {
+    toolCallId?: string;
+    name: string;
+    displayName: string;
+    status: "running" | "ok" | "error";
+}
+export interface StageRunRecord {
+    key: string;
+    stageId: string;
+    stageTitle: string;
+    agentId: string;
+    attempt: number;
+    gate: GateMode;
+    model?: string;
+    reasoningEffort?: string;
+    status: StageStatus;
+    startedAtMs: number;
+    durationMs?: number;
+    requiredSkills: string[];
+    optionalSkills: string[];
+    loadedSkills: Array<{
+        id: string;
+        trigger: string;
+        fromCache: boolean;
+    }>;
+    invokedSkills: string[];
+    subagents: SubagentRunRecord[];
+    tools: ToolCallRecord[];
+    omittedTools?: number;
+    outputSummary?: string;
+    output?: string;
+    error?: string;
+    usage: UsageMetrics;
+    compactions?: number;
+    lastInputTokens?: number;
+    contextWindow?: ContextWindowUsage;
+}
+export type FeedTimelineItem = {
+    kind: "stage";
+    id: string;
+    stageKey: string;
+} | {
+    kind: "event";
+    id: string;
+    entryKind: "info" | "decision" | "intervention" | "error";
+    label: string;
+    detail: string;
+    meta?: string;
+};
+export type FeedRow = {
+    id: string;
+    kind: "stage";
+    stageKey: string;
+    stage: StageRunRecord;
+    expanded: boolean;
+    selectable: true;
+    summaryText: string;
+    badgeText?: string;
+    badgeColor?: "gray" | "green" | "yellow" | "red";
+    durationText: string;
+} | {
+    id: string;
+    kind: "stage_summary";
+    stageKey: string;
+    text: string;
+    isError?: boolean;
+    selectable: false;
+} | {
+    id: string;
+    kind: "live_tool";
+    stageKey: string;
+    text: string;
+    selectable: false;
+} | {
+    id: string;
+    kind: "tool";
+    stageKey: string;
+    toolCallId: string;
+    tool: ToolCallRecord;
+    verb: string;
+    target: string;
+    durationText: string;
+    expanded: boolean;
+    selectable: true;
+} | {
+    id: string;
+    kind: "tool_detail";
+    stageKey: string;
+    toolCallId: string;
+    text: string;
+    isHint?: boolean;
+    selectable: false;
+} | {
+    id: string;
+    kind: "event";
+    entryKind: "info" | "decision" | "intervention" | "error";
+    label: string;
+    detail: string;
+    meta?: string;
+    selectable: false;
+};
+export declare function createStageRunRecord(params: {
+    stageId: string;
+    stageTitle: string;
+    agentId: string;
+    attempt: number;
+    gate: GateMode;
+    model?: string;
+    reasoningEffort?: string;
+    requiredSkills: string[];
+    optionalSkills: string[];
+    startedAtMs?: number;
+}): StageRunRecord;
+export declare function buildFeedRows(params: {
+    timeline: FeedTimelineItem[];
+    stageRuns: Record<string, StageRunRecord>;
+    expandedStages: ReadonlySet<string>;
+    expandedTools: ReadonlySet<string>;
+    workingDirectory?: string;
+    nowMs?: number;
+}): FeedRow[];
+export interface StageHitRegion {
+    stageId: string;
+    /** 1-based inclusive start column */
+    startCol: number;
+    /** 1-based inclusive end column */
+    endCol: number;
+}
+/**
+ * Computes exact 1-based terminal column ranges for each stage in the
+ * 1-line StagePipeline stepper so mouse clicks open the exact clicked stage.
+ */
+export declare function computeStagePipelineHitRegions(stages: StageSummaryItem[], nowMs?: number, leftPadding?: number, width?: number): StageHitRegion[];
+export declare function withToolHistory(stage: StageRunRecord, tools: ToolCallRecord[], limit?: number): StageRunRecord;
+export declare function stageToolSummary(stage: StageRunRecord): string;

@@ -1,25 +1,27 @@
 import { jsxs as _jsxs, jsx as _jsx, Fragment as _Fragment } from "react/jsx-runtime";
 import { decisionLabels } from "../core/labels.js";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Box, Text, useApp, useInput } from "ink";
 import { Header } from "./components/Header.js";
 import { StagePipeline } from "./components/StagePipeline.js";
 import { ActivityFeed, } from "./components/ActivityFeed.js";
+import { AgentModal } from "./components/AgentModal.js";
 import { ApprovalPrompt } from "./components/ApprovalPrompt.js";
 import { ComposeView } from "./components/ComposeView.js";
 import { InteractiveComposer } from "./components/InteractiveComposer.js";
 import { ModelPicker } from "./components/ModelPicker.js";
 import { renderTui } from "./run-tui.js";
 import { feedLayout, frameHeight, useTerminalSize } from "./input.js";
+import { buildFeedRows, } from "./feed-model.js";
 import { FALLBACK_COPILOT_MODELS } from "../runtime/copilot-runtime.js";
 const MOCK_USAGE = {
     aiCredits: 0.142,
     aiCreditsReportedCalls: 4,
     aiCreditsStatus: "complete",
     premiumCost: 0,
-    inputTokens: 12_400,
+    inputTokens: 48_200,
     outputTokens: 3_150,
-    cacheReadTokens: 6_200,
+    cacheReadTokens: 32_800,
     reasoningTokens: 980,
     calls: 4,
 };
@@ -73,14 +75,6 @@ const MOCK_DONE_STAGES = [
     { id: "test", title: "Testar e Verificar", agent: "tester", gate: "none", status: "completed", durationMs: 15000, attempt: 1 },
     { id: "review", title: "Revisão de Código", agent: "reviewer", gate: "approval", status: "completed", durationMs: 9000, attempt: 1 },
 ];
-const MOCK_ENTRIES = [
-    { id: "1", kind: "decision", label: "aprovação", detail: "Analisar e Planejar: aprovar" },
-    { id: "2", kind: "info", label: "etapa", detail: 'Iniciando "Desenvolver" com agente developer (tentativa #1)' },
-    { id: "3", kind: "skill", label: "skill", detail: "typescript-engineering (sob demanda)", meta: "exigida pela etapa" },
-    { id: "4", kind: "tool", label: "ferramenta", detail: "read_file src/reports/exporter.ts", meta: "ok" },
-    { id: "5", kind: "tool", label: "ferramenta", detail: "write_file src/reports/csv-exporter.ts (+94 linhas)", meta: "ok" },
-    { id: "6", kind: "intervention", label: "você", detail: 'Use ";" como delimitador padrão para Excel PT-BR', meta: "injetado" },
-];
 const MOCK_PLAN_OUTPUT = [
     "## 1. Arquivos Impactados",
     "  • src/reports/csv-exporter.ts (novo) — serializador RFC 4180 + BOM UTF-8",
@@ -102,6 +96,159 @@ const MOCK_PLAN_OUTPUT = [
     "  • Isolado em módulo novo; flag de formato preserva exportadores atuais.",
     "  • Zero dependências externas adicionadas.",
 ].join("\n");
+const MOCK_STAGE_RUNS = {
+    "plan#1": {
+        key: "plan#1",
+        stageId: "plan",
+        stageTitle: "Analisar e Planejar",
+        agentId: "planner",
+        attempt: 1,
+        gate: "approval",
+        model: "claude-sonnet-4.5",
+        reasoningEffort: "high",
+        status: "completed",
+        startedAtMs: Date.now() - 42_000,
+        durationMs: 12_000,
+        requiredSkills: ["repo-analysis", "implementation-planning"],
+        optionalSkills: [],
+        loadedSkills: [
+            { id: "repo-analysis", trigger: "stage-required", fromCache: false },
+            { id: "implementation-planning", trigger: "stage-required", fromCache: false },
+        ],
+        invokedSkills: ["repo-analysis", "implementation-planning"],
+        subagents: [],
+        tools: [
+            {
+                toolCallId: "tc-1",
+                stageKey: "plan#1",
+                stageId: "plan",
+                agentId: "planner",
+                toolName: "glob",
+                args: { pattern: "src/reports/**/*.ts" },
+                status: "ok",
+                startedAtMs: Date.now() - 40_000,
+                durationMs: 14,
+                resultSummary: "3 arquivos encontrados",
+            },
+            {
+                toolCallId: "tc-2",
+                stageKey: "plan#1",
+                stageId: "plan",
+                agentId: "planner",
+                toolName: "view",
+                args: { path: "src/reports/exporter.ts", view_range: [1, 140] },
+                status: "ok",
+                startedAtMs: Date.now() - 38_000,
+                durationMs: 18,
+                resultSummary: "140 linhas lidas",
+            },
+        ],
+        outputSummary: "Plano concluído com 3 arquivos impactados.",
+        output: MOCK_PLAN_OUTPUT,
+        usage: {
+            aiCredits: 0.018,
+            aiCreditsReportedCalls: 2,
+            aiCreditsStatus: "complete",
+            premiumCost: 0,
+            inputTokens: 28_000,
+            outputTokens: 1_200,
+            cacheReadTokens: 14_000,
+            reasoningTokens: 420,
+            calls: 2,
+        },
+        contextWindow: {
+            currentTokens: 28_000,
+            tokenLimit: 200_000,
+            systemTokens: 4_200,
+            toolDefinitionsTokens: 8_400,
+            conversationTokens: 15_400,
+            messagesLength: 8,
+            compactions: 0,
+        },
+    },
+    "implement#1": {
+        key: "implement#1",
+        stageId: "implement",
+        stageTitle: "Desenvolver",
+        agentId: "developer",
+        attempt: 1,
+        gate: "none",
+        model: "claude-sonnet-4.5",
+        reasoningEffort: "high",
+        status: "running",
+        startedAtMs: Date.now() - 30_000,
+        durationMs: 30_000,
+        requiredSkills: ["typescript-engineering"],
+        optionalSkills: ["repo-analysis"],
+        loadedSkills: [{ id: "typescript-engineering", trigger: "stage-required", fromCache: false }],
+        invokedSkills: ["typescript-engineering"],
+        subagents: [],
+        tools: [
+            {
+                toolCallId: "tc-3",
+                stageKey: "implement#1",
+                stageId: "implement",
+                agentId: "developer",
+                toolName: "view",
+                args: { path: "src/reports/exporter.ts", view_range: [1, 140] },
+                status: "ok",
+                startedAtMs: Date.now() - 28_000,
+                durationMs: 18,
+                resultSummary: "140 linhas lidas",
+            },
+            {
+                toolCallId: "tc-4",
+                stageKey: "implement#1",
+                stageId: "implement",
+                agentId: "developer",
+                toolName: "create_file",
+                args: { path: "src/reports/csv-exporter.ts" },
+                status: "ok",
+                startedAtMs: Date.now() - 22_000,
+                durationMs: 42,
+                fileEdits: [{ kind: "create", path: "src/reports/csv-exporter.ts" }],
+                detailedOutput: "+ export function exportCsv(rows: Row[], opts?: CsvOptions) {\n+   const delimiter = opts?.delimiter ?? ';';\n+   return '\\uFEFF' + rows.map(...).join('\\r\\n');\n+ }",
+            },
+            {
+                toolCallId: "tc-5",
+                stageKey: "implement#1",
+                stageId: "implement",
+                agentId: "developer",
+                toolName: "bash",
+                displayCommand: "npx vitest run tests/unit/csv-exporter.test.ts",
+                status: "running",
+                startedAtMs: Date.now() - 2_000,
+            },
+        ],
+        outputSummary: 'Ajustando delimitador padrão para ";" e BOM UTF-8...',
+        usage: {
+            aiCredits: 0.024,
+            aiCreditsReportedCalls: 5,
+            aiCreditsStatus: "complete",
+            premiumCost: 0,
+            inputTokens: 48_200,
+            outputTokens: 2_400,
+            cacheReadTokens: 32_800,
+            reasoningTokens: 640,
+            calls: 5,
+        },
+        contextWindow: {
+            currentTokens: 48_200,
+            tokenLimit: 200_000,
+            systemTokens: 4_100,
+            toolDefinitionsTokens: 12_800,
+            conversationTokens: 31_300,
+            messagesLength: 14,
+            compactions: 0,
+        },
+    },
+};
+const MOCK_TIMELINE = [
+    { kind: "stage", id: "tl-1", stageKey: "plan#1" },
+    { kind: "event", id: "ev-1", entryKind: "decision", label: "aprovação", detail: "Analisar e Planejar: aprovar" },
+    { kind: "stage", id: "tl-2", stageKey: "implement#1" },
+    { kind: "event", id: "ev-2", entryKind: "intervention", label: "você", detail: 'Use ";" como delimitador padrão para Excel PT-BR', meta: "injetado" },
+];
 const MOCK_ARTIFACTS = [
     {
         stageId: "plan",
@@ -124,11 +271,12 @@ const MOCK_GATE_REQUEST = {
 const SCENES = [
     "1: Início",
     "2: Modelos",
-    "3: Execução e conversa",
-    "4: Aprovação",
-    "5: Revisão",
-    "6: Artefatos",
-    "7: Concluído",
+    "3: Execução (accordion)",
+    "4: Modal do Agente",
+    "5: Aprovação",
+    "6: Revisão",
+    "7: Artefatos",
+    "8: Concluído",
 ];
 const UiPreviewApp = () => {
     const { exit } = useApp();
@@ -147,18 +295,34 @@ const UiPreviewApp = () => {
         return () => clearInterval(t);
     }, []);
     const layout = feedLayout((rows || 24) - 1, MOCK_RUNNING_STAGES.length, showDetails, sceneIdx === 2, false);
-    const isGateScene = sceneIdx === 3 || sceneIdx === 4;
+    const isGateScene = sceneIdx === 4 || sceneIdx === 5;
     const isModelScene = sceneIdx === 1;
+    const isAgentModalScene = sceneIdx === 3;
+    const runningRows = useMemo(() => buildFeedRows({
+        timeline: MOCK_TIMELINE,
+        stageRuns: MOCK_STAGE_RUNS,
+        expandedStages: new Set(["implement#1"]),
+        expandedTools: new Set(["tool:implement#1:tc-4"]),
+    }), []);
+    const doneRows = useMemo(() => buildFeedRows({
+        timeline: [
+            ...MOCK_TIMELINE,
+            { kind: "event", id: "ev-done", entryKind: "decision", label: "workflow", detail: "Finalizado com status: concluído" },
+        ],
+        stageRuns: MOCK_STAGE_RUNS,
+        expandedStages: new Set(),
+        expandedTools: new Set(),
+    }), []);
     useInput((input, key) => {
         if (key.ctrl && input === "c") {
             exit();
             return;
         }
-        if (!isGateScene && !isModelScene && (input === "q" || key.escape)) {
+        if (!isGateScene && !isModelScene && !isAgentModalScene && (input === "q" || key.escape)) {
             exit();
             return;
         }
-        if (isModelScene && (key.leftArrow || key.rightArrow))
+        if ((isModelScene || isAgentModalScene) && (key.leftArrow || key.rightArrow))
             return;
         if (key.leftArrow) {
             setSceneIdx((prev) => (prev - 1 + SCENES.length) % SCENES.length);
@@ -176,41 +340,38 @@ const UiPreviewApp = () => {
             setShowDetails((prev) => !prev);
             return;
         }
-        if (!isGateScene && !isModelScene) {
-            if (/^[1-7]$/.test(input)) {
+        if (!isGateScene && !isModelScene && !isAgentModalScene) {
+            if (/^[1-8]$/.test(input)) {
                 setSceneIdx(Number.parseInt(input, 10) - 1);
                 setScrollOffset(0);
                 setGateNotice(null);
                 return;
             }
             if (key.upArrow) {
-                setScrollOffset((prev) => (sceneIdx === 5 ? Math.max(0, prev - 1) : prev + 1));
+                setScrollOffset((prev) => (sceneIdx === 6 ? Math.max(0, prev - 1) : prev + 1));
                 return;
             }
             if (key.downArrow) {
-                setScrollOffset((prev) => (sceneIdx === 5 ? prev + 1 : Math.max(0, prev - 1)));
+                setScrollOffset((prev) => (sceneIdx === 6 ? prev + 1 : Math.max(0, prev - 1)));
                 return;
             }
         }
     }, { isActive: true });
-    return (_jsxs(Box, { flexDirection: "column", width: columns, height: rows ? frameHeight(rows) : undefined, overflow: "hidden", paddingX: 1, paddingY: 0, children: [_jsxs(Text, { color: "magenta", bold: true, wrap: "truncate-end", children: ["PR\u00C9VIA \u00B7 ", SCENES[sceneIdx], " \u00B7 [1\u20137] cena \u00B7 [\u2190/\u2192] ", isModelScene ? "esforço" : "cena", " \u00B7 [Ctrl+C] sair"] }), sceneIdx === 0 ? (_jsxs(_Fragment, { children: [_jsx(Header, { workflowName: "orquestrador interativo", workflowId: "auto", complexity: "standard", runtimeName: "copilot-sdk", modelName: selectedModel ?? "auto", reasoningEffort: effort, sandboxKind: "local", status: "idle", task: "Adicionar exporta\u00E7\u00E3o CSV aos relat\u00F3rios" }), _jsx(ComposeView, { taskDraft: "Adicionar exporta\u00E7\u00E3o CSV aos relat\u00F3rios", workflowChoices: ["auto", "quick-fix", "feature", "architecture"], selectedWorkflowChoice: "auto", selectedModel: selectedModel, reasoningEffort: effort, agentModelOverrides: { planner: "claude-opus-4.5", tester: "gpt-5-mini" }, availableWorkflows: MOCK_WORKFLOWS, detectedComplexity: "standard", availableAgentsCount: 4, availableSkillsCount: 6, workingDirectory: "~/projects/devx" })] })) : null, sceneIdx === 1 ? (_jsxs(_Fragment, { children: [_jsx(Header, { workflowName: "orquestrador interativo", workflowId: "auto", complexity: "standard", runtimeName: "copilot-sdk", modelName: selectedModel ?? "auto", reasoningEffort: effort, sandboxKind: "local", status: "idle", task: "Adicionar exporta\u00E7\u00E3o CSV aos relat\u00F3rios" }), _jsx(ModelPicker, { models: FALLBACK_COPILOT_MODELS, currentModel: selectedModel, currentEffort: effort, onSelect: (modelId, _, level) => {
+    return (_jsxs(Box, { flexDirection: "column", width: columns, height: rows ? frameHeight(rows) : undefined, overflow: "hidden", paddingX: 1, paddingY: 0, children: [_jsxs(Text, { color: "magenta", bold: true, wrap: "truncate-end", children: ["PR\u00C9VIA \u00B7 ", SCENES[sceneIdx], " \u00B7 [1\u20138] cena \u00B7 [\u2190/\u2192] ", isModelScene ? "esforço" : isAgentModalScene ? "abas" : "cena", " \u00B7 [Ctrl+C] sair"] }), sceneIdx === 0 ? (_jsxs(_Fragment, { children: [_jsx(Header, { workflowName: "orquestrador interativo", workflowId: "auto", complexity: "standard", runtimeName: "copilot-sdk", modelName: selectedModel ?? "auto", reasoningEffort: effort, sandboxKind: "local", status: "idle", task: "Adicionar exporta\u00E7\u00E3o CSV aos relat\u00F3rios" }), _jsx(ComposeView, { taskDraft: "Adicionar exporta\u00E7\u00E3o CSV aos relat\u00F3rios", workflowChoices: ["auto", "quick-fix", "feature", "architecture"], selectedWorkflowChoice: "auto", selectedModel: selectedModel, reasoningEffort: effort, agentModelOverrides: { planner: "claude-opus-4.5", tester: "gpt-5-mini" }, availableWorkflows: MOCK_WORKFLOWS, detectedComplexity: "standard", availableAgentsCount: 4, availableSkillsCount: 6, workingDirectory: "~/projects/devx" })] })) : null, sceneIdx === 1 ? (_jsxs(_Fragment, { children: [_jsx(Header, { workflowName: "orquestrador interativo", workflowId: "auto", complexity: "standard", runtimeName: "copilot-sdk", modelName: selectedModel ?? "auto", reasoningEffort: effort, sandboxKind: "local", status: "idle", task: "Adicionar exporta\u00E7\u00E3o CSV aos relat\u00F3rios" }), _jsx(ModelPicker, { models: FALLBACK_COPILOT_MODELS, currentModel: selectedModel, currentEffort: effort, onSelect: (modelId, _, level) => {
                             setEffort(level);
                             setSelectedModel(modelId);
                             setSceneIdx(0);
-                        }, onCancel: () => setSceneIdx(0) })] })) : null, sceneIdx === 2 ? (_jsxs(_Fragment, { children: [_jsx(Header, { workflowName: "Entrega de Funcionalidade", workflowId: "feature", complexity: "standard", runtimeName: "copilot-sdk", modelName: selectedModel ?? "auto", reasoningEffort: effort, sandboxKind: "local", status: "running", task: "Adicionar exporta\u00E7\u00E3o CSV aos relat\u00F3rios", elapsedSeconds: 42, usage: MOCK_USAGE }), _jsx(StagePipeline, { detailRows: layout.detailRows, stages: MOCK_RUNNING_STAGES, loadedAgents: ["planner", "developer"], loadedSkills: ["repo-analysis", "implementation-planning", "typescript-engineering"], totalAgentsCount: 4, totalSkillsCount: 6, spinnerFrame: SPINNER_FRAMES[spinnerIdx], showDetails: showDetails, usage: MOCK_USAGE }), _jsx(ActivityFeed, { maxVisible: layout.visibleRows, streamRows: layout.streamRows, entries: MOCK_ENTRIES, streamingText: 'Entendido! Ajustando o delimitador padr\u00E3o para ";" (mantendo op\u00E7\u00E3o configur\u00E1vel) e adicionando BOM UTF-8 para abrir corretamente no Excel...', activeAgent: "developer", artifacts: MOCK_ARTIFACTS, activeTab: "feed", scrollOffset: scrollOffset }), _jsx(InteractiveComposer, { mode: "running", value: "Adicione tamb\u00E9m um teste para campos com aspas duplas", hasArtifacts: true, activeTab: "feed", showDetails: showDetails })] })) : null, sceneIdx === 3 || sceneIdx === 4 ? (_jsxs(_Fragment, { children: [_jsx(Header, { workflowName: "Entrega de Funcionalidade", workflowId: "feature", complexity: "standard", runtimeName: "copilot-sdk", modelName: selectedModel ?? "auto", reasoningEffort: effort, sandboxKind: "local", status: "awaiting_approval", task: "Adicionar exporta\u00E7\u00E3o CSV aos relat\u00F3rios", usage: MOCK_USAGE, elapsedSeconds: 12 }), _jsx(ApprovalPrompt, { maxPreviewLines: Math.max(1, (rows || 24) - 16), request: MOCK_GATE_REQUEST, initialFeedbackMode: sceneIdx === 4, initialFeedbackText: sceneIdx === 4
+                        }, onCancel: () => setSceneIdx(0) })] })) : null, sceneIdx === 2 ? (_jsxs(_Fragment, { children: [_jsx(Header, { workflowName: "Entrega de Funcionalidade", workflowId: "feature", complexity: "standard", runtimeName: "copilot-sdk", modelName: selectedModel ?? "auto", reasoningEffort: effort, sandboxKind: "local", status: "running", task: "Adicionar exporta\u00E7\u00E3o CSV aos relat\u00F3rios", elapsedSeconds: 42, usage: MOCK_USAGE }), _jsx(StagePipeline, { detailRows: layout.detailRows, stages: MOCK_RUNNING_STAGES, loadedAgents: ["planner", "developer"], loadedSkills: ["repo-analysis", "implementation-planning", "typescript-engineering"], totalAgentsCount: 4, totalSkillsCount: 6, spinnerFrame: SPINNER_FRAMES[spinnerIdx], showDetails: showDetails, usage: MOCK_USAGE }), _jsx(ActivityFeed, { maxVisible: layout.visibleRows, streamRows: layout.streamRows, rows: runningRows, selectedRowId: "stage:implement#1", spinnerFrame: SPINNER_FRAMES[spinnerIdx], streamingText: 'Entendido! Ajustando o delimitador padr\u00E3o para ";" (mantendo op\u00E7\u00E3o configur\u00E1vel) e adicionando BOM UTF-8 para abrir corretamente no Excel...', activeAgent: "developer", artifacts: MOCK_ARTIFACTS, activeTab: "feed", scrollOffset: scrollOffset }), _jsx(InteractiveComposer, { mode: "running", value: "Adicione tamb\u00E9m um teste para campos com aspas duplas", hasArtifacts: true, activeTab: "feed", showDetails: showDetails })] })) : null, sceneIdx === 3 ? (_jsxs(_Fragment, { children: [_jsx(Header, { workflowName: "Entrega de Funcionalidade", workflowId: "feature", complexity: "standard", runtimeName: "copilot-sdk", modelName: selectedModel ?? "auto", reasoningEffort: effort, sandboxKind: "local", status: "running", task: "Adicionar exporta\u00E7\u00E3o CSV aos relat\u00F3rios", elapsedSeconds: 42, usage: MOCK_USAGE }), _jsx(AgentModal, { stageRun: MOCK_STAGE_RUNS["implement#1"], spinnerFrame: SPINNER_FRAMES[spinnerIdx], maxContentLines: Math.max(1, frameHeight((rows || 24) - 1) - 10), onClose: () => setSceneIdx(2) })] })) : null, sceneIdx === 4 || sceneIdx === 5 ? (_jsxs(_Fragment, { children: [_jsx(Header, { workflowName: "Entrega de Funcionalidade", workflowId: "feature", complexity: "standard", runtimeName: "copilot-sdk", modelName: selectedModel ?? "auto", reasoningEffort: effort, sandboxKind: "local", status: "awaiting_approval", task: "Adicionar exporta\u00E7\u00E3o CSV aos relat\u00F3rios", usage: MOCK_USAGE, elapsedSeconds: 12 }), _jsx(ApprovalPrompt, { maxPreviewLines: Math.max(1, (rows || 24) - 16), request: MOCK_GATE_REQUEST, initialFeedbackMode: sceneIdx === 5, initialFeedbackText: sceneIdx === 5
                             ? 'Inclua suporte a delimitador ";" configurável e testes de injeção'
                             : "", onResolve: (decision) => {
                             setGateNotice(`Decisão simulada: ${decisionLabels[decision.action]}${decision.feedback ? ` — "${decision.feedback}"` : ""}`);
-                        } }, `gate-scene-${sceneIdx}`), gateNotice ? (_jsx(Box, { marginTop: 1, paddingX: 1, children: _jsxs(Text, { color: "green", bold: true, wrap: "truncate-end", children: ["\u2713 ", gateNotice] }) })) : null] })) : null, sceneIdx === 5 ? (_jsxs(_Fragment, { children: [_jsx(Header, { workflowName: "Entrega de Funcionalidade", workflowId: "feature", complexity: "standard", runtimeName: "copilot-sdk", modelName: selectedModel ?? "auto", reasoningEffort: effort, sandboxKind: "local", status: "running", task: "Adicionar exporta\u00E7\u00E3o CSV aos relat\u00F3rios", elapsedSeconds: 42, usage: MOCK_USAGE }), _jsx(StagePipeline, { detailRows: layout.detailRows, stages: MOCK_RUNNING_STAGES, loadedAgents: ["planner", "developer"], loadedSkills: ["repo-analysis", "implementation-planning", "typescript-engineering"], totalAgentsCount: 4, totalSkillsCount: 6, spinnerFrame: SPINNER_FRAMES[spinnerIdx], showDetails: showDetails, usage: MOCK_USAGE }), _jsx(ActivityFeed, { maxVisible: layout.visibleRows, streamRows: layout.streamRows, entries: MOCK_ENTRIES, streamingText: "", artifacts: MOCK_ARTIFACTS, activeTab: "artifacts", scrollOffset: scrollOffset }), _jsx(InteractiveComposer, { mode: "running", value: "", hasArtifacts: true, activeTab: "artifacts", showDetails: showDetails })] })) : null, sceneIdx === 6 ? (_jsxs(_Fragment, { children: [_jsx(Header, { workflowName: "Entrega de Funcionalidade", workflowId: "feature", complexity: "standard", runtimeName: "copilot-sdk", modelName: selectedModel ?? "auto", reasoningEffort: effort, sandboxKind: "local", status: "completed", task: "Adicionar exporta\u00E7\u00E3o CSV aos relat\u00F3rios", elapsedSeconds: 77, usage: MOCK_USAGE }), _jsx(StagePipeline, { detailRows: layout.detailRows, stages: MOCK_DONE_STAGES, loadedAgents: ["planner", "developer", "tester", "reviewer"], loadedSkills: [
+                        } }, `gate-scene-${sceneIdx}`), gateNotice ? (_jsx(Box, { marginTop: 1, paddingX: 1, children: _jsxs(Text, { color: "green", bold: true, wrap: "truncate-end", children: ["\u2713 ", gateNotice] }) })) : null] })) : null, sceneIdx === 6 ? (_jsxs(_Fragment, { children: [_jsx(Header, { workflowName: "Entrega de Funcionalidade", workflowId: "feature", complexity: "standard", runtimeName: "copilot-sdk", modelName: selectedModel ?? "auto", reasoningEffort: effort, sandboxKind: "local", status: "running", task: "Adicionar exporta\u00E7\u00E3o CSV aos relat\u00F3rios", elapsedSeconds: 42, usage: MOCK_USAGE }), _jsx(StagePipeline, { detailRows: layout.detailRows, stages: MOCK_RUNNING_STAGES, loadedAgents: ["planner", "developer"], loadedSkills: ["repo-analysis", "implementation-planning", "typescript-engineering"], totalAgentsCount: 4, totalSkillsCount: 6, spinnerFrame: SPINNER_FRAMES[spinnerIdx], showDetails: showDetails, usage: MOCK_USAGE }), _jsx(ActivityFeed, { maxVisible: layout.visibleRows, streamRows: layout.streamRows, rows: runningRows, streamingText: "", artifacts: MOCK_ARTIFACTS, activeTab: "artifacts", scrollOffset: scrollOffset }), _jsx(InteractiveComposer, { mode: "running", value: "", hasArtifacts: true, activeTab: "artifacts", showDetails: showDetails })] })) : null, sceneIdx === 7 ? (_jsxs(_Fragment, { children: [_jsx(Header, { workflowName: "Entrega de Funcionalidade", workflowId: "feature", complexity: "standard", runtimeName: "copilot-sdk", modelName: selectedModel ?? "auto", reasoningEffort: effort, sandboxKind: "local", status: "completed", task: "Adicionar exporta\u00E7\u00E3o CSV aos relat\u00F3rios", elapsedSeconds: 77, usage: MOCK_USAGE }), _jsx(StagePipeline, { detailRows: layout.detailRows, stages: MOCK_DONE_STAGES, loadedAgents: ["planner", "developer", "tester", "reviewer"], loadedSkills: [
                             "repo-analysis",
                             "implementation-planning",
                             "typescript-engineering",
                             "automated-testing",
                             "code-review",
-                        ], totalAgentsCount: 4, totalSkillsCount: 6, showDetails: showDetails, usage: MOCK_USAGE }), _jsx(ActivityFeed, { maxVisible: layout.visibleRows, streamRows: layout.streamRows, entries: [
-                            ...MOCK_ENTRIES,
-                            { id: "7", kind: "decision", label: "workflow", detail: "Finalizado com status: concluído" },
-                        ], streamingText: "", artifacts: MOCK_ARTIFACTS, activeTab: "feed", scrollOffset: scrollOffset }), _jsx(InteractiveComposer, { mode: "finished", value: "", interactiveLoop: true, hasArtifacts: true, activeTab: "feed", showDetails: showDetails })] })) : null] }));
+                        ], totalAgentsCount: 4, totalSkillsCount: 6, showDetails: showDetails, usage: MOCK_USAGE }), _jsx(ActivityFeed, { maxVisible: layout.visibleRows, streamRows: layout.streamRows, rows: doneRows, streamingText: "", artifacts: MOCK_ARTIFACTS, activeTab: "feed", scrollOffset: scrollOffset }), _jsx(InteractiveComposer, { mode: "finished", value: "", interactiveLoop: true, hasArtifacts: true, activeTab: "feed", showDetails: showDetails })] })) : null] }));
 };
 await renderTui(() => _jsx(UiPreviewApp, {}), true);
 //# sourceMappingURL=preview.js.map
