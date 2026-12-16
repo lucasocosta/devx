@@ -1,0 +1,31 @@
+import React from "react";
+import type { GateMode, TaskComplexity } from "../../core/types.js";
+export interface TuiWorkflowStagePreview {
+    id: string;
+    title: string;
+    gate: GateMode;
+}
+export interface TuiWorkflowSummary {
+    id: string;
+    name: string;
+    complexities: TaskComplexity[];
+    stageCount: number;
+    keywords?: string[];
+    priority?: number;
+    stages?: TuiWorkflowStagePreview[];
+}
+export interface ComposeViewProps {
+    taskDraft: string;
+    workflowChoices: string[];
+    selectedWorkflowChoice: string;
+    selectedModel?: string;
+    modelStatusNote?: string | null;
+    agentModelOverrides?: Record<string, string>;
+    availableWorkflows: TuiWorkflowSummary[];
+    detectedComplexity?: TaskComplexity;
+    loadedCount?: number;
+    availableAgentsCount: number;
+    availableSkillsCount: number;
+    workingDirectory?: string;
+}
+export declare const ComposeView: React.FC<ComposeViewProps>;

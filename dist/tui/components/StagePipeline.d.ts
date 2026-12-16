@@ -1,0 +1,24 @@
+import React from "react";
+import type { GateMode, StageStatus } from "../../core/types.js";
+export interface StageSummaryItem {
+    id: string;
+    title: string;
+    agent: string;
+    model?: string;
+    gate: GateMode;
+    status: StageStatus;
+    attempt?: number;
+    durationMs?: number;
+    startedAtMs?: number;
+}
+export interface StagePipelineProps {
+    stages: StageSummaryItem[];
+    loadedAgents: string[];
+    loadedSkills: string[];
+    totalAgentsCount?: number;
+    totalSkillsCount?: number;
+    spinnerFrame?: string;
+    nowMs?: number;
+    showDetails?: boolean;
+}
+export declare const StagePipeline: React.FC<StagePipelineProps>;

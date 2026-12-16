@@ -12,7 +12,7 @@ Pré-requisito: **Node.js 22+** (`node -v`).
 npm install -g github:lucasocosta/devx
 ```
 
-O `npm` compila o pacote automaticamente (`prepare`) e registra o comando **`devx`** no seu `PATH` (Linux, macOS e Windows). Depois basta rodar `devx` em qualquer repositório:
+O `npm` baixa o pacote pré-compilado (`dist/`) e registra o comando **`devx`** no seu `PATH` (Linux, macOS e Windows). Depois basta rodar `devx` em qualquer repositório:
 
 ```bash
 devx --help
@@ -22,7 +22,7 @@ devx
 Para instalar uma versão específica ou atualizar/remover:
 
 ```bash
-npm install -g github:lucasocosta/devx#v0.2.1  # fixar tag específica
+npm install -g github:lucasocosta/devx#v0.2.2  # fixar tag específica
 npm install -g github:lucasocosta/devx         # atualizar para a versão mais recente
 npm uninstall -g devx                          # desinstalar
 ```

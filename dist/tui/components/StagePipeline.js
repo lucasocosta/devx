@@ -1,0 +1,64 @@
+import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
+import React from "react";
+import { Box, Text } from "ink";
+function formatCompactElapsed(ms) {
+    const secs = Math.max(0, Math.floor(ms / 1000));
+    if (secs < 60)
+        return `${secs}s`;
+    const mins = Math.floor(secs / 60);
+    const rem = secs % 60;
+    return `${mins}m${String(rem).padStart(2, "0")}s`;
+}
+function stageBadge(status, spinnerFrame) {
+    switch (status) {
+        case "completed":
+            return { icon: "✓", color: "green" };
+        case "running":
+            return { icon: spinnerFrame, color: "cyan" };
+        case "awaiting_approval":
+            return { icon: "?", color: "yellow" };
+        case "failed":
+            return { icon: "✗", color: "red" };
+        case "skipped":
+            return { icon: "–", color: "gray" };
+        default:
+            return { icon: "○", color: "gray" };
+    }
+}
+function summarizeList(items, maxShown = 2) {
+    if (items.length === 0)
+        return "nenhum";
+    if (items.length <= maxShown)
+        return items.join(", ");
+    return `${items.slice(0, maxShown).join(", ")}, +${items.length - maxShown}`;
+}
+export const StagePipeline = ({ stages, loadedAgents, loadedSkills, totalAgentsCount, totalSkillsCount, spinnerFrame = "⠋", nowMs, showDetails = false, }) => {
+    const agentRatio = typeof totalAgentsCount === "number" && totalAgentsCount > 0
+        ? `${loadedAgents.length}/${totalAgentsCount}`
+        : String(loadedAgents.length);
+    const skillRatio = typeof totalSkillsCount === "number" && totalSkillsCount > 0
+        ? `${loadedSkills.length}/${totalSkillsCount}`
+        : String(loadedSkills.length);
+    return (_jsxs(Box, { flexDirection: "column", marginTop: 1, borderStyle: "single", borderTop: true, borderBottom: true, borderLeft: false, borderRight: false, borderColor: "gray", children: [_jsx(Box, { flexWrap: "wrap", gap: 1, children: stages.length === 0 ? (_jsx(Text, { dimColor: true, children: "Preparando etapas do workflow..." })) : (stages.map((stage, idx) => {
+                    const badge = stageBadge(stage.status, spinnerFrame);
+                    const active = stage.status === "running" || stage.status === "awaiting_approval";
+                    const elapsedMs = typeof stage.durationMs === "number"
+                        ? stage.durationMs
+                        : stage.startedAtMs && nowMs
+                            ? Math.max(0, nowMs - stage.startedAtMs)
+                            : undefined;
+                    return (_jsxs(React.Fragment, { children: [_jsxs(Text, { children: [_jsxs(Text, { color: badge.color, bold: true, children: [badge.icon, " "] }), _jsx(Text, { bold: active, color: stage.status === "completed"
+                                            ? "green"
+                                            : stage.status === "awaiting_approval"
+                                                ? "yellow"
+                                                : stage.status === "failed"
+                                                    ? "red"
+                                                    : active
+                                                        ? "white"
+                                                        : "gray", children: stage.title }), typeof elapsedMs === "number" && stage.status !== "pending" ? (_jsx(Text, { dimColor: true, children: ` (${formatCompactElapsed(elapsedMs)})` })) : null] }), idx < stages.length - 1 ? _jsx(Text, { dimColor: true, children: "\u2192" }) : null] }, stage.id));
+                })) }), _jsxs(Box, { justifyContent: "space-between", gap: 2, children: [_jsxs(Text, { dimColor: true, children: ["Sob demanda: ", _jsxs(Text, { color: "green", children: [agentRatio, " agentes"] }), " (", summarizeList(loadedAgents, 2), ") \u00B7", " ", _jsxs(Text, { color: "yellow", children: [skillRatio, " skills"] }), " (", summarizeList(loadedSkills, 2), ")"] }), _jsxs(Text, { dimColor: true, children: ["[Ctrl+D] ", showDetails ? "ocultar" : "detalhes"] })] }), showDetails ? (_jsxs(Box, { flexDirection: "column", marginTop: 1, paddingLeft: 1, children: [stages.map((stage) => {
+                        const badge = stageBadge(stage.status, spinnerFrame);
+                        return (_jsxs(Text, { children: [_jsx(Text, { color: badge.color, children: badge.icon }), " ", _jsx(Text, { bold: stage.status === "running" || stage.status === "awaiting_approval", children: stage.title }), " ", _jsxs(Text, { dimColor: true, children: ["(agente: ", stage.agent, stage.model ? `, modelo: ${stage.model}` : "", stage.attempt ? `, tentativa #${stage.attempt}` : "", stage.gate === "approval" ? ", aprovação humana" : "", ")"] })] }, `detail-${stage.id}`));
+                    }), _jsxs(Box, { marginTop: 1, flexDirection: "column", children: [_jsxs(Text, { dimColor: true, children: ["Agentes carregados:", " ", _jsx(Text, { color: "green", children: loadedAgents.length > 0 ? loadedAgents.join(", ") : "(nenhum ainda)" })] }), _jsxs(Text, { dimColor: true, children: ["Skills carregadas:", " ", _jsx(Text, { color: "yellow", children: loadedSkills.length > 0 ? loadedSkills.join(", ") : "(nenhuma ainda)" })] })] })] })) : null] }));
+};
+//# sourceMappingURL=StagePipeline.js.map

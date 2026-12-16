@@ -1,0 +1,445 @@
+#!/usr/bin/env node
+import { existsSync, realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+import { createInterface } from "node:readline/promises";
+import { stdin as inputStream, stdout as outputStream } from "node:process";
+import { createHarness, AgentIdSchema, ModelIdSchema, loadDevxConfig, saveDevxConfig, FALLBACK_COPILOT_MODELS, RecordReplayRuntime, CopilotSdkRuntime, MockAgentRuntime, } from "./index.js";
+import { statusLabels, complexityLabels, triggerLabel } from "./core/labels.js";
+import { runHarnessTui } from "./tui/run-tui.js";
+export function parseCliArgs(argv, defaultCwd = process.cwd()) {
+    const result = {
+        command: "tui",
+        cwd: defaultCwd,
+        mock: false,
+        headless: false,
+        autoApprove: false,
+    };
+    const positionals = [];
+    for (let i = 0; i < argv.length; i++) {
+        const token = argv[i];
+        const valueFor = () => {
+            const value = argv[++i]?.trim();
+            if (!value || value.startsWith("-"))
+                throw new Error(`Falta o valor de ${token}.`);
+            return value;
+        };
+        if (token === "--") {
+            positionals.push(...argv.slice(i + 1));
+            break;
+        }
+        if (token === "--help" || token === "-h") {
+            result.command = "help";
+            return result;
+        }
+        else if (token === "--workflow" || token === "-w") {
+            result.workflowId = valueFor();
+        }
+        else if (token === "--complexity" || token === "-c") {
+            const value = valueFor();
+            if (value === "simple" || value === "standard" || value === "complex") {
+                result.complexity = value;
+            }
+            else {
+                throw new Error(`Valor inválido para --complexity: "${value}". Use simple, standard ou complex.`);
+            }
+        }
+        else if (token === "--model" || token === "-m") {
+            result.model = ModelIdSchema.parse(valueFor());
+        }
+        else if (token === "--cwd") {
+            result.cwd = path.resolve(defaultCwd, valueFor());
+        }
+        else if (token === "--mock") {
+            result.mock = true;
+        }
+        else if (token === "--headless") {
+            result.headless = true;
+        }
+        else if (token === "--auto-approve" || token === "-y") {
+            result.autoApprove = true;
+        }
+        else if (token === "--record") {
+            result.recordPath = valueFor();
+        }
+        else if (token === "--replay") {
+            result.replayPath = valueFor();
+        }
+        else if (token.startsWith("-")) {
+            throw new Error(`Opção desconhecida: ${token}.`);
+        }
+        else {
+            positionals.push(token);
+        }
+    }
+    if (result.recordPath && result.replayPath)
+        throw new Error("Use apenas --record ou --replay.");
+    if (positionals.length === 0) {
+        return result;
+    }
+    const first = positionals[0];
+    if (first === "list" || first === "validate" || first === "help") {
+        result.command = first;
+        return result;
+    }
+    if (first === "models") {
+        result.command = "models";
+        result.subArgs = positionals.slice(1);
+        return result;
+    }
+    if (first === "run") {
+        result.command = "run";
+        result.task = positionals.slice(1).join(" ").trim();
+        return result;
+    }
+    result.command = "run";
+    result.task = positionals.join(" ").trim();
+    return result;
+}
+function printHelp() {
+    console.log(`devx - Orquestrador CLI/TUI para desenvolvimento assistido por IA (Copilot SDK 2.0 + TOML)
+
+Uso:
+  devx [opções]                        Abre a TUI interativa (Ink + React)
+  devx run "<tarefa>" [opções]         Executa uma tarefa na TUI (ou --headless)
+  devx "<tarefa>" [opções]             Atalho para \`devx run "<tarefa>"\`
+  devx models [--mock]                 Lista modelos disponíveis na conta Copilot e config atual
+  devx models set <modelo>             Salva o modelo padrão em .devx/config.toml
+  devx models set <agente>=<modelo>    Define modelo específico por agente (ex: planner=claude-opus-4.5)
+  devx models reset [agente]           Remove o modelo local e herda a configuração global
+  devx list [--cwd <dir>]              Lista workflows TOML, agentes e skills descobertos
+  devx validate [--cwd <dir>]          Valida workflows TOML e referências cruzadas
+
+Opções:
+  -w, --workflow <id>                  Workflow TOML explícito (padrão: roteamento adaptativo)
+  -c, --complexity <nível>             Força complexidade: simple | standard | complex
+  -m, --model <modelo>                 Modelo explícito para a execução atual
+      --cwd <dir>                      Diretório alvo do repositório
+      --mock                           Usa runtime mock determinístico (sem chamadas LLM)
+      --headless                       Executa sem TUI (saída estruturada em texto)
+  -y, --auto-approve                   Aprova etapas automaticamente (CI / scripts)
+      --record <cassette.json>         Grava eventos do Copilot SDK para replay offline
+      --replay <cassette.json>         Reproduz uma gravação local
+  -h, --help                           Exibe esta ajuda
+`);
+}
+function createApprovalPrompt() {
+    let rl;
+    let lines;
+    async function read(prompt) {
+        if (!rl) {
+            rl = createInterface({ input: inputStream, output: outputStream });
+            rl.on("SIGINT", () => rl?.close());
+            lines = rl[Symbol.asyncIterator]();
+        }
+        outputStream.write(prompt);
+        const line = await lines.next();
+        return line.done ? undefined : line.value.trim();
+    }
+    return {
+        close: () => rl?.close(),
+        async ask(request) {
+            console.log(`\n=== Aprovação: ${request.stageTitle} ===`);
+            console.log(request.summary);
+            console.log(request.output);
+            const answer = (await read("[a] Aprovar / [r] Revisar / [s] Pular / [q] Abortar: "))?.toLowerCase();
+            if (answer === "a" || answer === "aprovar" || answer === "approve")
+                return { action: "approve" };
+            if (answer === "r" || answer === "revisar" || answer === "revise") {
+                const feedback = await read("Ajustes solicitados: ");
+                if (feedback !== undefined)
+                    return { action: "revise", feedback };
+            }
+            if (answer === "s" || answer === "pular" || answer === "skip")
+                return { action: "skip" };
+            return { action: "abort", feedback: "Execução encerrada sem aprovação." };
+        },
+    };
+}
+export async function runCli(argv) {
+    const parsed = parseCliArgs(argv);
+    if (parsed.command === "help") {
+        printHelp();
+        return 0;
+    }
+    const loadedConfig = await loadDevxConfig(parsed.cwd);
+    const devxConfig = loadedConfig.config;
+    let runtime = parsed.mock
+        ? new MockAgentRuntime({ defaultDelayMs: parsed.headless ? 0 : 30 })
+        : new CopilotSdkRuntime();
+    if (parsed.replayPath) {
+        runtime = new RecordReplayRuntime({
+            mode: "replay",
+            cassettePath: parsed.replayPath,
+        });
+    }
+    else if (parsed.recordPath) {
+        runtime = new RecordReplayRuntime({
+            mode: "record",
+            cassettePath: parsed.recordPath,
+            innerRuntime: runtime,
+        });
+    }
+    if (parsed.command === "models") {
+        const sub = parsed.subArgs ?? [];
+        const action = sub[0];
+        if (action === "set") {
+            const arg = sub[1]?.trim();
+            if (!arg || sub.length !== 2) {
+                console.error("Uso: devx models set <modelo> ou devx models set <agente>=<modelo>");
+                return 1;
+            }
+            if (arg.includes("=")) {
+                const [agentId, modelId, extra] = arg.split("=");
+                if (extra !== undefined || !agentId || !modelId || !AgentIdSchema.safeParse(agentId.trim()).success || !ModelIdSchema.safeParse(modelId).success) {
+                    console.error("Formato inválido. Exemplo: devx models set planner=claude-opus-4.5");
+                    return 1;
+                }
+                const saved = await saveDevxConfig(parsed.cwd, {
+                    agent_models: { [agentId.trim()]: modelId.trim() },
+                });
+                console.log(`✓ Modelo do agente "${agentId.trim()}" salvo como "${modelId.trim()}" em ${saved.filePath}`);
+                return 0;
+            }
+            if (!ModelIdSchema.safeParse(arg).success) {
+                console.error("ID de modelo inválido.");
+                return 1;
+            }
+            const saved = await saveDevxConfig(parsed.cwd, {
+                default_model: arg === "auto" ? null : arg.trim(),
+            });
+            console.log(arg === "auto"
+                ? `✓ Modelo padrão local removido de ${saved.filePath}`
+                : `✓ Modelo padrão salvo como "${arg.trim()}" em ${saved.filePath}`);
+            return 0;
+        }
+        if (action === "reset") {
+            const targetAgent = sub[1]?.trim();
+            if (sub.length > 2 || (sub.length === 2 && !AgentIdSchema.safeParse(targetAgent).success)) {
+                console.error("Uso: devx models reset [agente]");
+                return 1;
+            }
+            if (targetAgent) {
+                const saved = await saveDevxConfig(parsed.cwd, {
+                    agent_models: { [targetAgent]: null },
+                });
+                console.log(`✓ Modelo específico do agente "${targetAgent}" removido em ${saved.filePath}`);
+                return 0;
+            }
+            const saved = await saveDevxConfig(parsed.cwd, { default_model: null });
+            console.log(`✓ Modelo padrão local removido de ${saved.filePath}`);
+            return 0;
+        }
+        if (action !== undefined) {
+            console.error("Uso: devx models [set <modelo> | reset [agente]]");
+            return 1;
+        }
+        let models = [];
+        let fromFallback = false;
+        try {
+            models = (await runtime.listModels?.()) ?? [];
+        }
+        catch (err) {
+            fromFallback = true;
+            models = FALLBACK_COPILOT_MODELS;
+            const reason = err instanceof Error ? err.message : String(err);
+            console.error(`Aviso: não foi possível consultar listModels() no Copilot SDK (${reason}).`);
+            console.error("Exibindo lista de referência local:\n");
+        }
+        finally {
+            await runtime.stop?.();
+        }
+        console.log(`Modelos disponíveis (${fromFallback ? "referência local" : runtime.name}):`);
+        for (const m of models) {
+            const isDefault = devxConfig.default_model === m.id;
+            const marker = isDefault ? "★ " : "  ";
+            const vendor = m.vendor ? ` [${m.vendor}]` : "";
+            const reasoning = m.supportsReasoningEffort ? " · raciocínio" : "";
+            console.log(`${marker}${m.id.padEnd(26)} ${m.name}${vendor}${reasoning}`);
+        }
+        console.log(`\nModelo padrão atual: ${devxConfig.default_model ?? "auto (padrão do agente / Copilot)"}`);
+        const agentEntries = Object.entries(devxConfig.agent_models);
+        if (agentEntries.length > 0) {
+            console.log("Modelos por agente (.devx/config.toml):");
+            for (const [agentId, modelId] of agentEntries) {
+                console.log(`  - ${agentId}: ${modelId}`);
+            }
+        }
+        console.log('\nDicas: use `devx models set <id>`, `devx models set planner=<id>`, `devx --model <id>` ou `[Ctrl+P]` na TUI.');
+        return 0;
+    }
+    const harness = createHarness({
+        workingDirectory: parsed.cwd,
+        runtime,
+    });
+    if (parsed.command === "list") {
+        await Promise.all([
+            harness.workflowRegistry.discover(),
+            harness.agentRegistry.discover(),
+            harness.skillRegistry.discover(),
+        ]);
+        console.log("Workflows (TOML):");
+        for (const wf of harness.workflowRegistry.list()) {
+            console.log(`  - ${wf.id}: ${wf.name} [complexidades: ${wf.routing.complexities.map((c) => complexityLabels[c]).join(", ")}] (${wf.stages.length} etapas)`);
+        }
+        console.log("\nAgentes (sob demanda, nenhum arquivo lido):");
+        console.log(`  ${harness.agentRegistry.listAvailableIds().join(", ")}`);
+        console.log("\nSkills (sob demanda, nenhum conteúdo lido):");
+        console.log(`  ${harness.skillRegistry.listAvailableIds().join(", ")}`);
+        return 0;
+    }
+    if (parsed.command === "validate") {
+        await Promise.all([
+            harness.workflowRegistry.discover(),
+            harness.agentRegistry.discover(),
+            harness.skillRegistry.discover(),
+        ]);
+        let hasErrors = false;
+        for (const wf of harness.workflowRegistry.list()) {
+            const check = await harness.workflowRegistry.validateReferences(wf, harness.agentRegistry, harness.skillRegistry);
+            if (check.valid) {
+                console.log(`✓ ${wf.id} (${wf.stages.length} etapas) — válido`);
+            }
+            else {
+                hasErrors = true;
+                console.error(`✗ ${wf.id} — inválido:\n  - ${check.errors.join("\n  - ")}`);
+            }
+        }
+        return hasErrors ? 1 : 0;
+    }
+    if (parsed.command === "tui") {
+        await Promise.all([
+            harness.workflowRegistry.discover(),
+            harness.agentRegistry.discover(),
+            harness.skillRegistry.discover(),
+        ]);
+        if (parsed.headless || !process.stdout.isTTY || !process.stdin.isTTY) {
+            printHelp();
+            return 0;
+        }
+        const state = await runHarnessTui({
+            engine: harness.engine,
+            runOptions: {
+                workingDirectory: parsed.cwd,
+                workflowId: parsed.workflowId,
+                complexityOverride: parsed.complexity,
+                modelOverride: parsed.model,
+                defaultModel: devxConfig.default_model,
+                agentModelOverrides: devxConfig.agent_models,
+                autoApprove: parsed.autoApprove,
+            },
+            runtimeName: harness.runtime.name,
+            sandboxKind: harness.sandbox.kind,
+            availableWorkflows: harness.workflowRegistry.list().map((w) => ({
+                id: w.id,
+                name: w.name,
+                complexities: w.routing.complexities,
+                priority: w.routing.priority,
+                keywords: w.routing.keywords,
+                stageCount: w.stages.length,
+                stages: w.stages.map((s) => ({
+                    id: s.id,
+                    title: s.title,
+                    gate: s.gate,
+                })),
+            })),
+            availableAgentsCount: harness.agentRegistry.listAvailableIds().length,
+            availableSkillsCount: harness.skillRegistry.listAvailableIds().length,
+            availableModels: parsed.mock ? await runtime.listModels?.() : undefined,
+            loadModels: parsed.mock
+                ? undefined
+                : async () => {
+                    try {
+                        const live = await runtime.listModels?.();
+                        return live && live.length > 0 ? live : FALLBACK_COPILOT_MODELS;
+                    }
+                    catch {
+                        return FALLBACK_COPILOT_MODELS;
+                    }
+                },
+            onSaveDefaultModel: async (modelId) => {
+                await saveDevxConfig(parsed.cwd, { default_model: modelId });
+                return { defaultModel: modelId ?? (await loadDevxConfig(parsed.cwd)).config.default_model };
+            },
+            interactiveLoop: true,
+        }).finally(() => runtime.stop?.());
+        return state && state.status !== "completed" ? 1 : 0;
+    }
+    if (!parsed.task) {
+        console.error("Informe a tarefa. Consulte `devx --help`.");
+        return 1;
+    }
+    const useHeadless = parsed.headless || !process.stdout.isTTY || !process.stdin.isTTY;
+    if (useHeadless) {
+        const unsubscribe = harness.engine.subscribe((event) => {
+            switch (event.type) {
+                case "workflow.started":
+                    console.log(`[workflow] ${event.workflowName} (${event.workflowId}) | complexidade=${complexityLabels[event.complexity]}`);
+                    break;
+                case "stage.started":
+                    console.log(`[etapa] ${event.stageId} (agente=${event.agentId}, modelo=${event.model ?? "auto"}, tentativa=${event.attempt}, skills=[${event.requiredSkills.join(",")}])`);
+                    break;
+                case "resource.loaded":
+                    console.log(`  [sob demanda] ${event.resource.kind === "agent" ? "agente" : "skill"} "${event.resource.id}" (${triggerLabel(event.resource.trigger)})`);
+                    break;
+                case "skill.invoked":
+                    console.log(`  [skill] invocada "${event.skillName}" (${triggerLabel(event.trigger)})`);
+                    break;
+                case "stage.completed":
+                    console.log(`[etapa:${event.result.stageId}] ${statusLabels[event.result.status]} (${event.result.durationMs}ms)`);
+                    if (event.result.error)
+                        console.error(event.result.error);
+                    break;
+                case "workflow.completed":
+                    console.log(`[fim] workflow ${statusLabels[event.state.status]}`);
+                    break;
+            }
+        });
+        const approval = createApprovalPrompt();
+        const state = await harness.engine.run({
+            task: parsed.task,
+            workingDirectory: parsed.cwd,
+            workflowId: parsed.workflowId,
+            complexityOverride: parsed.complexity,
+            modelOverride: parsed.model,
+            defaultModel: devxConfig.default_model,
+            agentModelOverrides: devxConfig.agent_models,
+            autoApprove: parsed.autoApprove,
+            approvalHandler: parsed.autoApprove ? undefined : approval.ask,
+        }).finally(() => {
+            unsubscribe();
+            approval.close();
+        });
+        return state?.status === "completed" ? 0 : 1;
+    }
+    const state = await runHarnessTui({
+        engine: harness.engine,
+        runOptions: {
+            task: parsed.task,
+            workingDirectory: parsed.cwd,
+            workflowId: parsed.workflowId,
+            complexityOverride: parsed.complexity,
+            modelOverride: parsed.model,
+            defaultModel: devxConfig.default_model,
+            agentModelOverrides: devxConfig.agent_models,
+            autoApprove: parsed.autoApprove,
+        },
+        runtimeName: harness.runtime.name,
+        sandboxKind: harness.sandbox.kind,
+    });
+    return state?.status === "completed" ? 0 : 1;
+}
+const isDirectExecution = Boolean(process.argv[1]) &&
+    existsSync(process.argv[1]) &&
+    realpathSync.native(process.argv[1]) === realpathSync.native(fileURLToPath(import.meta.url));
+if (isDirectExecution) {
+    runCli(process.argv.slice(2))
+        .then((code) => {
+        process.exitCode = code;
+    })
+        .catch((err) => {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exitCode = 1;
+    });
+}
+//# sourceMappingURL=cli.js.map

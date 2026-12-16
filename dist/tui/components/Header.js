@@ -1,0 +1,32 @@
+import { jsx as _jsx, jsxs as _jsxs, Fragment as _Fragment } from "react/jsx-runtime";
+import { complexityLabels } from "../../core/labels.js";
+import { Box, Text } from "ink";
+export function formatDuration(seconds) {
+    const safe = Math.max(0, Math.floor(seconds));
+    const mins = Math.floor(safe / 60);
+    const secs = safe % 60;
+    return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+function statusDisplay(status) {
+    switch (status) {
+        case "completed":
+            return { icon: "✓", label: "CONCLUÍDO", color: "green" };
+        case "failed":
+            return { icon: "✗", label: "FALHOU", color: "red" };
+        case "aborted":
+            return { icon: "✗", label: "ABORTADO", color: "red" };
+        case "awaiting_approval":
+            return { icon: "?", label: "AGUARDANDO APROVAÇÃO", color: "yellow" };
+        case "running":
+            return { icon: "●", label: "EXECUTANDO", color: "cyan" };
+        default:
+            return { icon: "○", label: "PRONTO", color: "cyan" };
+    }
+}
+export const Header = ({ workflowName, workflowId, complexity, runtimeName, modelName, sandboxKind, status, task, elapsedSeconds, }) => {
+    const badge = statusDisplay(status);
+    const showTimer = typeof elapsedSeconds === "number" && status !== "idle";
+    const displayTask = task.length > 96 ? `${task.slice(0, 93)}...` : task;
+    return (_jsxs(Box, { flexDirection: "column", children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, children: [_jsxs(Box, { gap: 1, flexWrap: "wrap", children: [_jsx(Text, { bold: true, color: "cyan", children: "\u25C6 devx" }), _jsx(Text, { dimColor: true, children: "\u00B7" }), _jsx(Text, { bold: true, color: "white", children: workflowName }), complexity ? (_jsxs(Text, { color: "magenta", children: ["(", complexityLabels[complexity], ")"] })) : workflowId && workflowId !== "auto" ? (_jsxs(Text, { dimColor: true, children: ["(", workflowId, ")"] })) : null, _jsx(Text, { dimColor: true, children: "\u00B7" }), _jsx(Text, { color: "blue", children: runtimeName }), modelName ? (_jsxs(_Fragment, { children: [_jsx(Text, { dimColor: true, children: "\u00B7" }), _jsx(Text, { color: "magenta", children: modelName })] })) : null, _jsxs(Text, { dimColor: true, children: ["/", sandboxKind] })] }), _jsxs(Text, { bold: true, color: badge.color, children: [badge.icon, " ", badge.label, showTimer ? ` · ${formatDuration(elapsedSeconds)}` : ""] })] }), _jsx(Box, { children: _jsxs(Text, { dimColor: true, children: ["Tarefa: ", displayTask] }) })] }));
+};
+//# sourceMappingURL=Header.js.map
