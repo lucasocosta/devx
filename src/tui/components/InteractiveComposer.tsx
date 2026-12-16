@@ -27,35 +27,42 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
       return null;
     }
     return (
-      <Box flexDirection="column" marginTop={1}>
+      <Box flexDirection="column" marginTop={1} width="100%">
         <Box
           flexDirection="column"
           borderStyle="round"
           borderColor={isTyping ? "cyan" : "green"}
           paddingX={1}
+          width="100%"
         >
-          <Box justifyContent="space-between">
-            <Text bold color={isTyping ? "cyan" : "green"}>
-              ▸ Execução encerrada — nova tarefa
-            </Text>
-            <Text dimColor>Enter inicia · [Ctrl+N] início · [Esc] sair</Text>
+          <Box justifyContent="space-between" gap={2} width="100%">
+            <Box flexShrink={1}>
+              <Text bold color={isTyping ? "cyan" : "green"} wrap="truncate-end">
+                ▸ Execução encerrada — nova tarefa
+              </Text>
+            </Box>
+            <Box flexShrink={0}>
+              <Text dimColor>Enter inicia · [Ctrl+N] início · [Esc] sair</Text>
+            </Box>
           </Box>
-          <Box>
+          <Box width="100%">
             <Text bold color={isTyping ? "cyan" : "green"}>
               {"❯ "}
             </Text>
             {isTyping ? (
-              <>
-                <Text color="white">{value}</Text>
+              <Text color="white" wrap="truncate-start">
+                {value}
                 <Text color="cyan">▌</Text>
-              </>
+              </Text>
             ) : (
-              <Text dimColor>Digite uma nova tarefa direto aqui, ou [Ctrl+N] / [Esc]...</Text>
+              <Text dimColor wrap="truncate-end">
+                Digite uma nova tarefa direto aqui, ou [Ctrl+N] / [Esc]...
+              </Text>
             )}
           </Box>
         </Box>
-        <Box justifyContent="space-between" paddingX={1}>
-          <Box gap={2}>
+        <Box justifyContent="space-between" gap={2} paddingX={1} width="100%">
+          <Box gap={2} flexShrink={1}>
             <Text>
               <Text bold color="green">[Enter]</Text> <Text dimColor>Rodar nova tarefa</Text>
             </Text>
@@ -72,49 +79,58 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
               <Text bold color="cyan">[Esc]</Text> <Text dimColor>Sair</Text>
             </Text>
           </Box>
-          <Text dimColor>[↑/↓] rolar</Text>
+          <Box flexShrink={0}>
+            <Text dimColor>[↑/↓] rolar</Text>
+          </Box>
         </Box>
       </Box>
     );
   }
 
   return (
-    <Box flexDirection="column" marginTop={1}>
+    <Box flexDirection="column" marginTop={1} width="100%">
       <Box
         flexDirection="column"
         borderStyle="round"
         borderColor={isTyping ? "cyan" : "gray"}
         paddingX={1}
+        width="100%"
       >
-        <Box justifyContent="space-between">
-          <Text bold color={isTyping ? "cyan" : "white"} dimColor={!isTyping}>
-            ▸ Comunicação / Ajustes ao vivo
-          </Text>
-          <Text dimColor>
-            {isTyping
-              ? "Enter orienta a próxima etapa · Esc limpa"
-              : lastSentNote
-                ? `Último envio: "${lastSentNote.slice(0, 34)}${lastSentNote.length > 34 ? "..." : ""}"`
-                : "Digite e pressione Enter para orientar a próxima etapa"}
-          </Text>
+        <Box justifyContent="space-between" gap={2} width="100%">
+          <Box flexShrink={1}>
+            <Text bold color={isTyping ? "cyan" : "white"} dimColor={!isTyping} wrap="truncate-end">
+              ▸ Comunicação / Ajustes ao vivo
+            </Text>
+          </Box>
+          <Box flexShrink={0}>
+            <Text dimColor>
+              {isTyping
+                ? "Enter orienta próxima etapa · Esc limpa"
+                : lastSentNote
+                  ? `Último envio: "${lastSentNote.slice(0, 30)}${lastSentNote.length > 30 ? "..." : ""}"`
+                  : "Enter orienta a próxima etapa"}
+            </Text>
+          </Box>
         </Box>
-        <Box>
+        <Box width="100%">
           <Text bold color={isTyping ? "cyan" : "gray"}>
             {"❯ "}
           </Text>
           {isTyping ? (
-            <>
-              <Text color="white">{value}</Text>
+            <Text color="white" wrap="truncate-start">
+              {value}
               <Text color="cyan">▌</Text>
-            </>
+            </Text>
           ) : (
-            <Text dimColor>Escreva um ajuste ou orientação durante a execução...</Text>
+            <Text dimColor wrap="truncate-end">
+              Escreva um ajuste ou orientação durante a execução...
+            </Text>
           )}
         </Box>
       </Box>
 
-      <Box justifyContent="space-between" paddingX={1}>
-        <Box gap={2}>
+      <Box justifyContent="space-between" gap={2} paddingX={1} width="100%">
+        <Box gap={2} flexShrink={1}>
           <Text>
             <Text bold color="cyan">[Enter]</Text> <Text dimColor>Enviar ajuste</Text>
           </Text>
@@ -132,7 +148,9 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
             </Text>
           ) : null}
         </Box>
-        <Text dimColor>[Ctrl+C] sair</Text>
+        <Box flexShrink={0}>
+          <Text dimColor>[Ctrl+C] sair</Text>
+        </Box>
       </Box>
     </Box>
   );

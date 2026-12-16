@@ -12,7 +12,13 @@ export function useTerminalSize() {
   const { stdout } = useStdout();
   const [size, setSize] = useState({ rows: stdout.rows, columns: stdout.columns });
   useEffect(() => {
-    const resize = () => setSize({ rows: stdout.rows, columns: stdout.columns });
+    const resize = () =>
+      setSize((prev) =>
+        prev.rows === stdout.rows && prev.columns === stdout.columns
+          ? prev
+          : { rows: stdout.rows, columns: stdout.columns },
+      );
+    resize();
     stdout.on("resize", resize);
     return () => { stdout.off("resize", resize); };
   }, [stdout]);

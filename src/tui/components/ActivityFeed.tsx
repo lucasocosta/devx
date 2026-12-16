@@ -92,17 +92,19 @@ export const ActivityFeed: React.FC<ActivityFeedProps> = ({
     const endLine = Math.min(total, clampedOffset + slice.length);
 
     return (
-      <Box flexDirection="column" marginTop={1} paddingX={1}>
-        <Box justifyContent="space-between" marginBottom={1}>
-          <Box gap={2}>
+      <Box flexDirection="column" flexGrow={1} overflow="hidden" marginTop={1} paddingX={1} width="100%">
+        <Box justifyContent="space-between" gap={2} marginBottom={1} width="100%">
+          <Box gap={2} flexShrink={1}>
             <Text dimColor>[Tab] Atividade</Text>
-            <Text bold color="black" backgroundColor="cyan">
+            <Text bold color="black" backgroundColor="cyanBright">
               {` Artefatos (${artifacts.length}) `}
             </Text>
           </Box>
-          <Text dimColor>
-            linhas {startLine}-{endLine} / {total} ▲▼
-          </Text>
+          <Box flexShrink={0}>
+            <Text dimColor>
+              linhas {startLine}-{endLine} / {total} ▲▼
+            </Text>
+          </Box>
         </Box>
 
         {slice.map((item) => (
@@ -111,6 +113,7 @@ export const ActivityFeed: React.FC<ActivityFeedProps> = ({
             bold={item.heading}
             color={item.heading ? "cyan" : "white"}
             dimColor={item.dim}
+            wrap="truncate-end"
           >
             {item.text}
           </Text>
@@ -128,13 +131,13 @@ export const ActivityFeed: React.FC<ActivityFeedProps> = ({
   const visible = entries.slice(startIdx, endIdx);
 
   return (
-    <Box flexDirection="column" marginTop={1} paddingX={1}>
+    <Box flexDirection="column" flexGrow={1} overflow="hidden" marginTop={1} paddingX={1} width="100%">
       {showTabs || totalEntries > maxVisible ? (
-        <Box justifyContent="space-between" marginBottom={1}>
-          <Box gap={2}>
+        <Box justifyContent="space-between" gap={2} marginBottom={1} width="100%">
+          <Box gap={2} flexShrink={1}>
             {showTabs ? (
               <>
-                <Text bold color="black" backgroundColor="cyan">
+                <Text bold color="black" backgroundColor="cyanBright">
                   {" Atividade "}
                 </Text>
                 <Text dimColor>[Tab] Artefatos ({artifacts.length})</Text>
@@ -146,10 +149,12 @@ export const ActivityFeed: React.FC<ActivityFeedProps> = ({
             )}
           </Box>
           {totalEntries > 0 ? (
-            <Text dimColor>
-              {startIdx + 1}-{endIdx} / {totalEntries}
-              {clampedOffset > 0 ? " (pausado ▲▼)" : " ▲▼"}
-            </Text>
+            <Box flexShrink={0}>
+              <Text dimColor>
+                {startIdx + 1}-{endIdx} / {totalEntries}
+                {clampedOffset > 0 ? " (pausado ▲▼)" : " ▲▼"}
+              </Text>
+            </Box>
           ) : null}
         </Box>
       ) : null}
@@ -159,19 +164,25 @@ export const ActivityFeed: React.FC<ActivityFeedProps> = ({
       ) : (
         visible.map((entry) => {
           const vis = entryVisual(entry.kind);
-          const tag = entry.label.slice(0, 14).padEnd(10);
+          const tag = entry.label.slice(0, 12).padEnd(11);
           return (
-            <Box key={entry.id} justifyContent="space-between" gap={2}>
-              <Text>
-                <Text color={vis.color}>{vis.icon} </Text>
-                <Text color={vis.color} bold>
-                  {tag}
-                </Text>{" "}
-                <Text color={entry.kind === "intervention" ? "magenta" : entry.kind === "error" ? "red" : "white"}>
-                  {entry.detail}
+            <Box key={entry.id} justifyContent="space-between" gap={2} width="100%">
+              <Box flexShrink={1}>
+                <Text wrap="truncate-end">
+                  <Text color={vis.color}>{`${vis.icon}  `}</Text>
+                  <Text color={vis.color} bold>
+                    {tag}
+                  </Text>{" "}
+                  <Text color={entry.kind === "intervention" ? "magenta" : entry.kind === "error" ? "red" : "white"}>
+                    {entry.detail}
+                  </Text>
                 </Text>
-              </Text>
-              {entry.meta ? <Text dimColor>{entry.meta}</Text> : null}
+              </Box>
+              {entry.meta ? (
+                <Box flexShrink={0}>
+                  <Text dimColor>{entry.meta}</Text>
+                </Box>
+              ) : null}
             </Box>
           );
         })

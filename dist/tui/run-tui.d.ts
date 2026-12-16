@@ -2,6 +2,7 @@ import type { WorkflowEngine, WorkflowRunOptions } from "../core/workflow-engine
 import type { WorkflowRunState } from "../core/types.js";
 import type { RuntimeModelInfo } from "../runtime/agent-runtime.js";
 import { type HarnessAppProps, type TuiWorkflowSummary } from "./App.js";
+export declare function enterFullScreen(stdout?: NodeJS.WriteStream): () => void;
 export declare function runHarnessTui(options: {
     engine: WorkflowEngine;
     runOptions: Omit<WorkflowRunOptions, "approvalHandler" | "task"> & {
@@ -16,4 +17,5 @@ export declare function runHarnessTui(options: {
     loadModels?: () => Promise<RuntimeModelInfo[]>;
     onSaveDefaultModel?: HarnessAppProps["onSaveDefaultModel"];
     interactiveLoop?: boolean;
+    fullScreen?: boolean;
 }): Promise<WorkflowRunState | undefined>;

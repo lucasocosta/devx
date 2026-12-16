@@ -8,6 +8,7 @@ import { CopilotSdkRuntime } from "./runtime/copilot-runtime.js";
 import { MockAgentRuntime } from "./runtime/mock-runtime.js";
 import { LocalSandbox } from "./sandbox/local-sandbox.js";
 export * from "./core/types.js";
+export * from "./core/usage.js";
 export * from "./core/schemas.js";
 export * from "./core/toml.js";
 export * from "./core/config.js";

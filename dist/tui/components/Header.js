@@ -1,5 +1,6 @@
 import { jsx as _jsx, jsxs as _jsxs, Fragment as _Fragment } from "react/jsx-runtime";
 import { complexityLabels } from "../../core/labels.js";
+import { formatAiCreditsBadge } from "../../core/usage.js";
 import { Box, Text } from "ink";
 export function formatDuration(seconds) {
     const safe = Math.max(0, Math.floor(seconds));
@@ -23,10 +24,10 @@ function statusDisplay(status) {
             return { icon: "○", label: "PRONTO", color: "cyan" };
     }
 }
-export const Header = ({ workflowName, workflowId, complexity, runtimeName, modelName, reasoningEffort, sandboxKind, status, task, elapsedSeconds, }) => {
+export const Header = ({ workflowName, workflowId, complexity, runtimeName, modelName, reasoningEffort, sandboxKind, status, task, elapsedSeconds, usage, }) => {
     const badge = statusDisplay(status);
     const showTimer = typeof elapsedSeconds === "number" && status !== "idle";
-    const displayTask = task.length > 96 ? `${task.slice(0, 93)}...` : task;
-    return (_jsxs(Box, { flexDirection: "column", children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, children: [_jsxs(Box, { gap: 1, flexWrap: "wrap", children: [_jsx(Text, { bold: true, color: "cyan", children: "\u25C6 devx" }), _jsx(Text, { dimColor: true, children: "\u00B7" }), _jsx(Text, { bold: true, color: "white", children: workflowName }), complexity ? (_jsxs(Text, { color: "magenta", children: ["(", complexityLabels[complexity], ")"] })) : workflowId && workflowId !== "auto" ? (_jsxs(Text, { dimColor: true, children: ["(", workflowId, ")"] })) : null, _jsx(Text, { dimColor: true, children: "\u00B7" }), _jsx(Text, { color: "blue", children: runtimeName }), modelName ? (_jsxs(_Fragment, { children: [_jsx(Text, { dimColor: true, children: "\u00B7" }), _jsxs(Text, { color: "magenta", children: [modelName, reasoningEffort ? ` (${reasoningEffort})` : ""] })] })) : null, _jsxs(Text, { dimColor: true, children: ["/", sandboxKind] })] }), _jsxs(Text, { bold: true, color: badge.color, children: [badge.icon, " ", badge.label, showTimer ? ` · ${formatDuration(elapsedSeconds)}` : ""] })] }), _jsx(Box, { children: _jsxs(Text, { dimColor: true, children: ["Tarefa: ", displayTask] }) })] }));
+    const creditsLabel = usage ? formatAiCreditsBadge(usage) : undefined;
+    return (_jsxs(Box, { flexDirection: "column", width: "100%", children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [_jsx(Text, { bold: true, color: "cyan", children: "\u25C6 devx" }), _jsx(Text, { dimColor: true, children: " \u00B7 " }), _jsx(Text, { bold: true, color: "white", children: workflowName }), complexity ? (_jsxs(Text, { color: "magenta", children: [" (", complexityLabels[complexity], ")"] })) : workflowId && workflowId !== "auto" ? (_jsxs(Text, { dimColor: true, children: [" (", workflowId, ")"] })) : null, _jsx(Text, { dimColor: true, children: " \u00B7 " }), _jsx(Text, { color: "blue", children: runtimeName }), modelName ? (_jsxs(_Fragment, { children: [_jsx(Text, { dimColor: true, children: " \u00B7 " }), _jsxs(Text, { color: "magenta", children: [modelName, reasoningEffort ? ` (${reasoningEffort})` : ""] })] })) : null, _jsxs(Text, { dimColor: true, children: ["/", sandboxKind] })] }) }), _jsxs(Box, { flexShrink: 0, gap: 2, children: [creditsLabel ? (_jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", creditsLabel] })) : null, _jsxs(Text, { bold: true, color: badge.color, children: [badge.icon, " ", badge.label, showTimer ? ` · ${formatDuration(elapsedSeconds)}` : ""] })] })] }), _jsx(Box, { width: "100%", children: _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["Tarefa: ", task] }) })] }));
 };
 //# sourceMappingURL=Header.js.map

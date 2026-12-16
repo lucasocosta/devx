@@ -1,5 +1,5 @@
 import React from "react";
-import type { GateMode, StageStatus } from "../../core/types.js";
+import type { GateMode, StageStatus, UsageMetrics } from "../../core/types.js";
 export interface StageSummaryItem {
     id: string;
     title: string;
@@ -21,5 +21,6 @@ export interface StagePipelineProps {
     spinnerFrame?: string;
     nowMs?: number;
     showDetails?: boolean;
+    usage?: UsageMetrics;
 }
 export declare const StagePipeline: React.FC<StagePipelineProps>;

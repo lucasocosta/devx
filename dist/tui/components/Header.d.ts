@@ -1,5 +1,5 @@
 import React from "react";
-import type { TaskComplexity } from "../../core/types.js";
+import type { TaskComplexity, UsageMetrics } from "../../core/types.js";
 export interface HeaderProps {
     workflowName: string;
     workflowId: string;
@@ -11,6 +11,7 @@ export interface HeaderProps {
     status: string;
     task: string;
     elapsedSeconds?: number;
+    usage?: UsageMetrics;
 }
 export declare function formatDuration(seconds: number): string;
 export declare const Header: React.FC<HeaderProps>;

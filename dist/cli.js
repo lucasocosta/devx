@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { stdin as inputStream, stdout as outputStream } from "node:process";
-import { createHarness, AgentIdSchema, ModelIdSchema, ReasoningEffortSchema, loadDevxConfig, saveDevxConfig, FALLBACK_COPILOT_MODELS, RecordReplayRuntime, CopilotSdkRuntime, MockAgentRuntime, } from "./index.js";
+import { createHarness, formatUsageDetails, AgentIdSchema, ModelIdSchema, ReasoningEffortSchema, loadDevxConfig, saveDevxConfig, FALLBACK_COPILOT_MODELS, RecordReplayRuntime, CopilotSdkRuntime, MockAgentRuntime, } from "./index.js";
 import { statusLabels, complexityLabels, triggerLabel } from "./core/labels.js";
 import { runHarnessTui } from "./tui/run-tui.js";
 export function parseCliArgs(argv, defaultCwd = process.cwd()) {
@@ -435,6 +435,9 @@ export async function runCli(argv) {
                     break;
                 case "workflow.completed":
                     console.log(`[fim] workflow ${statusLabels[event.state.status]}`);
+                    if (event.state.usage && event.state.usage.calls > 0) {
+                        console.log(`[uso] ${formatUsageDetails(event.state.usage)}`);
+                    }
                     break;
             }
         });

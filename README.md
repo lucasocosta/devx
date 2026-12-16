@@ -23,7 +23,7 @@ Para instalar uma versão específica, atualizar ou remover:
 
 ```bash
 # Fixar uma versão específica:
-npm install -g https://github.com/lucasocosta/devx/releases/download/v0.2.3/devx.tgz
+npm install -g https://github.com/lucasocosta/devx/releases/download/v0.2.4/devx.tgz
 
 # Atualizar para a versão mais recente:
 npm install -g https://github.com/lucasocosta/devx/releases/latest/download/devx.tgz
@@ -60,7 +60,9 @@ npm link                 # opcional: aponta o comando global `devx` para este re
 - **Carregamento Estritamente sob Demanda (Agentes e Skills)**:
   - `AgentRegistry` (`agents/*.toml`) e `SkillRegistry` (`skills/<id>/SKILL.md`) descobrem IDs sem ler os corpos completos antecipadamente.
   - Cada etapa carrega **apenas** os agentes e skills declarados para ela; skills opcionais ficam descarregadas e são expostas via `SkillProvider` do Copilot SDK 2.0.
-- **TUI Stream-First (Ink + React)**:
+- **TUI Full-Screen Stream-First (Ink + React)**:
+  - Modo tela cheia em alternate screen buffer (ocupa toda a largura e altura do terminal, ancorando a barra de comunicação no rodapé e restaurando o shell ao sair).
+  - Contador ao vivo de **AI Credits gastos na sessão** (`⚡ X AI credits`, lido de `assistant.usage` do Copilot SDK 2.0) no cabeçalho e detalhamento completo (chamadas e tokens) no drawer `[Ctrl+D]`.
   - Stepper horizontal em 1 linha com spinner e tempo por etapa, drawer expansível de detalhes (`[Ctrl+D]`), streaming ao vivo, abas `[Tab]` (`Atividade` / `Artefatos`) com scroll real (`↑/↓`, `PgUp/PgDn`).
   - **Canal interativo fixo** na base para enviar ajustes/orientações ao agente ao vivo durante a execução (`Enter`).
   - **Gates HITL** com leitura completa com scroll, revisão inline (`[r]`), aprovação (`[a/Enter]`), pular (`[s]`) e abortar (`[q]`).

@@ -30,6 +30,12 @@ export interface ScriptedStageBehavior {
      * Optional tiny delay (ms) for TUI animations in demo mode; defaults to 0ms in tests.
      */
     delayMs?: number;
+    /**
+     * Optional simulated AI credits spent by this stage in mock mode.
+     */
+    aiCredits?: number;
+    inputTokens?: number;
+    outputTokens?: number;
 }
 export type StageScriptHandler = ScriptedStageBehavior | ((request: StageRunRequest) => ScriptedStageBehavior | Promise<ScriptedStageBehavior>);
 export interface MockAgentRuntimeOptions {

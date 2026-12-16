@@ -55,6 +55,20 @@ export interface StageExecutionResult {
   error?: string;
 }
 
+export type AiCreditsStatus = "complete" | "partial" | "unavailable";
+
+export interface UsageMetrics {
+  aiCredits: number;
+  aiCreditsReportedCalls: number;
+  aiCreditsStatus: AiCreditsStatus;
+  premiumCost: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  reasoningTokens: number;
+  calls: number;
+}
+
 export interface WorkflowRunState {
   runId: string;
   task: string;
@@ -67,6 +81,7 @@ export interface WorkflowRunState {
   stageResults: StageExecutionResult[];
   artifacts: Record<string, string>;
   loadHistory: LoadedResourceEvent[];
+  usage?: UsageMetrics;
   startedAt: string;
   finishedAt?: string;
 }
@@ -170,6 +185,21 @@ export type HarnessEvent =
       timestamp: string;
       stageId?: string;
       message: string;
+    }
+  | {
+      type: "usage.recorded";
+      timestamp: string;
+      stageId: string;
+      agentId: string;
+      model?: string;
+      usageId?: string;
+      aiCredits?: number;
+      aiCreditsStatus: AiCreditsStatus;
+      premiumCost?: number;
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadTokens: number;
+      reasoningTokens: number;
     }
   | {
       type: "stage.completed";

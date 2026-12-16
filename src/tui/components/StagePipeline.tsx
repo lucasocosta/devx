@@ -1,6 +1,7 @@
 import React from "react";
 import { Box, Text } from "ink";
-import type { GateMode, StageStatus } from "../../core/types.js";
+import { formatUsageDetails } from "../../core/usage.js";
+import type { GateMode, StageStatus, UsageMetrics } from "../../core/types.js";
 
 export interface StageSummaryItem {
   id: string;
@@ -24,6 +25,7 @@ export interface StagePipelineProps {
   spinnerFrame?: string;
   nowMs?: number;
   showDetails?: boolean;
+  usage?: UsageMetrics;
 }
 
 function formatCompactElapsed(ms: number): string {
@@ -69,6 +71,7 @@ export const StagePipeline: React.FC<StagePipelineProps> = ({
   spinnerFrame = "⠋",
   nowMs,
   showDetails = false,
+  usage,
 }) => {
   const agentRatio =
     typeof totalAgentsCount === "number" && totalAgentsCount > 0
@@ -140,13 +143,17 @@ export const StagePipeline: React.FC<StagePipelineProps> = ({
       </Box>
 
       {/* Compact on-demand context summary */}
-      <Box justifyContent="space-between" gap={2}>
-        <Text dimColor>
-          Sob demanda: <Text color="green">{agentRatio} agentes</Text> (
-          {summarizeList(loadedAgents, 2)}) ·{" "}
-          <Text color="yellow">{skillRatio} skills</Text> ({summarizeList(loadedSkills, 2)})
-        </Text>
-        <Text dimColor>[Ctrl+D] {showDetails ? "ocultar" : "detalhes"}</Text>
+      <Box justifyContent="space-between" gap={2} width="100%">
+        <Box flexShrink={1}>
+          <Text dimColor wrap="truncate-end">
+            Sob demanda: <Text color="green">{agentRatio} agentes</Text> (
+            {summarizeList(loadedAgents, 2)}) ·{" "}
+            <Text color="yellow">{skillRatio} skills</Text> ({summarizeList(loadedSkills, 2)})
+          </Text>
+        </Box>
+        <Box flexShrink={0}>
+          <Text dimColor>[Ctrl+D] {showDetails ? "ocultar" : "detalhes"}</Text>
+        </Box>
       </Box>
 
       {/* Optional expanded details drawer */}
@@ -183,6 +190,12 @@ export const StagePipeline: React.FC<StagePipelineProps> = ({
                 {loadedSkills.length > 0 ? loadedSkills.join(", ") : "(nenhuma ainda)"}
               </Text>
             </Text>
+            {usage ? (
+              <Text dimColor>
+                Consumo da sessão:{" "}
+                <Text color="yellow">{formatUsageDetails(usage)}</Text>
+              </Text>
+            ) : null}
           </Box>
         </Box>
       ) : null}

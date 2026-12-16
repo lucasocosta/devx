@@ -1,7 +1,8 @@
 import { complexityLabels } from "../../core/labels.js";
+import { formatAiCreditsBadge } from "../../core/usage.js";
 import React from "react";
 import { Box, Text } from "ink";
-import type { TaskComplexity } from "../../core/types.js";
+import type { TaskComplexity, UsageMetrics } from "../../core/types.js";
 
 export interface HeaderProps {
   workflowName: string;
@@ -14,6 +15,7 @@ export interface HeaderProps {
   status: string;
   task: string;
   elapsedSeconds?: number;
+  usage?: UsageMetrics;
 }
 
 export function formatDuration(seconds: number): string {
@@ -51,44 +53,59 @@ export const Header: React.FC<HeaderProps> = ({
   status,
   task,
   elapsedSeconds,
+  usage,
 }) => {
   const badge = statusDisplay(status);
   const showTimer = typeof elapsedSeconds === "number" && status !== "idle";
-  const displayTask = task.length > 96 ? `${task.slice(0, 93)}...` : task;
+  const creditsLabel = usage ? formatAiCreditsBadge(usage) : undefined;
 
   return (
-    <Box flexDirection="column">
-      <Box justifyContent="space-between" gap={2}>
-        <Box gap={1} flexWrap="wrap">
-          <Text bold color="cyan">
-            ◆ devx
+    <Box flexDirection="column" width="100%">
+      <Box justifyContent="space-between" gap={2} width="100%">
+        <Box flexShrink={1}>
+          <Text wrap="truncate-end">
+            <Text bold color="cyan">
+              ◆ devx
+            </Text>
+            <Text dimColor> · </Text>
+            <Text bold color="white">
+              {workflowName}
+            </Text>
+            {complexity ? (
+              <Text color="magenta"> ({complexityLabels[complexity]})</Text>
+            ) : workflowId && workflowId !== "auto" ? (
+              <Text dimColor> ({workflowId})</Text>
+            ) : null}
+            <Text dimColor> · </Text>
+            <Text color="blue">{runtimeName}</Text>
+            {modelName ? (
+              <>
+                <Text dimColor> · </Text>
+                <Text color="magenta">
+                  {modelName}
+                  {reasoningEffort ? ` (${reasoningEffort})` : ""}
+                </Text>
+              </>
+            ) : null}
+            <Text dimColor>/{sandboxKind}</Text>
           </Text>
-          <Text dimColor>·</Text>
-          <Text bold color="white">
-            {workflowName}
-          </Text>
-          {complexity ? (
-            <Text color="magenta">({complexityLabels[complexity]})</Text>
-          ) : workflowId && workflowId !== "auto" ? (
-            <Text dimColor>({workflowId})</Text>
-          ) : null}
-          <Text dimColor>·</Text>
-          <Text color="blue">{runtimeName}</Text>
-          {modelName ? (
-            <>
-              <Text dimColor>·</Text>
-              <Text color="magenta">{modelName}{reasoningEffort ? ` (${reasoningEffort})` : ""}</Text>
-            </>
-          ) : null}
-          <Text dimColor>/{sandboxKind}</Text>
         </Box>
-        <Text bold color={badge.color}>
-          {badge.icon} {badge.label}
-          {showTimer ? ` · ${formatDuration(elapsedSeconds)}` : ""}
-        </Text>
+        <Box flexShrink={0} gap={2}>
+          {creditsLabel ? (
+            <Text color="yellow" bold>
+              ⚡ {creditsLabel}
+            </Text>
+          ) : null}
+          <Text bold color={badge.color}>
+            {badge.icon} {badge.label}
+            {showTimer ? ` · ${formatDuration(elapsedSeconds)}` : ""}
+          </Text>
+        </Box>
       </Box>
-      <Box>
-        <Text dimColor>Tarefa: {displayTask}</Text>
+      <Box width="100%">
+        <Text dimColor wrap="truncate-end">
+          Tarefa: {task}
+        </Text>
       </Box>
     </Box>
   );

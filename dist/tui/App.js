@@ -1,10 +1,11 @@
 import { jsxs as _jsxs, jsx as _jsx, Fragment as _Fragment } from "react/jsx-runtime";
 import { statusLabels, decisionLabels, complexityLabels, triggerLabel } from "../core/labels.js";
+import { accumulateUsage, createEmptyUsageMetrics, formatAiCreditsBadge } from "../core/usage.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Box, Text, useApp, useInput } from "ink";
 import { classifyTaskComplexity } from "../core/workflow-registry.js";
 import { FALLBACK_COPILOT_MODELS } from "../runtime/copilot-runtime.js";
-import { eraseLast, useVisibleRows } from "./input.js";
+import { eraseLast, useTerminalSize } from "./input.js";
 import { Header } from "./components/Header.js";
 import { StagePipeline } from "./components/StagePipeline.js";
 import { ActivityFeed, } from "./components/ActivityFeed.js";
@@ -13,7 +14,7 @@ import { ComposeView, } from "./components/ComposeView.js";
 import { InteractiveComposer } from "./components/InteractiveComposer.js";
 import { ModelPicker } from "./components/ModelPicker.js";
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, availableWorkflows = [], availableAgentsCount = 0, availableSkillsCount = 0, availableModels, loadModels, onSaveDefaultModel, interactiveLoop = false, onComplete, onError, }) => {
+export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, availableWorkflows = [], availableAgentsCount = 0, availableSkillsCount = 0, availableModels, loadModels, onSaveDefaultModel, interactiveLoop = false, fullScreen = false, onComplete, onError, }) => {
     const { exit } = useApp();
     const hasInitialTask = Boolean(runOptions.task?.trim());
     const [mode, setMode] = useState(hasInitialTask ? "running" : "compose");
@@ -52,11 +53,20 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
     const [effortOverride, setEffortOverride] = useState(runOptions.reasoningEffortOverride);
     const selectedEffort = effortOverride === "auto" ? undefined : effortOverride ?? defaultEffort;
     const [activeEffort, setActiveEffort] = useState(selectedEffort);
+    const { rows: termRows, columns: termColumns } = useTerminalSize();
+    const isFullScreen = Boolean(fullScreen && termRows && termColumns);
     const modalInput = useRef(null);
     const runController = useRef(null);
     const saveVersion = useRef(0);
-    const visibleRows = useVisibleRows(12, showDetails ? 23 + stages.length : 19);
-    const gateRows = useVisibleRows(14, 14);
+    const reservedFeedRows = showDetails ? 21 + stages.length : 15;
+    const visibleRows = termRows
+        ? Math.max(1, Math.min(isFullScreen ? 200 : 12, termRows - (isFullScreen ? reservedFeedRows : showDetails ? 23 + stages.length : 19)))
+        : 12;
+    const gateRows = termRows
+        ? Math.max(1, Math.min(isFullScreen ? 200 : 14, termRows - (isFullScreen ? 12 : 14)))
+        : 14;
+    const [sessionUsage, setSessionUsage] = useState(() => createEmptyUsageMetrics());
+    const seenUsageIdsRef = useRef(new Set());
     const artifactLines = useMemo(() => artifacts.reduce((count, item) => count + item.content.split("\n").length + 2, 0), [artifacts]);
     const maxOffset = Math.max(0, (activeTab === "feed" ? entries.length : artifactLines) - visibleRows);
     const maxOffsetRef = useRef(maxOffset);
@@ -433,6 +443,15 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
                 case "human.intervention":
                     pushEntry("intervention", "você", event.message, "injetado");
                     break;
+                case "usage.recorded": {
+                    if (event.usageId) {
+                        if (seenUsageIdsRef.current.has(event.usageId))
+                            break;
+                        seenUsageIdsRef.current.add(event.usageId);
+                    }
+                    setSessionUsage((prev) => accumulateUsage(prev, event));
+                    break;
+                }
                 case "stage.completed":
                     setStages((prev) => prev.map((s) => {
                         if (s.id !== event.result.stageId)
@@ -543,12 +562,36 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
     }, [taskDraft, runOptions.complexityOverride]);
     const elapsedSeconds = runStartedAtMs !== null ? Math.max(0, Math.floor((nowMs - runStartedAtMs) / 1000)) : undefined;
     const displayedModel = mode === "compose" ? selectedModel ?? "auto" : activeStageModel ?? "auto";
+    const rootBoxProps = isFullScreen
+        ? {
+            width: termColumns,
+            height: termRows,
+            overflow: "hidden",
+            paddingX: 1,
+            paddingY: 0,
+        }
+        : {
+            paddingX: 1,
+            paddingY: 1,
+        };
     if (pendingGate) {
-        return (_jsxs(Box, { flexDirection: "column", paddingX: 1, children: [_jsxs(Text, { wrap: "truncate", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }), _jsxs(Text, { dimColor: true, wrap: "truncate", children: ["Sob demanda: ", pendingGate.loadedSkills.join(", ")] }), _jsx(ApprovalPrompt, { modalInput: modalInput, maxPreviewLines: gateRows, request: pendingGate, onResolve: handleResolveGate })] }));
+        const gateRootProps = isFullScreen
+            ? {
+                width: termColumns,
+                height: termRows,
+                overflow: "hidden",
+                paddingX: 1,
+                paddingY: 0,
+            }
+            : {
+                paddingX: 1,
+                paddingY: 0,
+            };
+        return (_jsxs(Box, { flexDirection: "column", ...gateRootProps, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["Sob demanda: ", pendingGate.loadedSkills.join(", ")] }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, overflow: "hidden", children: _jsx(ApprovalPrompt, { modalInput: modalInput, maxPreviewLines: gateRows, request: pendingGate, onResolve: handleResolveGate }) })] }));
     }
-    return (_jsxs(Box, { flexDirection: "column", paddingX: 1, paddingY: 1, children: [_jsx(Header, { workflowName: workflowName, workflowId: mode === "compose" ? selectedWorkflowChoice : workflowId, complexity: mode === "compose" ? adaptivePreview?.complexity : complexity, runtimeName: runtimeName, modelName: displayedModel, reasoningEffort: mode === "compose" ? selectedEffort : activeEffort, sandboxKind: sandboxKind, status: status, task: activeTask || taskDraft || "(aguardando tarefa do desenvolvedor)", elapsedSeconds: mode === "compose" ? undefined : elapsedSeconds }), mode === "compose" ? (modelPickerOpen ? (_jsx(ModelPicker, { models: modelsCatalog, modalInput: modalInput, currentEffort: selectedEffort, currentModel: selectedModel, loading: loadingModels, onSelect: handleSelectModel, onCancel: () => {
-                    modelPickerOpenRef.current = false;
-                    setModelPickerOpen(false);
-                } })) : (_jsx(ComposeView, { taskDraft: taskDraft, workflowChoices: workflowChoices, selectedWorkflowChoice: selectedWorkflowChoice, selectedModel: selectedModel, reasoningEffort: selectedEffort, modelStatusNote: modelStatusNote, agentModelOverrides: runOptions.agentModelOverrides, availableWorkflows: availableWorkflows, detectedComplexity: adaptivePreview?.complexity, loadedCount: loadedAgents.length + loadedSkills.length, availableAgentsCount: availableAgentsCount, availableSkillsCount: availableSkillsCount, workingDirectory: runOptions.workingDirectory }))) : (_jsxs(_Fragment, { children: [_jsx(StagePipeline, { stages: stages, loadedAgents: loadedAgents, loadedSkills: loadedSkills, totalAgentsCount: availableAgentsCount, totalSkillsCount: availableSkillsCount, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, showDetails: showDetails }), _jsx(ActivityFeed, { maxVisible: visibleRows, entries: entries, streamingText: streamingText, activeAgent: activeAgent, artifacts: artifacts, activeTab: activeTab, scrollOffset: scrollOffset }), errorMessage ? (_jsx(Box, { borderStyle: "round", borderColor: "red", paddingX: 1, marginTop: 1, children: _jsxs(Text, { color: "red", wrap: "truncate", children: ["Erro: ", errorMessage.replace(/\s+/g, " ")] }) })) : null, _jsx(InteractiveComposer, { mode: mode, value: composerInput, interactiveLoop: interactiveLoop, lastSentNote: lastSentNote, hasArtifacts: artifacts.length > 0, activeTab: activeTab, showDetails: showDetails })] }))] }));
+    return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsx(Header, { workflowName: workflowName, workflowId: mode === "compose" ? selectedWorkflowChoice : workflowId, complexity: mode === "compose" ? adaptivePreview?.complexity : complexity, runtimeName: runtimeName, modelName: displayedModel, reasoningEffort: mode === "compose" ? selectedEffort : activeEffort, sandboxKind: sandboxKind, status: status, task: activeTask || taskDraft || "(aguardando tarefa do desenvolvedor)", elapsedSeconds: mode === "compose" ? undefined : elapsedSeconds, usage: sessionUsage }), mode === "compose" ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, overflow: "hidden", children: modelPickerOpen ? (_jsx(ModelPicker, { models: modelsCatalog, modalInput: modalInput, currentEffort: selectedEffort, currentModel: selectedModel, loading: loadingModels, onSelect: handleSelectModel, onCancel: () => {
+                        modelPickerOpenRef.current = false;
+                        setModelPickerOpen(false);
+                    } })) : (_jsx(ComposeView, { taskDraft: taskDraft, workflowChoices: workflowChoices, selectedWorkflowChoice: selectedWorkflowChoice, selectedModel: selectedModel, reasoningEffort: selectedEffort, modelStatusNote: modelStatusNote, agentModelOverrides: runOptions.agentModelOverrides, availableWorkflows: availableWorkflows, detectedComplexity: adaptivePreview?.complexity, loadedCount: loadedAgents.length + loadedSkills.length, availableAgentsCount: availableAgentsCount, availableSkillsCount: availableSkillsCount, workingDirectory: runOptions.workingDirectory })) })) : (_jsxs(_Fragment, { children: [_jsx(StagePipeline, { stages: stages, loadedAgents: loadedAgents, loadedSkills: loadedSkills, totalAgentsCount: availableAgentsCount, totalSkillsCount: availableSkillsCount, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, showDetails: showDetails, usage: sessionUsage }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, overflow: "hidden", children: _jsx(ActivityFeed, { maxVisible: visibleRows, entries: entries, streamingText: streamingText, activeAgent: activeAgent, artifacts: artifacts, activeTab: activeTab, scrollOffset: scrollOffset }) }), errorMessage ? (_jsx(Box, { borderStyle: "round", borderColor: "red", paddingX: 1, marginTop: 1, width: "100%", children: _jsxs(Text, { color: "red", wrap: "truncate-end", children: ["Erro: ", errorMessage.replace(/\s+/g, " ")] }) })) : null, _jsx(InteractiveComposer, { mode: mode, value: composerInput, interactiveLoop: interactiveLoop, lastSentNote: lastSentNote, hasArtifacts: artifacts.length > 0, activeTab: activeTab, showDetails: showDetails })] }))] }));
 };
 //# sourceMappingURL=App.js.map

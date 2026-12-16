@@ -612,3 +612,53 @@ it("ignora effort sem suporte e permite recomeçar depois de uma falha", async (
     app.unmount();
   }
 });
+
+it("renderiza em fullScreen ocupando a viewport e exibe AI credits gastos na sessão no cabeçalho e detalhes", async () => {
+  const runtime = new MockAgentRuntime({
+    scripts: {
+      implement: { output: "Ajustado.", aiCredits: 0.02, inputTokens: 1000, outputTokens: 200 },
+      test: { output: "Testes ok.", aiCredits: 0.015, inputTokens: 800, outputTokens: 150 },
+      review: { output: "Aprovado.", aiCredits: 0.01, inputTokens: 600, outputTokens: 100 },
+    },
+  });
+  const { engine } = createHarness({ workingDirectory: process.cwd(), runtime });
+  const app = render(
+    <HarnessApp
+      engine={engine}
+      runtimeName="copilot-sdk-2.0"
+      sandboxKind="local"
+      fullScreen={true}
+      interactiveLoop={true}
+      runOptions={{
+        workingDirectory: process.cwd(),
+        task: "Verificar se está tudo ok",
+        workflowId: "quick-fix",
+        autoApprove: true,
+      }}
+    />,
+  );
+  try {
+    await vi.waitFor(() => expect(app.stdout.listenerCount("resize")).toBeGreaterThan(0));
+    Object.defineProperties(app.stdout, { rows: { value: 36, configurable: true }, columns: { value: 110, configurable: true } });
+    app.stdout.emit("resize");
+
+    const doneFrame = await waitForFrame(
+      app.lastFrame,
+      (f) => f.includes("CONCLUÍDO") && f.includes("0,045 AI credits") && f.split("\n").length === 36,
+    );
+    expect(doneFrame).toContain("⚡ 0,045 AI credits");
+    expect(doneFrame.split("\n").length).toBe(36);
+    // In 36-row full-screen mode, ActivityFeed expands beyond the old 12-row cap
+    expect(doneFrame).toContain("1-16 / 16");
+
+    // Expand details drawer via Ctrl+D to verify detailed session usage breakdown
+    app.stdin.write("\x04");
+    const detailsFrame = await waitForFrame(
+      app.lastFrame,
+      (f) => f.includes("Consumo da sessão:") && f.includes("3 chamadas"),
+    );
+    expect(detailsFrame).toContain("0,045 AI credits");
+  } finally {
+    app.unmount();
+  }
+});

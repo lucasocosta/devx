@@ -1,4 +1,5 @@
 import { statusLabels, decisionLabels, complexityLabels, triggerLabel } from "../core/labels.js";
+import { accumulateUsage, createEmptyUsageMetrics, formatAiCreditsBadge } from "../core/usage.js";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReasoningEffort } from "../core/schemas.js";
 import { Box, Text, useApp, useInput, type Key } from "ink";
@@ -8,12 +9,13 @@ import type {
   HarnessEvent,
   HumanApprovalRequest,
   TaskComplexity,
+  UsageMetrics,
   WorkflowRunState,
 } from "../core/types.js";
 import { classifyTaskComplexity } from "../core/workflow-registry.js";
 import type { RuntimeModelInfo } from "../runtime/agent-runtime.js";
 import { FALLBACK_COPILOT_MODELS } from "../runtime/copilot-runtime.js";
-import { eraseLast, useVisibleRows, type ModalInput } from "./input.js";
+import { eraseLast, useTerminalSize, type ModalInput } from "./input.js";
 import { Header } from "./components/Header.js";
 import { StagePipeline, type StageSummaryItem } from "./components/StagePipeline.js";
 import {
@@ -52,6 +54,10 @@ export interface HarnessAppProps {
    * When true, the TUI stays open on completion until the user starts a new task or presses [Esc].
    */
   interactiveLoop?: boolean;
+  /**
+   * When true, the TUI stretches to occupy the entire terminal viewport (width x height).
+   */
+  fullScreen?: boolean;
   onComplete?: (state: WorkflowRunState) => void;
   onError?: (error: Error) => void;
 }
@@ -68,6 +74,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   loadModels,
   onSaveDefaultModel,
   interactiveLoop = false,
+  fullScreen = false,
   onComplete,
   onError,
 }) => {
@@ -121,11 +128,20 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [effortOverride, setEffortOverride] = useState(runOptions.reasoningEffortOverride);
   const selectedEffort = effortOverride === "auto" ? undefined : effortOverride ?? defaultEffort;
   const [activeEffort, setActiveEffort] = useState<string | undefined>(selectedEffort);
+  const { rows: termRows, columns: termColumns } = useTerminalSize();
+  const isFullScreen = Boolean(fullScreen && termRows && termColumns);
   const modalInput: ModalInput = useRef(null);
   const runController = useRef<AbortController | null>(null);
   const saveVersion = useRef(0);
-  const visibleRows = useVisibleRows(12, showDetails ? 23 + stages.length : 19);
-  const gateRows = useVisibleRows(14, 14);
+  const reservedFeedRows = showDetails ? 21 + stages.length : 15;
+  const visibleRows = termRows
+    ? Math.max(1, Math.min(isFullScreen ? 200 : 12, termRows - (isFullScreen ? reservedFeedRows : showDetails ? 23 + stages.length : 19)))
+    : 12;
+  const gateRows = termRows
+    ? Math.max(1, Math.min(isFullScreen ? 200 : 14, termRows - (isFullScreen ? 12 : 14)))
+    : 14;
+  const [sessionUsage, setSessionUsage] = useState<UsageMetrics>(() => createEmptyUsageMetrics());
+  const seenUsageIdsRef = useRef<Set<string>>(new Set());
   const artifactLines = useMemo(() => artifacts.reduce(
     (count, item) => count + item.content.split("\n").length + 2, 0,
   ), [artifacts]);
@@ -593,6 +609,15 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           pushEntry("intervention", "você", event.message, "injetado");
           break;
 
+        case "usage.recorded": {
+          if (event.usageId) {
+            if (seenUsageIdsRef.current.has(event.usageId)) break;
+            seenUsageIdsRef.current.add(event.usageId);
+          }
+          setSessionUsage((prev) => accumulateUsage(prev, event));
+          break;
+        }
+
         case "stage.completed":
           setStages((prev) =>
             prev.map((s) => {
@@ -713,19 +738,64 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     runStartedAtMs !== null ? Math.max(0, Math.floor((nowMs - runStartedAtMs) / 1000)) : undefined;
 
   const displayedModel = mode === "compose" ? selectedModel ?? "auto" : activeStageModel ?? "auto";
+  const rootBoxProps = isFullScreen
+    ? {
+        width: termColumns,
+        height: termRows,
+        overflow: "hidden" as const,
+        paddingX: 1,
+        paddingY: 0,
+      }
+    : {
+        paddingX: 1,
+        paddingY: 1,
+      };
 
   if (pendingGate) {
+    const gateRootProps = isFullScreen
+      ? {
+          width: termColumns,
+          height: termRows,
+          overflow: "hidden" as const,
+          paddingX: 1,
+          paddingY: 0,
+        }
+      : {
+          paddingX: 1,
+          paddingY: 0,
+        };
     return (
-      <Box flexDirection="column" paddingX={1}>
-        <Text wrap="truncate">{workflowName} · {displayedModel}{activeEffort ? ` (${activeEffort})` : ""}</Text>
-        <Text dimColor wrap="truncate">Sob demanda: {pendingGate.loadedSkills.join(", ")}</Text>
-        <ApprovalPrompt modalInput={modalInput} maxPreviewLines={gateRows} request={pendingGate} onResolve={handleResolveGate} />
+      <Box flexDirection="column" {...gateRootProps}>
+        <Box justifyContent="space-between" gap={2} width="100%">
+          <Box flexShrink={1}>
+            <Text wrap="truncate-end">
+              {workflowName} · {displayedModel}
+              {activeEffort ? ` (${activeEffort})` : ""}
+            </Text>
+          </Box>
+          <Box flexShrink={0}>
+            <Text color="yellow" bold>
+              ⚡ {formatAiCreditsBadge(sessionUsage)}
+            </Text>
+          </Box>
+        </Box>
+        <Text dimColor wrap="truncate-end">
+          Sob demanda: {pendingGate.loadedSkills.join(", ")}
+        </Text>
+        <Box flexDirection="column" flexGrow={isFullScreen ? 1 : 0} overflow="hidden">
+          <ApprovalPrompt
+            modalInput={modalInput}
+            maxPreviewLines={gateRows}
+            request={pendingGate}
+            onResolve={handleResolveGate}
+          />
+        </Box>
       </Box>
     );
   }
 
   return (
-    <Box flexDirection="column" paddingX={1} paddingY={1}>
+    <Box flexDirection="column" {...rootBoxProps}>
       <Header
         workflowName={workflowName}
         workflowId={mode === "compose" ? selectedWorkflowChoice : workflowId}
@@ -737,39 +807,42 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         status={status}
         task={activeTask || taskDraft || "(aguardando tarefa do desenvolvedor)"}
         elapsedSeconds={mode === "compose" ? undefined : elapsedSeconds}
+        usage={sessionUsage}
       />
 
       {mode === "compose" ? (
-        modelPickerOpen ? (
-          <ModelPicker
-            models={modelsCatalog}
-            modalInput={modalInput}
-            currentEffort={selectedEffort}
-            currentModel={selectedModel}
-            loading={loadingModels}
-            onSelect={handleSelectModel}
-            onCancel={() => {
-              modelPickerOpenRef.current = false;
-              setModelPickerOpen(false);
-            }}
-          />
-        ) : (
-          <ComposeView
-            taskDraft={taskDraft}
-            workflowChoices={workflowChoices}
-            selectedWorkflowChoice={selectedWorkflowChoice}
-            selectedModel={selectedModel}
-            reasoningEffort={selectedEffort}
-            modelStatusNote={modelStatusNote}
-            agentModelOverrides={runOptions.agentModelOverrides}
-            availableWorkflows={availableWorkflows}
-            detectedComplexity={adaptivePreview?.complexity}
-            loadedCount={loadedAgents.length + loadedSkills.length}
-            availableAgentsCount={availableAgentsCount}
-            availableSkillsCount={availableSkillsCount}
-            workingDirectory={runOptions.workingDirectory}
-          />
-        )
+        <Box flexDirection="column" flexGrow={isFullScreen ? 1 : 0} overflow="hidden">
+          {modelPickerOpen ? (
+            <ModelPicker
+              models={modelsCatalog}
+              modalInput={modalInput}
+              currentEffort={selectedEffort}
+              currentModel={selectedModel}
+              loading={loadingModels}
+              onSelect={handleSelectModel}
+              onCancel={() => {
+                modelPickerOpenRef.current = false;
+                setModelPickerOpen(false);
+              }}
+            />
+          ) : (
+            <ComposeView
+              taskDraft={taskDraft}
+              workflowChoices={workflowChoices}
+              selectedWorkflowChoice={selectedWorkflowChoice}
+              selectedModel={selectedModel}
+              reasoningEffort={selectedEffort}
+              modelStatusNote={modelStatusNote}
+              agentModelOverrides={runOptions.agentModelOverrides}
+              availableWorkflows={availableWorkflows}
+              detectedComplexity={adaptivePreview?.complexity}
+              loadedCount={loadedAgents.length + loadedSkills.length}
+              availableAgentsCount={availableAgentsCount}
+              availableSkillsCount={availableSkillsCount}
+              workingDirectory={runOptions.workingDirectory}
+            />
+          )}
+        </Box>
       ) : (
         <>
           <StagePipeline
@@ -781,21 +854,26 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             spinnerFrame={SPINNER_FRAMES[spinnerIdx]}
             nowMs={nowMs}
             showDetails={showDetails}
+            usage={sessionUsage}
           />
 
-          <ActivityFeed
-            maxVisible={visibleRows}
-            entries={entries}
-            streamingText={streamingText}
-            activeAgent={activeAgent}
-            artifacts={artifacts}
-            activeTab={activeTab}
-            scrollOffset={scrollOffset}
-          />
+          <Box flexDirection="column" flexGrow={isFullScreen ? 1 : 0} overflow="hidden">
+            <ActivityFeed
+              maxVisible={visibleRows}
+              entries={entries}
+              streamingText={streamingText}
+              activeAgent={activeAgent}
+              artifacts={artifacts}
+              activeTab={activeTab}
+              scrollOffset={scrollOffset}
+            />
+          </Box>
 
           {errorMessage ? (
-            <Box borderStyle="round" borderColor="red" paddingX={1} marginTop={1}>
-              <Text color="red" wrap="truncate">Erro: {errorMessage.replace(/\s+/g, " ")}</Text>
+            <Box borderStyle="round" borderColor="red" paddingX={1} marginTop={1} width="100%">
+              <Text color="red" wrap="truncate-end">
+                Erro: {errorMessage.replace(/\s+/g, " ")}
+              </Text>
             </Box>
           ) : null}
 

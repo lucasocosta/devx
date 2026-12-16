@@ -203,6 +203,7 @@ export class CopilotSdkRuntime implements AgentRuntime {
     const session = await client.createSession(sessionOptions);
     const invokedSkills = new Set<string>(request.requiredSkills.map((s) => s.metadata.name));
     const toolNames = new Map<string, string>();
+    const seenUsageIds = new Set<string>();
     let streamedOutput = "";
     let sessionError: string | undefined;
 
@@ -288,6 +289,38 @@ export class CopilotSdkRuntime implements AgentRuntime {
             stageId: request.stageId,
             agentName: event.data.agentName,
             success: !event.data.cancelled,
+          });
+          break;
+        }
+        case "assistant.usage": {
+          const usageId =
+            event.data.accounting?.usageId ?? event.data.apiCallId ?? event.id;
+          if (usageId) {
+            if (seenUsageIds.has(usageId)) break;
+            seenUsageIds.add(usageId);
+          }
+          const nanoAiu = event.data.copilotUsage?.totalNanoAiu;
+          const aiCredits =
+            typeof nanoAiu === "number" && Number.isFinite(nanoAiu)
+              ? nanoAiu / 1_000_000_000
+              : undefined;
+          const aiCreditsStatus =
+            event.data.aiCreditsStatus ??
+            (aiCredits !== undefined ? "complete" : "unavailable");
+          request.emit({
+            type: "usage.recorded",
+            timestamp: now,
+            stageId: request.stageId,
+            agentId: request.agent.id,
+            model: event.data.responseModel ?? event.data.model ?? request.model,
+            usageId,
+            aiCredits,
+            aiCreditsStatus,
+            premiumCost: event.data.cost,
+            inputTokens: event.data.inputTokens ?? 0,
+            outputTokens: event.data.outputTokens ?? 0,
+            cacheReadTokens: event.data.cacheReadTokens ?? 0,
+            reasoningTokens: event.data.reasoningTokens ?? 0,
           });
           break;
         }

@@ -2,7 +2,7 @@ import { decisionLabels } from "../core/labels.js";
 import type { ReasoningEffort } from "../core/schemas.js";
 import React, { useEffect, useState } from "react";
 import { Box, Text, render, useApp, useInput } from "ink";
-import type { HumanApprovalRequest } from "../core/types.js";
+import type { HumanApprovalRequest, UsageMetrics } from "../core/types.js";
 import { Header } from "./components/Header.js";
 import { StagePipeline, type StageSummaryItem } from "./components/StagePipeline.js";
 import {
@@ -14,7 +14,21 @@ import { ApprovalPrompt } from "./components/ApprovalPrompt.js";
 import { ComposeView, type TuiWorkflowSummary } from "./components/ComposeView.js";
 import { InteractiveComposer } from "./components/InteractiveComposer.js";
 import { ModelPicker } from "./components/ModelPicker.js";
+import { enterFullScreen } from "./run-tui.js";
+import { useTerminalSize } from "./input.js";
 import { FALLBACK_COPILOT_MODELS } from "../runtime/copilot-runtime.js";
+
+const MOCK_USAGE: UsageMetrics = {
+  aiCredits: 0.142,
+  aiCreditsReportedCalls: 4,
+  aiCreditsStatus: "complete",
+  premiumCost: 0,
+  inputTokens: 12_400,
+  outputTokens: 3_150,
+  cacheReadTokens: 6_200,
+  reasoningTokens: 980,
+  calls: 4,
+};
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -141,6 +155,7 @@ const SCENES = [
 
 const UiPreviewApp: React.FC = () => {
   const { exit } = useApp();
+  const { rows, columns } = useTerminalSize();
   const [sceneIdx, setSceneIdx] = useState(2);
   const [effort, setEffort] = useState<ReasoningEffort | undefined>("high");
   const [selectedModel, setSelectedModel] = useState<string | undefined>("claude-sonnet-4.5");
@@ -207,7 +222,14 @@ const UiPreviewApp: React.FC = () => {
   );
 
   return (
-    <Box flexDirection="column" paddingX={1} paddingY={1}>
+    <Box
+      flexDirection="column"
+      width={columns}
+      height={rows}
+      overflow="hidden"
+      paddingX={1}
+      paddingY={0}
+    >
       {/* Preview switcher ribbon */}
       <Box
         justifyContent="space-between"
@@ -307,6 +329,7 @@ const UiPreviewApp: React.FC = () => {
             status="running"
             task="Add CSV export feature to reports"
             elapsedSeconds={42}
+            usage={MOCK_USAGE}
           />
           <StagePipeline
             stages={MOCK_RUNNING_STAGES}
@@ -316,6 +339,7 @@ const UiPreviewApp: React.FC = () => {
             totalSkillsCount={6}
             spinnerFrame={SPINNER_FRAMES[spinnerIdx]}
             showDetails={showDetails}
+            usage={MOCK_USAGE}
           />
           <ActivityFeed
             entries={MOCK_ENTRIES}
@@ -398,6 +422,7 @@ const UiPreviewApp: React.FC = () => {
             status="running"
             task="Add CSV export feature to reports"
             elapsedSeconds={42}
+            usage={MOCK_USAGE}
           />
           <StagePipeline
             stages={MOCK_RUNNING_STAGES}
@@ -407,6 +432,7 @@ const UiPreviewApp: React.FC = () => {
             totalSkillsCount={6}
             spinnerFrame={SPINNER_FRAMES[spinnerIdx]}
             showDetails={showDetails}
+            usage={MOCK_USAGE}
           />
           <ActivityFeed
             entries={MOCK_ENTRIES}
@@ -438,6 +464,7 @@ const UiPreviewApp: React.FC = () => {
             status="completed"
             task="Add CSV export feature to reports"
             elapsedSeconds={77}
+            usage={MOCK_USAGE}
           />
           <StagePipeline
             stages={MOCK_DONE_STAGES}
@@ -452,6 +479,7 @@ const UiPreviewApp: React.FC = () => {
             totalAgentsCount={4}
             totalSkillsCount={6}
             showDetails={showDetails}
+            usage={MOCK_USAGE}
           />
           <ActivityFeed
             entries={[
@@ -477,4 +505,8 @@ const UiPreviewApp: React.FC = () => {
   );
 };
 
-render(<UiPreviewApp />);
+const restoreScreen = enterFullScreen(process.stdout);
+const previewInstance = render(<UiPreviewApp />);
+previewInstance.waitUntilExit().finally(() => {
+  restoreScreen();
+});

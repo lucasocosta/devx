@@ -6,6 +6,7 @@ import { createInterface } from "node:readline/promises";
 import { stdin as inputStream, stdout as outputStream } from "node:process";
 import {
   createHarness,
+  formatUsageDetails,
   AgentIdSchema,
   ModelIdSchema,
   ReasoningEffortSchema,
@@ -504,6 +505,9 @@ export async function runCli(argv: string[]): Promise<number> {
           break;
         case "workflow.completed":
           console.log(`[fim] workflow ${statusLabels[event.state.status]}`);
+          if (event.state.usage && event.state.usage.calls > 0) {
+            console.log(`[uso] ${formatUsageDetails(event.state.usage)}`);
+          }
           break;
       }
     });

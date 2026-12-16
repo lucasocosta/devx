@@ -260,3 +260,57 @@ it.each([[undefined, 600_000], ["12345", 12345], ["-5", 600_000]] as const)(
     }
   },
 );
+
+it("traduz assistant.usage (totalNanoAiu) para AI credits com deduplicação por usageId", async () => {
+  let handler: ((event: SessionEvent) => void) | undefined;
+  let stageCalls = 0;
+  const session = {
+    on: (fn: (event: SessionEvent) => void) => {
+      handler = fn;
+      return () => { handler = undefined; };
+    },
+    sendAndWait: async () => {
+      stageCalls += 1;
+      const usageEvent = {
+        id: `u-${stageCalls}`,
+        parentId: null,
+        timestamp: new Date().toISOString(),
+        type: "assistant.usage",
+        ephemeral: true,
+        data: {
+          model: "gpt-6-luna",
+          accounting: { usageId: `call-${stageCalls}`, sequence: 1, sourceSessionId: `s-${stageCalls}` },
+          copilotUsage: { totalNanoAiu: 25_000_000 },
+          aiCreditsStatus: "complete",
+          inputTokens: 1000,
+          outputTokens: 250,
+          cacheReadTokens: 300,
+          reasoningTokens: 80,
+        },
+      } as unknown as SessionEvent;
+      // Emit twice with same usageId inside the same stage to prove deduplication
+      handler?.(usageEvent);
+      handler?.(usageEvent);
+      return { type: "assistant.message", data: { content: "Plano pronto." } };
+    },
+    disconnect: async () => {},
+  };
+  const client = { start: async () => {}, stop: async () => [], createSession: async () => session };
+  const runtime = new CopilotSdkRuntime({ clientFactory: () => client as unknown as CopilotClient });
+  const { engine } = createHarness({ workingDirectory: REPO_ROOT, runtime });
+
+  const state = await engine.run({
+    task: "Corrigir typo no README",
+    workingDirectory: REPO_ROOT,
+    workflowId: "quick-fix",
+    autoApprove: true,
+  });
+
+  expect(state.status).toBe("completed");
+  // 3 stages × 0.025 AI credits each = 0.075 AI credits (deduplicated per stage)
+  expect(state.usage?.calls).toBe(3);
+  expect(state.usage?.aiCredits).toBeCloseTo(0.075, 6);
+  expect(state.usage?.aiCreditsStatus).toBe("complete");
+  expect(state.usage?.inputTokens).toBe(3000);
+  expect(state.usage?.outputTokens).toBe(750);
+});

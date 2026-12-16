@@ -1,4 +1,5 @@
 import { statusLabels, complexityLabels } from "./labels.js";
+import { accumulateUsage, createEmptyUsageMetrics } from "./usage.js";
 import { randomUUID } from "node:crypto";
 import { LocalSandbox } from "../sandbox/local-sandbox.js";
 export function renderPromptTemplate(template, context) {
@@ -115,8 +116,10 @@ export class WorkflowEngine {
             stageResults: [],
             artifacts: {},
             loadHistory: [],
+            usage: createEmptyUsageMetrics(),
             startedAt,
         };
+        const seenUsageIds = new Set();
         this.emit({
             type: "workflow.started",
             timestamp: startedAt,
@@ -318,7 +321,16 @@ export class WorkflowEngine {
                     sandbox: sandboxCtx,
                     model: effectiveModel,
                     reasoningEffort,
-                    emit: (event) => this.emit(event),
+                    emit: (event) => {
+                        if (event.type === "usage.recorded") {
+                            if (!event.usageId || !seenUsageIds.has(event.usageId)) {
+                                if (event.usageId)
+                                    seenUsageIds.add(event.usageId);
+                                state.usage = accumulateUsage(state.usage ?? createEmptyUsageMetrics(), event);
+                            }
+                        }
+                        this.emit(event);
+                    },
                 });
                 options.signal?.throwIfAborted();
                 const artifactKey = stage.artifact_key ?? stage.id;

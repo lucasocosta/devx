@@ -28,6 +28,12 @@ export interface ScriptedStageBehavior {
    * Optional tiny delay (ms) for TUI animations in demo mode; defaults to 0ms in tests.
    */
   delayMs?: number;
+  /**
+   * Optional simulated AI credits spent by this stage in mock mode.
+   */
+  aiCredits?: number;
+  inputTokens?: number;
+  outputTokens?: number;
 }
 
 export type StageScriptHandler =
@@ -154,6 +160,21 @@ export class MockAgentRuntime implements AgentRuntime {
       stageId: request.stageId,
       agentId: request.agent.id,
       content: output,
+    });
+
+    request.emit({
+      type: "usage.recorded",
+      timestamp: new Date().toISOString(),
+      stageId: request.stageId,
+      agentId: request.agent.id,
+      model: request.model ?? request.agent.model,
+      usageId: `mock-usage-${request.workflowId}-${request.stageId}-${request.attempt}`,
+      aiCredits: behavior.aiCredits ?? 0.015,
+      aiCreditsStatus: "complete",
+      inputTokens: behavior.inputTokens ?? 850,
+      outputTokens: behavior.outputTokens ?? 320,
+      cacheReadTokens: 0,
+      reasoningTokens: 0,
     });
 
     return {

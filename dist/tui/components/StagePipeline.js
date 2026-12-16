@@ -1,6 +1,7 @@
 import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
 import React from "react";
 import { Box, Text } from "ink";
+import { formatUsageDetails } from "../../core/usage.js";
 function formatCompactElapsed(ms) {
     const secs = Math.max(0, Math.floor(ms / 1000));
     if (secs < 60)
@@ -32,7 +33,7 @@ function summarizeList(items, maxShown = 2) {
         return items.join(", ");
     return `${items.slice(0, maxShown).join(", ")}, +${items.length - maxShown}`;
 }
-export const StagePipeline = ({ stages, loadedAgents, loadedSkills, totalAgentsCount, totalSkillsCount, spinnerFrame = "⠋", nowMs, showDetails = false, }) => {
+export const StagePipeline = ({ stages, loadedAgents, loadedSkills, totalAgentsCount, totalSkillsCount, spinnerFrame = "⠋", nowMs, showDetails = false, usage, }) => {
     const agentRatio = typeof totalAgentsCount === "number" && totalAgentsCount > 0
         ? `${loadedAgents.length}/${totalAgentsCount}`
         : String(loadedAgents.length);
@@ -56,9 +57,9 @@ export const StagePipeline = ({ stages, loadedAgents, loadedSkills, totalAgentsC
                                                     : active
                                                         ? "white"
                                                         : "gray", children: stage.title }), typeof elapsedMs === "number" && stage.status !== "pending" ? (_jsx(Text, { dimColor: true, children: ` (${formatCompactElapsed(elapsedMs)})` })) : null] }), idx < stages.length - 1 ? _jsx(Text, { dimColor: true, children: "\u2192" }) : null] }, stage.id));
-                })) }), _jsxs(Box, { justifyContent: "space-between", gap: 2, children: [_jsxs(Text, { dimColor: true, children: ["Sob demanda: ", _jsxs(Text, { color: "green", children: [agentRatio, " agentes"] }), " (", summarizeList(loadedAgents, 2), ") \u00B7", " ", _jsxs(Text, { color: "yellow", children: [skillRatio, " skills"] }), " (", summarizeList(loadedSkills, 2), ")"] }), _jsxs(Text, { dimColor: true, children: ["[Ctrl+D] ", showDetails ? "ocultar" : "detalhes"] })] }), showDetails ? (_jsxs(Box, { flexDirection: "column", marginTop: 1, paddingLeft: 1, children: [stages.map((stage) => {
+                })) }), _jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["Sob demanda: ", _jsxs(Text, { color: "green", children: [agentRatio, " agentes"] }), " (", summarizeList(loadedAgents, 2), ") \u00B7", " ", _jsxs(Text, { color: "yellow", children: [skillRatio, " skills"] }), " (", summarizeList(loadedSkills, 2), ")"] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { dimColor: true, children: ["[Ctrl+D] ", showDetails ? "ocultar" : "detalhes"] }) })] }), showDetails ? (_jsxs(Box, { flexDirection: "column", marginTop: 1, paddingLeft: 1, children: [stages.map((stage) => {
                         const badge = stageBadge(stage.status, spinnerFrame);
                         return (_jsxs(Text, { children: [_jsx(Text, { color: badge.color, children: badge.icon }), " ", _jsx(Text, { bold: stage.status === "running" || stage.status === "awaiting_approval", children: stage.title }), " ", _jsxs(Text, { dimColor: true, children: ["(agente: ", stage.agent, stage.model || stage.reasoningEffort ? `, modelo: ${stage.model ?? "auto"}` : "", stage.reasoningEffort ? ` (${stage.reasoningEffort})` : "", stage.attempt ? `, tentativa #${stage.attempt}` : "", stage.gate === "approval" ? ", aprovação humana" : "", ")"] })] }, `detail-${stage.id}`));
-                    }), _jsxs(Box, { marginTop: 1, flexDirection: "column", children: [_jsxs(Text, { dimColor: true, children: ["Agentes carregados:", " ", _jsx(Text, { color: "green", children: loadedAgents.length > 0 ? loadedAgents.join(", ") : "(nenhum ainda)" })] }), _jsxs(Text, { dimColor: true, children: ["Skills carregadas:", " ", _jsx(Text, { color: "yellow", children: loadedSkills.length > 0 ? loadedSkills.join(", ") : "(nenhuma ainda)" })] })] })] })) : null] }));
+                    }), _jsxs(Box, { marginTop: 1, flexDirection: "column", children: [_jsxs(Text, { dimColor: true, children: ["Agentes carregados:", " ", _jsx(Text, { color: "green", children: loadedAgents.length > 0 ? loadedAgents.join(", ") : "(nenhum ainda)" })] }), _jsxs(Text, { dimColor: true, children: ["Skills carregadas:", " ", _jsx(Text, { color: "yellow", children: loadedSkills.length > 0 ? loadedSkills.join(", ") : "(nenhuma ainda)" })] }), usage ? (_jsxs(Text, { dimColor: true, children: ["Consumo da sess\u00E3o:", " ", _jsx(Text, { color: "yellow", children: formatUsageDetails(usage) })] })) : null] })] })) : null] }));
 };
 //# sourceMappingURL=StagePipeline.js.map

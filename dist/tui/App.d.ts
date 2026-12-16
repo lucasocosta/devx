@@ -25,6 +25,10 @@ export interface HarnessAppProps {
      * When true, the TUI stays open on completion until the user starts a new task or presses [Esc].
      */
     interactiveLoop?: boolean;
+    /**
+     * When true, the TUI stretches to occupy the entire terminal viewport (width x height).
+     */
+    fullScreen?: boolean;
     onComplete?: (state: WorkflowRunState) => void;
     onError?: (error: Error) => void;
 }
