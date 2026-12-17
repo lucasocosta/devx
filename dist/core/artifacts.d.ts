@@ -1,0 +1,29 @@
+export interface ArtifactPathContext {
+    artifactsDir?: string;
+    runId: string;
+    runSlug: string;
+    workflowId: string;
+    stageId?: string;
+    workingDirectory: string;
+}
+/**
+ * Generates a safe, readable kebab-case slug from a natural-language task.
+ */
+export declare function slugifyTask(task: string, fallback: string): string;
+/**
+ * Formats a POSIX-style relative path when `targetPath` is inside `workingDirectory`,
+ * otherwise returns `targetPath`.
+ */
+export declare function formatRelativeArtifactPath(targetPath: string, workingDirectory: string): string;
+export declare function interpolateArtifactTemplate(template: string, context: ArtifactPathContext): string;
+/**
+ * Resolves a workflow/stage artifact path template strictly inside `workingDirectory`.
+ */
+export declare function resolveWorkspaceArtifactPath(template: string, context: ArtifactPathContext, label?: string): Promise<{
+    absolutePath: string;
+    relativePath: string;
+}>;
+export declare function writeWorkspaceArtifact(absolutePath: string, workingDirectory: string, content: string): Promise<void>;
+export declare function readArtifactFileIfExists(filePath: string, workingDirectory: string): Promise<string | undefined>;
+/** Match complete headings outside Markdown code fences, allowing numbering and accents. */
+export declare function findMissingRequiredSections(content: string, requiredSections: string[]): string[];

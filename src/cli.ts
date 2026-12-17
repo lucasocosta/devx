@@ -8,6 +8,7 @@ import {
   createHarness,
   formatUsageDetails,
   AgentIdSchema,
+  ArtifactKeySchema,
   ModelIdSchema,
   ReasoningEffortSchema,
   type ReasoningEffort,
@@ -38,6 +39,8 @@ export interface ParsedCliArgs {
   mock: boolean;
   headless: boolean;
   autoApprove: boolean;
+  initialArtifacts?: Record<string, string>;
+  fromStage?: string;
   recordPath?: string;
   replayPath?: string;
 }
@@ -92,6 +95,23 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
       result.headless = true;
     } else if (token === "--auto-approve" || token === "-y") {
       result.autoApprove = true;
+    } else if (token === "--artifact" || token === "-a") {
+      const raw = valueFor();
+      const eqIdx = raw.indexOf("=");
+      if (eqIdx <= 0 || eqIdx === raw.length - 1) {
+        throw new Error('Formato inválido para --artifact. Use --artifact <chave>=<caminho> (ex: -a spec=.devx/specs/csv/spec.md).');
+      }
+      const key = raw.slice(0, eqIdx).trim();
+      const filePath = raw.slice(eqIdx + 1).trim();
+      if (!ArtifactKeySchema.safeParse(key).success || !filePath) {
+        throw new Error(`Chave ou caminho inválido em --artifact "${raw}".`);
+      }
+      result.initialArtifacts ??= {};
+      if (Object.hasOwn(result.initialArtifacts, key)) throw new Error(`--artifact duplicado: "${key}".`);
+      result.initialArtifacts[key] = filePath;
+    } else if (token === "--from-stage") {
+      result.fromStage = valueFor();
+      if (!/^[a-z0-9-]+$/.test(result.fromStage)) throw new Error("ID inválido para --from-stage.");
     } else if (token === "--record") {
       result.recordPath = valueFor();
     } else if (token === "--replay") {
@@ -156,6 +176,8 @@ Opções:
       --mock                           Usa runtime mock determinístico (sem chamadas LLM)
       --headless                       Executa sem TUI (saída estruturada em texto)
   -y, --auto-approve                   Aprova etapas automaticamente (CI / scripts)
+  -a, --artifact <chave>=<caminho>     Pré-carrega artefato existente (repetível; ex: -a spec=spec.md)
+      --from-stage <etapa>             Inicia o workflow diretamente a partir desta etapa
       --record <cassette.json>         Grava eventos do Copilot SDK para replay offline
       --replay <cassette.json>         Reproduz uma gravação local
   -h, --help                           Exibe esta ajuda
@@ -429,6 +451,8 @@ export async function runCli(argv: string[]): Promise<number> {
         workflowId: parsed.workflowId,
         complexityOverride: parsed.complexity,
         ...modelOptions,
+        initialArtifacts: parsed.initialArtifacts,
+        fromStage: parsed.fromStage,
         autoApprove: parsed.autoApprove,
       },
       runtimeName: harness.runtime.name,
@@ -497,6 +521,11 @@ export async function runCli(argv: string[]): Promise<number> {
         case "skill.invoked":
           console.log(`  [skill] invocada "${event.skillName}" (${triggerLabel(event.trigger)})`);
           break;
+        case "artifact.saved":
+          console.log(
+            `  [artefato] ${event.key}${event.relativePath ? ` -> ${event.relativePath}` : ""}${event.source === "preloaded" ? " (pré-carregado)" : ""}`,
+          );
+          break;
         case "stage.completed":
           console.log(
             `[etapa:${event.result.stageId}] ${statusLabels[event.result.status]} (${event.result.durationMs}ms)`,
@@ -519,6 +548,8 @@ export async function runCli(argv: string[]): Promise<number> {
       workflowId: parsed.workflowId,
       complexityOverride: parsed.complexity,
       ...modelOptions,
+      initialArtifacts: parsed.initialArtifacts,
+      fromStage: parsed.fromStage,
       autoApprove: parsed.autoApprove,
       approvalHandler: parsed.autoApprove ? undefined : approval.ask,
     }).finally(() => {
@@ -537,6 +568,8 @@ export async function runCli(argv: string[]): Promise<number> {
       workflowId: parsed.workflowId,
       complexityOverride: parsed.complexity,
       ...modelOptions,
+      initialArtifacts: parsed.initialArtifacts,
+      fromStage: parsed.fromStage,
       autoApprove: parsed.autoApprove,
     },
     runtimeName: harness.runtime.name,

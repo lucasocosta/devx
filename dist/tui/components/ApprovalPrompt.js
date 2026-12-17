@@ -9,7 +9,11 @@ export const ApprovalPrompt = ({ request, modalInput, onResolve, maxPreviewLines
     const [scrollOffset, setScrollOffset] = useState(0);
     const { columns } = useTerminalSize();
     const width = Math.max(1, (columns || 80) - 8);
-    const allLines = useMemo(() => wrapAnsi((request.output || "(saída vazia)").replaceAll("\t", "    "), width, { hard: true, trim: false }).split("\n"), [request.output, width]);
+    const allLines = useMemo(() => {
+        const paths = request.producedArtifacts?.map((a) => a.relativePath ?? a.path ?? a.key) ?? [];
+        const preview = [...paths.map((file) => `Salvo em: ${file}`), request.output || "(saída vazia)"].join("\n");
+        return wrapAnsi(preview.replaceAll("\t", "    "), width, { hard: true, trim: false }).split("\n");
+    }, [request.output, request.producedArtifacts, width]);
     const maxScroll = Math.max(0, allLines.length - maxPreviewLines);
     useLayoutEffect(() => { setScrollOffset((offset) => Math.min(offset, maxScroll)); }, [maxScroll]);
     const feedbackModeRef = useRef(initialFeedbackMode);

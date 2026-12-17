@@ -446,6 +446,7 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
         if (!trimmed)
             return;
         const controller = new AbortController();
+        const firstRun = !runController.current;
         runController.current = controller;
         setActiveStageModel(selectedModel);
         setActiveEffort(selectedEffort);
@@ -483,6 +484,8 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
         engine
             .run({
             ...runOptions,
+            initialArtifacts: firstRun ? runOptions.initialArtifacts : undefined,
+            fromStage: firstRun ? runOptions.fromStage : undefined,
             task: trimmed,
             workflowId: explicitWorkflowId,
             signal: runOptions.signal
@@ -1184,6 +1187,23 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
                     }
                     break;
                 }
+                case "artifact.saved": {
+                    if (event.source === "preloaded") {
+                        const content = event.content;
+                        if (content) {
+                            setArtifacts((prev) => [...prev, {
+                                    stageId: `preloaded:${event.key}`,
+                                    stageTitle: event.key,
+                                    agentId: "pré-carregado",
+                                    attempt: 0,
+                                    paths: event.relativePath ? [event.relativePath] : [],
+                                    content,
+                                }]);
+                        }
+                        pushTimelineEvent("info", "artefato", `${event.key}${event.relativePath ? ` (${event.relativePath})` : ""}`, "pré-carregado");
+                    }
+                    break;
+                }
                 case "stage.completed": {
                     const nextStatus = event.result.status === "passed"
                         ? "completed"
@@ -1198,6 +1218,10 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
                             attempt: event.result.attempt,
                         }
                         : s));
+                    if (event.result.attempt === 0 && nextStatus === "skipped") {
+                        pushTimelineEvent("info", event.result.stageId, event.result.output);
+                        break;
+                    }
                     const stageKey = `${event.result.stageId}#${event.result.attempt}`;
                     if (activeStageKeys.current.get(event.result.stageId) === stageKey) {
                         activeStageKeys.current.delete(event.result.stageId);
@@ -1214,7 +1238,8 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
                                 durationMs: event.result.durationMs,
                                 invokedSkills: Array.from(new Set([...current.invokedSkills, ...event.result.invokedSkills])),
                                 output: event.result.output,
-                                outputSummary: current.outputSummary ?? summarizeMessageText(event.result.output),
+                                outputSummary: summarizeMessageText(event.result.output) || current.outputSummary,
+                                producedArtifacts: event.result.producedArtifacts ?? current.producedArtifacts,
                                 error: event.result.error,
                             },
                         };
@@ -1225,16 +1250,25 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
                     else {
                         setErrorMessage(null);
                     }
-                    if (event.result.output.trim()) {
+                    const contents = Object.entries(event.result.artifactContents ?? {});
+                    const content = contents.length
+                        ? contents.map(([key, text]) => contents.length > 1 ? `## ${key}\n${text}` : text).join("\n\n")
+                        : event.result.output;
+                    if (content.trim() && nextStatus === "completed") {
                         const stageTitle = stageTitlesRef.current[event.result.stageId] ?? event.result.stageId;
+                        const artifactPaths = event.result.producedArtifacts
+                            ?.map((a) => a.relativePath ?? a.path)
+                            .filter((p) => Boolean(p));
                         setArtifacts((prev) => [
-                            ...prev.filter((a) => a.stageId !== event.result.stageId),
+                            ...prev.filter((a) => a.stageId !== event.result.stageId &&
+                                !contents.some(([key]) => a.stageId === `preloaded:${key}`)),
                             {
                                 stageId: event.result.stageId,
                                 stageTitle,
                                 agentId: event.result.agentId,
                                 attempt: event.result.attempt,
-                                content: event.result.output,
+                                content,
+                                ...(artifactPaths && artifactPaths.length > 0 ? { paths: artifactPaths } : {}),
                             },
                         ]);
                     }
@@ -1334,7 +1368,7 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
     return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsx(Header, { workflowName: workflowName, workflowId: mode === "compose" ? selectedWorkflowChoice : workflowId, complexity: mode === "compose" ? adaptivePreview?.complexity : complexity, runtimeName: runtimeName, modelName: displayedModel, reasoningEffort: mode === "compose" ? selectedEffort : activeEffort, sandboxKind: sandboxKind, status: status, task: activeTask || taskDraft || "(aguardando tarefa do desenvolvedor)", elapsedSeconds: mode === "compose" ? undefined : elapsedSeconds, usage: sessionUsage }), mode === "compose" ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: modelPickerOpen ? (_jsx(ModelPicker, { models: modelsCatalog, modalInput: modalInput, currentEffort: selectedEffort, currentModel: selectedModel, loading: loadingModels, onSelect: handleSelectModel, onCancel: () => {
                         modelPickerOpenRef.current = false;
                         setModelPickerOpen(false);
-                    } })) : (_jsx(ComposeView, { taskDraft: taskDraft, workflowChoices: workflowChoices, selectedWorkflowChoice: selectedWorkflowChoice, selectedModel: selectedModel, reasoningEffort: selectedEffort, modelStatusNote: modelStatusNote, agentModelOverrides: runOptions.agentModelOverrides, availableWorkflows: availableWorkflows, detectedComplexity: adaptivePreview?.complexity, loadedCount: loadedAgents.length + loadedSkills.length, availableAgentsCount: availableAgentsCount, availableSkillsCount: availableSkillsCount, workingDirectory: runOptions.workingDirectory })) })) : inspectedAgent && inspectedStageRun ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(AgentModal, { stageRun: inspectedStageRun, initialTab: inspectedAgent.tab, initialToolCallId: inspectedAgent.toolCallId, workingDirectory: runOptions.workingDirectory, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, maxContentLines: agentModalRows, modalInput: modalInput, modalMouse: modalMouse, topRow: isFullScreen ? 4 : 5, onClose: () => {
+                    } })) : (_jsx(ComposeView, { taskDraft: taskDraft, workflowChoices: workflowChoices, selectedWorkflowChoice: selectedWorkflowChoice, selectedModel: selectedModel, reasoningEffort: selectedEffort, modelStatusNote: modelStatusNote, agentModelOverrides: runOptions.agentModelOverrides, availableWorkflows: availableWorkflows, detectedComplexity: adaptivePreview?.complexity, loadedCount: loadedAgents.length + loadedSkills.length, availableAgentsCount: availableAgentsCount, availableSkillsCount: availableSkillsCount, initialArtifacts: runController.current ? undefined : runOptions.initialArtifacts, fromStage: runController.current ? undefined : runOptions.fromStage, workingDirectory: runOptions.workingDirectory })) })) : inspectedAgent && inspectedStageRun ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(AgentModal, { stageRun: inspectedStageRun, initialTab: inspectedAgent.tab, initialToolCallId: inspectedAgent.toolCallId, workingDirectory: runOptions.workingDirectory, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, maxContentLines: agentModalRows, modalInput: modalInput, modalMouse: modalMouse, topRow: isFullScreen ? 4 : 5, onClose: () => {
                         inspectedAgentRef.current = null;
                         setInspectedAgent(null);
                     } }) })) : (_jsxs(_Fragment, { children: [_jsx(StagePipeline, { detailRows: detailRows, stages: stages, loadedAgents: loadedAgents, loadedSkills: loadedSkills, totalAgentsCount: availableAgentsCount, totalSkillsCount: availableSkillsCount, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, showDetails: showDetails, usage: sessionUsage }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ActivityFeed, { streamRows: bounded ? layout.streamRows : undefined, maxVisible: visibleRows, rows: feedRows, selectedRowId: selectedRowId, streamingText: streamingText, activeAgent: activeAgent, spinnerFrame: SPINNER_FRAMES[spinnerIdx], artifacts: artifacts, activeTab: activeTab, scrollOffset: scrollOffset }) }), errorMessage ? (_jsx(Box, { borderStyle: "round", borderColor: "red", paddingX: 1, marginTop: 1, width: "100%", children: _jsxs(Text, { color: "red", wrap: "truncate-end", children: ["Erro: ", errorMessage.replace(/\s+/g, " ")] }) })) : null, _jsx(InteractiveComposer, { mode: mode, value: composerInput, interactiveLoop: interactiveLoop, lastSentNote: lastSentNote, hasArtifacts: artifacts.length > 0, activeTab: activeTab, showDetails: showDetails, mouseEnabled: mouseEnabled })] }))] }));

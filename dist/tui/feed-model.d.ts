@@ -1,4 +1,4 @@
-import type { ContextWindowUsage, GateMode, StageStatus, ToolFileEdit, UsageMetrics } from "../core/types.js";
+import type { ContextWindowUsage, GateMode, ProducedArtifactRef, StageStatus, ToolFileEdit, UsageMetrics } from "../core/types.js";
 import type { StageSummaryItem } from "./components/StagePipeline.js";
 export interface ToolCallRecord {
     toolCallId: string;
@@ -51,6 +51,7 @@ export interface StageRunRecord {
     omittedTools?: number;
     outputSummary?: string;
     output?: string;
+    producedArtifacts?: ProducedArtifactRef[];
     error?: string;
     usage: UsageMetrics;
     compactions?: number;

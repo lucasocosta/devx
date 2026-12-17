@@ -12,6 +12,8 @@ export interface ParsedCliArgs {
     mock: boolean;
     headless: boolean;
     autoApprove: boolean;
+    initialArtifacts?: Record<string, string>;
+    fromStage?: string;
     recordPath?: string;
     replayPath?: string;
 }

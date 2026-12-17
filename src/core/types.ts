@@ -9,6 +9,21 @@ export interface GateDecision {
   feedback?: string;
 }
 
+export interface ArtifactRecord {
+  key: string;
+  content: string;
+  path?: string;
+  relativePath?: string;
+  stageId?: string;
+  source: "stage-capture" | "stage-file" | "preloaded";
+}
+
+export interface ProducedArtifactRef {
+  key: string;
+  path?: string;
+  relativePath?: string;
+}
+
 export interface HumanApprovalRequest {
   workflowId: string;
   stageId: string;
@@ -18,6 +33,7 @@ export interface HumanApprovalRequest {
   summary: string;
   output: string;
   loadedSkills: string[];
+  producedArtifacts?: ProducedArtifactRef[];
 }
 
 export type HumanApprovalHandler = (
@@ -52,6 +68,8 @@ export interface StageExecutionResult {
   loadedSkills: string[];
   invokedSkills: string[];
   durationMs: number;
+  producedArtifacts?: ProducedArtifactRef[];
+  artifactContents?: Record<string, string>;
   error?: string;
 }
 
@@ -96,6 +114,8 @@ export interface WorkflowRunState {
   stageStatuses: Record<string, StageStatus>;
   stageResults: StageExecutionResult[];
   artifacts: Record<string, string>;
+  artifactRecords?: Record<string, ArtifactRecord>;
+  artifactsDir?: string;
   loadHistory: LoadedResourceEvent[];
   usage?: UsageMetrics;
   startedAt: string;
@@ -252,6 +272,16 @@ export type HarnessEvent =
       outputTokens: number;
       cacheReadTokens: number;
       reasoningTokens: number;
+    }
+  | {
+      type: "artifact.saved";
+      timestamp: string;
+      stageId?: string;
+      key: string;
+      path?: string;
+      relativePath?: string;
+      source: ArtifactRecord["source"];
+      content?: string;
     }
   | {
       type: "stage.completed";

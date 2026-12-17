@@ -1,7 +1,7 @@
 import type { AgentRegistry } from "./agent-registry.js";
-import type { ReasoningEffort } from "./schemas.js";
+import type { ReasoningEffort, StageArtifactInput, StageArtifactOutput } from "./schemas.js";
 import type { SkillRegistry } from "./skill-registry.js";
-import type { HarnessEventListener, HumanApprovalHandler, TaskComplexity, WorkflowRunState } from "./types.js";
+import type { ArtifactRecord, HarnessEventListener, HumanApprovalHandler, TaskComplexity, WorkflowRunState } from "./types.js";
 import type { WorkflowRegistry } from "./workflow-registry.js";
 import type { AgentRuntime } from "../runtime/agent-runtime.js";
 import type { ExecutionSandbox } from "../sandbox/sandbox.js";
@@ -14,6 +14,10 @@ export interface WorkflowEngineDependencies {
     sandbox?: ExecutionSandbox;
     integrations?: IntegrationProvider[];
 }
+export type InitialArtifactInput = string | {
+    path?: string;
+    content?: string;
+};
 export interface WorkflowRunOptions {
     signal?: AbortSignal;
     task: string;
@@ -26,6 +30,19 @@ export interface WorkflowRunOptions {
     agentEffortOverrides?: Record<string, ReasoningEffort>;
     defaultModel?: string;
     agentModelOverrides?: Record<string, string>;
+    /**
+     * Pre-existing artifacts keyed by artifact key (file path or inline content).
+     */
+    initialArtifacts?: Record<string, InitialArtifactInput>;
+    /**
+     * Optional stage ID to start execution from, skipping earlier stages.
+     */
+    fromStage?: string;
+    /**
+     * When true (default), stages with required outputs all satisfied by
+     * `initialArtifacts` are skipped automatically on their first pass.
+     */
+    skipSatisfiedStages?: boolean;
     approvalHandler?: HumanApprovalHandler;
     autoApprove?: boolean;
     maxTotalSteps?: number;
@@ -36,6 +53,13 @@ export declare function renderPromptTemplate(template: string, context: {
     workflowName: string;
     complexity: TaskComplexity;
     artifacts: Record<string, string>;
+    artifactRecords?: Record<string, ArtifactRecord>;
+    artifactsDir?: string;
+    stageInputs?: StageArtifactInput[];
+    stageOutputs?: Array<{
+        output: StageArtifactOutput;
+        relativePath?: string;
+    }>;
     feedback?: string;
     interventions: string[];
 }): string;

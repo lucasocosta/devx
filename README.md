@@ -23,7 +23,7 @@ Para instalar uma versão específica, atualizar ou remover:
 
 ```bash
 # Fixar uma versão específica:
-npm install -g https://github.com/lucasocosta/devx/releases/download/v0.2.6/devx.tgz
+npm install -g https://github.com/lucasocosta/devx/releases/download/v0.2.7/devx.tgz
 
 # Atualizar para a versão mais recente:
 npm install -g https://github.com/lucasocosta/devx/releases/latest/download/devx.tgz
@@ -56,6 +56,7 @@ npm link                 # opcional: aponta o comando global `devx` para este re
   - `quick-fix.toml` (`simple` — Correção Rápida)
   - `feature.toml` (`standard` — Entrega de Feature: analisar e planejar + gate HITL -> desenvolver -> testar <-> corrigir -> revisão de código + gate HITL)
   - `architecture.toml` (`complex` — Arquitetura e Alto Risco: plano arquitetural + subagentes + auditoria de segurança + gates críticos)
+  - `sdd.toml` (`standard`/`complex` — **Spec-Driven Development**: `spec` -> `plan` -> `tasks` -> `implement` -> `test` -> `review` com artefatos persistidos em `.devx/specs/<slug>/`, handoff `inline`/`path` e validação de seções obrigatórias)
 - **Roteamento Adaptativo**: classifica automaticamente a complexidade da tarefa (`simple` | `standard` | `complex`) e seleciona o workflow TOML correspondente (ou aceita `--workflow <id>`).
 - **Carregamento Estritamente sob Demanda (Agentes e Skills)**:
   - `AgentRegistry` (`agents/*.toml`) e `SkillRegistry` (`skills/<id>/SKILL.md`) descobrem IDs sem ler os corpos completos antecipadamente.
@@ -99,6 +100,13 @@ devx list
 # Executar tarefa diretamente na TUI com Copilot SDK 2.0 (ou override de modelo)
 devx run "Adicionar exportação CSV nos relatórios" --model claude-sonnet-4.5
 
+# Executar fluxo Spec-Driven Development (salva spec.md, plan.md, tasks.md em .devx/specs/<slug>/)
+devx run "Criar spec para exportação CSV" -w sdd
+
+# Reaproveitar uma spec pré-existente (pula a etapa spec automaticamente) ou iniciar de uma etapa específica
+devx run "Implementar exportação CSV" -w sdd -a spec=.devx/specs/csv/spec.md
+devx run "Implementar exportação CSV" -w sdd --from-stage implement -a spec=spec.md -a plan=plan.md -a tasks=tasks.md
+
 # Preview local rápido sem chamadas LLM
 devx run "Adicionar exportação CSV nos relatórios" --mock
 
@@ -137,10 +145,22 @@ O limite de espera pela resposta do Copilot é de 10 minutos por tentativa. Para
 npm run ui:preview
 ```
 
+### Retomar um workflow com artefatos
+
+```bash
+devx run "Exportar CSV" -w sdd -a spec=docs/spec.md -a plan=docs/plan.md --from-stage tasks
+```
+
+Use uma chave por arquivo dentro do diretório de trabalho. Os arquivos devem ter conteúdo e cumprir as seções exigidas pelo workflow. Caminhos com links simbólicos são recusados. O SDD exige os títulos `## Objetivo`, `## Requisitos` e `## Critérios de Aceite`. A validação ignora maiúsculas, acentos e numeração dos títulos.
+
+Sem `--from-stage`, o motor pula na primeira passagem as etapas cujas saídas obrigatórias já foram fornecidas. Uma etapa com apenas saídas opcionais continua sendo executada. A etapa indicada em `--from-stage` é executada mesmo se já houver um artefato. Na TUI interativa, essas opções valem apenas para a primeira tarefa.
+
+Durante a aprovação, você pode editar os arquivos salvos. Ao aprovar, o motor relê e valida as alterações antes de continuar. Se a pasta da tarefa já existir, o SDD acrescenta o ID da execução ao nome da nova pasta.
+
 ## Testes Automatizados (4 Camadas)
 
 ```bash
-npm test          # Camadas 1-3: Unit + Engine/Mock + Record/Replay + Ink TUI (51 testes)
+npm test          # Camadas 1-3: Unit + Engine/Mock + Record/Replay + Ink TUI (109 testes)
 npm run typecheck # Verificação estrita de TypeScript
 npm run test:live # Camada 4 (opt-in): Smoke test real no Copilot SDK 2.0
 ```

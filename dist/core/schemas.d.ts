@@ -9,6 +9,7 @@ export declare const GateModeSchema: z.ZodDefault<z.ZodEnum<{
     approval: "approval";
 }>>;
 export declare const AgentIdSchema: z.ZodString;
+export declare const ArtifactKeySchema: z.ZodString;
 export declare const ModelIdSchema: z.ZodString;
 export declare const ReasoningEffortSchema: z.ZodEnum<{
     low: "low";
@@ -44,6 +45,32 @@ export declare const WorkflowRoutingSchema: z.ZodObject<{
     keywords: z.ZodDefault<z.ZodArray<z.ZodString>>;
     priority: z.ZodDefault<z.ZodNumber>;
 }, z.core.$strip>;
+export declare const WorkflowArtifactsConfigSchema: z.ZodObject<{
+    dir: z.ZodDefault<z.ZodString>;
+}, z.core.$strip>;
+export type WorkflowArtifactsConfig = z.infer<typeof WorkflowArtifactsConfigSchema>;
+export declare const StageArtifactInputSchema: z.ZodObject<{
+    key: z.ZodString;
+    inject: z.ZodDefault<z.ZodEnum<{
+        path: "path";
+        inline: "inline";
+    }>>;
+    required: z.ZodDefault<z.ZodBoolean>;
+    label: z.ZodOptional<z.ZodString>;
+}, z.core.$strip>;
+export type StageArtifactInput = z.infer<typeof StageArtifactInputSchema>;
+export declare const StageArtifactOutputSchema: z.ZodObject<{
+    key: z.ZodString;
+    path: z.ZodOptional<z.ZodString>;
+    mode: z.ZodDefault<z.ZodEnum<{
+        file: "file";
+        capture: "capture";
+    }>>;
+    required: z.ZodDefault<z.ZodBoolean>;
+    required_sections: z.ZodDefault<z.ZodArray<z.ZodString>>;
+    description: z.ZodOptional<z.ZodString>;
+}, z.core.$strip>;
+export type StageArtifactOutput = z.infer<typeof StageArtifactOutputSchema>;
 export declare const WorkflowStageSchema: z.ZodObject<{
     id: z.ZodString;
     title: z.ZodString;
@@ -54,6 +81,26 @@ export declare const WorkflowStageSchema: z.ZodObject<{
     optional_skills: z.ZodDefault<z.ZodArray<z.ZodString>>;
     prompt_template: z.ZodString;
     artifact_key: z.ZodOptional<z.ZodString>;
+    inputs: z.ZodDefault<z.ZodArray<z.ZodObject<{
+        key: z.ZodString;
+        inject: z.ZodDefault<z.ZodEnum<{
+            path: "path";
+            inline: "inline";
+        }>>;
+        required: z.ZodDefault<z.ZodBoolean>;
+        label: z.ZodOptional<z.ZodString>;
+    }, z.core.$strip>>>;
+    outputs: z.ZodDefault<z.ZodArray<z.ZodObject<{
+        key: z.ZodString;
+        path: z.ZodOptional<z.ZodString>;
+        mode: z.ZodDefault<z.ZodEnum<{
+            file: "file";
+            capture: "capture";
+        }>>;
+        required: z.ZodDefault<z.ZodBoolean>;
+        required_sections: z.ZodDefault<z.ZodArray<z.ZodString>>;
+        description: z.ZodOptional<z.ZodString>;
+    }, z.core.$strip>>>;
     gate: z.ZodDefault<z.ZodEnum<{
         none: "none";
         approval: "approval";
@@ -88,6 +135,9 @@ export declare const WorkflowDefinitionSchema: z.ZodObject<{
         xhigh: "xhigh";
     }>>;
     default_model: z.ZodOptional<z.ZodString>;
+    artifacts: z.ZodOptional<z.ZodObject<{
+        dir: z.ZodDefault<z.ZodString>;
+    }, z.core.$strip>>;
     routing: z.ZodObject<{
         complexities: z.ZodArray<z.ZodEnum<{
             simple: "simple";
@@ -107,6 +157,26 @@ export declare const WorkflowDefinitionSchema: z.ZodObject<{
         optional_skills: z.ZodDefault<z.ZodArray<z.ZodString>>;
         prompt_template: z.ZodString;
         artifact_key: z.ZodOptional<z.ZodString>;
+        inputs: z.ZodDefault<z.ZodArray<z.ZodObject<{
+            key: z.ZodString;
+            inject: z.ZodDefault<z.ZodEnum<{
+                path: "path";
+                inline: "inline";
+            }>>;
+            required: z.ZodDefault<z.ZodBoolean>;
+            label: z.ZodOptional<z.ZodString>;
+        }, z.core.$strip>>>;
+        outputs: z.ZodDefault<z.ZodArray<z.ZodObject<{
+            key: z.ZodString;
+            path: z.ZodOptional<z.ZodString>;
+            mode: z.ZodDefault<z.ZodEnum<{
+                file: "file";
+                capture: "capture";
+            }>>;
+            required: z.ZodDefault<z.ZodBoolean>;
+            required_sections: z.ZodDefault<z.ZodArray<z.ZodString>>;
+            description: z.ZodOptional<z.ZodString>;
+        }, z.core.$strip>>>;
         gate: z.ZodDefault<z.ZodEnum<{
             none: "none";
             approval: "approval";

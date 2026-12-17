@@ -13,6 +13,7 @@ export interface StageArtifactItem {
     agentId: string;
     attempt: number;
     content: string;
+    paths?: string[];
 }
 export interface ActivityFeedProps {
     rows: FeedRow[];

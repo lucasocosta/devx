@@ -2,6 +2,7 @@ import stringWidth from "string-width";
 import type {
   ContextWindowUsage,
   GateMode,
+  ProducedArtifactRef,
   StageStatus,
   ToolFileEdit,
   UsageMetrics,
@@ -65,6 +66,7 @@ export interface StageRunRecord {
   omittedTools?: number;
   outputSummary?: string;
   output?: string;
+  producedArtifacts?: ProducedArtifactRef[];
   error?: string;
   usage: UsageMetrics;
   compactions?: number;

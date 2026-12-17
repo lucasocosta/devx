@@ -28,7 +28,7 @@ describe("TOML workflow parsing & validation", () => {
     ]);
 
     const workflows = workflowRegistry.list();
-    expect(workflows.map((w) => w.id)).toEqual(["architecture", "feature", "quick-fix"]);
+    expect(workflows.map((w) => w.id)).toEqual(["architecture", "feature", "quick-fix", "sdd"]);
 
     for (const wf of workflows) {
       const check = await workflowRegistry.validateReferences(wf, agentRegistry, skillRegistry);
@@ -76,6 +76,40 @@ prompt_template = "{{task}}"
       expect(validationErr.issues.some((m) => m.includes("ID de etapa duplicado"))).toBe(true);
       expect(validationErr.issues.some((m) => m.includes("missing-stage"))).toBe(true);
       expect(validationErr.issues.some((m) => m.includes("also-missing"))).toBe(true);
+    }
+  });
+
+  it("validates declarative stage inputs/outputs and rejects duplicate output keys or multiple capture outputs", () => {
+    const invalidOutputsToml = `
+id = "bad-outputs"
+name = "Invalid Outputs"
+description = "Duplicate output key and multiple capture outputs"
+
+[routing]
+complexities = ["simple"]
+
+[[stages]]
+id = "spec"
+title = "Spec"
+agent = "planner"
+prompt_template = "{{task}}"
+
+[[stages.outputs]]
+key = "spec"
+mode = "capture"
+
+[[stages.outputs]]
+key = "spec"
+mode = "capture"
+`;
+    try {
+      parseTomlString(invalidOutputsToml, WorkflowDefinitionSchema);
+      expect.fail("Expected TomlValidationError");
+    } catch (err) {
+      expect(err).toBeInstanceOf(TomlValidationError);
+      const validationErr = err as TomlValidationError;
+      expect(validationErr.issues.some((m) => m.includes("saída duplicada"))).toBe(true);
+      expect(validationErr.issues.some((m) => m.includes('mode="capture"'))).toBe(true);
     }
   });
 

@@ -27,6 +27,11 @@ export interface ComposeViewProps {
     loadedCount?: number;
     availableAgentsCount: number;
     availableSkillsCount: number;
+    initialArtifacts?: Record<string, string | {
+        path?: string;
+        content?: string;
+    }>;
+    fromStage?: string;
     workingDirectory?: string;
 }
 export declare const ComposeView: React.FC<ComposeViewProps>;

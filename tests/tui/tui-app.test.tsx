@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import React from "react";
 import stringWidth from "string-width";
 import { render } from "ink-testing-library";
@@ -997,5 +1000,54 @@ it("mantém o erro, o feed e a ação selecionada ao navegar em terminal pequeno
     checkViewport(await waitForFrame(app.lastFrame, (f) => f.split("\n").length === 17 && f.includes("seguinte")), 60, 18);
   } finally {
     app.unmount();
+  }
+});
+
+it("mostra artefatos a 80x24 e só usa os parâmetros de retomada na primeira execução", async () => {
+  const workingDirectory = await mkdtemp(path.join(os.tmpdir(), "devx-ui-"));
+  const runtime = new MockAgentRuntime();
+  const { engine } = createHarness({ workingDirectory, runtime });
+  const run = vi.spyOn(engine, "run");
+  const app = render(<HarnessApp engine={engine} runtimeName="mock" sandboxKind="local" interactiveLoop fullScreen
+    availableWorkflows={[{ id: "sdd", name: "SDD", complexities: ["standard"], stageCount: 6 }]}
+    runOptions={{ workingDirectory, workflowId: "sdd", fromStage: "review", initialArtifacts: {
+      spec: { content: "## Objetivo\nPreload visível\n## Requisitos\n## Critérios de Aceite" },
+      implementation: { content: "Pronto" }, test_report: { content: "OK" },
+    } }} />);
+  const wait = (text: string) => waitForFrame(app.lastFrame, (frame) => frame.includes(text));
+  try {
+    await vi.waitFor(() => expect(app.stdout.listenerCount("resize")).toBeGreaterThan(0));
+    Object.defineProperties(app.stdout, { rows: { value: 24 }, columns: { value: 80 } });
+    app.stdout.emit("resize");
+    const compose = await waitForFrame(app.lastFrame, (frame) => frame.includes("Iniciar em: review") && frame.split("\n").length === 23);
+    checkViewport(compose, 80, 24);
+    expect(compose).toContain("Artefatos pré-carregados");
+    expect(compose).toContain("[Esc] Sair");
+    app.stdin.write("retomar");
+    app.stdin.write("\r");
+    const gate = await wait("review.md");
+    checkViewport(gate, 80, 24);
+    expect(gate).toContain("[a/Enter] Aprovar");
+    await writeFile(path.join(workingDirectory, ".devx/specs/retomar/review.md"), "Revisão editada");
+    app.stdin.write("\r");
+    await wait("CONCLUÍDO");
+    app.stdin.write("\t");
+    const artifacts = await wait("Preload visível");
+    checkViewport(artifacts, 80, 24);
+    expect(artifacts).not.toMatch(/tentativa #0|Etapa pulada/);
+    app.stdin.write("\x1b[6~");
+    app.stdin.write("\x1b[6~");
+    await wait("Revisão editada");
+    app.stdin.write("outra");
+    app.stdin.write("\r");
+    checkViewport(await wait("spec.md"), 80, 24);
+    expect(run.mock.calls[1]?.[0].initialArtifacts).toBeUndefined();
+    expect(run.mock.calls[1]?.[0].fromStage).toBeUndefined();
+    expect(runtime.calls.map((c) => c.stageId)).toEqual(["review", "spec"]);
+    app.stdin.write("q");
+    await wait("ABORTADO");
+  } finally {
+    app.unmount();
+    await rm(workingDirectory, { recursive: true, force: true });
   }
 });

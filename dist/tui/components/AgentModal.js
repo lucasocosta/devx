@@ -148,6 +148,21 @@ export const AgentModal = ({ stageRun, initialTab = "overview", initialToolCallI
                 });
             }
         }
+        if (stageRun.producedArtifacts && stageRun.producedArtifacts.length > 0) {
+            lines.push({
+                key: "arts-h",
+                text: `Artefatos salvos (${stageRun.producedArtifacts.length}):`,
+                color: "cyan",
+            });
+            for (const art of stageRun.producedArtifacts) {
+                const loc = art.relativePath ?? art.path ?? "(em memória)";
+                lines.push({
+                    key: `art-${art.key}`,
+                    text: `  • ${art.key} → ${loc}`,
+                    dimColor: true,
+                });
+            }
+        }
         if (stageRun.error) {
             lines.push({ key: "sp-err", text: " " });
             lines.push({ key: "err-line", text: `✗ Erro: ${stageRun.error.replace(/\s+/g, " ")}`, color: "red", bold: true });

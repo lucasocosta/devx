@@ -33,6 +33,8 @@ export interface ComposeViewProps {
   loadedCount?: number;
   availableAgentsCount: number;
   availableSkillsCount: number;
+  initialArtifacts?: Record<string, string | { path?: string; content?: string }>;
+  fromStage?: string;
   workingDirectory?: string;
 }
 
@@ -49,6 +51,8 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   loadedCount = 0,
   availableAgentsCount,
   availableSkillsCount,
+  initialArtifacts,
+  fromStage,
   workingDirectory,
 }) => {
   const matchedWorkflow =
@@ -163,7 +167,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
           <Text dimColor>Nenhum workflow TOML encontrado.</Text>
         )}
 
-        <Box marginTop={1} justifyContent="space-between" gap={2}>
+        <Box marginTop={initialArtifacts || fromStage ? 0 : 1} justifyContent="space-between" gap={2}>
           <Text dimColor wrap="truncate-end">
             Catálogo sob demanda: <Text color="white">{availableAgentsCount} agentes</Text> ·{" "}
             <Text color="white">{availableSkillsCount} skills</Text> descobertos
@@ -180,6 +184,17 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                   .map(([agentId, modelId]) => `${agentId}=${modelId}`)
                   .join(" · ")}
               </Text>
+            </Text>
+          </Box>
+        ) : null}
+
+        {(initialArtifacts && Object.keys(initialArtifacts).length > 0) || fromStage ? (
+          <Box marginTop={0}>
+            <Text dimColor wrap="truncate-end">
+              {fromStage ? <Text color="yellow">Iniciar em: {fromStage} · </Text> : null}
+              {initialArtifacts && Object.keys(initialArtifacts).length > 0 ? (
+                <Text color="cyan">Artefatos pré-carregados: {Object.keys(initialArtifacts).join(", ")}</Text>
+              ) : null}
             </Text>
           </Box>
         ) : null}

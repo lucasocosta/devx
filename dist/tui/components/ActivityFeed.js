@@ -45,9 +45,10 @@ export const ActivityFeed = ({ rows, selectedRowId, streamingText, activeAgent, 
         }
         else {
             for (const art of artifacts) {
+                const pathSuffix = art.paths && art.paths.length > 0 ? ` · ${art.paths.join(", ")}` : "";
                 allLines.push({
                     key: `h-${art.stageId}-${art.attempt}`,
-                    text: `━━ ${art.stageTitle} (${art.agentId}, tentativa #${art.attempt}) ━━`,
+                    text: `━━ ${art.stageTitle} (${art.agentId}${art.attempt ? `, tentativa #${art.attempt}` : ""})${pathSuffix} ━━`,
                     heading: true,
                 });
                 const lines = art.content.split("\n");

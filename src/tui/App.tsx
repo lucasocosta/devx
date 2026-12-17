@@ -601,6 +601,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       if (!trimmed) return;
 
       const controller = new AbortController();
+      const firstRun = !runController.current;
       runController.current = controller;
       setActiveStageModel(selectedModel);
       setActiveEffort(selectedEffort);
@@ -639,6 +640,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       engine
         .run({
           ...runOptions,
+          initialArtifacts: firstRun ? runOptions.initialArtifacts : undefined,
+          fromStage: firstRun ? runOptions.fromStage : undefined,
           task: trimmed,
           workflowId: explicitWorkflowId,
           signal: runOptions.signal
@@ -1373,6 +1376,29 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           break;
         }
 
+        case "artifact.saved": {
+          if (event.source === "preloaded") {
+            const content = event.content;
+            if (content) {
+              setArtifacts((prev) => [...prev, {
+                stageId: `preloaded:${event.key}`,
+                stageTitle: event.key,
+                agentId: "pré-carregado",
+                attempt: 0,
+                paths: event.relativePath ? [event.relativePath] : [],
+                content,
+              }]);
+            }
+            pushTimelineEvent(
+              "info",
+              "artefato",
+              `${event.key}${event.relativePath ? ` (${event.relativePath})` : ""}`,
+              "pré-carregado",
+            );
+          }
+          break;
+        }
+
         case "stage.completed": {
           const nextStatus =
             event.result.status === "passed"
@@ -1392,6 +1418,10 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
                 : s,
             ),
           );
+          if (event.result.attempt === 0 && nextStatus === "skipped") {
+            pushTimelineEvent("info", event.result.stageId, event.result.output);
+            break;
+          }
           const stageKey = `${event.result.stageId}#${event.result.attempt}`;
           if (activeStageKeys.current.get(event.result.stageId) === stageKey) {
             activeStageKeys.current.delete(event.result.stageId);
@@ -1409,7 +1439,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
                   new Set([...current.invokedSkills, ...event.result.invokedSkills]),
                 ),
                 output: event.result.output,
-                outputSummary: current.outputSummary ?? summarizeMessageText(event.result.output),
+                outputSummary: summarizeMessageText(event.result.output) || current.outputSummary,
+                producedArtifacts: event.result.producedArtifacts ?? current.producedArtifacts,
                 error: event.result.error,
               },
             };
@@ -1419,17 +1450,26 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           } else {
             setErrorMessage(null);
           }
-          if (event.result.output.trim()) {
+          const contents = Object.entries(event.result.artifactContents ?? {});
+          const content = contents.length
+            ? contents.map(([key, text]) => contents.length > 1 ? `## ${key}\n${text}` : text).join("\n\n")
+            : event.result.output;
+          if (content.trim() && nextStatus === "completed") {
             const stageTitle =
               stageTitlesRef.current[event.result.stageId] ?? event.result.stageId;
+            const artifactPaths = event.result.producedArtifacts
+              ?.map((a) => a.relativePath ?? a.path)
+              .filter((p): p is string => Boolean(p));
             setArtifacts((prev) => [
-              ...prev.filter((a) => a.stageId !== event.result.stageId),
+              ...prev.filter((a) => a.stageId !== event.result.stageId &&
+                !contents.some(([key]) => a.stageId === `preloaded:${key}`)),
               {
                 stageId: event.result.stageId,
                 stageTitle,
                 agentId: event.result.agentId,
                 attempt: event.result.attempt,
-                content: event.result.output,
+                content,
+                ...(artifactPaths && artifactPaths.length > 0 ? { paths: artifactPaths } : {}),
               },
             ]);
           }
@@ -1626,6 +1666,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
               loadedCount={loadedAgents.length + loadedSkills.length}
               availableAgentsCount={availableAgentsCount}
               availableSkillsCount={availableSkillsCount}
+              initialArtifacts={runController.current ? undefined : runOptions.initialArtifacts}
+              fromStage={runController.current ? undefined : runOptions.fromStage}
               workingDirectory={runOptions.workingDirectory}
             />
           )}

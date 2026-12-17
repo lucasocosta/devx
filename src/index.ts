@@ -12,6 +12,7 @@ import type { ExecutionSandbox } from "./sandbox/sandbox.js";
 import type { IntegrationProvider } from "./integrations/provider.js";
 
 export * from "./core/types.js";
+export * from "./core/artifacts.js";
 export * from "./core/usage.js";
 export * from "./core/schemas.js";
 export * from "./core/toml.js";

@@ -1,0 +1,215 @@
+id = "sdd"
+name = "Spec-Driven Development"
+description = "Fluxo orientado a especificação (SDD): especificação funcional -> plano técnico -> quebra em tarefas -> implementação -> verificação -> revisão contra a spec, com artefatos persistidos em .devx/specs/."
+version = "1.0"
+
+[artifacts]
+dir = ".devx/specs/{{run_slug}}"
+
+[routing]
+complexities = ["standard", "complex"]
+keywords = ["spec", "criar spec", "escrever spec", "especificar", "sdd", "especificação", "especificacao", "spec-driven", "spec kit", "speckit", "prd", "rfc"]
+priority = 4
+
+[[stages]]
+id = "spec"
+title = "Especificação"
+description = "Analisa o contexto do repositório e escreve a especificação funcional verificável (spec.md)."
+agent = "planner"
+skills = ["repo-analysis", "spec-writing"]
+gate = "approval"
+gate_message = "Revise a especificação (salva em .devx/specs/.../spec.md). Aprove para gerar o plano técnico ou solicite ajustes."
+on_reject = "spec"
+max_attempts = 4
+prompt_template = """
+Analise o repositório e produza uma especificação funcional clara e verificável, em português do Brasil (PT-BR), para:
+{{task}}
+
+Estruture obrigatoriamente com as seções:
+## Objetivo
+## Requisitos
+## Casos Extremos
+## Critérios de Aceite
+
+Feedback de revisão anterior (se houver):
+{{feedback}}
+"""
+
+[[stages.outputs]]
+key = "spec"
+path = "{{artifacts_dir}}/spec.md"
+mode = "capture"
+required = true
+required_sections = ["## Objetivo", "## Requisitos", "## Critérios de Aceite"]
+
+[[stages]]
+id = "plan"
+title = "Plano Técnico"
+description = "Traduz a especificação aprovada em decisões técnicas, arquivos impactados e arquitetura (plan.md)."
+agent = "architect"
+skills = ["implementation-planning"]
+optional_skills = ["security-audit"]
+gate = "approval"
+gate_message = "Revise o plano técnico (plan.md). Aprove para quebrar em tarefas executáveis ou solicite ajustes."
+on_reject = "plan"
+max_attempts = 3
+prompt_template = """
+Com base na especificação aprovada, elabore o plano técnico detalhado em português do Brasil (PT-BR) para:
+{{task}}
+
+Inclua arquitetura, arquivos impactados, contratos de dados/API, estratégia de testes e riscos.
+"""
+
+[[stages.inputs]]
+key = "spec"
+label = "Especificação Aprovada"
+inject = "inline"
+
+[[stages.outputs]]
+key = "plan"
+path = "{{artifacts_dir}}/plan.md"
+mode = "capture"
+required = true
+
+[[stages]]
+id = "tasks"
+title = "Tarefas"
+description = "Quebra o plano técnico em tarefas pequenas, ordenadas e rastreáveis aos critérios de aceite (tasks.md)."
+agent = "planner"
+gate = "approval"
+gate_message = "Revise a lista de tarefas (tasks.md). Aprove para iniciar a implementação."
+on_reject = "tasks"
+max_attempts = 3
+prompt_template = """
+Quebre o plano técnico abaixo em uma lista ordenada de tarefas pequenas, verificáveis e rastreáveis aos requisitos da especificação, em português do Brasil (PT-BR).
+
+Tarefa original: {{task}}
+"""
+
+[[stages.inputs]]
+key = "spec"
+label = "Especificação (referência sob demanda)"
+inject = "path"
+
+[[stages.inputs]]
+key = "plan"
+label = "Plano Técnico Aprovado"
+inject = "inline"
+
+[[stages.outputs]]
+key = "tasks"
+path = "{{artifacts_dir}}/tasks.md"
+mode = "capture"
+required = true
+
+[[stages]]
+id = "implement"
+title = "Implementar"
+description = "Executa as tarefas aprovadas mantendo código modular, tipado e aderente à especificação."
+agent = "developer"
+skills = ["typescript-engineering"]
+optional_skills = ["repo-analysis"]
+gate = "none"
+max_attempts = 3
+prompt_template = """
+Implemente as tarefas aprovadas abaixo seguindo a especificação e o plano técnico (relate as alterações em português do Brasil):
+{{task}}
+
+Consulte os arquivos de especificação e plano técnico sob demanda sempre que precisar confirmar detalhes de contrato.
+"""
+
+[[stages.inputs]]
+key = "spec"
+label = "Especificação"
+inject = "path"
+
+[[stages.inputs]]
+key = "plan"
+label = "Plano Técnico"
+inject = "path"
+
+[[stages.inputs]]
+key = "tasks"
+label = "Lista de Tarefas Aprovadas"
+inject = "inline"
+
+[[stages.outputs]]
+key = "implementation"
+path = "{{artifacts_dir}}/implementation.md"
+mode = "capture"
+required = true
+
+[[stages]]
+id = "test"
+title = "Verificar"
+description = "Cria e executa testes automatizados cobrindo os critérios de aceite da especificação."
+agent = "tester"
+skills = ["automated-testing"]
+gate = "none"
+max_attempts = 3
+on_fail = "implement"
+prompt_template = """
+Valide a implementação com testes automatizados rápidos e determinísticos cobrindo os critérios de aceite da especificação (relatório em português do Brasil).
+
+Tarefa: {{task}}
+
+Se algum critério falhar ou faltar cobertura relevante, reporte diagnósticos concretos e inclua STATUS: FAIL.
+"""
+
+[[stages.inputs]]
+key = "spec"
+label = "Especificação (Critérios de Aceite)"
+inject = "path"
+
+[[stages.inputs]]
+key = "tasks"
+label = "Lista de Tarefas"
+inject = "path"
+
+[[stages.inputs]]
+key = "implementation"
+label = "Resumo da Implementação"
+inject = "inline"
+
+[[stages.outputs]]
+key = "test_report"
+path = "{{artifacts_dir}}/test-report.md"
+mode = "capture"
+required = true
+
+[[stages]]
+id = "review"
+title = "Revisão contra a Spec"
+description = "Audita aderência à especificação, qualidade do código, casos extremos e segurança."
+agent = "reviewer"
+skills = ["code-review"]
+optional_skills = ["security-audit"]
+gate = "approval"
+gate_message = "Aprove a revisão final contra a especificação para concluir o fluxo ou solicite correções."
+on_reject = "implement"
+max_attempts = 3
+prompt_template = """
+Realize uma revisão criteriosa em português do Brasil (PT-BR) verificando se cada requisito e critério de aceite da especificação foi atendido corretamente:
+{{task}}
+"""
+
+[[stages.inputs]]
+key = "spec"
+label = "Especificação"
+inject = "inline"
+
+[[stages.inputs]]
+key = "implementation"
+label = "Implementação"
+inject = "inline"
+
+[[stages.inputs]]
+key = "test_report"
+label = "Relatório de Testes"
+inject = "inline"
+
+[[stages.outputs]]
+key = "review"
+path = "{{artifacts_dir}}/review.md"
+mode = "capture"
+required = true

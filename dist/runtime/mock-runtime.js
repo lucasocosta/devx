@@ -156,6 +156,9 @@ function buildDefaultMockBehavior(request) {
         chunks: [
             `[${request.agent.name}] Etapa "${request.stageId}" (tentativa ${request.attempt})\n`,
             `Skills carregadas: ${skillsLabel}\n`,
+            ...(request.workflowId === "sdd" && request.stageId === "spec"
+                ? ["## Objetivo\nSimular a tarefa.\n## Requisitos\nValidar o fluxo.\n## Casos Extremos\nEntrada vazia.\n## Critérios de Aceite\nEtapas concluídas.\n"]
+                : []),
             `Concluído com sucesso para o workflow "${request.workflowId}".`,
         ],
         status: "passed",

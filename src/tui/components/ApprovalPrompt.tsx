@@ -27,10 +27,11 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
 
   const { columns } = useTerminalSize();
   const width = Math.max(1, (columns || 80) - 8);
-  const allLines = useMemo(() => wrapAnsi(
-    (request.output || "(saída vazia)").replaceAll("\t", "    "), width,
-    { hard: true, trim: false },
-  ).split("\n"), [request.output, width]);
+  const allLines = useMemo(() => {
+    const paths = request.producedArtifacts?.map((a) => a.relativePath ?? a.path ?? a.key) ?? [];
+    const preview = [...paths.map((file) => `Salvo em: ${file}`), request.output || "(saída vazia)"].join("\n");
+    return wrapAnsi(preview.replaceAll("\t", "    "), width, { hard: true, trim: false }).split("\n");
+  }, [request.output, request.producedArtifacts, width]);
   const maxScroll = Math.max(0, allLines.length - maxPreviewLines);
 
   useLayoutEffect(() => { setScrollOffset((offset) => Math.min(offset, maxScroll)); }, [maxScroll]);
@@ -158,7 +159,9 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
             linhas {startLine}-{endLine} / {allLines.length} ▲▼
           </Text></Box>
         </Box>
-        <Text dimColor wrap="truncate">{request.summary.replace(/\s+/g, " ")}</Text>
+        <Text dimColor wrap="truncate">
+          {request.summary.replace(/\s+/g, " ")}
+        </Text>
 
         <Box flexDirection="column" marginY={1}>
           {visibleLines.map((line, idx) => {
