@@ -17,7 +17,14 @@ export class MockAgentRuntime {
     async executeStage(request) {
         this.calls.push(request);
         const attemptKey = `${request.stageId}#${request.attempt}`;
-        const handler = this.scripts[attemptKey] ?? this.scripts[request.stageId];
+        const qualifiedAttemptKey = `${request.workflowId}:${attemptKey}`;
+        const qualifiedStageKey = `${request.workflowId}:${request.stageId}`;
+        const handler = (request.callPath ? this.scripts[request.callPath] : undefined) ??
+            this.scripts[qualifiedAttemptKey] ??
+            this.scripts[qualifiedStageKey] ??
+            this.scripts[attemptKey] ??
+            this.scripts[request.stageId];
+        const scopeToken = request.callPath ?? `${request.workflowId}-${request.stageId}-${request.attempt}`;
         const behavior = handler
             ? typeof handler === "function"
                 ? await handler(request)
@@ -42,7 +49,7 @@ export class MockAgentRuntime {
         }
         for (let i = 0; i < (behavior.tools ?? []).length; i++) {
             const tool = behavior.tools[i];
-            const toolCallId = `mock-tc-${request.stageId}-${request.attempt}-${i + 1}`;
+            const toolCallId = `mock-tc-${scopeToken}-${i + 1}`;
             request.emit({
                 type: "tool.started",
                 timestamp: new Date().toISOString(),
@@ -119,7 +126,7 @@ export class MockAgentRuntime {
             stageId: request.stageId,
             agentId: request.agent.id,
             model: request.model ?? request.agent.model,
-            usageId: `mock-usage-${request.workflowId}-${request.stageId}-${request.attempt}`,
+            usageId: `mock-usage-${scopeToken}`,
             aiCredits: behavior.aiCredits ?? 0.015,
             aiCreditsStatus: "complete",
             inputTokens: behavior.inputTokens ?? 850,

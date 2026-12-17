@@ -14,6 +14,10 @@ export interface StageRunRequest {
   workflowId: string;
   stageId: string;
   attempt: number;
+  /** Root workflow for matching pre-composition recordings. */
+  rootWorkflowId?: string;
+  /** Deterministic call path inside a sub-workflow (e.g. "test#1/verify-and-test/test#1"). */
+  callPath?: string;
   prompt: string;
   agent: AgentDefinition;
   subagents: AgentDefinition[];
@@ -30,6 +34,11 @@ export interface StageRunRequest {
    */
   skillProvider: SkillProvider;
   customTools?: ToolDefinition[];
+  /**
+   * Optional per-tool scriptRoot overrides (e.g. when a tool comes from an installed workflow bundle).
+   * Keys are tool IDs; values are trusted root directories resolved by ToolRegistry.
+   */
+  customToolScriptRoots?: Record<string, string>;
   mcpServers?: Record<string, McpServerDefinition>;
   scriptExecutor?: ScriptExecutor;
   sandbox: SandboxContext;

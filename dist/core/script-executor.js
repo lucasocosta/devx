@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import path from "node:path";
-import { assertWorkspaceRegularFile } from "./artifacts.js";
+import { assertRegularFileUnderRoot } from "./artifacts.js";
 const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 256 * 1024;
 const KILL_GRACE_MS = 500;
@@ -79,7 +79,7 @@ export async function resolveScriptInvocation(request) {
         throw new Error('Informe "script" ou "command" para executar.');
     }
     if (request.script) {
-        const absPath = await assertWorkspaceRegularFile(request.workingDirectory, request.script, "script");
+        const absPath = await assertRegularFileUnderRoot(request.scriptRoot ?? request.workingDirectory, request.script, "script");
         const ext = path.extname(absPath).toLowerCase();
         const relDisplay = [request.script, ...extraArgs].join(" ");
         switch (ext) {

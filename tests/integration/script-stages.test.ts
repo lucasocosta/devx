@@ -7,6 +7,7 @@ import {
   LocalScriptExecutor,
   MockAgentRuntime,
   MockScriptExecutor,
+  RecordReplayRuntime,
   TomlValidationError,
   WorkflowDefinitionSchema,
   buildSanitizedEnv,
@@ -95,6 +96,7 @@ inject = "path"
 
         const { engine } = createHarness({
           workingDirectory: tmpDir,
+          workflowDirs: [path.join(tmpDir, ".devx", "workflows")],
           runtime,
           scriptExecutor: new LocalScriptExecutor(),
         });
@@ -185,6 +187,7 @@ max_attempts = 3
 
       const { engine } = createHarness({
         workingDirectory: tmpDir,
+        workflowDirs: [path.join(tmpDir, ".devx", "workflows")],
         runtime,
         scriptExecutor: new LocalScriptExecutor(),
       });
@@ -326,7 +329,7 @@ command = ["node", "-e", "process.exit(9)"]
 ${stage}
 `);
   return {
-    workingDirectory, workflowId: "contract", task: "test",
+    workingDirectory, workflowDirs: [workflows], workflowId: "contract", task: "test",
     cleanup: () => rm(workingDirectory, { recursive: true, force: true }),
   };
 }
@@ -401,14 +404,24 @@ mode = "capture"
 
 it("keeps scripts mocked when recording and blocked during replay", async () => {
   const { cleanup, ...options } = await scriptFixture("max_attempts = 1");
-  const log = vi.spyOn(console, "log").mockImplementation(() => {});
-  const error = vi.spyOn(console, "error").mockImplementation(() => {});
   try {
-    const { runCli } = await import("../../src/cli.js");
-    const args = ["run", "test", "--workflow", "contract", "--cwd", options.workingDirectory, "--mock", "--headless", "-y"];
     const cassette = path.join(options.workingDirectory, "cassette.json");
-    expect(await runCli([...args, "--record", cassette])).toBe(0);
-    expect(await runCli([...args, "--replay", cassette])).not.toBe(0);
-    expect([...log.mock.calls, ...error.mock.calls].flat().join(" ")).toContain("replay");
-  } finally { log.mockRestore(); error.mockRestore(); await cleanup(); }
+    const recRuntime = new RecordReplayRuntime({
+      mode: "record",
+      cassettePath: cassette,
+      innerRuntime: new MockAgentRuntime({ defaultDelayMs: 0 }),
+    });
+    const recHarness = createHarness({ ...options, runtime: recRuntime });
+    const recState = await recHarness.engine.run({ ...options, autoApprove: true });
+    expect(recState.status).toBe("completed");
+
+    const repRuntime = new RecordReplayRuntime({
+      mode: "replay",
+      cassettePath: cassette,
+    });
+    const repHarness = createHarness({ ...options, runtime: repRuntime });
+    const repState = await repHarness.engine.run({ ...options, autoApprove: true });
+    expect(repState.status).toBe("failed");
+    expect(repState.stageResults[0]?.error).toContain("replay");
+  } finally { await cleanup(); }
 });

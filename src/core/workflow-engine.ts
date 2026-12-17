@@ -23,12 +23,14 @@ import type {
   StageArtifactOutput,
   StageHookDefinition,
   ToolDefinition,
+  WorkflowDefinition,
 } from "./schemas.js";
 import type { McpRegistry } from "./mcp-registry.js";
 import type { SkillRegistry } from "./skill-registry.js";
 import type { ToolRegistry } from "./tool-registry.js";
 import type {
   ArtifactRecord,
+  EventScopeMeta,
   GateDecision,
   HarnessEvent,
   HarnessEventListener,
@@ -41,10 +43,10 @@ import type {
   TaskComplexity,
   WorkflowRunState,
 } from "./types.js";
-import type { WorkflowRegistry } from "./workflow-registry.js";
+import { MAX_WORKFLOW_DEPTH, type ResolvedWorkflowEntry, type WorkflowRegistry } from "./workflow-registry.js";
 import type { AgentRuntime, RuntimeModelInfo } from "../runtime/agent-runtime.js";
 import { BlockedScriptExecutor, LocalScriptExecutor, MockScriptExecutor, type ScriptExecutor } from "./script-executor.js";
-import type { ExecutionSandbox } from "../sandbox/sandbox.js";
+import type { ExecutionSandbox, SandboxContext } from "../sandbox/sandbox.js";
 import { LocalSandbox } from "../sandbox/local-sandbox.js";
 import type { IntegrationProvider } from "../integrations/provider.js";
 
@@ -292,14 +294,32 @@ export class WorkflowEngine {
       complexityOverride: options.complexityOverride,
     });
     const workflow = selection.workflow;
+    const workflowEntry = selection.entry ?? this.workflowRegistry.getEntry(workflow.id);
 
+    const release = await this.workflowRegistry.retainForRun(workflowEntry);
+    try {
+      return await this.executeSelection(options, selection, workflowEntry, enrichedTask, runId, startedAt);
+    } finally {
+      await release?.().catch(() => {}); // Cleanup must not mask execution errors.
+    }
+  }
+
+  private async executeSelection(
+    options: WorkflowRunOptions,
+    selection: Awaited<ReturnType<WorkflowRegistry["selectWorkflow"]>>,
+    workflowEntry: ResolvedWorkflowEntry | undefined,
+    enrichedTask: string,
+    runId: string,
+    startedAt: string,
+  ): Promise<WorkflowRunState> {
+    const workflow = selection.workflow;
     // Validate references lazily (uses discovered IDs only, without reading full files).
     const refCheck = await this.workflowRegistry.validateReferences(
       workflow,
       this.agentRegistry,
       this.skillRegistry,
       this.toolRegistry,
-      { mcpRegistry: this.mcpRegistry },
+      { mcpRegistry: this.mcpRegistry, entry: workflowEntry },
     );
     if (!refCheck.valid) {
       throw new Error(
@@ -327,7 +347,6 @@ export class WorkflowEngine {
       usage: createEmptyUsageMetrics(),
       startedAt,
     };
-    const seenUsageIds = new Set<string>();
 
     const stageIndexById = new Map<string, number>();
     workflow.stages.forEach((s, idx) => stageIndexById.set(s.id, idx));
@@ -344,8 +363,74 @@ export class WorkflowEngine {
       startCursor = targetIdx;
     }
 
+    const workflowTreeNeedsArtifactsDir = (
+      entry: ResolvedWorkflowEntry | undefined,
+      wf: WorkflowDefinition,
+      visited = new Set<string>(),
+    ): boolean => {
+      const idKey = entry?.nodeKey ?? entry?.filePath ?? wf.id;
+      if (visited.has(idKey)) return false;
+      visited.add(idKey);
+      if (
+        Boolean(wf.artifacts) ||
+        wf.stages.some((s) => s.outputs.some((out) => Boolean(out.path) || out.mode === "file"))
+      ) {
+        return true;
+      }
+      for (const stage of wf.stages) {
+        if (stage.kind === "workflow" && stage.workflow) {
+          const child = this.workflowRegistry.resolveChildWorkflowEntry(entry, stage.workflow);
+          if (child && workflowTreeNeedsArtifactsDir(child, child.workflow, visited)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    const workflowTreeHasAgents = (
+      entry: ResolvedWorkflowEntry | undefined,
+      wf: WorkflowDefinition,
+      visited = new Set<string>(),
+    ): boolean => {
+      const idKey = entry?.nodeKey ?? entry?.filePath ?? wf.id;
+      if (visited.has(idKey)) return false;
+      visited.add(idKey);
+      for (const stage of wf.stages) {
+        if (stage.kind === "agent") return true;
+        if (stage.kind === "workflow" && stage.workflow) {
+          const child = this.workflowRegistry.resolveChildWorkflowEntry(entry, stage.workflow);
+          if (child && workflowTreeHasAgents(child, child.workflow, visited)) return true;
+        }
+      }
+      return false;
+    };
+
     const sandboxCtx = await this.sandbox.prepare(options.workingDirectory);
-    let runtimeStarted = false;
+    const shared: SharedRunContext = {
+      runId,
+      runSlug: slugifyTask(options.task, runId),
+      enrichedTask,
+      complexity: selection.complexity,
+      options,
+      sandboxCtx,
+      approvalHandler:
+        options.approvalHandler ??
+        (options.autoApprove
+          ? () => ({ action: "approve" })
+          : () => {
+              throw new Error(
+                "A etapa exige aprovação humana. Informe approvalHandler ou autoApprove: true.",
+              );
+            }),
+      seenUsageIds: new Set<string>(),
+      rootState: state,
+      runtimeStarted: false,
+      maxTotalSteps: options.maxTotalSteps ?? 20,
+      totalStepsExecuted: 0,
+      activeStack: [workflowEntry?.nodeKey ?? workflowEntry?.filePath ?? workflow.id],
+    };
+
     try {
       const preloadedEvents: Array<{ key: string; path?: string; relativePath?: string }> = [];
       if (options.initialArtifacts) {
@@ -394,15 +479,10 @@ export class WorkflowEngine {
         }
       }
 
-      let runSlug = slugifyTask(options.task, runId);
-      const usesArtifactsDir =
-        Boolean(workflow.artifacts) || workflow.stages.some((s) => s.outputs.length > 0);
-      let artifactsDir: string | undefined;
-      let relativeArtifactsDir: string | undefined;
-      if (usesArtifactsDir) {
+      if (workflowTreeNeedsArtifactsDir(workflowEntry, workflow)) {
         const dirTemplate = workflow.artifacts?.dir ?? ".devx/specs/{{run_slug}}";
         const resolveDir = () => resolveWorkspaceArtifactPath(dirTemplate, {
-          runId, runSlug, workflowId: workflow.id, workingDirectory: sandboxCtx.workingDirectory,
+          runId, runSlug: shared.runSlug, workflowId: workflow.id, workingDirectory: sandboxCtx.workingDirectory,
         }, "artifacts.dir");
         let resolvedDir = await resolveDir();
         if (dirTemplate.includes("{{run_slug}}")) {
@@ -412,14 +492,14 @@ export class WorkflowEngine {
             await mkdir(resolvedDir.absolutePath);
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-            runSlug += `-${runId}`;
+            shared.runSlug += `-${runId}`;
             resolvedDir = await resolveDir();
             await mkdir(resolvedDir.absolutePath, { recursive: true });
           }
         }
-        artifactsDir = resolvedDir.absolutePath;
-        relativeArtifactsDir = resolvedDir.relativePath;
-        state.artifactsDir = artifactsDir;
+        shared.artifactsDir = resolvedDir.absolutePath;
+        shared.relativeArtifactsDir = resolvedDir.relativePath;
+        state.artifactsDir = shared.artifactsDir;
       }
 
       this.emit({
@@ -433,7 +513,7 @@ export class WorkflowEngine {
         stages: workflow.stages.map((s) => ({
           id: s.id,
           title: s.title,
-          agent: s.kind === "script" ? "script" : (s.agent ?? "agent"),
+          agent: s.kind === "script" ? "script" : s.kind === "workflow" ? (s.workflow ?? "workflow") : (s.agent ?? "agent"),
           gate: s.gate,
           kind: s.kind,
         })),
@@ -451,47 +531,155 @@ export class WorkflowEngine {
         });
       }
 
-      const approvalHandler: HumanApprovalHandler =
-        options.approvalHandler ??
-        (options.autoApprove
-          ? () => ({ action: "approve" })
-          : () => {
-              throw new Error(
-                "A etapa exige aprovação humana. Informe approvalHandler ou autoApprove: true.",
-              );
-            });
+      const rootResult = await this.executeWorkflowFrame(shared, {
+        workflow,
+        workflowEntry,
+        isRoot: true,
+        depth: 0,
+        startCursor,
+        stageStatuses,
+        stageResults: state.stageResults,
+        artifacts: state.artifacts,
+        artifactRecords: state.artifactRecords!,
+        preloadedCount: preloadedEvents.length,
+        skipInternalGates: false,
+      });
 
-      const agentModel = (id: string) => options.agentModelOverrides && Object.hasOwn(options.agentModelOverrides, id)
-        ? options.agentModelOverrides[id] : undefined;
-      let catalog: RuntimeModelInfo[] | undefined;
-      const stageAttempts = new Map<string, number>();
-      const feedbackByStage = new Map<string, string>();
-      const maxTotalSteps = options.maxTotalSteps ?? 20;
-      const skipSatisfiedStages = options.skipSatisfiedStages ?? true;
-      const autoSkippedStages = new Set<string>();
-      let totalStepsExecuted = 0;
-      let cursor = 0;
-
-      options.signal?.throwIfAborted();
-      while (cursor < workflow.stages.length) {
-        options.signal?.throwIfAborted();
-        if (totalStepsExecuted >= maxTotalSteps) {
-          state.status = "failed";
-          break;
+      state.status = rootResult.status;
+    } finally {
+      this.activeStageId = undefined;
+      state.currentStageId = undefined;
+      state.finishedAt = new Date().toISOString();
+      try {
+        if (shared.runtimeStarted || workflowTreeHasAgents(workflowEntry, workflow)) {
+          await this.runtime.stop?.();
         }
+      } finally {
+        await this.sandbox.dispose(sandboxCtx);
+      }
+    }
 
-        const stage = workflow.stages[cursor]!;
-        const stageAgentLabel = stage.kind === "script" ? "script" : (stage.agent ?? "agent");
-        this.activeStageId = stage.id;
-        state.currentStageId = stage.id;
+    this.emit({
+      type: "workflow.completed",
+      timestamp: state.finishedAt,
+      state,
+    });
 
-        if (cursor < startCursor) {
+    for (const provider of this.integrations) {
+      if (!provider.publishWorkflowSummary) continue;
+      await provider.publishWorkflowSummary({
+        issueId: options.issueId,
+        workflowId: workflow.id,
+        summary: buildRunSummary(state),
+        status:
+          state.status === "completed" || state.status === "failed" || state.status === "aborted"
+            ? state.status
+            : "failed",
+        artifacts: state.artifacts,
+      });
+    }
+
+    return state;
+  }
+
+  private async executeWorkflowFrame(
+    shared: SharedRunContext,
+    frame: WorkflowFrameContext,
+  ): Promise<WorkflowFrameResult> {
+    const {
+      workflow,
+      workflowEntry,
+      isRoot,
+      depth,
+      stageStatuses,
+      stageResults,
+      artifacts,
+      artifactRecords,
+      skipInternalGates,
+    } = frame;
+    const { options, sandboxCtx, approvalHandler, seenUsageIds, rootState } = shared;
+
+    const workflowScriptRoot = workflowEntry?.scriptRoot;
+    const {
+      agentRegistry: scopedAgentRegistry,
+      skillRegistry: scopedSkillRegistry,
+      toolRegistry: scopedToolRegistry,
+    } = this.workflowRegistry.resolveScopedRegistries(workflowEntry, {
+      agentRegistry: this.agentRegistry,
+      skillRegistry: this.skillRegistry,
+      toolRegistry: this.toolRegistry,
+    });
+
+    const stageIndexById = new Map<string, number>();
+    workflow.stages.forEach((s, idx) => stageIndexById.set(s.id, idx));
+
+    const agentModel = (id: string) =>
+      options.agentModelOverrides && Object.hasOwn(options.agentModelOverrides, id)
+        ? options.agentModelOverrides[id]
+        : undefined;
+
+    const stageAttempts = new Map<string, number>();
+    const feedbackByStage = new Map<string, string>();
+    const skipSatisfiedStages = isRoot ? (options.skipSatisfiedStages ?? true) : false;
+    const autoSkippedStages = new Set<string>();
+    const producedKeys = new Set<string>();
+    const outputOwners = new Map<string, string>();
+    const claimOutput = (absolutePath: string, stageId: string, key: string) => {
+      if (frameArtifactsDir) {
+        const relative = path.relative(frameArtifactsDir, absolutePath);
+        const first = relative.split(path.sep)[0];
+        if (!relative || first === ".calls" || (!isRoot && (first === ".." || path.isAbsolute(relative)))) {
+          throw new Error(`Saída "${key}" da etapa "${stageId}" invade um diretório reservado ou fica fora do diretório do sub-workflow: ${absolutePath}`);
+        }
+      }
+      const owner = `${stageId}:${key}`;
+      const previous = outputOwners.get(absolutePath);
+      if (previous && previous !== owner) {
+        throw new Error(`Caminho de saída duplicado entre "${previous}" e "${owner}": ${absolutePath}`);
+      }
+      outputOwners.set(absolutePath, owner);
+    };
+
+    let startCursor = frame.startCursor;
+    let cursor = 0;
+    let frameStatus: "running" | "completed" | "failed" | "aborted" = "running";
+    let lastStageOutput = "";
+    let lastStageError: string | undefined;
+
+    const frameArtifactsDir =
+      shared.artifactsDir && frame.frameArtifactsSubdir
+        ? path.join(shared.artifactsDir, frame.frameArtifactsSubdir)
+        : shared.artifactsDir;
+    const frameRelativeArtifactsDir = frameArtifactsDir
+      ? formatRelativeArtifactPath(frameArtifactsDir, sandboxCtx.workingDirectory)
+      : undefined;
+
+    options.signal?.throwIfAborted();
+    while (cursor < workflow.stages.length) {
+      options.signal?.throwIfAborted();
+      const stage = workflow.stages[cursor]!;
+      const stageAgentLabel =
+        stage.kind === "script"
+          ? "script"
+          : stage.kind === "workflow"
+            ? (stage.workflow ?? "workflow")
+            : (stage.agent ?? "agent");
+      const displayTitle = frame.titlePrefix ? `${frame.titlePrefix} › ${stage.title}` : stage.title;
+      const previousActiveStageId = this.activeStageId;
+      this.activeStageId = isRoot ? stage.id : (frame.rootStageId ?? stage.id);
+      if (isRoot) {
+        rootState.currentStageId = stage.id;
+      }
+
+      try {
+        if (isRoot && cursor < startCursor) {
           autoSkippedStages.add(stage.id);
           stageStatuses[stage.id] = "skipped";
           const skippedResult: StageExecutionResult = {
             stageId: stage.id,
             stageKind: stage.kind,
             agentId: stageAgentLabel,
+            ...(stage.kind === "workflow" ? { childWorkflowId: stage.workflow } : {}),
             status: "skipped",
             output: `Etapa pulada porque a execução começou a partir de "${options.fromStage}"`,
             attempt: 0,
@@ -500,7 +688,7 @@ export class WorkflowEngine {
             invokedSkills: [],
             durationMs: 0,
           };
-          state.stageResults.push(skippedResult);
+          stageResults.push(skippedResult);
           this.emit({
             type: "stage.completed",
             timestamp: new Date().toISOString(),
@@ -511,12 +699,19 @@ export class WorkflowEngine {
         }
 
         startCursor = 0; // Backward transitions must execute previously skipped stages.
+        const stageCanAutoSkip =
+          stage.kind === "agent" ||
+          (stage.kind === "workflow" &&
+            !this.workflowRegistry.workflowTreeHasScriptsOrHooks(
+              this.workflowRegistry.resolveChildWorkflowEntry(workflowEntry, stage.workflow!),
+            ));
         if (
-          stage.kind !== "script" &&
+          isRoot &&
+          stageCanAutoSkip &&
           stage.before.length === 0 &&
           stage.after.length === 0 &&
           skipSatisfiedStages &&
-          preloadedEvents.length > 0 &&
+          frame.preloadedCount > 0 &&
           options.fromStage !== stage.id &&
           !autoSkippedStages.has(stage.id) &&
           !feedbackByStage.has(stage.id) &&
@@ -528,18 +723,19 @@ export class WorkflowEngine {
               : stage.artifact_key
                 ? [stage.artifact_key]
                 : [];
-          if (expectedKeys.length > 0 && expectedKeys.every((k) => state.artifactRecords?.[k]?.source === "preloaded")) {
+          if (expectedKeys.length > 0 && expectedKeys.every((k) => artifactRecords[k]?.source === "preloaded")) {
             autoSkippedStages.add(stage.id);
             stageStatuses[stage.id] = "skipped";
             const producedArtifacts: ProducedArtifactRef[] = expectedKeys.map((k) => ({
               key: k,
-              path: state.artifactRecords?.[k]?.path,
-              relativePath: state.artifactRecords?.[k]?.relativePath,
+              path: artifactRecords[k]?.path,
+              relativePath: artifactRecords[k]?.relativePath,
             }));
             const skippedResult: StageExecutionResult = {
               stageId: stage.id,
               stageKind: stage.kind,
               agentId: stageAgentLabel,
+              ...(stage.kind === "workflow" ? { childWorkflowId: stage.workflow } : {}),
               status: "skipped",
               output: `Etapa pulada porque os artefatos já foram fornecidos: ${expectedKeys.join(", ")}`,
               attempt: 0,
@@ -549,7 +745,7 @@ export class WorkflowEngine {
               durationMs: 0,
               producedArtifacts,
             };
-            state.stageResults.push(skippedResult);
+            stageResults.push(skippedResult);
             this.emit({
               type: "stage.completed",
               timestamp: new Date().toISOString(),
@@ -563,40 +759,66 @@ export class WorkflowEngine {
         if (
           stage.when_complexity &&
           stage.when_complexity.length > 0 &&
-          !stage.when_complexity.includes(selection.complexity)
+          !stage.when_complexity.includes(shared.complexity)
         ) {
+          const skippedScope: EventScopeMeta = isRoot
+            ? {}
+            : {
+                callPath: `${frame.callPathPrefix}/${stage.id}#0`,
+                rootStageId: frame.rootStageId,
+                parentStageKey: frame.parentStageKey,
+              };
           stageStatuses[stage.id] = "skipped";
           const skippedResult: StageExecutionResult = {
             stageId: stage.id,
             stageKind: stage.kind,
             agentId: stageAgentLabel,
+            ...(stage.kind === "workflow" ? { childWorkflowId: stage.workflow } : {}),
+            ...skippedScope,
             status: "skipped",
-            output: `Etapa pulada porque a complexidade "${selection.complexity}" não está em [${stage.when_complexity.join(", ")}]`,
+            output: `Etapa pulada porque a complexidade "${shared.complexity}" não está em [${stage.when_complexity.join(", ")}]`,
             attempt: 0,
             loadedAgents: [],
             loadedSkills: [],
             invokedSkills: [],
             durationMs: 0,
           };
-          state.stageResults.push(skippedResult);
+          stageResults.push(skippedResult);
           this.emit({
             type: "stage.completed",
             timestamp: new Date().toISOString(),
+            ...skippedScope,
             result: skippedResult,
           });
           cursor += 1;
           continue;
         }
 
-        totalStepsExecuted += 1;
+        if (shared.totalStepsExecuted >= shared.maxTotalSteps) {
+          frameStatus = "failed";
+          lastStageError = `Limite global de etapas (${shared.maxTotalSteps}) excedido durante o workflow "${workflow.id}".`;
+          break;
+        }
+
+        shared.totalStepsExecuted += 1;
         const attempt = (stageAttempts.get(stage.id) ?? 0) + 1;
         if (attempt > stage.max_attempts) {
-          state.status = "failed";
+          frameStatus = "failed";
           stageStatuses[stage.id] = "failed";
+          lastStageError = `Etapa "${stage.id}" excedeu max_attempts (${stage.max_attempts}).`;
           break;
         }
         stageAttempts.set(stage.id, attempt);
         stageStatuses[stage.id] = "running";
+
+        const stageCallPath = isRoot ? undefined : `${frame.callPathPrefix}/${stage.id}#${attempt}`;
+        const stageScope: EventScopeMeta = isRoot
+          ? {}
+          : {
+              callPath: stageCallPath,
+              rootStageId: frame.rootStageId,
+              parentStageKey: frame.parentStageKey,
+            };
 
         const stageStartMs = Date.now();
         const stageLoadedAgents: string[] = [];
@@ -604,7 +826,8 @@ export class WorkflowEngine {
 
         const recordLoaded = (event: LoadedResourceEvent) => {
           if (event.kind === "skill" && stageLoadedSkills.includes(event.id)) return;
-          state.loadHistory.push(event);
+          const scopedEvent: LoadedResourceEvent = { ...event, ...stageScope };
+          rootState.loadHistory.push(scopedEvent);
           if (event.kind === "agent" && !stageLoadedAgents.includes(event.id)) {
             stageLoadedAgents.push(event.id);
           }
@@ -613,19 +836,21 @@ export class WorkflowEngine {
           }
           this.emit({
             type: "resource.loaded",
-            timestamp: event.timestamp,
-            resource: event,
+            timestamp: scopedEvent.timestamp,
+            ...stageScope,
+            resource: scopedEvent,
           });
         };
 
-        const interventionsSnapshot = this.pendingInterventions.splice(0);
-        const feedback = feedbackByStage.get(stage.id);
+        const interventionsSnapshot =
+          stage.kind === "workflow" ? [] : this.pendingInterventions.splice(0);
+        const feedback = [frame.feedback, feedbackByStage.get(stage.id)].filter(Boolean).join("\n\n") || undefined;
         feedbackByStage.delete(stage.id);
 
         const artifactPathCtx: ArtifactPathContext = {
-          artifactsDir,
-          runId,
-          runSlug,
+          artifactsDir: frameArtifactsDir,
+          runId: shared.runId,
+          runSlug: shared.runSlug,
           workflowId: workflow.id,
           stageId: stage.id,
           workingDirectory: sandboxCtx.workingDirectory,
@@ -633,7 +858,7 @@ export class WorkflowEngine {
 
         // Recheck path handoffs after intervening stages may have changed the workspace.
         for (const input of stage.inputs) {
-          const record = state.artifactRecords?.[input.key];
+          const record = artifactRecords[input.key];
           if (
             record?.path &&
             (input.inject === "path" ||
@@ -650,28 +875,46 @@ export class WorkflowEngine {
           output: StageArtifactOutput;
           absolutePath?: string;
           relativePath?: string;
+          draftAbsolutePath?: string;
+          draftRelativePath?: string;
         }> = [];
         for (const out of stage.outputs) {
-          const pathTemplate = out.path ?? (artifactsDir ? `{{artifacts_dir}}/${out.key}.md` : undefined);
+          const pathTemplate = out.path ?? (frameArtifactsDir ? `{{artifacts_dir}}/${out.key}.md` : undefined);
           if (pathTemplate) {
             const resolved = await resolveWorkspaceArtifactPath(
               pathTemplate,
               artifactPathCtx,
               `${stage.id}.outputs.${out.key}`,
             );
-            if (resolvedOutputs.some((entry) => entry.absolutePath === resolved.absolutePath)) {
-              throw new Error(`Caminho de saída duplicado na etapa "${stage.id}": ${resolved.relativePath}`);
+            claimOutput(resolved.absolutePath, stage.id, out.key);
+            // For workflow exports with an approval gate, stage editable drafts separately so previously approved files are not overwritten prior to approval.
+            let draftAbsolutePath: string | undefined;
+            let draftRelativePath: string | undefined;
+            if (stage.kind === "workflow" && stage.gate === "approval" && shared.artifactsDir) {
+              const draftRel = path.posix.join(
+                ".calls", shared.runId,
+                `${stage.id}-${attempt}-export`,
+                out.key, path.basename(resolved.absolutePath),
+              );
+              const draftResolved = await resolveWorkspaceArtifactPath(
+                `{{artifacts_dir}}/${draftRel}`,
+                artifactPathCtx,
+                `${stage.id}.outputs.${out.key}.draft`,
+              );
+              draftAbsolutePath = draftResolved.absolutePath;
+              draftRelativePath = draftResolved.relativePath;
             }
-            resolvedOutputs.push({ output: out, ...resolved });
+            resolvedOutputs.push({ output: out, ...resolved, draftAbsolutePath, draftRelativePath });
           } else {
             resolvedOutputs.push({ output: out });
           }
         }
 
-        // Validate required declared inputs before invoking agent or script
+        // Validate required declared inputs before invoking agent, script, or sub-workflow
         const missingInputs = stage.inputs
-          .filter((inp) => inp.required && (!Object.hasOwn(state.artifacts, inp.key) || !state.artifacts[inp.key]?.trim()))
+          .filter((inp) => inp.required && (!Object.hasOwn(artifacts, inp.key) || !artifacts[inp.key]?.trim()))
           .map((inp) => inp.key);
+
         const runHooks = async (
           phase: "before" | "after",
           hooks: StageHookDefinition[],
@@ -690,11 +933,13 @@ export class WorkflowEngine {
             const displayCmd = hook.script
               ? [hook.script, ...hook.args].join(" ")
               : [...(hook.command ?? []), ...hook.args].join(" ");
-            const toolCallId = `hook-${phase}-${stage.id}-${attempt}-${i + 1}${hookContext.suffix ? `-${hookContext.suffix}` : ""}`;
+            const callPrefixToken = stageCallPath ?? `${stage.id}-${attempt}`;
+            const toolCallId = `hook-${phase}-${callPrefixToken}-${i + 1}${hookContext.suffix ? `-${hookContext.suffix}` : ""}`;
             const label = `hook:${phase}:${stage.id}:${hook.name}#${attempt}`;
             this.emit({
               type: "tool.started",
               timestamp: new Date().toISOString(),
+              ...stageScope,
               stageId: stage.id,
               agentId: stageAgentLabel,
               toolCallId,
@@ -710,9 +955,9 @@ export class WorkflowEngine {
               workflowId: workflow.id,
               stageId: stage.id,
               attempt,
-              task: enrichedTask,
+              task: shared.enrichedTask,
               workingDirectory: sandboxCtx.workingDirectory,
-              artifactsDir: relativeArtifactsDir ?? null,
+              artifactsDir: frameRelativeArtifactsDir ?? null,
               ...(hookContext.output !== undefined ? { output: hookContext.output } : {}),
               artifacts: hookContext.artifacts,
               artifactPaths: hookContext.artifactPaths,
@@ -727,6 +972,7 @@ export class WorkflowEngine {
               label,
               command: hook.command,
               script: hook.script,
+              scriptRoot: workflowScriptRoot,
               args: hook.args,
               workingDirectory: sandboxCtx.workingDirectory,
               stdin: stdinPayload,
@@ -738,7 +984,7 @@ export class WorkflowEngine {
                 DEVX_ATTEMPT: String(attempt),
                 DEVX_HOOK_PHASE: phase,
                 DEVX_HOOK_NAME: hook.name,
-                ...(relativeArtifactsDir ? { DEVX_ARTIFACTS_DIR: relativeArtifactsDir } : {}),
+                ...(frameRelativeArtifactsDir ? { DEVX_ARTIFACTS_DIR: frameRelativeArtifactsDir } : {}),
               },
               signal: options.signal,
             });
@@ -749,6 +995,7 @@ export class WorkflowEngine {
             this.emit({
               type: "tool.completed",
               timestamp: new Date().toISOString(),
+              ...stageScope,
               stageId: stage.id,
               agentId: stageAgentLabel,
               toolCallId,
@@ -780,34 +1027,169 @@ export class WorkflowEngine {
           const inputArtifacts: Record<string, string> = {};
           const inputArtifactPaths: Record<string, string> = {};
           for (const inp of stage.inputs) {
-            const rec = state.artifactRecords?.[inp.key];
+            const rec = artifactRecords[inp.key];
             const refPath = rec?.relativePath ?? rec?.path;
             if (refPath) inputArtifactPaths[inp.key] = refPath;
             if (inp.inject !== "path" || !refPath) {
-              const content = rec?.content ?? state.artifacts[inp.key];
+              const content = rec?.content ?? artifacts[inp.key];
               if (content !== undefined) inputArtifacts[inp.key] = content;
             }
           }
           const outputTargets: Record<string, string> = {};
           for (const entry of resolvedOutputs) {
-            if (entry.relativePath) outputTargets[entry.output.key] = entry.relativePath;
+            const target = entry.draftRelativePath ?? entry.relativePath;
+            if (target) outputTargets[entry.output.key] = target;
           }
           return { inputArtifacts, inputArtifactPaths, outputTargets };
         };
 
         const previousFiles = new Map<string, string>();
+        const snapshotOutputFiles = async () => {
+          for (const entry of resolvedOutputs) {
+            if (entry.output.mode === "file" && entry.absolutePath) {
+              const version = await fileVersion(entry.absolutePath);
+              if (version !== undefined) previousFiles.set(entry.absolutePath, version);
+            }
+          }
+        };
+        let childFrameResult: WorkflowFrameResult | undefined;
+        let childAborted = false;
         let runtimeResponse: { status: "passed" | "failed"; output: string; invokedSkills: string[]; error?: string };
+
         if (missingInputs.length > 0) {
           runtimeResponse = {
-            status: "failed", output: "", invokedSkills: [],
+            status: "failed",
+            output: "",
+            invokedSkills: [],
             error: `Artefato(s) de entrada obrigatório(s) ausente(s) na etapa "${stage.id}": ${missingInputs.join(", ")}.`,
           };
+        } else if (stage.kind === "workflow") {
+          const childId = stage.workflow!;
+          const childEntry = this.workflowRegistry.resolveChildWorkflowEntry(workflowEntry, childId);
+          if (!childEntry) {
+            throw new Error(`Etapa "${stage.id}" referencia sub-workflow inexistente "${childId}".`);
+          }
+          const childIdentity = childEntry.nodeKey ?? childEntry.filePath ?? childEntry.workflow.id;
+          if (shared.activeStack.includes(childIdentity)) {
+            throw new Error(`Ciclo de workflows detectado em execução na etapa "${stage.id}" ("${childId}").`);
+          }
+          if (depth + 1 > MAX_WORKFLOW_DEPTH) {
+            throw new Error(
+              `Profundidade máxima de sub-workflows (${MAX_WORKFLOW_DEPTH}) excedida na etapa "${stage.id}" ("${childId}").`,
+            );
+          }
+
+          this.emit({
+            type: "stage.started",
+            timestamp: new Date().toISOString(),
+            ...stageScope,
+            stageId: stage.id,
+            stageTitle: displayTitle,
+            gate: skipInternalGates ? "none" : stage.gate,
+            stageKind: "workflow",
+            agentId: childId,
+            childWorkflowId: childId,
+            attempt,
+            requiredSkills: [],
+            optionalSkills: [],
+            subagents: [],
+          });
+
+          const { inputArtifacts, inputArtifactPaths, outputTargets } = buildDeclaredInputContext();
+          const beforeRes = stage.before.length > 0
+            ? await runHooks("before", stage.before, () => ({
+                artifacts: inputArtifacts,
+                artifactPaths: inputArtifactPaths,
+                outputTargets,
+              }))
+            : { ok: true as const };
+
+          if (!beforeRes.ok) {
+            runtimeResponse = { status: "failed", output: "", invokedSkills: [], error: beforeRes.error };
+          } else {
+            const childArtifacts: Record<string, string> = {};
+            const childArtifactRecords: Record<string, ArtifactRecord> = {};
+            for (const inp of stage.inputs) {
+              const targetKey = inp.as ?? inp.key;
+              const rec = artifactRecords[inp.key];
+              if (rec) {
+                childArtifacts[targetKey] = rec.content;
+                childArtifactRecords[targetKey] = {
+                  ...rec,
+                  key: targetKey,
+                  // Inputs forwarded from parent are NOT CLI preloads.
+                  source: rec.source === "preloaded" ? "stage-capture" : rec.source,
+                };
+              } else if (Object.hasOwn(artifacts, inp.key)) {
+                childArtifacts[targetKey] = artifacts[inp.key]!;
+              }
+            }
+
+            const childStatuses: Record<string, StageStatus> = {};
+            for (const cs of childEntry.workflow.stages) childStatuses[cs.id] = "pending";
+
+            const parentKey = stageCallPath ?? `${stage.id}#${attempt}`;
+            const childSubdir = path.posix.join(
+              frame.frameArtifactsSubdir ?? path.posix.join(".calls", shared.runId),
+              `${stage.id}-${attempt}`,
+            );
+
+            shared.activeStack.push(childIdentity);
+            try {
+              childFrameResult = await this.executeWorkflowFrame(shared, {
+                workflow: childEntry.workflow,
+                workflowEntry: childEntry,
+                isRoot: false,
+                depth: depth + 1,
+                startCursor: 0,
+                stageStatuses: childStatuses,
+                stageResults: [],
+                artifacts: childArtifacts,
+                artifactRecords: childArtifactRecords,
+                preloadedCount: 0,
+                feedback,
+                skipInternalGates: skipInternalGates || stage.gates === "skip",
+                callPathPrefix: `${parentKey}/${childEntry.workflow.id}`,
+                titlePrefix: displayTitle,
+                rootStageId: frame.rootStageId ?? stage.id,
+                parentStageKey: parentKey,
+                frameArtifactsSubdir: childSubdir,
+              });
+            } finally {
+              shared.activeStack.pop();
+            }
+
+            if (childFrameResult.status === "aborted") {
+              childAborted = true;
+              runtimeResponse = {
+                status: "failed",
+                output: childFrameResult.output,
+                invokedSkills: [],
+                error: childFrameResult.error ?? `Sub-workflow "${childId}" abortado.`,
+              };
+            } else if (childFrameResult.status === "completed") {
+              runtimeResponse = {
+                status: "passed",
+                output: childFrameResult.output,
+                invokedSkills: [],
+              };
+            } else {
+              runtimeResponse = {
+                status: "failed",
+                output: childFrameResult.output,
+                invokedSkills: [],
+                error: childFrameResult.error ?? `Sub-workflow "${childId}" falhou.`,
+              };
+            }
+          }
         } else if (stage.kind === "script") {
           this.emit({
             type: "stage.started",
             timestamp: new Date().toISOString(),
+            ...stageScope,
             stageId: stage.id,
-            stageTitle: stage.title,
+            stageTitle: displayTitle,
+            gate: skipInternalGates ? "none" : stage.gate,
             stageKind: "script",
             agentId: "script",
             attempt,
@@ -829,21 +1211,17 @@ export class WorkflowEngine {
             runtimeResponse = { status: "failed", output: "", invokedSkills: [], error: beforeRes.error };
           } else {
             // A file prepared by before is input to the script, not proof of script output.
-            for (const entry of resolvedOutputs) {
-              if (entry.output.mode === "file" && entry.absolutePath) {
-                const version = await fileVersion(entry.absolutePath);
-                if (version !== undefined) previousFiles.set(entry.absolutePath, version);
-              }
-            }
+            await snapshotOutputFiles();
 
+            interventionsSnapshot.push(...this.pendingInterventions.splice(0));
             const stdinPayload = JSON.stringify({
               kind: "stage",
               workflowId: workflow.id,
               stageId: stage.id,
               attempt,
-              task: enrichedTask,
+              task: shared.enrichedTask,
               workingDirectory: sandboxCtx.workingDirectory,
-              artifactsDir: relativeArtifactsDir ?? null,
+              artifactsDir: frameRelativeArtifactsDir ?? null,
               artifacts: inputArtifacts,
               artifactPaths: inputArtifactPaths,
               outputTargets,
@@ -854,10 +1232,11 @@ export class WorkflowEngine {
             const displayCmd = stage.script
               ? [stage.script, ...stage.args].join(" ")
               : [...(stage.command ?? []), ...stage.args].join(" ");
-            const toolCallId = `script-${stage.id}-${attempt}`;
+            const toolCallId = `script-${stageCallPath ?? `${stage.id}-${attempt}`}`;
             this.emit({
               type: "tool.started",
               timestamp: new Date().toISOString(),
+              ...stageScope,
               stageId: stage.id,
               agentId: "script",
               toolCallId,
@@ -870,6 +1249,7 @@ export class WorkflowEngine {
               label: `${stage.id}#${attempt}`,
               command: stage.command,
               script: stage.script,
+              scriptRoot: workflowScriptRoot,
               args: stage.args,
               workingDirectory: sandboxCtx.workingDirectory,
               stdin: stdinPayload,
@@ -879,7 +1259,7 @@ export class WorkflowEngine {
                 DEVX_WORKFLOW_ID: workflow.id,
                 DEVX_STAGE_ID: stage.id,
                 DEVX_ATTEMPT: String(attempt),
-                ...(relativeArtifactsDir ? { DEVX_ARTIFACTS_DIR: relativeArtifactsDir } : {}),
+                ...(frameRelativeArtifactsDir ? { DEVX_ARTIFACTS_DIR: frameRelativeArtifactsDir } : {}),
               },
               signal: options.signal,
             });
@@ -890,6 +1270,7 @@ export class WorkflowEngine {
             this.emit({
               type: "tool.completed",
               timestamp: new Date().toISOString(),
+              ...stageScope,
               stageId: stage.id,
               agentId: "script",
               toolCallId,
@@ -912,7 +1293,7 @@ export class WorkflowEngine {
           }
         } else {
           // 1. Load primary agent + stage subagents STRICTLY ON DEMAND.
-          const primaryAgent = await this.agentRegistry.loadAgent(stage.agent!, {
+          const primaryAgent = await scopedAgentRegistry.loadAgent(stage.agent!, {
             stageId: stage.id,
             trigger: "stage-required",
             onLoaded: recordLoaded,
@@ -920,24 +1301,29 @@ export class WorkflowEngine {
 
           options.signal?.throwIfAborted();
           const ensureRuntime = async () => {
-            if (!runtimeStarted) {
+            if (!shared.runtimeStarted) {
               await this.runtime.start?.();
-              runtimeStarted = true;
+              shared.runtimeStarted = true;
             }
             options.signal?.throwIfAborted();
           };
           // Publish the declared scope at stage start, but only read tool/MCP bodies after preflight.
           const customToolIds = [...new Set([...stage.custom_tools, ...primaryAgent.custom_tools])];
           const loadedCustomTools: ToolDefinition[] = [];
+          const customToolScriptRoots: Record<string, string> = {};
           const loadCustomTools = async () => {
             for (const toolId of customToolIds) {
               options.signal?.throwIfAborted();
               const trigger = stage.custom_tools.includes(toolId) ? "stage-required" : "agent-default";
               try {
-                if (!this.toolRegistry) throw new Error("Nenhum registro de tools foi configurado.");
-                loadedCustomTools.push(await this.toolRegistry.loadTool(toolId, {
+                if (!scopedToolRegistry) throw new Error("Nenhum registro de tools foi configurado.");
+                loadedCustomTools.push(await scopedToolRegistry.loadTool(toolId, {
                   stageId: stage.id, trigger, onLoaded: recordLoaded,
                 }));
+                const toolScriptRoot = scopedToolRegistry.getScriptRoot(toolId);
+                if (toolScriptRoot) {
+                  customToolScriptRoots[toolId] = toolScriptRoot;
+                }
               } catch (err) {
                 const detail = err instanceof Error ? err.message : String(err);
                 throw new Error(`Etapa "${stage.id}", agente "${primaryAgent.id}", tool "${toolId}": ${detail}`, { cause: err });
@@ -957,7 +1343,10 @@ export class WorkflowEngine {
                 });
               } catch (err) {
                 const detail = err instanceof Error ? err.message : String(err);
-                throw new Error(`Etapa "${stage.id}", agente "${primaryAgent.id}", MCP "${mcpId}": ${detail}`, { cause: err });
+                throw new Error(
+                  `Etapa "${stage.id}", agente "${primaryAgent.id}", MCP "${mcpId}": ${detail}`,
+                  { cause: err },
+                );
               }
             }
           };
@@ -981,9 +1370,9 @@ export class WorkflowEngine {
               (perAgent && Object.hasOwn(perAgent, agent.id) ? perAgent[agent.id] : undefined) ??
               agent.reasoning_effort ?? options.defaultReasoningEffort;
             if (!effort || effort === "auto") return undefined;
-            if (runtimeStarted && model && this.runtime.listModels) {
-              catalog ??= await this.runtime.listModels().catch(() => []);
-              const info = catalog.find((item) => item.id === model);
+            if (shared.runtimeStarted && model && this.runtime.listModels) {
+              shared.catalog ??= await this.runtime.listModels().catch(() => []);
+              const info = shared.catalog.find((item) => item.id === model);
               if (info?.supportsReasoningEffort === false ||
                   (info?.supportedReasoningEfforts && !info.supportedReasoningEfforts.includes(effort))) {
                 return undefined;
@@ -994,7 +1383,7 @@ export class WorkflowEngine {
           let reasoningEffort = await effortFor(primaryAgent, effectiveModel);
           const loadedSubagents = [];
           for (const subId of stage.subagents) {
-            const sub = await this.agentRegistry.loadAgent(subId, {
+            const sub = await scopedAgentRegistry.loadAgent(subId, {
               stageId: stage.id,
               trigger: "stage-required",
               onLoaded: recordLoaded,
@@ -1010,7 +1399,7 @@ export class WorkflowEngine {
           const requiredSkills: LoadedSkill[] = [];
           for (const skillId of requiredSkillIds) {
             const trigger = stage.skills.includes(skillId) ? "stage-required" : "agent-default";
-            const loadedSkill = await this.skillRegistry.loadSkill(skillId, {
+            const loadedSkill = await scopedSkillRegistry.loadSkill(skillId, {
               stageId: stage.id,
               trigger,
               onLoaded: recordLoaded,
@@ -1027,7 +1416,7 @@ export class WorkflowEngine {
             ]),
           );
 
-          const skillProvider = this.skillRegistry.createScopedCopilotSkillProvider({
+          const skillProvider = scopedSkillRegistry.createScopedCopilotSkillProvider({
             stageId: stage.id,
             allowedSkillIds,
             requiredSkills,
@@ -1037,8 +1426,10 @@ export class WorkflowEngine {
           this.emit({
             type: "stage.started",
             timestamp: new Date().toISOString(),
+            ...stageScope,
             stageId: stage.id,
-            stageTitle: stage.title,
+            stageTitle: displayTitle,
+            gate: skipInternalGates ? "none" : stage.gate,
             stageKind: "agent",
             agentId: primaryAgent.id,
             model: effectiveModel,
@@ -1063,25 +1454,28 @@ export class WorkflowEngine {
           if (!beforeRes.ok) {
             runtimeResponse = { status: "failed", output: "", invokedSkills: [], error: beforeRes.error };
           } else {
+            await snapshotOutputFiles();
             if (stage.before.length) {
               await loadCustomTools();
               await loadMcpServers();
             }
             // listModels can itself start the SDK. Resolve capabilities only after preflight.
-            if (!runtimeStarted) {
+            if (!shared.runtimeStarted) {
               await ensureRuntime();
               reasoningEffort = await effortFor(primaryAgent, effectiveModel);
               for (const sub of loadedSubagents) {
                 sub.reasoning_effort = await effortFor(sub, sub.model ?? effectiveModel);
               }
             }
+            // Include live guidance received during stage.started or preflight.
+            interventionsSnapshot.push(...this.pendingInterventions.splice(0));
             const prompt = renderPromptTemplate(stage.prompt_template!, {
-              task: enrichedTask,
+              task: shared.enrichedTask,
               workflowName: workflow.name,
-              complexity: selection.complexity,
-              artifacts: state.artifacts,
-              artifactRecords: state.artifactRecords,
-              artifactsDir: relativeArtifactsDir,
+              complexity: shared.complexity,
+              artifacts,
+              artifactRecords,
+              artifactsDir: frameRelativeArtifactsDir,
               stageInputs: stage.inputs,
               stageOutputs: resolvedOutputs.map((entry) => ({
                 output: entry.output,
@@ -1097,6 +1491,8 @@ export class WorkflowEngine {
               workflowId: workflow.id,
               stageId: stage.id,
               attempt,
+              callPath: stageCallPath,
+              rootWorkflowId: rootState.workflowId,
               prompt,
               agent: { ...primaryAgent, reasoning_effort: reasoningEffort },
               subagents: loadedSubagents,
@@ -1104,6 +1500,7 @@ export class WorkflowEngine {
               optionalSkillIds: stage.optional_skills,
               skillProvider,
               customTools: loadedCustomTools.length > 0 ? loadedCustomTools : undefined,
+              customToolScriptRoots: Object.keys(customToolScriptRoots).length > 0 ? customToolScriptRoots : undefined,
               mcpServers: Object.keys(loadedMcpServers).length > 0 ? loadedMcpServers : undefined,
               scriptExecutor: this.scriptExecutor,
               sandbox: sandboxCtx,
@@ -1116,15 +1513,48 @@ export class WorkflowEngine {
                     if (seenUsageIds.has(key)) return;
                     seenUsageIds.add(key);
                   }
-                  state.usage = accumulateUsage(state.usage ?? createEmptyUsageMetrics(), event);
+                  rootState.usage = accumulateUsage(rootState.usage ?? createEmptyUsageMetrics(), event);
                 }
-                this.emit(event);
+                const scoped = isRoot ? event : ({ ...event, ...stageScope } as HarnessEvent);
+                this.emit(scoped);
               },
             });
           }
         }
 
-        options.signal?.throwIfAborted();
+        if (!childAborted) options.signal?.throwIfAborted();
+
+        // If a child sub-workflow was aborted by the developer, propagate abort immediately without retrying.
+        if (childAborted) {
+          const durationMs = Date.now() - stageStartMs;
+          stageStatuses[stage.id] = "failed";
+          const abortedResult: StageExecutionResult = {
+            stageId: stage.id,
+            stageKind: stage.kind,
+            agentId: stageAgentLabel,
+            ...(stage.kind === "workflow" ? { childWorkflowId: stage.workflow } : {}),
+            ...stageScope,
+            status: "aborted",
+            output: runtimeResponse.output,
+            attempt,
+            loadedAgents: stageLoadedAgents,
+            loadedSkills: stageLoadedSkills,
+            invokedSkills: [],
+            durationMs,
+            error: runtimeResponse.error,
+          };
+          stageResults.push(abortedResult);
+          this.emit({
+            type: "stage.completed",
+            timestamp: new Date().toISOString(),
+            ...stageScope,
+            result: abortedResult,
+          });
+          frameStatus = "aborted";
+          lastStageOutput = runtimeResponse.output;
+          lastStageError = runtimeResponse.error;
+          break;
+        }
 
         // Validate outputs (and write capture candidates to disk so HITL gate can inspect/edit them).
         // State publication + artifact.saved happens only after approval (or immediately when gate="none").
@@ -1136,6 +1566,8 @@ export class WorkflowEngine {
           content: string;
           absolutePath?: string;
           relativePath?: string;
+          draftAbsolutePath?: string;
+          draftRelativePath?: string;
           source: "stage-capture" | "stage-file";
         }> = [];
         const keysToClearOnPublish: string[] = [];
@@ -1143,8 +1575,36 @@ export class WorkflowEngine {
         if (effectiveStatus === "passed" && resolvedOutputs.length > 0) {
           const contractErrors: string[] = [];
 
-          for (const { output: out, absolutePath, relativePath } of resolvedOutputs) {
-            if (out.mode === "capture") {
+          for (const { output: out, absolutePath, relativePath, draftAbsolutePath, draftRelativePath } of resolvedOutputs) {
+            if (stage.kind === "workflow") {
+              const sourceKey = out.from ?? out.key;
+              const producedByChild = childFrameResult?.producedKeys.has(sourceKey) ?? false;
+              const content = producedByChild ? (childFrameResult?.artifacts[sourceKey] ?? "") : "";
+              if (!producedByChild || !content.trim()) {
+                if (out.required) {
+                  contractErrors.push(
+                    `Artefato obrigatório "${out.key}" (origem "${sourceKey}") não foi produzido pelo sub-workflow "${stage.workflow}".`,
+                  );
+                }
+                continue;
+              }
+              const missingSections = findMissingRequiredSections(content, out.required_sections);
+              if (missingSections.length > 0) {
+                contractErrors.push(
+                  `Artefato "${out.key}" não contém as seções obrigatórias: ${missingSections.join(", ")}.`,
+                );
+                continue;
+              }
+              pendingPublish.push({
+                key: out.key,
+                content,
+                absolutePath,
+                relativePath,
+                draftAbsolutePath,
+                draftRelativePath,
+                source: "stage-capture",
+              });
+            } else if (out.mode === "capture") {
               const content = runtimeResponse.output;
               if (!out.required && !content.trim()) continue;
               if (out.required && !content.trim()) {
@@ -1210,13 +1670,15 @@ export class WorkflowEngine {
               }
             }
             for (const item of pendingPublish) {
-              if (item.source === "stage-capture" && item.absolutePath) {
-                await writeWorkspaceArtifact(item.absolutePath, sandboxCtx.workingDirectory, item.content);
+              const writePath = item.draftAbsolutePath ?? item.absolutePath;
+              const writeRel = item.draftRelativePath ?? item.relativePath;
+              if (item.source === "stage-capture" && writePath) {
+                await writeWorkspaceArtifact(writePath, sandboxCtx.workingDirectory, item.content);
               }
               producedArtifacts.push({
                 key: item.key,
-                path: item.absolutePath,
-                relativePath: item.relativePath,
+                path: writePath,
+                relativePath: writeRel,
               });
             }
           }
@@ -1224,12 +1686,13 @@ export class WorkflowEngine {
           const artifactKey = stage.artifact_key ?? stage.id;
           let absPath: string | undefined;
           let relPath: string | undefined;
-          if (effectiveStatus === "passed" && artifactsDir && runtimeResponse.output.trim()) {
+          if (effectiveStatus === "passed" && frameArtifactsDir && runtimeResponse.output.trim()) {
             const resolved = await resolveWorkspaceArtifactPath(
               `{{artifacts_dir}}/${artifactKey}.md`,
               artifactPathCtx,
               `${stage.id}.artifact`,
             );
+            claimOutput(resolved.absolutePath, stage.id, artifactKey);
             await writeWorkspaceArtifact(resolved.absolutePath, sandboxCtx.workingDirectory, runtimeResponse.output);
             absPath = resolved.absolutePath;
             relPath = resolved.relativePath;
@@ -1252,7 +1715,7 @@ export class WorkflowEngine {
         const omittedFiles = new Map<string, string | undefined>();
         if (effectiveStatus === "passed" && (stage.after.length || stage.gate === "approval")) {
           for (const { output, absolutePath } of resolvedOutputs) {
-            if (output.mode === "file" && absolutePath && keysToClearOnPublish.includes(output.key)) {
+            if (stage.kind !== "workflow" && output.mode === "file" && absolutePath && keysToClearOnPublish.includes(output.key)) {
               omittedFiles.set(output.key, await fileVersion(absolutePath));
             }
           }
@@ -1268,20 +1731,22 @@ export class WorkflowEngine {
             producedArtifacts.push({ key: output.key, path: absolutePath, relativePath });
           }
           for (const item of [...pendingPublish]) {
-            if (!item.absolutePath) continue;
-            const updated = await readArtifactFileIfExists(item.absolutePath, sandboxCtx.workingDirectory);
+            const inspectPath = item.draftAbsolutePath ?? item.absolutePath;
+            const inspectRel = item.draftRelativePath ?? item.relativePath;
+            if (!inspectPath) continue;
+            const updated = await readArtifactFileIfExists(inspectPath, sandboxCtx.workingDirectory);
             const output = stage.outputs.find(out => out.key === item.key);
             const missing = findMissingRequiredSections(updated ?? "", output?.required_sections ?? []);
             if (!updated?.trim() || missing.length) {
               if (updated?.trim() || output?.required !== false) {
                 const reason = updated?.trim() ? `faltam as seções ${missing.join(", ")}` : "arquivo ausente ou vazio";
-                errors.push(`Artefato "${item.key}" após ${origin}: ${reason} (${item.relativePath}).`);
+                errors.push(`Artefato "${item.key}" após ${origin}: ${reason} (${inspectRel}).`);
               } else {
                 changed ||= !!item.content;
                 pendingPublish.splice(pendingPublish.indexOf(item), 1);
                 producedArtifacts.splice(producedArtifacts.findIndex(ref => ref.key === item.key), 1);
                 keysToClearOnPublish.push(item.key);
-                if (output.mode === "file") omittedFiles.set(item.key, await fileVersion(item.absolutePath));
+                if (stage.kind !== "workflow" && output.mode === "file") omittedFiles.set(item.key, await fileVersion(inspectPath));
               }
               continue;
             }
@@ -1299,9 +1764,8 @@ export class WorkflowEngine {
           const candidateArtifactPaths: Record<string, string> = {};
           for (const item of pendingPublish) {
             candidateArtifacts[item.key] = item.content;
-            if (item.relativePath ?? item.absolutePath) {
-              candidateArtifactPaths[item.key] = (item.relativePath ?? item.absolutePath)!;
-            }
+            const p = item.draftRelativePath ?? item.relativePath ?? item.draftAbsolutePath ?? item.absolutePath;
+            if (p) candidateArtifactPaths[item.key] = p;
           }
           return {
             output: runtimeResponse.output,
@@ -1325,6 +1789,8 @@ export class WorkflowEngine {
           stageId: stage.id,
           stageKind: stage.kind,
           agentId: stageAgentLabel,
+          ...(stage.kind === "workflow" ? { childWorkflowId: stage.workflow } : {}),
+          ...stageScope,
           status: effectiveStatus,
           output: runtimeResponse.output,
           attempt,
@@ -1337,110 +1803,122 @@ export class WorkflowEngine {
 
         // Handle Human-in-the-loop (HITL) approval gate BEFORE publishing artifacts into shared state
         if (effectiveStatus === "passed" && stage.gate === "approval") {
-          stageStatuses[stage.id] = "awaiting_approval";
-          state.status = "awaiting_approval";
+          if (!isRoot && skipInternalGates) {
+            stageResult.gateAction = "approve";
+          } else {
+            stageStatuses[stage.id] = "awaiting_approval";
+            rootState.status = "awaiting_approval";
 
-          const approvalRequest: HumanApprovalRequest = {
-            workflowId: workflow.id,
-            stageId: stage.id,
-            stageTitle: stage.title,
-            agentId: stageAgentLabel,
-            attempt,
-            summary:
-              stage.gate_message ??
-              `Revise a saída da etapa "${stage.title}" antes de continuar.`,
-            output:
-              producedArtifacts.length === 1 && pendingPublish[0]
-                ? pendingPublish[0].content
-                : runtimeResponse.output,
-            loadedSkills: stageLoadedSkills,
-            ...(producedArtifacts.length > 0 ? { producedArtifacts: [...producedArtifacts] } : {}),
-          };
+            const approvalRequest: HumanApprovalRequest = {
+              workflowId: workflow.id,
+              stageId: stage.id,
+              stageTitle: displayTitle,
+              agentId: stageAgentLabel,
+              attempt,
+              ...stageScope,
+              summary:
+                stage.gate_message ??
+                `Revise a saída da etapa "${displayTitle}" antes de continuar.`,
+              output:
+                producedArtifacts.length === 1 && pendingPublish[0]
+                  ? pendingPublish[0].content
+                  : runtimeResponse.output,
+              loadedSkills: stageLoadedSkills,
+              ...(producedArtifacts.length > 0 ? { producedArtifacts: [...producedArtifacts] } : {}),
+            };
 
-          this.emit({
-            type: "gate.requested",
-            timestamp: new Date().toISOString(),
-            request: approvalRequest,
-          });
+            this.emit({
+              type: "gate.requested",
+              timestamp: new Date().toISOString(),
+              ...stageScope,
+              request: approvalRequest,
+            });
 
-          const decision = await waitForApproval(approvalHandler, approvalRequest, options.signal);
+            const decision = await waitForApproval(approvalHandler, approvalRequest, options.signal);
 
-          this.emit({
-            type: "gate.resolved",
-            timestamp: new Date().toISOString(),
-            stageId: stage.id,
-            decision,
-          });
+            this.emit({
+              type: "gate.resolved",
+              timestamp: new Date().toISOString(),
+              ...stageScope,
+              stageId: stage.id,
+              decision,
+            });
 
-          state.status = "running";
-          stageResult.gateAction = decision.action;
+            rootState.status = "running";
+            stageResult.gateAction = decision.action;
 
-          if (decision.action === "approve" && (producedArtifacts.length || omittedFiles.size)) {
-            const refreshed = await refreshCandidates("aprovação");
-            if (refreshed.error) {
-              effectiveStatus = stageResult.status = "failed";
-              effectiveError = stageResult.error = refreshed.error;
-            } else if (refreshed.changed && stage.after.length > 0) {
-              const recheck = await runHooks("after", stage.after, () => ({
-                ...buildAfterHookContext(),
-                suffix: "post-gate",
-              }));
-              if (!recheck.ok) {
+            if (decision.action === "approve" && (producedArtifacts.length || omittedFiles.size)) {
+              const refreshed = await refreshCandidates("aprovação");
+              if (refreshed.error) {
                 effectiveStatus = stageResult.status = "failed";
-                effectiveError = stageResult.error = recheck.error;
+                effectiveError = stageResult.error = refreshed.error;
+              } else if (refreshed.changed && stage.after.length > 0) {
+                const recheck = await runHooks("after", stage.after, () => ({
+                  ...buildAfterHookContext(),
+                  suffix: "post-gate",
+                }));
+                if (!recheck.ok) {
+                  effectiveStatus = stageResult.status = "failed";
+                  effectiveError = stageResult.error = recheck.error;
+                }
               }
+              stageResult.output = runtimeResponse.output;
             }
-            stageResult.output = runtimeResponse.output;
-          }
 
-          if (decision.action === "abort") {
-            stageStatuses[stage.id] = "failed";
-            const abortedResult: StageExecutionResult = {
-              ...stageResult,
-              status: "aborted",
-              error: decision.feedback ?? "Execução abortada pelo desenvolvedor na aprovação",
-            };
-            state.stageResults.push(abortedResult);
-            this.emit({
-              type: "stage.completed",
-              timestamp: new Date().toISOString(),
-              result: abortedResult,
-            });
-            state.status = "aborted";
-            break;
-          }
+            if (decision.action === "abort") {
+              stageStatuses[stage.id] = "failed";
+              const abortedResult: StageExecutionResult = {
+                ...stageResult,
+                status: "aborted",
+                error: decision.feedback ?? "Execução abortada pelo desenvolvedor na aprovação",
+              };
+              stageResults.push(abortedResult);
+              this.emit({
+                type: "stage.completed",
+                timestamp: new Date().toISOString(),
+                ...stageScope,
+                result: abortedResult,
+              });
+              frameStatus = "aborted";
+              lastStageOutput = abortedResult.output;
+              lastStageError = abortedResult.error;
+              break;
+            }
 
-          if (decision.action === "skip") {
-            stageStatuses[stage.id] = "skipped";
-            const skippedResult: StageExecutionResult = {
-              ...stageResult,
-              status: "skipped",
-            };
-            state.stageResults.push(skippedResult);
-            this.emit({
-              type: "stage.completed",
-              timestamp: new Date().toISOString(),
-              result: skippedResult,
-            });
-            cursor += 1;
-            continue;
-          }
+            if (decision.action === "skip") {
+              stageStatuses[stage.id] = "skipped";
+              const skippedResult: StageExecutionResult = {
+                ...stageResult,
+                status: "skipped",
+              };
+              stageResults.push(skippedResult);
+              this.emit({
+                type: "stage.completed",
+                timestamp: new Date().toISOString(),
+                ...stageScope,
+                result: skippedResult,
+              });
+              cursor += 1;
+              continue;
+            }
 
-          if (decision.action === "revise") {
-            state.stageResults.push(stageResult);
-            this.emit({
-              type: "stage.completed",
-              timestamp: new Date().toISOString(),
-              result: stageResult,
-            });
-            const targetId = stage.on_reject ?? stage.id;
-            const targetIdx = stageIndexById.get(targetId) ?? cursor;
-            feedbackByStage.set(
-              targetId,
-              decision.feedback?.trim() || "O desenvolvedor solicitou ajustes.",
-            );
-            cursor = targetIdx;
-            continue;
+            if (decision.action === "revise") {
+              stageResults.push(stageResult);
+              this.emit({
+                type: "stage.completed",
+                timestamp: new Date().toISOString(),
+                ...stageScope,
+                result: stageResult,
+              });
+              const targetId = stage.on_reject ?? stage.id;
+              const targetIdx = stageIndexById.get(targetId) ?? cursor;
+              feedbackByStage.set(
+                targetId,
+                decision.feedback?.trim() || "O desenvolvedor solicitou ajustes.",
+              );
+              cursor = targetIdx;
+              continue;
+            }
           }
         }
 
@@ -1449,23 +1927,28 @@ export class WorkflowEngine {
           // Legacy agent stages without declarative outputs still expose their output on failure
           if (!resolvedOutputs.length && stage.kind === "agent" && runtimeResponse.status === "failed" && pendingPublish.length === 1) {
             const legacy = pendingPublish[0]!;
-            state.artifacts[legacy.key] = legacy.content;
-            state.artifactRecords![legacy.key] = {
+            artifacts[legacy.key] = legacy.content;
+            artifactRecords[legacy.key] = {
               key: legacy.key,
               content: legacy.content,
               stageId: stage.id,
               source: "stage-capture",
             };
+            producedKeys.add(legacy.key);
           }
           stageStatuses[stage.id] = "failed";
-          state.stageResults.push(stageResult);
+          stageResults.push(stageResult);
           this.emit({
             type: "stage.completed",
             timestamp: new Date().toISOString(),
+            ...stageScope,
             result: stageResult,
           });
+          lastStageOutput = runtimeResponse.output;
+          lastStageError = effectiveError ?? runtimeResponse.output;
 
-          if (stage.on_fail && attempt < stage.max_attempts) {
+          const budgetExhausted = shared.totalStepsExecuted >= shared.maxTotalSteps;
+          if (!budgetExhausted && stage.on_fail && attempt < stage.max_attempts) {
             const targetIdx = stageIndexById.get(stage.on_fail);
             if (targetIdx !== undefined) {
               feedbackByStage.set(
@@ -1475,7 +1958,7 @@ export class WorkflowEngine {
               cursor = targetIdx;
               continue;
             }
-          } else if (!missingInputs.length && attempt < stage.max_attempts) {
+          } else if (!budgetExhausted && !missingInputs.length && attempt < stage.max_attempts) {
             feedbackByStage.set(
               stage.id,
               `A tentativa anterior (${attempt}) falhou:\n${effectiveError ?? runtimeResponse.output}`,
@@ -1483,18 +1966,23 @@ export class WorkflowEngine {
             continue;
           }
 
-          state.status = "failed";
+          frameStatus = "failed";
           break;
         }
 
-        // Publish approved/completed artifacts into shared workflow state
+        // Publish approved/completed artifacts into frame state (promoting staged workflow exports on approval)
         for (const key of keysToClearOnPublish) {
-          delete state.artifacts[key];
-          delete state.artifactRecords![key];
+          delete artifacts[key];
+          delete artifactRecords[key];
+          producedKeys.delete(key);
         }
+        const finalProducedRefs: ProducedArtifactRef[] = [];
         for (const item of pendingPublish) {
-          state.artifacts[item.key] = item.content;
-          state.artifactRecords![item.key] = {
+          if (item.draftAbsolutePath && item.absolutePath) {
+            await writeWorkspaceArtifact(item.absolutePath, sandboxCtx.workingDirectory, item.content);
+          }
+          artifacts[item.key] = item.content;
+          artifactRecords[item.key] = {
             key: item.key,
             content: item.content,
             path: item.absolutePath,
@@ -1502,7 +1990,15 @@ export class WorkflowEngine {
             stageId: stage.id,
             source: item.source,
           };
-          if (resolvedOutputs.length > 0 || item.absolutePath) {
+          producedKeys.add(item.key);
+          if (item.absolutePath || item.relativePath || resolvedOutputs.length > 0) {
+            finalProducedRefs.push({
+              key: item.key,
+              path: item.absolutePath,
+              relativePath: item.relativePath,
+            });
+          }
+          if (isRoot && (resolvedOutputs.length > 0 || item.absolutePath)) {
             this.emit({
               type: "artifact.saved",
               timestamp: new Date().toISOString(),
@@ -1516,61 +2012,92 @@ export class WorkflowEngine {
           }
         }
 
-        if (producedArtifacts.length) stageResult.producedArtifacts = producedArtifacts;
+        if (finalProducedRefs.length) stageResult.producedArtifacts = finalProducedRefs;
         if (pendingPublish.length) {
           stageResult.artifactContents = Object.fromEntries(
             pendingPublish.map(({ key, content }) => [key, content]),
           );
         }
 
+        lastStageOutput = runtimeResponse.output;
+
         // Stage passed & approved (or no gate)
         stageStatuses[stage.id] = "completed";
-        state.stageResults.push(stageResult);
+        stageResults.push(stageResult);
         this.emit({
           type: "stage.completed",
           timestamp: new Date().toISOString(),
+          ...stageScope,
           result: stageResult,
         });
 
         cursor += 1;
-      }
-
-      if (state.status === "running") {
-        state.status = "completed";
-      }
-    } finally {
-      this.activeStageId = undefined;
-      state.currentStageId = undefined;
-      state.finishedAt = new Date().toISOString();
-      try {
-        if (workflow.stages.some((stage) => stage.kind === "agent")) await this.runtime.stop?.();
       } finally {
-        await this.sandbox.dispose(sandboxCtx);
+        this.activeStageId = previousActiveStageId;
       }
     }
 
-    this.emit({
-      type: "workflow.completed",
-      timestamp: state.finishedAt,
-      state,
-    });
-
-    for (const provider of this.integrations) {
-      if (!provider.publishWorkflowSummary) continue;
-      await provider.publishWorkflowSummary({
-        issueId: options.issueId,
-        workflowId: workflow.id,
-        summary: buildRunSummary(state),
-        status:
-          state.status === "completed" || state.status === "failed" || state.status === "aborted"
-            ? state.status
-            : "failed",
-        artifacts: state.artifacts,
-      });
+    if (frameStatus === "running") {
+      frameStatus = "completed";
     }
 
-    return state;
+    return {
+      status: frameStatus,
+      output: lastStageOutput,
+      error: lastStageError,
+      producedKeys,
+      artifacts,
+      artifactRecords,
+    };
   }
+}
+
+interface SharedRunContext {
+  runId: string;
+  runSlug: string;
+  enrichedTask: string;
+  complexity: TaskComplexity;
+  options: WorkflowRunOptions;
+  sandboxCtx: SandboxContext;
+  approvalHandler: HumanApprovalHandler;
+  seenUsageIds: Set<string>;
+  rootState: WorkflowRunState;
+  artifactsDir?: string;
+  relativeArtifactsDir?: string;
+  runtimeStarted: boolean;
+  catalog?: RuntimeModelInfo[];
+  maxTotalSteps: number;
+  totalStepsExecuted: number;
+  activeStack: string[];
+}
+
+interface WorkflowFrameContext {
+  workflow: WorkflowDefinition;
+  workflowEntry?: ResolvedWorkflowEntry;
+  isRoot: boolean;
+  depth: number;
+  startCursor: number;
+  stageStatuses: Record<string, StageStatus>;
+  stageResults: StageExecutionResult[];
+  artifacts: Record<string, string>;
+  artifactRecords: Record<string, ArtifactRecord>;
+  preloadedCount: number;
+  skipInternalGates: boolean;
+  callPathPrefix?: string;
+  titlePrefix?: string;
+  rootStageId?: string;
+  parentStageKey?: string;
+  frameArtifactsSubdir?: string;
+  feedback?: string;
+}
+
+interface WorkflowFrameResult {
+  status: "completed" | "failed" | "aborted";
+  output: string;
+  error?: string;
+  producedKeys: Set<string>;
+  artifacts: Record<string, string>;
+  artifactRecords: Record<string, ArtifactRecord>;
 }
 
 async function waitForApproval(

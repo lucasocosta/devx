@@ -28,7 +28,7 @@ describe("TOML workflow parsing & validation", () => {
     ]);
 
     const workflows = workflowRegistry.list();
-    expect(workflows.map((w) => w.id)).toEqual(["architecture", "feature", "quick-fix", "sdd"]);
+    expect(workflows.map((w) => w.id)).toEqual(["architecture", "feature", "quick-fix", "sdd", "verify-and-test"]);
 
     for (const wf of workflows) {
       const check = await workflowRegistry.validateReferences(wf, agentRegistry, skillRegistry);
@@ -113,17 +113,17 @@ mode = "capture"
     }
   });
 
-  it("allows project-local .devx/workflows to override built-in TOML workflows", async () => {
+  it("ignores project-local .devx/workflows in default global catalog and supports explicit workflowDirs", async () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), "devx-wf-override-"));
     try {
-      const overrideDir = path.join(tmpDir, ".devx", "workflows");
-      await mkdir(overrideDir, { recursive: true });
+      const localDir = path.join(tmpDir, ".devx", "workflows");
+      await mkdir(localDir, { recursive: true });
       await writeFile(
-        path.join(overrideDir, "quick-fix.toml"),
+        path.join(localDir, "quick-fix.toml"),
         `
 id = "quick-fix"
 name = "Custom Project Quick Fix"
-description = "Overridden locally"
+description = "Should be ignored by default catalog"
 
 [routing]
 complexities = ["simple"]
@@ -140,12 +140,17 @@ prompt_template = "{{task}}"
       );
 
       const dirs = resolveDefaultDirectories(tmpDir);
-      const registry = new WorkflowRegistry(dirs.workflowDirs);
-      await registry.discover();
+      const defaultRegistry = new WorkflowRegistry(dirs.workflowDirs);
+      await defaultRegistry.discover();
 
-      const wf = registry.get("quick-fix");
-      expect(wf?.name).toBe("Custom Project Quick Fix");
-      expect(wf?.stages).toHaveLength(1);
+      const builtInWf = defaultRegistry.get("quick-fix");
+      expect(builtInWf?.name).toBe("Correção Rápida");
+      expect(builtInWf?.stages).toHaveLength(3);
+
+      // Explicit workflowDirs injection still supports legacy flat TOML files for tests/programmatic usage
+      const explicitRegistry = new WorkflowRegistry([...dirs.workflowDirs, localDir]);
+      await explicitRegistry.discover();
+      expect(explicitRegistry.get("quick-fix")?.name).toBe("Custom Project Quick Fix");
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }

@@ -1,14 +1,19 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import path from "node:path";
-import { assertWorkspaceRegularFile } from "./artifacts.js";
+import { assertRegularFileUnderRoot } from "./artifacts.js";
 
 export interface ScriptExecutionRequest {
   /** Lookup label for mock/logging (e.g. "stage:ci-check", "hook:after:validate", "tool:jira"). */
   label?: string;
   /** Direct argv command (e.g. ["node", "scripts/check.mjs"]). Mutually exclusive with `script`. */
   command?: string[];
-  /** Workspace-relative script file path (e.g. ".devx/scripts/check.mjs"). Mutually exclusive with `command`. */
+  /** Relative script file path (e.g. "scripts/check.mjs"). Mutually exclusive with `command`. */
   script?: string;
+  /**
+   * Internal root directory for resolving `script` (e.g. an installed workflow folder).
+   * Defaults to `workingDirectory`. Process `cwd` always remains `workingDirectory`.
+   */
+  scriptRoot?: string;
   /** Optional extra arguments appended to `script` or `command`. */
   args?: string[];
   workingDirectory: string;
@@ -112,7 +117,7 @@ export function buildSanitizedEnv(
 }
 
 export async function resolveScriptInvocation(
-  request: Pick<ScriptExecutionRequest, "command" | "script" | "args" | "workingDirectory">,
+  request: Pick<ScriptExecutionRequest, "command" | "script" | "scriptRoot" | "args" | "workingDirectory">,
 ): Promise<{ bin: string; argv: string[]; displayCommand: string }> {
   const extraArgs = request.args ?? [];
   if (request.script && request.command) {
@@ -123,8 +128,8 @@ export async function resolveScriptInvocation(
   }
 
   if (request.script) {
-    const absPath = await assertWorkspaceRegularFile(
-      request.workingDirectory,
+    const absPath = await assertRegularFileUnderRoot(
+      request.scriptRoot ?? request.workingDirectory,
       request.script,
       "script",
     );

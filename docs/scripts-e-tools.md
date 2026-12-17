@@ -4,7 +4,7 @@ O `devx` oferece um **executor unificado de scripts** (`ScriptExecutor`) que ali
 
 1. **Etapas puras de script (`kind = "script"`)**: executam passos determinísticos no workflow sem chamar LLM.
 2. **Hooks de etapa (`[[stages.before]]` e `[[stages.after]]`)**: validam pré-requisitos e resultados antes/depois de qualquer etapa.
-3. **Tools customizadas (`tools/<id>.toml` / `.devx/tools/<id>.toml`)**: expõem scripts do seu projeto como ferramentas nativas que os agentes podem invocar via Copilot SDK 2.0 (`defineTool`).
+3. **Tools customizadas (`<workflow>/tools/<id>.toml`)**: expõem scripts empacotados no workflow como ferramentas nativas que os agentes podem invocar via Copilot SDK 2.0 (`defineTool`).
 
 ---
 
@@ -12,8 +12,8 @@ O `devx` oferece um **executor unificado de scripts** (`ScriptExecutor`) que ali
 
 Todos os três mecanismos aceitam **exatamente um** entre `script` ou `command`:
 
-### Opção A: `script` (recomendado para scripts do repositório)
-Aponta para um arquivo regular dentro do workspace (caminhos absolutos fora do workspace, `..` escapando da raiz e symlinks são recusados):
+### Opção A: `script` (recomendado para scripts empacotados no workflow)
+Aponta para um arquivo regular dentro da pasta do próprio workflow (ex.: `scripts/check.mjs`), enquanto o processo continua executando com `cwd` no repositório do usuário. Caminhos absolutos, `..` escapando da raiz do workflow e symlinks são recusados:
 
 - **`.mjs` / `.js` / `.cjs`**: executado automaticamente com `process.execPath` (Node.js 22+ atual).
 - **`.ts`** exige Node.js 22.6 ou superior e usa a remoção nativa de tipos.
@@ -34,7 +34,7 @@ command = ["npm", "test"]
 
 ### Variáveis de ambiente e execução
 
-Execute apenas projetos de confiança. Scripts e comandos rodam com as permissões do usuário local. O filtro de ambiente do executor de scripts não se aplica a servidores MCP.
+Instale workflows de fontes confiáveis e revise o código antes de executar. A instalação copia os arquivos sem executar os scripts. Scripts e comandos rodam com as permissões do usuário local. O filtro de ambiente do executor de scripts não se aplica a servidores MCP.
 - **Sem shell**: `shell: false` sempre na criação do processo.
 - **Ambiente sanitizado**: apenas variáveis básicas do sistema (`PATH`, `HOME`, `TMPDIR`, etc.) são herdadas por padrão. Variáveis de injeção (`NODE_OPTIONS`, `LD_PRELOAD`, `PYTHONPATH`, etc.) são bloqueadas.
 - **Allowlist explícita**: para passar segredos ou variáveis do projeto (ex.: `JIRA_TOKEN`, `DATABASE_URL`), declare seus nomes em `env = ["JIRA_TOKEN"]`.
@@ -68,7 +68,7 @@ Todo script recebe contexto estruturado em **JSON via `stdin`** e variáveis `DE
 
 ## 3. Exemplo 1 — Etapa Pura de Script (`kind = "script"`)
 
-Trecho de `.devx/workflows/ci-flow.toml` com uma etapa anterior de ID `implement`:
+Trecho de `ci-flow/workflow.toml` com uma etapa anterior de ID `implement`:
 
 ```toml
 [[stages]]
@@ -87,7 +87,7 @@ Ou usando um script `.mjs` que lê artefatos e produz um relatório salvo em dis
 id = "gerar-resumo"
 kind = "script"
 title = "Gerar Resumo de Métricas"
-script = ".devx/scripts/metrics.mjs"
+script = "scripts/metrics.mjs"
 args = ["--format", "markdown"]
 env = ["CI_BUILD_ID"]
 
@@ -142,10 +142,10 @@ prompt_template = "Gere a especificação técnica em Markdown para: {{task}}"
 
   [[stages.after]]
   name = "validar-criterios"
-  script = ".devx/scripts/validate-spec.mjs"
+  script = "scripts/validate-spec.mjs"
 ```
 
-Script `.devx/scripts/validate-spec.mjs`:
+Script `meu-workflow/scripts/validate-spec.mjs`:
 
 ```js
 import { readFileSync } from "node:fs";
@@ -173,11 +173,11 @@ Se sair com código `1`, o `stderr` vira `{{feedback}}` automaticamente e o `Wor
 
 ---
 
-## 5. Exemplo 3 — Custom Script Tools (`tools/<id>.toml` / `.devx/tools/<id>.toml`)
+## 5. Exemplo 3 — Custom Script Tools (`<workflow>/tools/<id>.toml`)
 
-Você pode transformar qualquer script do projeto em uma **ferramenta chamável pelo agente**.
+Você pode transformar qualquer script empacotado no workflow em uma **ferramenta chamável pelo agente**.
 
-### 5.1 Declarar a tool em `.devx/tools/buscar_issue.toml`
+### 5.1 Declarar a tool em `meu-workflow/tools/buscar_issue.toml`
 
 > O nome do arquivo (`buscar_issue.toml`) deve coincidir com o campo `id = "buscar_issue"`. IDs que colidem com ferramentas nativas do SDK (`view`, `edit`, `create`, `bash`, `shell`, `grep`, `glob`, `skill`, `task`, etc.) são recusados automaticamente.
 
@@ -185,7 +185,7 @@ Você pode transformar qualquer script do projeto em uma **ferramenta chamável 
 id = "buscar_issue"
 title = "Buscar Issue no Tracker"
 description = "Consulta título, descrição e status de uma issue interna pelo código."
-script = ".devx/scripts/buscar-issue.mjs"
+script = "scripts/buscar-issue.mjs"
 timeout_ms = 15000
 env = ["TRACKER_TOKEN"]
 read_only = true
@@ -203,7 +203,7 @@ enum = ["resumido", "completo"]
 
 Para parâmetros do tipo `array`, você pode especificar `items_type = "string" | "number" | "boolean"`.
 
-### 5.2 Implementar o script `.devx/scripts/buscar-issue.mjs`
+### 5.2 Implementar o script `meu-workflow/scripts/buscar-issue.mjs`
 
 ```js
 import { readFileSync } from "node:fs";
@@ -254,7 +254,7 @@ custom_tools = ["buscar_issue"]
 prompt_template = "Consulte a issue informada e escreva a spec: {{task}}"
 ```
 
-Ou no agente (`agents/<id>.toml` / `.devx/agents/<id>.toml`):
+Ou no agente privado do workflow (`<workflow>/agents/<id>.toml`):
 ```toml
 custom_tools = ["buscar_issue"]
 ```
@@ -262,4 +262,4 @@ custom_tools = ["buscar_issue"]
 ### 5.4 Validação e visibilidade
 - Os argumentos enviados pelo modelo são validados pelo `devx` antes de invocar o script (tipos, campos obrigatórios, `enum`, `items_type`, chaves desconhecidas e limite de 64 KB).
 - Em erro de validação, exit code != 0 ou timeout, o `devx` devolve um `ToolResultObject` (`resultType: "failure"` ou `"timeout"`) para que o agente entenda o erro e consiga se recuperar.
-- Use `devx list` para ver as tools descobertas e `devx validate` para validar as definições referenciadas pelas etapas e seus agentes principais.
+- Use `devx list` para ver as ferramentas base. Use `devx validate` para conferir também as definições privadas referenciadas e os caminhos de scripts, inclusive em sub-workflows.

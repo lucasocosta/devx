@@ -1,38 +1,43 @@
 # Guia de Workflows, Artefatos e Hooks
 
-Os workflows do `devx` são declarados em arquivos **TOML** em `workflows/<id>.toml` ou `.devx/workflows/<id>.toml`. Você pode criar fluxos específicos para o seu repositório sem modificar o código do `devx`.
+Os workflows do `devx` são pacotes de pasta com um manifesto **TOML** em `<id>/workflow.toml`, instalados globalmente via `devx workflow add` em `~/.devx/store/` ou embutidos no pacote em `workflows/<id>/workflow.toml`. O diretório do projeto (`.devx/`) guarda apenas `config.toml` e artefatos gerados (`.devx/specs/`), sem sobrescrever workflows globais.
+
+> Para empacotar, publicar via Git, declarar `[dependencies]` e compor sub-workflows (`kind = "workflow"`), consulte também [Distribuição e Sub-workflows](./distribuicao-e-subworkflows.md).
 
 ---
 
 ## 1. Estrutura Básica de um Workflow TOML
 
-O exemplo pressupõe que o projeto tenha a ferramenta `consultar_schema` e o servidor MCP `github`. Remova os dois campos se não usar esses recursos.
+O exemplo pressupõe que o pacote do workflow tenha a ferramenta privada `tools/consultar_schema.toml` e que o servidor MCP `github` esteja configurado em `~/.devx/config.toml` ou `.devx/config.toml`. Remova os dois campos se não usar esses recursos.
 
 ```toml
 id = "meu-workflow"
 name = "Fluxo Customizado"
-description = "Planejamento com ferramentas e servidor MCP do projeto."
+description = "Planejamento com ferramentas privadas do workflow e servidor MCP."
 version = "1.0"
 default_model = "claude-sonnet-4.5"        # opcional
 default_reasoning_effort = "medium"        # opcional: low | medium | high | xhigh
 
-[routing]
+[routing]                                  # opcional: omitir torna o workflow somente manual / sub-workflow
 complexities = ["standard"]                # simple | standard | complex
 keywords = ["api", "endpoint"]             # palavras-chave que aumentam o score no roteamento adaptativo
 priority = 10                              # pontos somados à pontuação da rota
+
+[dependencies]                             # opcional: sub-workflows usados por etapas kind = "workflow"
+# verify-and-test = "builtin:verify-and-test"
 
 [artifacts]
 dir = ".devx/specs/{{run_slug}}"           # diretório base para salvar artefatos em disco
 
 [[stages]]
 id = "plan"
-kind = "agent"                             # padrão: "agent" (ou "script")
+kind = "agent"                             # padrão: "agent" (ou "script" | "workflow")
 title = "Planejar"
 agent = "planner"
-skills = ["implementation-planning"]           # pré-carregadas sob demanda nesta etapa
+skills = ["implementation-planning"]       # pré-carregadas sob demanda nesta etapa
 optional_skills = ["code-review"]          # expostas via SkillProvider sob demanda
-custom_tools = ["consultar_schema"]        # tools em tools/*.toml ou .devx/tools/*.toml
-mcp_servers = ["github"]                   # servidores MCP declarados no config.toml / .devx/mcp/*.toml
+custom_tools = ["consultar_schema"]        # tools privadas em <workflow>/tools/*.toml (ou embutidas)
+mcp_servers = ["github"]                   # servidores MCP declarados em config.toml
 gate = "approval"                          # "none" (padrão) | "approval"
 gate_message = "Revise o plano antes da implementação."
 max_attempts = 2
@@ -46,16 +51,16 @@ Analise a tarefa e produza o plano em PT-BR:
 
 ## 2. Campos de `[[stages]]`
 
-### Campos comuns (para `kind = "agent"` e `kind = "script"`)
+### Campos comuns (para `kind = "agent"`, `kind = "script"` e `kind = "workflow"`)
 | Campo | Tipo | Padrão | Descrição |
 | --- | --- | --- | --- |
 | `id` | string (`kebab-case`) | obrigatório | Identificador único da etapa no workflow |
-| `kind` | `"agent" \| "script"` | `"agent"` | Define se a etapa executa um agente LLM ou um script determinístico |
+| `kind` | `"agent" \| "script" \| "workflow"` | `"agent"` | Define se a etapa executa um agente LLM, um script determinístico ou um sub-workflow |
 | `title` | string | obrigatório | Título exibido no stepper e na TUI |
 | `description` | string | — | Descrição curta da etapa |
-| `artifact_key` | string | — | Chave legada para armazenar a saída textual da etapa em `{{artifacts.<chave>}}` |
-| `inputs` | array (`[[stages.inputs]]`) | `[]` | Artefatos de entrada consumidos pela etapa |
-| `outputs` | array (`[[stages.outputs]]`) | `[]` | Artefatos de saída produzidos e validados pela etapa |
+| `artifact_key` | string | — | Chave legada de agente ou script para armazenar a saída textual da etapa em `{{artifacts.<chave>}}` |
+| `inputs` | array (`[[stages.inputs]]`) | `[]` | Artefatos de entrada consumidos pela etapa (em `kind = "workflow"`, suporta `as` para renomear a chave recebida pelo filho) |
+| `outputs` | array (`[[stages.outputs]]`) | `[]` | Artefatos de saída produzidos e validados pela etapa (em `kind = "workflow"`, suporta `from` para mapear uma chave exportada pelo filho) |
 | `before` | array (`[[stages.before]]`) | `[]` | Hooks executados **antes** da etapa (pré-requisitos) |
 | `after` | array (`[[stages.after]]`) | `[]` | Hooks executados **após** a etapa (validações determinísticas) |
 | `gate` | `"none" \| "approval"` | `"none"` | Pausa para aprovação humana (HITL) |
@@ -68,12 +73,12 @@ Analise a tarefa e produza o plano em PT-BR:
 ### Campos exclusivos de `kind = "agent"`
 | Campo | Tipo | Descrição |
 | --- | --- | --- |
-| `agent` | string | ID do agente em `agents/<id>.toml` (obrigatório) |
+| `agent` | string | ID do agente em `<workflow>/agents/<id>.toml` ou nos embutidos do `devx` (obrigatório) |
 | `prompt_template` | string | Template do prompt da etapa (obrigatório) |
 | `subagents` | string[] | IDs de subagentes opcionais disponíveis na sessão |
 | `skills` | string[] | Skills obrigatórias pré-carregadas nesta etapa |
 | `optional_skills` | string[] | Skills opcionais expostas sob demanda |
-| `custom_tools` | string[] | Tools de script declaradas em `tools/*.toml` / `.devx/tools/*.toml` |
+| `custom_tools` | string[] | Tools de script declaradas em `<workflow>/tools/<id>.toml` (ou embutidas) |
 | `mcp_servers` | string[] | IDs de servidores MCP conectados apenas nesta etapa |
 | `model` | string | Override de modelo para esta etapa |
 | `reasoning_effort` | `"low" \| "medium" \| "high" \| "xhigh"` | Override de raciocínio para esta etapa |
@@ -82,12 +87,18 @@ Analise a tarefa e produza o plano em PT-BR:
 | Campo | Tipo | Descrição |
 | --- | --- | --- |
 | `command` | string[] | Comando direto em formato argv (ex.: `["npm", "test"]`). Mutuamente exclusivo com `script` |
-| `script` | string | Caminho relativo ao workspace de um script (ex.: `.devx/scripts/check.mjs`). Mutuamente exclusivo com `command` |
+| `script` | string | Caminho relativo à pasta do workflow (ex.: `scripts/check.mjs`) — resolvido a partir da raiz do pacote do workflow, com `cwd` no repositório do usuário. Mutuamente exclusivo com `command` |
 | `args` | string[] | Argumentos extras anexados a `script` ou `command` |
 | `timeout_ms` | inteiro (ms) | Tempo limite de execução (padrão: `60000`, máx.: `3600000`) |
 | `env` | string[] | Allowlist de nomes de variáveis de ambiente herdadas de `process.env` |
 
-> Etapas `kind = "script"` **não aceitam** `agent`, `skills`, `optional_skills`, `custom_tools`, `mcp_servers`, `subagents`, `model` ou `reasoning_effort`.
+### Campos exclusivos de `kind = "workflow"`
+| Campo | Tipo | Padrão | Descrição |
+| --- | --- | --- | --- |
+| `workflow` | string | obrigatório | ID (ou alias de um embutido em `[dependencies]`) do sub-workflow invocado |
+| `gates` | `"inherit" \| "skip"` | `"inherit"` | Controla se os gates HITL internos do sub-workflow são preservados (`"inherit"`) ou ignorados (`"skip"`) |
+
+> Etapas `kind = "script"` e `kind = "workflow"` **não aceitam** `agent`, `skills`, `optional_skills`, `custom_tools`, `mcp_servers`, `subagents`, `model` ou `reasoning_effort`. Detalhes completos de composição em [Distribuição e Sub-workflows](./distribuicao-e-subworkflows.md).
 
 ---
 
@@ -146,7 +157,7 @@ prompt_template = "Implemente seguindo a spec."
 ```
 
 ### Modos de saída (`mode`)
-- **`capture` (padrão)**: captura a resposta final do agente (ou o `stdout` de uma etapa `kind = "script"`), valida `required_sections` e grava no caminho indicado por `path`, relativo ao diretório de trabalho. Sem `path`, usa `{{artifacts_dir}}/<chave>.md`. Cada etapa pode ter no máximo 1 saída `mode = "capture"`.
+- **`capture` (padrão)**: captura a resposta final do agente (ou o `stdout` de uma etapa `kind = "script"`), valida `required_sections` e grava no caminho indicado por `path`, relativo ao diretório de trabalho. Sem `path`, usa `{{artifacts_dir}}/<chave>.md`. Etapas de agente ou script aceitam no máximo uma saída `capture`. Uma etapa de workflow pode exportar várias saídas por `from`.
 - **`file`**: o agente (ou script) cria/atualiza o arquivo diretamente no disco. O motor verifica que o arquivo foi efetivamente criado/atualizado nesta tentativa, não está vazio, está dentro do workspace (sem symlinks) e cumpre `required_sections`.
 
 ### Edição manual durante o Gate de Aprovação
@@ -156,7 +167,7 @@ Quando uma etapa com `gate = "approval"` salva artefatos em disco, você pode ed
 
 ## 5. Hooks Determinísticos (`[[stages.before]]` e `[[stages.after]]`)
 
-Qualquer etapa (`agent` ou `script`) pode declarar hooks `before` e `after`:
+Qualquer etapa (`agent`, `script` ou `workflow`) pode declarar hooks `before` e `after`:
 
 ```toml
 [[stages]]
@@ -173,11 +184,11 @@ prompt_template = "Crie a spec para: {{task}}"
 
   [[stages.before]]
   name = "checar-repo-limpo"
-  command = ["node", ".devx/scripts/check-env.mjs"]
+  command = ["git", "status", "--porcelain"]
 
   [[stages.after]]
   name = "validar-spec"
-  script = ".devx/scripts/validate-spec.mjs"
+  script = "scripts/validate-spec.mjs"
 ```
 
 ### Como os hooks funcionam
@@ -222,6 +233,7 @@ Regras importantes:
 | ID | Complexidade | Fluxo |
 | --- | --- | --- |
 | `quick-fix` | `simple` | `implement` (`developer`) → `test` (`tester`, `on_fail` para `implement`) → `review` (aprovação) |
-| `feature` | `standard` | `plan` (gate) → `implement` → `test` (`on_fail -> implement`) → `review` (gate) |
+| `feature` | `standard` | `plan` (gate) → `implement` → `test` (sub-workflow `verify-and-test`, `on_fail -> implement`) → `review` (gate) |
 | `architecture` | `complex` | `architecture-plan` (aprovação) → `implement` → `verify` → `security-review` (aprovação) |
-| `sdd` | `standard`, `complex` | `spec` (gate) → `plan` (gate) → `tasks` (gate) → `implement` → `test` → `review` (gate), persistindo `.devx/specs/<slug>/` |
+| `sdd` | `standard`, `complex` | `spec` (gate) → `plan` (gate) → `tasks` (gate) → `implement` → `test` (sub-workflow `verify-and-test`, `on_fail -> implement`) → `review` (gate), persistindo `.devx/specs/<slug>/` |
+| `verify-and-test` | *(manual / sub-workflow)* | `test` (`tester`) — executável sozinho via `-w verify-and-test` ou reutilizado como sub-workflow |

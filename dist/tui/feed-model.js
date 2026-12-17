@@ -3,7 +3,7 @@ import { createEmptyUsageMetrics } from "../core/usage.js";
 import { buildToolPreviewLines, formatContextBadge, formatDurationMs, formatToolAction, summarizeToolCounts, } from "./tool-format.js";
 export function createStageRunRecord(params) {
     return {
-        key: `${params.stageId}#${params.attempt}`,
+        key: params.key ?? `${params.stageId}#${params.attempt}`,
         stageId: params.stageId,
         stageTitle: params.stageTitle,
         stageKind: params.stageKind ?? "agent",
@@ -61,8 +61,16 @@ export function buildFeedRows(params) {
             expanded,
             selectable: true,
             summaryText,
-            badgeText: stage.stageKind === "script" ? "[script]" : (badge?.text ?? "[info]"),
-            badgeColor: stage.stageKind === "script" ? "blue" : (badge?.color ?? "gray"),
+            badgeText: stage.stageKind === "script"
+                ? "[script]"
+                : stage.stageKind === "workflow"
+                    ? "[workflow]"
+                    : (badge?.text ?? "[info]"),
+            badgeColor: stage.stageKind === "script"
+                ? "blue"
+                : stage.stageKind === "workflow"
+                    ? "magenta"
+                    : (badge?.color ?? "gray"),
             durationText,
         });
         if (expanded) {
@@ -71,7 +79,13 @@ export function buildFeedRows(params) {
                     id: `stage-empty:${stage.key}`,
                     kind: "stage_summary",
                     stageKey: stage.key,
-                    text: stage.status === "running" ? "Aguardando primeira ação do agente..." : "Nenhuma chamada de ferramenta nesta etapa.",
+                    text: stage.stageKind === "workflow"
+                        ? stage.status === "running"
+                            ? "Executando etapas do sub-workflow..."
+                            : "Sub-workflow finalizado (veja as sub-etapas no feed)."
+                        : stage.status === "running"
+                            ? "Aguardando primeira ação do agente..."
+                            : "Nenhuma chamada de ferramenta nesta etapa.",
                     selectable: false,
                 });
             }

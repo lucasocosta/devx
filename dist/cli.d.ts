@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { type ReasoningEffort, type TaskComplexity } from "./index.js";
 export interface ParsedCliArgs {
-    command: "tui" | "run" | "list" | "validate" | "models" | "help";
+    command: "tui" | "run" | "list" | "validate" | "models" | "workflow" | "help";
     subArgs?: string[];
     task?: string;
     workflowId?: string;
@@ -12,6 +12,7 @@ export interface ParsedCliArgs {
     mock: boolean;
     headless: boolean;
     autoApprove: boolean;
+    force: boolean;
     initialArtifacts?: Record<string, string>;
     fromStage?: string;
     recordPath?: string;

@@ -16,19 +16,23 @@ export interface SkillFrontmatterResult {
  */
 export declare function parseSkillMarkdown(rawContent: string, fallbackName: string): SkillFrontmatterResult;
 export declare class SkillRegistry {
+    private readonly privateDir?;
     private readonly directories;
     private readonly index;
     private readonly descriptorCache;
     private readonly loadedCache;
     private readonly loadEvents;
     private discovered;
+    private discovery?;
     private diskBodyReads;
-    constructor(directories: string[]);
+    constructor(directories: string[], privateDir?: string | undefined);
+    getDirectories(): string[];
     /**
      * Discovers skill folders without reading any SKILL.md content.
-     * Later directories take precedence over earlier ones (project overrides built-in).
+     * Later directories take precedence over earlier ones (private overrides shared).
      */
     discover(): Promise<void>;
+    private scan;
     ensureDiscovered(): Promise<void>;
     listAvailableIds(): string[];
     has(id: string): boolean;

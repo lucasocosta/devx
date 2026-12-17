@@ -14,6 +14,8 @@ import {
   type ReasoningEffort,
   loadDevxConfig,
   saveDevxConfig,
+  WorkflowStore,
+  WorkflowIdSchema,
   FALLBACK_COPILOT_MODELS,
   RecordReplayRuntime,
   CopilotSdkRuntime,
@@ -28,7 +30,7 @@ import { statusLabels, complexityLabels, triggerLabel } from "./core/labels.js";
 import { runHarnessTui } from "./tui/run-tui.js";
 
 export interface ParsedCliArgs {
-  command: "tui" | "run" | "list" | "validate" | "models" | "help";
+  command: "tui" | "run" | "list" | "validate" | "models" | "workflow" | "help";
   subArgs?: string[];
   task?: string;
   workflowId?: string;
@@ -39,6 +41,7 @@ export interface ParsedCliArgs {
   mock: boolean;
   headless: boolean;
   autoApprove: boolean;
+  force: boolean;
   initialArtifacts?: Record<string, string>;
   fromStage?: string;
   recordPath?: string;
@@ -52,9 +55,11 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
     mock: false,
     headless: false,
     autoApprove: false,
+    force: false,
   };
 
   const positionals: string[] = [];
+  const flags = new Set<string>();
 
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i]!;
@@ -67,6 +72,7 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
       positionals.push(...argv.slice(i + 1));
       break;
     }
+    if (token.startsWith("-")) flags.add(token);
     if (token === "--help" || token === "-h") {
       result.command = "help";
       return result;
@@ -95,6 +101,8 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
       result.headless = true;
     } else if (token === "--auto-approve" || token === "-y") {
       result.autoApprove = true;
+    } else if (token === "--force" || token === "-f") {
+      result.force = true;
     } else if (token === "--artifact" || token === "-a") {
       const raw = valueFor();
       const eqIdx = raw.indexOf("=");
@@ -123,6 +131,14 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
     }
   }
 
+  if (result.force && (positionals[0] !== "workflow" || positionals[1] !== "add")) {
+    throw new Error("Use --force apenas com devx workflow add.");
+  }
+  if (positionals[0] === "workflow") {
+    for (const flag of flags) {
+      if (!["--cwd", "--force", "-f"].includes(flag)) throw new Error(`Opção inválida para devx workflow: ${flag}.`);
+    }
+  }
   if (result.recordPath && result.replayPath) throw new Error("Use apenas --record ou --replay.");
   if (positionals.length === 0) {
     return result;
@@ -136,6 +152,12 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
 
   if (first === "models") {
     result.command = "models";
+    result.subArgs = positionals.slice(1);
+    return result;
+  }
+
+  if (first === "workflow") {
+    result.command = "workflow";
     result.subArgs = positionals.slice(1);
     return result;
   }
@@ -164,6 +186,10 @@ Uso:
   devx models effort [agente=]<nível>  Salva o nível de raciocínio ou remove com auto
   devx models effort reset [agente]    Remove o nível local
   devx models reset [agente]           Remove o modelo local e herda a configuração global
+  devx workflow add <origem> [--force] Instala workflow globalmente em ~/.devx/ (Git ou pasta local)
+  devx workflow list                   Lista workflows instalados e dependências com versão e origem
+  devx workflow update [id]            Atualiza um workflow instalado (ou todos) e suas dependências
+  devx workflow remove <id>            Remove um workflow instalado e limpa órfãos do store
   devx list [--cwd <dir>]              Lista workflows, agentes, skills, ferramentas e servidores MCP
   devx validate [--cwd <dir>]          Valida workflows TOML e referências cruzadas
 
@@ -176,6 +202,7 @@ Opções:
       --mock                           Usa runtime mock determinístico (sem chamadas LLM)
       --headless                       Executa sem TUI (saída estruturada em texto)
   -y, --auto-approve                   Aprova etapas automaticamente (CI / scripts)
+  -f, --force                          Sobrescreve origem ao instalar workflow com o mesmo ID
   -a, --artifact <chave>=<caminho>     Pré-carrega artefato existente (repetível; ex: -a spec=spec.md)
       --from-stage <etapa>             Inicia o workflow diretamente a partir desta etapa
       --record <cassette.json>         Grava eventos do Copilot SDK para replay offline
@@ -221,6 +248,118 @@ export async function runCli(argv: string[]): Promise<number> {
   if (parsed.command === "help") {
     printHelp();
     return 0;
+  }
+
+  // Handle global workflow store subcommands BEFORE loading project config/runtime
+  // so a broken project .devx/config.toml never blocks managing global workflows.
+  if (parsed.command === "workflow") {
+    const sub = parsed.subArgs ?? [];
+    const action = sub[0];
+    const store = new WorkflowStore();
+
+    if (action === "add") {
+      if (sub.length !== 2 || !sub[1]?.trim()) {
+        console.error("Uso: devx workflow add <origem> [--force]");
+        return 1;
+      }
+      const installed = await store.add(sub[1], {
+        baseDir: parsed.cwd,
+        force: parsed.force,
+      });
+      const refSuffix = installed.commit
+        ? ` @ ${installed.commit.slice(0, 12)}`
+        : installed.ref
+          ? ` #${installed.ref}`
+          : "";
+      console.log(`✓ Workflow "${installed.id}" (v${installed.version}) instalado em ${installed.storePath}`);
+      console.log(`  Origem: ${installed.source}${refSuffix}`);
+      const depEntries = Object.entries(installed.dependencies);
+      if (depEntries.length > 0) {
+        console.log(`  Dependências: ${depEntries.map(([k, v]) => `${k} -> ${v}`).join(", ")}`);
+      }
+      if (installed.requiredMcpServers.length > 0) {
+        console.log(
+          `  Servidores MCP requeridos: ${installed.requiredMcpServers.join(", ")} (configure em ~/.devx/config.toml ou .devx/config.toml)`,
+        );
+      }
+      return 0;
+    }
+
+    if (action === "list") {
+      if (sub.length !== 1) {
+        console.error("Uso: devx workflow list");
+        return 1;
+      }
+      const entries = await store.list();
+      const roots = entries.filter((e) => e.isRoot);
+      const transitives = entries.filter((e) => !e.isRoot);
+      console.log(`Workflows instalados em ${store.devxHomeDir}:`);
+      if (roots.length === 0) {
+        console.log("  (nenhum workflow instalado — use `devx workflow add <origem>`)");
+      } else {
+        for (const item of roots) {
+          const rev = item.commit ? item.commit.slice(0, 12) : item.sourceKind;
+          const status = item.missing ? " [AUSENTE OU ADULTERADO NO STORE]" : "";
+          console.log(
+            `  - ${item.id} (v${item.version}) · ${item.source}${item.ref ? `#${item.ref}` : ""} [${rev}]${status}`,
+          );
+          const depKeys = Object.entries(item.deps);
+          if (depKeys.length > 0) {
+            console.log(`      deps: ${depKeys.map(([k, v]) => `${k} -> ${v}`).join(", ")}`);
+          }
+        }
+      }
+      if (transitives.length > 0) {
+        console.log("\nDependências transitivas no store:");
+        for (const dep of transitives) {
+          const status = dep.missing ? " [AUSENTE OU ADULTERADO NO STORE]" : "";
+          console.log(`  - ${dep.nodeKey} (v${dep.version}) · ${dep.source}${status}`);
+        }
+      }
+      return 0;
+    }
+
+    if (action === "update") {
+      if (sub.length > 2) {
+        console.error("Uso: devx workflow update [id]");
+        return 1;
+      }
+      const targetId = sub[1]?.trim();
+      if (targetId !== undefined && !WorkflowIdSchema.safeParse(targetId).success) {
+        console.error(`ID de workflow inválido: "${targetId}".`);
+        return 1;
+      }
+      const updated = await store.update(targetId);
+      if (updated.length === 0) {
+        console.log("Nenhum workflow instalado para atualizar.");
+        return 0;
+      }
+      for (const item of updated) {
+        const rev = item.commit ? item.commit.slice(0, 12) : item.sourceKind;
+        console.log(`✓ ${item.id} (v${item.version}) atualizado [${rev}] (${item.nodeKey})`);
+      }
+      return 0;
+    }
+
+    if (action === "remove") {
+      if (sub.length !== 2 || !sub[1]?.trim() || !WorkflowIdSchema.safeParse(sub[1].trim()).success) {
+        console.error("Uso: devx workflow remove <id>");
+        return 1;
+      }
+      const res = await store.remove(sub[1].trim());
+      console.log(`✓ Workflow "${res.removedId}" removido dos workflows ativos.`);
+      if (res.stillReferencedBy.length > 0) {
+        console.log(
+          `  Nota: mantido no store porque ainda é dependência de: ${res.stillReferencedBy.join(", ")}.`,
+        );
+      } else if (res.prunedStoreDirs.length > 0) {
+        console.log(`  Store limpo: ${res.prunedStoreDirs.join(", ")}`);
+      }
+      return 0;
+    }
+
+    console.error("Uso: devx workflow <add <origem> | list | update [id] | remove <id>>");
+    return 1;
   }
 
   const loadedConfig = await loadDevxConfig(parsed.cwd);
@@ -398,22 +537,27 @@ export async function runCli(argv: string[]): Promise<number> {
     ]);
 
     console.log("Workflows (TOML):");
-    for (const wf of harness.workflowRegistry.list()) {
+    for (const entry of harness.workflowRegistry.listEntries()) {
+      const wf = entry.workflow;
+      const routeLabel = wf.routing && wf.routing.complexities.length > 0
+        ? `complexidades: ${wf.routing.complexities.map((c) => complexityLabels[c]).join(", ")}`
+        : "manual";
+      const sourceLabel = entry.sourceKind === "installed" ? ` · instalado v${wf.version}` : "";
       console.log(
-        `  - ${wf.id}: ${wf.name} [complexidades: ${wf.routing.complexities.map((c) => complexityLabels[c]).join(", ")}] (${wf.stages.length} etapas)`,
+        `  - ${wf.id}: ${wf.name} [${routeLabel}${sourceLabel}] (${wf.stages.length} ${wf.stages.length === 1 ? "etapa" : "etapas"})`,
       );
     }
-    console.log("\nAgentes (sob demanda, nenhum arquivo lido):");
+    console.log("\nAgentes base (sob demanda, nenhum arquivo lido):");
     console.log(`  ${harness.agentRegistry.listAvailableIds().join(", ")}`);
-    console.log("\nSkills (sob demanda, nenhum conteúdo lido):");
+    console.log("\nSkills base (sob demanda, nenhum conteúdo lido):");
     console.log(`  ${harness.skillRegistry.listAvailableIds().join(", ")}`);
     for (const error of harness.toolRegistry.getDiscoveryErrors()) console.warn(error);
     const toolIds = harness.toolRegistry.listAvailableIds();
-    console.log("\nTools customizadas (sob demanda, nenhum arquivo lido):");
+    console.log("\nTools base (sob demanda, nenhum arquivo lido):");
     console.log(`  ${toolIds.length > 0 ? toolIds.join(", ") : "(nenhuma)"}`);
     for (const error of harness.mcpRegistry.getDiscoveryErrors()) console.warn(error);
     const mcpIds = harness.mcpRegistry.listAvailableIds();
-    console.log("\nServidores MCP (config.toml / mcp/*.toml / .devx/mcp/*.toml):");
+    console.log("\nServidores MCP (config.toml):");
     console.log(`  ${mcpIds.length > 0 ? mcpIds.join(", ") : "(nenhum)"}`);
     return 0;
   }
@@ -446,7 +590,7 @@ export async function runCli(argv: string[]): Promise<number> {
         },
       );
       if (check.valid) {
-        console.log(`✓ ${wf.id} (${wf.stages.length} etapas) — válido`);
+        console.log(`✓ ${wf.id} (${wf.stages.length} ${wf.stages.length === 1 ? "etapa" : "etapas"}) — válido`);
       } else {
         hasErrors = true;
         console.error(`✗ ${wf.id} — inválido:\n  - ${check.errors.join("\n  - ")}`);
@@ -485,9 +629,9 @@ export async function runCli(argv: string[]): Promise<number> {
       availableWorkflows: harness.workflowRegistry.list().map((w) => ({
         id: w.id,
         name: w.name,
-        complexities: w.routing.complexities,
-        priority: w.routing.priority,
-        keywords: w.routing.keywords,
+        complexities: w.routing?.complexities ?? [],
+        priority: w.routing?.priority,
+        keywords: w.routing?.keywords,
         stageCount: w.stages.length,
         stages: w.stages.map((s) => ({
           id: s.id,
@@ -527,21 +671,25 @@ export async function runCli(argv: string[]): Promise<number> {
 
   if (useHeadless) {
     const unsubscribe = harness.engine.subscribe((event) => {
+      const indent = "callPath" in event && event.callPath ? "  ".repeat(Math.floor(event.callPath.split("/").length / 2)) : "";
       switch (event.type) {
         case "workflow.started":
           console.log(
             `[workflow] ${event.workflowName} (${event.workflowId}) | complexidade=${complexityLabels[event.complexity]}`,
           );
           break;
-        case "stage.started":
+        case "stage.started": {
           if (event.stageKind === "script") {
-            console.log(`[etapa] ${event.stageId} (script, tentativa=${event.attempt})`);
+            console.log(`${indent}[etapa] ${event.stageId} (script, tentativa=${event.attempt})`);
+          } else if (event.stageKind === "workflow") {
+            console.log(`${indent}[etapa] ${event.stageId} (workflow=${event.childWorkflowId ?? event.agentId}, tentativa=${event.attempt})`);
           } else {
             console.log(
-              `[etapa] ${event.stageId} (agente=${event.agentId}, modelo=${event.model ?? "auto"}, effort=${event.reasoningEffort ?? "auto"}, tentativa=${event.attempt}, skills=[${event.requiredSkills.join(",")}])`,
+              `${indent}[etapa] ${event.stageId} (agente=${event.agentId}, modelo=${event.model ?? "auto"}, effort=${event.reasoningEffort ?? "auto"}, tentativa=${event.attempt}, skills=[${event.requiredSkills.join(",")}])`,
             );
           }
           break;
+        }
         case "resource.loaded": {
           const kindLabel =
             event.resource.kind === "agent"
@@ -552,12 +700,12 @@ export async function runCli(argv: string[]): Promise<number> {
                   ? "mcp"
                   : "skill";
           console.log(
-            `  [sob demanda] ${kindLabel} "${event.resource.id}" (${triggerLabel(event.resource.trigger)})`,
+            `${indent}  [sob demanda] ${kindLabel} "${event.resource.id}" (${triggerLabel(event.resource.trigger)})`,
           );
           break;
         }
         case "skill.invoked":
-          console.log(`  [skill] invocada "${event.skillName}" (${triggerLabel(event.trigger)})`);
+          console.log(`${indent}  [skill] invocada "${event.skillName}" (${triggerLabel(event.trigger)})`);
           break;
         case "artifact.saved":
           console.log(
@@ -566,7 +714,7 @@ export async function runCli(argv: string[]): Promise<number> {
           break;
         case "stage.completed":
           console.log(
-            `[etapa:${event.result.stageId}] ${statusLabels[event.result.status]} (${event.result.durationMs}ms)`,
+            `${indent}[etapa:${event.result.stageId}] ${statusLabels[event.result.status]} (${event.result.durationMs}ms)`,
           );
           if (event.result.error) console.error(event.result.error);
           break;

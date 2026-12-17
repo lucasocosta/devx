@@ -13,11 +13,12 @@ devx CLI / TUI (Ink + React)
         │
         ▼
 WorkflowEngine (src/core/workflow-engine.ts)
-  ├── WorkflowRegistry   -> workflows/*.toml, .devx/workflows/*.toml
-  ├── AgentRegistry      -> agents/*.toml, .devx/agents/*.toml        (lazy)
-  ├── SkillRegistry      -> skills/<id>/SKILL.md, .devx/skills/...    (lazy)
-  ├── ToolRegistry       -> tools/*.toml, .devx/tools/*.toml          (lazy)
-  ├── McpRegistry        -> config.toml + mcp/*.toml + .devx/mcp/*.toml            (lazy)
+  ├── WorkflowRegistry   -> workflows/<id>/workflow.toml + raízes de ~/.devx/workflows.lock.toml
+  ├── WorkflowStore      -> ~/.devx/store/<id>@<hash>/ e dependências fixadas
+  ├── AgentRegistry      -> agents/*.toml do workflow ou do pacote
+  ├── SkillRegistry      -> skills/<id>/SKILL.md do workflow ou do pacote
+  ├── ToolRegistry       -> tools/*.toml do workflow ou do pacote
+  ├── McpRegistry        -> [mcp_servers] nos arquivos config.toml global e local
   ├── ScriptExecutor     -> etapas script, hooks before/after, tools
   ├── ExecutionSandbox   -> LocalSandbox (pronto para Kubernetes)
   └── AgentRuntime
@@ -36,8 +37,8 @@ No `devx`, **cada etapa de agente (`kind = "agent"`) cria uma nova sessão isola
 - **Escopo restrito de ferramentas**: cada agente declara quais ferramentas nativas pode usar (`tools = ["view", "grep", "glob"]` para agentes somente leitura, ou omitido para acesso completo).
 - **Prompts, modelo e esforço independentes**: cada agente define seu prompt de sistema em `agents/<id>.toml`, podendo ter modelo (`[agent_models]`) e `reasoning_effort` (`[agent_efforts]`) próprios.
 - **Carregamento estritamente sob demanda (lazy loading)**:
-  - Durante `discover()` e na validação inicial, o `devx` indexa apenas os IDs disponíveis em disco sem ler o corpo dos agentes, skills, tools customizadas ou arquivos `.devx/mcp/*.toml`.
-  - A etapa lê agentes e skills obrigatórias antes de `before`. Os arquivos individuais de ferramentas e MCP só são lidos após o sucesso de `before`. A configuração global e local é lida na inicialização. O comando `devx validate` também lê agentes principais e definições de ferramentas e MCP referenciadas.
+  - Na descoberta, o catálogo verifica os bytes dos pacotes instalados pelo SHA-256 do lockfile. A interpretação dos agentes, skills e ferramentas continua sob demanda.
+  - A etapa carrega agentes e skills obrigatórias antes de `before`. As definições de ferramentas e MCP são carregadas após o sucesso de `before`. O comando `devx validate` verifica também os recursos referenciados e os caminhos de scripts, sem executá-los.
   - O `CopilotSdkRuntime` também inicia de forma preguiçosa (*lazy start*): um workflow composto apenas por etapas `kind = "script"` (ou cujo `before` falhe antes do agente) **não inicializa o SDK do Copilot**.
 
 ---
@@ -56,18 +57,19 @@ Consulte [Workflows e Artefatos](./workflows-e-artefatos.md) para a referência 
 
 ---
 
-## 4. Diretórios e Ordem de Precedência
+## 4. Catálogo Global vs Contexto do Projeto
 
-O `devx` combina recursos embutidos no pacote com overrides locais do repositório. Quando dois arquivos possuem o mesmo ID, **o diretório mais específico vence**:
+Desde a **`v0.4.0`**, o `devx` separa claramente o **catálogo global da máquina (`~/.devx/`)** do **contexto local do repositório (`<cwd>/.devx/`)** — sem sobrescrita local de workflows, agentes, skills ou tools:
 
-| Recurso | Ordem de busca (menor → maior prioridade) |
-| --- | --- |
-| **Workflows** | `<pacote>/workflows` → `<cwd>/workflows` → `<cwd>/.devx/workflows` |
-| **Agentes** | `<pacote>/agents` → `<cwd>/agents` → `<cwd>/.devx/agents` |
-| **Skills** | `<pacote>/skills` → `<cwd>/skills` → `<cwd>/.devx/skills` |
-| **Tools customizadas** | `<pacote>/tools` → `<cwd>/tools` → `<cwd>/.devx/tools` |
-| **Servidores MCP** | `~/.devx/config.toml` → `<cwd>/.devx/config.toml` → `<cwd>/mcp` → `<cwd>/.devx/mcp` |
-| **Configuração** | `~/.devx/config.toml` → `<cwd>/.devx/config.toml` |
+| Escopo | Caminho | O que guarda |
+| --- | --- | --- |
+| **Built-ins do `devx`** | `<pacote>/workflows/<id>/`, `agents/`, `skills/`, `tools/` | 5 workflows padrão (`quick-fix`, `feature`, `architecture`, `sdd`, `verify-and-test`) e agentes/skills base |
+| **Store global** | `~/.devx/store/<id>@<hash>/` + `~/.devx/workflows.lock.toml` | Workflows auto-contidos instalados via `devx workflow add` e suas dependências versionadas |
+| **Config global** | `~/.devx/config.toml` | Modelo padrão, `reasoning_effort` e servidores MCP globais |
+| **Config do projeto** | `<cwd>/.devx/config.toml` | Overrides de modelo/effort e servidores MCP específicos deste repositório |
+| **Artefatos do projeto** | `<cwd>/.devx/specs/<slug>/` | Artefatos gerados durante a execução (ex.: `spec.md`, `plan.md`, `tasks.md`) |
+
+Cada workflow em pasta (`<id>/workflow.toml`) resolve seus recursos primeiro na sua própria pasta (`agents/`, `skills/`, `tools/`) e usa os recursos embutidos como alternativa. O caminho de `script` é sempre relativo à pasta do pacote que o declara. Consulte [Distribuição e Sub-workflows](./distribuicao-e-subworkflows.md).
 
 ---
 
@@ -118,6 +120,8 @@ A TUI roda em tela cheia (*alternate screen buffer*) e restaura o terminal autom
 | `devx run "<tarefa>" --mock` | Executa sem chamar LLM (usa `MockAgentRuntime` e `MockScriptExecutor`) |
 | `devx run "<tarefa>" --record <arquivo.json>` | Grava eventos do Copilot SDK em cassette |
 | `devx run "<tarefa>" --replay <arquivo.json>` | Reproduz offline (scripts locais ficam bloqueados por segurança) |
-| `devx list` | Lista workflows, agentes, skills, tools customizadas e servidores MCP descobertos |
+| `devx workflow add <origem>` | Instala workflow auto-contido globalmente em `~/.devx/store/` (Git ou pasta local) |
+| `devx workflow list`, `devx workflow update [id]`, `devx workflow remove <id>` | Gerencia workflows instalados e dependências no lockfile global |
+| `devx list` | Lista workflows built-in e instalados, agentes/skills base e servidores MCP |
 | `devx validate` | Valida workflows, referências e definições de ferramentas e MCP usadas pelos agentes principais e etapas |
 | `devx models` | Lista modelos disponíveis e configuração ativa de modelo/effort |

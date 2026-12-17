@@ -77,6 +77,7 @@ script = ".devx/scripts/validate-spec.mjs"
 
       const { engine } = createHarness({
         workingDirectory: tmpDir,
+        workflowDirs: [path.join(tmpDir, ".devx", "workflows")],
         runtime,
         scriptExecutor: new LocalScriptExecutor(),
       });
@@ -148,6 +149,7 @@ script = ".devx/scripts/precheck.mjs"
       const listModels = vi.spyOn(runtime, "listModels");
       const { engine } = createHarness({
         workingDirectory: tmpDir,
+        workflowDirs: [path.join(tmpDir, ".devx", "workflows")],
         runtime,
         scriptExecutor: new LocalScriptExecutor(),
       });
@@ -214,7 +216,7 @@ async function fixture(stage: string) {
   await mkdir(workflows, { recursive: true });
   await writeFile(path.join(workflows, "hooks.toml"), header + stage);
   return {
-    workingDirectory, workflowId: "hooks", task: "test",
+    workingDirectory, workflowDirs: [workflows], workflowId: "hooks", task: "test",
     cleanup: () => rm(workingDirectory, { recursive: true, force: true }),
   };
 }

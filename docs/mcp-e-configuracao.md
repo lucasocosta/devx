@@ -5,7 +5,7 @@ O `devx` lê configurações em **dois níveis** (mesclados automaticamente, com
 1. **Global do usuário**: `~/.devx/config.toml`
 2. **Local do projeto**: `<repositório>/.devx/config.toml`
 
-Além disso, servidores MCP podem ser declarados tanto em `config.toml` (`[mcp_servers.<id>]`) quanto em arquivos individuais sob `.devx/mcp/<id>.toml` (ou `mcp/<id>.toml`).
+Servidores MCP são declarados na seção `[mcp_servers.<id>]` em `~/.devx/config.toml` (global) ou `<repositório>/.devx/config.toml` (por projeto). O projeto configura os servidores apenas pelo `config.toml`. Workflows instalados fazem referência a eles por ID. Preferências de modelo e esforço por ID também valem para agentes privados homônimos.
 
 ---
 
@@ -48,13 +48,13 @@ devx models effort reset [agente]    # remove override local de effort
 
 ## 2. Configurando Servidores MCP
 
-Para um mesmo ID, vale a última definição encontrada nesta ordem: `~/.devx/config.toml`, `<cwd>/.devx/config.toml`, `<cwd>/mcp/<id>.toml`, `<cwd>/.devx/mcp/<id>.toml`. O ID começa com letra minúscula ou número e pode conter `-` e `_`. Os nomes `constructor` e `prototype` são reservados.
+Para um mesmo ID, `<cwd>/.devx/config.toml` substitui integralmente a definição de `~/.devx/config.toml`. O ID começa com letra minúscula ou número e pode conter `-` e `_`. Os nomes `constructor` e `prototype` são reservados.
 
 Use apenas definições de confiança. Servidores locais executam comandos no seu computador. O campo `timeout` aceita de 1 a 3.600.000 milissegundos.
 
 O `devx` suporta servidores MCP **locais (`stdio` / `local`)** e **remotos (`http` / `sse`)**, integrados diretamente ao Copilot SDK 2.0 no escopo da etapa/agente.
 
-### Opção A: Em `~/.devx/config.toml` ou `.devx/config.toml`
+### Declaração em `~/.devx/config.toml` ou `<repositório>/.devx/config.toml`
 
 ```toml
 # Servidor local (stdio)
@@ -82,24 +82,6 @@ timeout = 20000
 Authorization = "Bearer ${GITHUB_MCP_TOKEN}"
 ```
 
-### Opção B: Arquivos individuais em `.devx/mcp/<id>.toml` (carregamento preguiçoso)
-
-Ideal para versionar definições compartilhadas pelo time sem tocar no `config.toml` pessoal:
-
-`.devx/mcp/crm.toml`:
-```toml
-type = "stdio"
-command = "node"
-args = ["scripts/crm-mcp.mjs"]
-tools = ["buscar_clientes", "consultar_cliente"]
-
-[env]
-CRM_API_KEY = "${CRM_API_KEY}"
-```
-
-- O ID do servidor é inferido do nome do arquivo (`crm`). Se você declarar `id = "crm"` no arquivo, ele deve coincidir com o nome do arquivo.
-- Arquivos em `.devx/mcp/*.toml` só são lidos do disco quando uma etapa realmente utiliza aquele servidor (ou ao rodar `devx validate`).
-
 ---
 
 ## 3. Segurança de Segredos (`${VAR}`) e Override por Projeto
@@ -117,17 +99,17 @@ Para evitar excesso de ferramentas no contexto do modelo, servidores MCP só fic
 
 O agente principal recebe a união dos IDs da etapa e do próprio agente, sem duplicatas. Se o agente restringir `tools`, o devx acrescenta as ferramentas MCP no [formato do Copilot](https://docs.github.com/en/copilot/reference/custom-agents-configuration), por exemplo `github/get_issue`. Se o servidor omitir `tools`, o devx acrescenta `github/*`. Com `tools = []` no servidor, nenhuma ferramenta dele é acrescentada. A configuração MCP não é copiada para os subagentes.
 
-### Por etapa (recomendado — em `workflows/*.toml` ou `.devx/workflows/*.toml`)
+### Por etapa (recomendado — em `<workflow>/workflow.toml`)
 ```toml
 [[stages]]
 id = "spec"
 title = "Especificação"
 agent = "planner"
-mcp_servers = ["github", "crm"]
-prompt_template = "Consulte a issue no GitHub e o contexto no CRM para criar a spec: {{task}}"
+mcp_servers = ["github", "postgres"]
+prompt_template = "Consulte a issue no GitHub e o contexto no PostgreSQL para criar a spec: {{task}}"
 ```
 
-### Por agente (em `agents/*.toml` ou `.devx/agents/*.toml`)
+### Por agente (em `<workflow>/agents/<id>.toml`)
 ```toml
 id = "planner"
 name = "Planejador"
@@ -140,7 +122,7 @@ prompt = "..."
 
 ### Validação e Diagnóstico
 ```bash
-# Mostra todos os servidores MCP descobertos (config.toml + mcp/*.toml + .devx/mcp/*.toml)
+# Mostra todos os servidores MCP declarados em ~/.devx/config.toml e .devx/config.toml
 devx list
 
 # Valida referências das etapas e dos agentes principais sem conectar aos servidores

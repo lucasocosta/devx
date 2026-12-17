@@ -15,6 +15,7 @@ export class RecordReplayRuntime {
     recordedInteractions = [];
     replayMap = new Map();
     loaded = false;
+    replayVersion;
     constructor(options) {
         this.mode = options.mode;
         this.scriptMode = options.mode === "replay" ? "blocked" : options.innerRuntime?.scriptMode;
@@ -26,6 +27,7 @@ export class RecordReplayRuntime {
         }
     }
     async start() {
+        this.loaded = false;
         if (this.mode === "record") {
             this.recordedInteractions = [];
             await this.innerRuntime?.start?.();
@@ -34,8 +36,15 @@ export class RecordReplayRuntime {
         }
         const raw = await readFile(this.cassettePath, "utf8");
         const cassette = JSON.parse(raw);
+        if (cassette.version !== 1 && cassette.version !== 2) {
+            throw new Error(`Versão de cassette não suportada (${String(cassette.version)}) em ${this.cassettePath}.`);
+        }
+        this.replayVersion = cassette.version;
         this.replayMap.clear();
         for (const item of cassette.interactions) {
+            if (this.replayMap.has(item.key)) {
+                throw new Error(`Chave duplicada "${item.key}" no cassette ${this.cassettePath}.`);
+            }
             this.replayMap.set(item.key, item);
         }
         this.loaded = true;
@@ -47,8 +56,11 @@ export class RecordReplayRuntime {
         return [];
     }
     async executeStage(request) {
-        const key = `${request.workflowId}:${request.stageId}#${request.attempt}`;
+        const key = request.callPath ?? `${request.workflowId}:${request.stageId}#${request.attempt}`;
         if (this.mode === "record") {
+            if (this.recordedInteractions.some((item) => item.key === key)) {
+                throw new Error(`Interação duplicada ao gravar cassette para "${key}".`);
+            }
             const capturedEvents = [];
             const response = await this.innerRuntime.executeStage({
                 ...request,
@@ -59,6 +71,7 @@ export class RecordReplayRuntime {
             });
             this.recordedInteractions.push({
                 key,
+                ...(request.callPath ? { callPath: request.callPath } : {}),
                 workflowId: request.workflowId,
                 stageId: request.stageId,
                 attempt: request.attempt,
@@ -72,15 +85,23 @@ export class RecordReplayRuntime {
         if (!this.loaded) {
             await this.start();
         }
-        const recorded = this.replayMap.get(key);
+        let recorded = this.replayMap.get(key);
+        // Before composition these two built-ins ran the tester directly at the parent attempt.
+        if (!recorded && this.replayVersion === 1 &&
+            (request.rootWorkflowId === "feature" || request.rootWorkflowId === "sdd")) {
+            const legacy = request.callPath?.match(/^test#(\d+)\/verify-and-test\/test#1$/);
+            if (legacy)
+                recorded = this.replayMap.get(`${request.rootWorkflowId}:test#${legacy[1]}`);
+        }
         if (!recorded) {
             throw new Error(`Gravação ausente para "${key}" em ${this.cassettePath}. Chaves disponíveis: ${Array.from(this.replayMap.keys()).join(", ")}`);
         }
         for (const event of recorded.events) {
+            request.signal?.throwIfAborted();
             if (event.type === "skill.invoked") {
                 // Trigger lazy skill loading telemetry during replay as well.
                 await request.skillProvider.readSkill(event.skillName, {
-                    signal: new AbortController().signal,
+                    signal: request.signal ?? new AbortController().signal,
                 });
             }
             request.emit(event);
@@ -94,8 +115,9 @@ export class RecordReplayRuntime {
                 return;
             this.loaded = false;
             await mkdir(path.dirname(this.cassettePath), { recursive: true });
+            const hasScoped = this.recordedInteractions.some((i) => Boolean(i.callPath));
             const cassette = {
-                version: 1,
+                version: hasScoped ? 2 : 1,
                 recordedAt: new Date().toISOString(),
                 interactions: this.recordedInteractions,
             };

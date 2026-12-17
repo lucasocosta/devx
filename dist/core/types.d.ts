@@ -18,7 +18,12 @@ export interface ProducedArtifactRef {
     path?: string;
     relativePath?: string;
 }
-export interface HumanApprovalRequest {
+export interface EventScopeMeta {
+    callPath?: string;
+    rootStageId?: string;
+    parentStageKey?: string;
+}
+export interface HumanApprovalRequest extends EventScopeMeta {
     workflowId: string;
     stageId: string;
     stageTitle: string;
@@ -31,7 +36,7 @@ export interface HumanApprovalRequest {
 }
 export type HumanApprovalHandler = (request: HumanApprovalRequest) => Promise<GateDecision> | GateDecision;
 export type StageStatus = "pending" | "running" | "awaiting_approval" | "completed" | "failed" | "skipped";
-export interface LoadedResourceEvent {
+export interface LoadedResourceEvent extends EventScopeMeta {
     kind: "agent" | "skill" | "tool" | "mcp";
     id: string;
     stageId: string;
@@ -40,11 +45,12 @@ export interface LoadedResourceEvent {
     sourcePath: string;
     timestamp: string;
 }
-export type StageExecutionKind = "agent" | "script";
-export interface StageExecutionResult {
+export type StageExecutionKind = "agent" | "script" | "workflow";
+export interface StageExecutionResult extends EventScopeMeta {
     stageId: string;
     stageKind?: StageExecutionKind;
     agentId: string;
+    childWorkflowId?: string;
     status: "passed" | "failed" | "skipped" | "aborted";
     output: string;
     attempt: number;
@@ -116,13 +122,15 @@ export type HarnessEvent = {
         gate: GateMode;
         kind?: StageExecutionKind;
     }>;
-} | {
+} | ({
     type: "stage.started";
     timestamp: string;
     stageId: string;
     stageTitle: string;
+    gate?: GateMode;
     stageKind?: StageExecutionKind;
     agentId: string;
+    childWorkflowId?: string;
     model?: string;
     reasoningEffort?: string;
     attempt: number;
@@ -131,23 +139,23 @@ export type HarnessEvent = {
     customTools?: string[];
     mcpServers?: string[];
     subagents: string[];
-} | {
+} & EventScopeMeta) | ({
     type: "resource.loaded";
     timestamp: string;
     resource: LoadedResourceEvent;
-} | {
+} & EventScopeMeta) | ({
     type: "agent.delta";
     timestamp: string;
     stageId: string;
     agentId: string;
     content: string;
-} | {
+} & EventScopeMeta) | ({
     type: "agent.message";
     timestamp: string;
     stageId: string;
     agentId: string;
     content: string;
-} | {
+} & EventScopeMeta) | ({
     type: "tool.started";
     timestamp: string;
     stageId: string;
@@ -160,7 +168,7 @@ export type HarnessEvent = {
     displayCommand?: string;
     readOnly?: boolean;
     mcpServer?: string;
-} | {
+} & EventScopeMeta) | ({
     type: "tool.completed";
     timestamp: string;
     stageId: string;
@@ -173,7 +181,7 @@ export type HarnessEvent = {
     detailedOutput?: string;
     fileEdits?: ToolFileEdit[];
     error?: string;
-} | {
+} & EventScopeMeta) | ({
     type: "context.updated";
     timestamp: string;
     stageId: string;
@@ -184,7 +192,7 @@ export type HarnessEvent = {
     toolDefinitionsTokens?: number;
     conversationTokens?: number;
     messagesLength?: number;
-} | {
+} & EventScopeMeta) | ({
     type: "context.compacted";
     timestamp: string;
     stageId: string;
@@ -195,41 +203,41 @@ export type HarnessEvent = {
     systemTokens?: number;
     success: boolean;
     error?: string;
-} | {
+} & EventScopeMeta) | ({
     type: "skill.invoked";
     timestamp: string;
     stageId: string;
     skillName: string;
     trigger: string;
-} | {
+} & EventScopeMeta) | ({
     type: "subagent.started";
     timestamp: string;
     stageId: string;
     agentName: string;
     toolCallId?: string;
     displayName: string;
-} | {
+} & EventScopeMeta) | ({
     type: "subagent.completed";
     timestamp: string;
     stageId: string;
     agentName: string;
     toolCallId?: string;
     success: boolean;
-} | {
+} & EventScopeMeta) | ({
     type: "gate.requested";
     timestamp: string;
     request: HumanApprovalRequest;
-} | {
+} & EventScopeMeta) | ({
     type: "gate.resolved";
     timestamp: string;
     stageId: string;
     decision: GateDecision;
-} | {
+} & EventScopeMeta) | {
     type: "human.intervention";
     timestamp: string;
     stageId?: string;
     message: string;
-} | {
+} | ({
     type: "usage.recorded";
     timestamp: string;
     stageId: string;
@@ -244,7 +252,7 @@ export type HarnessEvent = {
     outputTokens: number;
     cacheReadTokens: number;
     reasoningTokens: number;
-} | {
+} & EventScopeMeta) | {
     type: "artifact.saved";
     timestamp: string;
     stageId?: string;
@@ -253,11 +261,11 @@ export type HarnessEvent = {
     relativePath?: string;
     source: ArtifactRecord["source"];
     content?: string;
-} | {
+} | ({
     type: "stage.completed";
     timestamp: string;
     result: StageExecutionResult;
-} | {
+} & EventScopeMeta) | {
     type: "workflow.completed";
     timestamp: string;
     state: WorkflowRunState;

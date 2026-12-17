@@ -2,6 +2,7 @@ import type { HarnessEvent } from "../core/types.js";
 import type { AgentRuntime, RuntimeModelInfo, StageRunRequest, StageRunResponse } from "./agent-runtime.js";
 export interface RecordedStageInteraction {
     key: string;
+    callPath?: string;
     workflowId: string;
     stageId: string;
     attempt: number;
@@ -11,7 +12,7 @@ export interface RecordedStageInteraction {
     response: StageRunResponse;
 }
 export interface CassetteFile {
-    version: 1;
+    version: 1 | 2;
     recordedAt: string;
     interactions: RecordedStageInteraction[];
 }
@@ -35,6 +36,7 @@ export declare class RecordReplayRuntime implements AgentRuntime {
     private recordedInteractions;
     private replayMap;
     private loaded;
+    private replayVersion?;
     constructor(options: RecordReplayRuntimeOptions);
     start(): Promise<void>;
     listModels(): Promise<RuntimeModelInfo[]>;

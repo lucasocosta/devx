@@ -178,7 +178,7 @@ describe("Ink + React TUI interactive harness tests", () => {
         availableWorkflows={harness.workflowRegistry.list().map((w) => ({
           id: w.id,
           name: w.name,
-          complexities: w.routing.complexities,
+          complexities: w.routing?.complexities ?? [],
           stageCount: w.stages.length,
           stages: w.stages.map((s) => ({
             id: s.id,
@@ -354,7 +354,7 @@ describe("Ink + React TUI interactive harness tests", () => {
         availableWorkflows={harness.workflowRegistry.list().map((w) => ({
           id: w.id,
           name: w.name,
-          complexities: w.routing.complexities,
+          complexities: w.routing?.complexities ?? [],
           stageCount: w.stages.length,
           stages: w.stages.map((s) => ({
             id: s.id,
@@ -1127,7 +1127,7 @@ it("mantém a ordem fixa dos workflows e move apenas o destaque com Tab e Shift+
   const workflows = harness.workflowRegistry.list().map((w) => ({
     id: w.id,
     name: w.name,
-    complexities: w.routing.complexities,
+    complexities: w.routing?.complexities ?? [],
     stageCount: w.stages.length,
     stages: w.stages.map((s) => ({ id: s.id, title: s.title, gate: s.gate })),
   }));
@@ -1151,7 +1151,7 @@ it("mantém a ordem fixa dos workflows e move apenas o destaque com Tab e Shift+
       () => app.lastFrame(),
       (f) => f.includes("O que vamos construir ou corrigir agora?"),
     );
-    expect(workflowLine(initial)).toContain("Workflow:  auto  architecture feature quick-fix sdd");
+    expect(workflowLine(initial)).toContain("Workflow:  auto  architecture feature quick-fix sdd verify-and-test");
 
     await new Promise((r) => setTimeout(r, 25));
 
@@ -1161,7 +1161,7 @@ it("mantém a ordem fixa dos workflows e move apenas o destaque com Tab e Shift+
       () => app.lastFrame(),
       (f) => stripAnsi(f).includes("Workflow selecionado: architecture"),
     );
-    expect(workflowLine(afterFirstTab)).toContain("Workflow: auto  architecture  feature quick-fix sdd");
+    expect(workflowLine(afterFirstTab)).toContain("Workflow: auto  architecture  feature quick-fix sdd verify-and-test");
 
     // Novo Tab avança para feature mantendo auto e architecture na frente
     app.stdin.write("\t");
@@ -1169,7 +1169,7 @@ it("mantém a ordem fixa dos workflows e move apenas o destaque com Tab e Shift+
       () => app.lastFrame(),
       (f) => stripAnsi(f).includes("Workflow selecionado: feature"),
     );
-    expect(workflowLine(afterSecondTab)).toContain("Workflow: auto architecture  feature  quick-fix sdd");
+    expect(workflowLine(afterSecondTab)).toContain("Workflow: auto architecture  feature  quick-fix sdd verify-and-test");
 
     // Shift+Tab volta para architecture mantendo a mesma ordem
     app.stdin.write("\x1b[Z");
@@ -1177,8 +1177,78 @@ it("mantém a ordem fixa dos workflows e move apenas o destaque com Tab e Shift+
       () => app.lastFrame(),
       (f) => stripAnsi(f).includes("Workflow selecionado: architecture"),
     );
-    expect(workflowLine(afterShiftTab)).toContain("Workflow: auto  architecture  feature quick-fix sdd");
+    expect(workflowLine(afterShiftTab)).toContain("Workflow: auto  architecture  feature quick-fix sdd verify-and-test");
   } finally {
     app.unmount();
   }
+});
+
+it("mantém só a raiz no stepper e abre as duas modais após gate interno a 80x24", async () => {
+  const workingDirectory = await mkdtemp(path.join(os.tmpdir(), "devx-composed-ui-"));
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  try {
+    await writeFile(path.join(workingDirectory, "parent.toml"), `
+id = "parent"
+name = "Pai"
+description = "Pai"
+[[stages]]
+id = "qa"
+title = "Validar"
+kind = "workflow"
+workflow = "child"
+`);
+    await writeFile(path.join(workingDirectory, "child.toml"), `
+id = "child"
+name = "Filho"
+description = "Filho"
+[[stages]]
+id = "qa"
+title = "Testar"
+agent = "tester"
+prompt_template = "Teste"
+gate = "approval"
+[[stages]]
+id = "end"
+title = "Finalizar"
+agent = "tester"
+prompt_template = "Fim"
+`);
+    const runtime = new MockAgentRuntime({ scripts: { end: async () => {
+      await pending;
+      return { output: "OK" };
+    } } });
+    const { engine } = createHarness({ workingDirectory, runtime, workflowDirs: [workingDirectory] });
+    const app = render(<HarnessApp engine={engine} runtimeName="mock" sandboxKind="local" interactiveLoop fullScreen
+      runOptions={{ workingDirectory, task: "teste", workflowId: "parent" }} />);
+    const wait = (text: string) => waitForFrame(app.lastFrame, f => f.includes(text) && f.split("\n").length === 23);
+    const clickBadge = (frame: string, label: string) => {
+      const lines = frame.split("\n");
+      const row = lines.findIndex(line => line.includes(label));
+      expect(row, frame).toBeGreaterThanOrEqual(0);
+      const column = stringWidth(lines[row]!.split("[")[0]!) + 2;
+      app.stdin.write(`\x1b[<0;${column};${row + 1}M`);
+    };
+    try {
+      await vi.waitFor(() => expect(app.stdout.listenerCount("resize")).toBeGreaterThan(0));
+      Object.defineProperties(app.stdout, { rows: { value: 24 }, columns: { value: 80 } });
+      app.stdout.emit("resize");
+      const gate = await wait("APROVAÇÃO · Validar › Testar");
+      checkViewport(gate, 80, 24);
+      app.stdin.write("a");
+      const running = await wait("Validar › Finalizar");
+      expect(running).not.toContain("? Validar");
+      expect(running).toContain("[workflow]");
+      expect(running).not.toContain(" → ");
+      checkViewport(running, 80, 24);
+      clickBadge(running, "[workflow]");
+      checkViewport(await wait("Workflow · Validar (child)"), 80, 24);
+      app.stdin.write("\x1b");
+      clickBadge(await wait("[workflow]"), "Validar › Testar · tester");
+      checkViewport(await wait("Agente · Validar › Testar (tester)"), 80, 24);
+      app.stdin.write("\x1b");
+      finish();
+      checkViewport(await wait("CONCLUÍDO"), 80, 24);
+    } finally { finish(); app.unmount(); }
+  } finally { await rm(workingDirectory, { recursive: true, force: true }); }
 });

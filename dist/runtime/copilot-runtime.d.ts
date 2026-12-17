@@ -16,6 +16,7 @@ export interface CopilotSdkRuntimeOptions {
 export declare function mapAgentToCopilotCustomAgent(agent: AgentDefinition, preloadSkillNames: string[], modelOverride?: string): CustomAgentConfig;
 export interface CopilotScriptToolContext {
     workingDirectory: string;
+    scriptRoot?: string;
     workflowId: string;
     stageId: string;
     agentId: string;

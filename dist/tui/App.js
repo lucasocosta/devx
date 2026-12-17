@@ -836,33 +836,42 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
                     break;
                 case "stage.started": {
                     const startedAtMs = Date.now();
-                    const stageKey = `${event.stageId}#${event.attempt}`;
-                    latestStageKeyByIdRef.current[event.stageId] = stageKey;
-                    activeStageKeys.current.set(event.stageId, stageKey);
-                    const bufferedSkills = pendingStageSkillsRef.current[event.stageId] ?? [];
-                    delete pendingStageSkillsRef.current[event.stageId];
-                    setActiveAgent(event.agentId);
-                    setActiveStageModel(event.model);
-                    setActiveEffort(event.reasoningEffort);
-                    setStreamingText("");
-                    setStages((prev) => prev.map((s) => s.id === event.stageId
-                        ? {
-                            ...s,
-                            status: "running",
-                            model: event.model,
-                            reasoningEffort: event.reasoningEffort,
-                            attempt: event.attempt,
-                            startedAtMs,
-                            durationMs: undefined,
-                        }
-                        : s));
+                    const isChild = Boolean(event.parentStageKey);
+                    const stageKey = event.callPath ?? `${event.stageId}#${event.attempt}`;
+                    const bufferKey = event.callPath ?? event.stageId;
+                    if (!isChild) {
+                        latestStageKeyByIdRef.current[event.stageId] = stageKey;
+                    }
+                    activeStageKeys.current.set(bufferKey, stageKey);
+                    const bufferedSkills = pendingStageSkillsRef.current[bufferKey] ?? [];
+                    delete pendingStageSkillsRef.current[bufferKey];
+                    if (event.stageKind !== "workflow") {
+                        setActiveAgent(event.agentId);
+                        setActiveStageModel(event.model);
+                        setActiveEffort(event.reasoningEffort);
+                        setStreamingText("");
+                    }
+                    if (!isChild) {
+                        setStages((prev) => prev.map((s) => s.id === event.stageId
+                            ? {
+                                ...s,
+                                status: "running",
+                                model: event.model,
+                                reasoningEffort: event.reasoningEffort,
+                                attempt: event.attempt,
+                                startedAtMs,
+                                durationMs: undefined,
+                            }
+                            : s));
+                    }
                     const record = createStageRunRecord({
+                        key: stageKey,
                         stageId: event.stageId,
                         stageTitle: event.stageTitle,
                         stageKind: event.stageKind,
                         agentId: event.agentId,
                         attempt: event.attempt,
-                        gate: stageGatesRef.current[event.stageId] ?? "none",
+                        gate: event.gate ?? (isChild ? "none" : stageGatesRef.current[event.stageId] ?? "none"),
                         model: event.model,
                         reasoningEffort: event.reasoningEffort,
                         requiredSkills: event.requiredSkills,
@@ -872,7 +881,7 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
                         startedAtMs,
                     });
                     record.loadedSkills = bufferedSkills;
-                    if (inspectedAgentRef.current?.stageKey === `${event.stageId}#0`) {
+                    if (!isChild && inspectedAgentRef.current?.stageKey === `${event.stageId}#0`) {
                         openAgentModalForStageKey(stageKey, inspectedAgentRef.current.tab);
                     }
                     setStageRuns((prev) => ({ ...prev, [stageKey]: record }));
@@ -887,7 +896,8 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
                     }
                     else if (r.kind === "skill") {
                         setLoadedSkills((prev) => (prev.includes(r.id) ? prev : [...prev, r.id]));
-                        const stageKey = activeStageKeys.current.get(r.stageId);
+                        const lookupKey = event.callPath ?? r.callPath ?? r.stageId;
+                        const stageKey = activeStageKeys.current.get(lookupKey);
                         const skillEntry = { id: r.id, trigger: r.trigger, fromCache: r.fromCache };
                         if (stageKey) {
                             setStageRuns((prev) => {
@@ -904,10 +914,10 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
                             });
                         }
                         else {
-                            const list = pendingStageSkillsRef.current[r.stageId] ?? [];
+                            const list = pendingStageSkillsRef.current[lookupKey] ?? [];
                             if (!list.some((s) => s.id === r.id)) {
                                 list.push(skillEntry);
-                                pendingStageSkillsRef.current[r.stageId] = list;
+                                pendingStageSkillsRef.current[lookupKey] = list;
                             }
                         }
                     }
@@ -918,7 +928,7 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
                     break;
                 case "agent.message": {
                     setStreamingText("");
-                    const stageKey = latestStageKeyByIdRef.current[event.stageId];
+                    const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
                     const summary = summarizeMessageText(event.content);
                     if (stageKey && summary) {
                         setStageRuns((prev) => {
@@ -937,7 +947,7 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
                     break;
                 }
                 case "tool.started": {
-                    const stageKey = latestStageKeyByIdRef.current[event.stageId];
+                    const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
                     if (!stageKey)
                         break;
                     setStageRuns((prev) => {
@@ -971,7 +981,7 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
                     break;
                 }
                 case "tool.completed": {
-                    const stageKey = latestStageKeyByIdRef.current[event.stageId];
+                    const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
                     if (!stageKey)
                         break;
                     setStageRuns((prev) => {
@@ -1019,7 +1029,7 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
                     break;
                 }
                 case "context.updated": {
-                    const stageKey = latestStageKeyByIdRef.current[event.stageId];
+                    const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
                     if (!stageKey)
                         break;
                     setStageRuns((prev) => {
@@ -1046,7 +1056,7 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
                     break;
                 }
                 case "context.compacted": {
-                    const stageKey = latestStageKeyByIdRef.current[event.stageId];
+                    const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
                     if (!stageKey)
                         break;
                     setStageRuns((prev) => {
@@ -1082,7 +1092,7 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
                 }
                 case "skill.invoked": {
                     setLoadedSkills((prev) => prev.includes(event.skillName) ? prev : [...prev, event.skillName]);
-                    const stageKey = latestStageKeyByIdRef.current[event.stageId];
+                    const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
                     if (stageKey) {
                         setStageRuns((prev) => {
                             const current = prev[stageKey];
@@ -1100,7 +1110,7 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
                     break;
                 }
                 case "subagent.started": {
-                    const stageKey = latestStageKeyByIdRef.current[event.stageId];
+                    const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
                     if (!stageKey)
                         break;
                     setStageRuns((prev) => {
@@ -1121,7 +1131,7 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
                     break;
                 }
                 case "subagent.completed": {
-                    const stageKey = latestStageKeyByIdRef.current[event.stageId];
+                    const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
                     if (!stageKey)
                         break;
                     setStageRuns((prev) => {
@@ -1142,9 +1152,10 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
                     break;
                 }
                 case "gate.requested": {
+                    const rootId = event.rootStageId ?? event.request.rootStageId ?? event.request.stageId;
                     setStatus("awaiting_approval");
-                    setStages((prev) => prev.map((s) => s.id === event.request.stageId ? { ...s, status: "awaiting_approval" } : s));
-                    const stageKey = latestStageKeyByIdRef.current[event.request.stageId];
+                    setStages((prev) => prev.map((s) => s.id === rootId ? { ...s, status: "awaiting_approval" } : s));
+                    const stageKey = event.callPath ?? event.request.callPath ?? latestStageKeyByIdRef.current[event.request.stageId];
                     if (stageKey) {
                         setStageRuns((prev) => {
                             const current = prev[stageKey];
@@ -1155,12 +1166,19 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
                     }
                     break;
                 }
-                case "gate.resolved":
+                case "gate.resolved": {
                     gateResolverRef.current = null;
                     setPendingGate(null);
                     setStatus("running");
-                    pushTimelineEvent("decision", "aprovação", `${stageTitlesRef.current[event.stageId] ?? event.stageId}: ${decisionLabels[event.decision.action]}${event.decision.feedback ? ` (${event.decision.feedback})` : ""}`);
+                    if (event.parentStageKey && event.rootStageId) {
+                        setStages((prev) => prev.map((s) => s.id === event.rootStageId && s.status === "awaiting_approval"
+                            ? { ...s, status: "running" }
+                            : s));
+                    }
+                    const stageTitle = (event.callPath ? undefined : stageTitlesRef.current[event.stageId]) ?? event.stageId;
+                    pushTimelineEvent("decision", "aprovação", `${stageTitle}: ${decisionLabels[event.decision.action]}${event.decision.feedback ? ` (${event.decision.feedback})` : ""}`);
                     break;
+                }
                 case "human.intervention":
                     pushTimelineEvent("intervention", "você", event.message, "injetado");
                     break;
@@ -1172,7 +1190,7 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
                         seenUsage.current.add(id);
                     }
                     setSessionUsage((prev) => accumulateUsage(prev, event));
-                    const stageKey = latestStageKeyByIdRef.current[event.stageId];
+                    const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
                     if (stageKey) {
                         setStageRuns((prev) => {
                             const current = prev[stageKey];
@@ -1211,26 +1229,31 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
                     break;
                 }
                 case "stage.completed": {
+                    const isChild = Boolean(event.parentStageKey ?? event.result.parentStageKey);
                     const nextStatus = event.result.status === "passed"
                         ? event.result.gateAction === "revise" ? "skipped" : "completed"
                         : event.result.status === "skipped"
                             ? "skipped"
                             : "failed";
-                    setStages((prev) => prev.map((s) => s.id === event.result.stageId
-                        ? {
-                            ...s,
-                            status: nextStatus,
-                            durationMs: event.result.durationMs,
-                            attempt: event.result.attempt,
-                        }
-                        : s));
+                    if (!isChild) {
+                        setStages((prev) => prev.map((s) => s.id === event.result.stageId
+                            ? {
+                                ...s,
+                                status: nextStatus,
+                                durationMs: event.result.durationMs,
+                                attempt: event.result.attempt,
+                            }
+                            : s));
+                    }
                     if (event.result.attempt === 0 && nextStatus === "skipped") {
-                        pushTimelineEvent("info", event.result.stageId, event.result.output);
+                        if (!isChild)
+                            pushTimelineEvent("info", event.result.stageId, event.result.output);
                         break;
                     }
-                    const stageKey = `${event.result.stageId}#${event.result.attempt}`;
-                    if (activeStageKeys.current.get(event.result.stageId) === stageKey) {
-                        activeStageKeys.current.delete(event.result.stageId);
+                    const stageKey = event.callPath ?? event.result.callPath ?? `${event.result.stageId}#${event.result.attempt}`;
+                    const lookupKey = event.callPath ?? event.result.callPath ?? event.result.stageId;
+                    if (activeStageKeys.current.get(lookupKey) === stageKey) {
+                        activeStageKeys.current.delete(lookupKey);
                     }
                     setStageRuns((prev) => {
                         const current = prev[stageKey];
@@ -1250,35 +1273,37 @@ export const HarnessApp = ({ engine, runOptions, runtimeName, sandboxKind, avail
                             },
                         };
                     });
-                    if (event.result.error) {
-                        setErrorMessage(event.result.error);
-                    }
-                    else {
-                        setErrorMessage(null);
-                    }
-                    const contents = Object.entries(event.result.artifactContents ?? {});
-                    const content = contents.length
-                        ? contents.map(([key, text]) => contents.length > 1 ? `## ${key}\n${text}` : text).join("\n\n")
-                        : event.result.stageKind === "script"
-                            ? ""
-                            : event.result.output;
-                    if (content.trim() && nextStatus === "completed") {
-                        const stageTitle = stageTitlesRef.current[event.result.stageId] ?? event.result.stageId;
-                        const artifactPaths = event.result.producedArtifacts
-                            ?.map((a) => a.relativePath ?? a.path)
-                            .filter((p) => Boolean(p));
-                        setArtifacts((prev) => [
-                            ...prev.filter((a) => a.stageId !== event.result.stageId &&
-                                !contents.some(([key]) => a.stageId === `preloaded:${key}`)),
-                            {
-                                stageId: event.result.stageId,
-                                stageTitle,
-                                agentId: event.result.agentId,
-                                attempt: event.result.attempt,
-                                content,
-                                ...(artifactPaths && artifactPaths.length > 0 ? { paths: artifactPaths } : {}),
-                            },
-                        ]);
+                    if (!isChild) {
+                        if (event.result.error) {
+                            setErrorMessage(event.result.error);
+                        }
+                        else {
+                            setErrorMessage(null);
+                        }
+                        const contents = Object.entries(event.result.artifactContents ?? {});
+                        const content = contents.length
+                            ? contents.map(([key, text]) => contents.length > 1 ? `## ${key}\n${text}` : text).join("\n\n")
+                            : event.result.stageKind === "script" || event.result.stageKind === "workflow"
+                                ? ""
+                                : event.result.output;
+                        if (content.trim() && nextStatus === "completed") {
+                            const stageTitle = stageTitlesRef.current[event.result.stageId] ?? event.result.stageId;
+                            const artifactPaths = event.result.producedArtifacts
+                                ?.map((a) => a.relativePath ?? a.path)
+                                .filter((p) => Boolean(p));
+                            setArtifacts((prev) => [
+                                ...prev.filter((a) => a.stageId !== event.result.stageId &&
+                                    !contents.some(([key]) => a.stageId === `preloaded:${key}`)),
+                                {
+                                    stageId: event.result.stageId,
+                                    stageTitle,
+                                    agentId: event.result.agentId,
+                                    attempt: event.result.attempt,
+                                    content,
+                                    ...(artifactPaths && artifactPaths.length > 0 ? { paths: artifactPaths } : {}),
+                                },
+                            ]);
+                        }
                     }
                     break;
                 }

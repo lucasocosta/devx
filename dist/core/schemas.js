@@ -2,6 +2,13 @@ import { z } from "zod";
 export const ComplexitySchema = z.enum(["simple", "standard", "complex"]);
 export const GateModeSchema = z.enum(["none", "approval"]).default("none");
 export const AgentIdSchema = z.string().regex(/^[a-z0-9-]+$/, "O ID do agente deve usar kebab-case");
+export const WorkflowIdSchema = z
+    .string()
+    .regex(/^[a-z0-9][a-z0-9-]{0,63}$/, "O ID do workflow deve usar kebab-case (iniciando com letra ou número, até 64 caracteres)")
+    .refine((id) => id !== "__proto__" &&
+    id !== "constructor" &&
+    id !== "prototype" &&
+    !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(id), "ID de workflow reservado");
 export const ToolIdSchema = z
     .string()
     .regex(/^[a-z0-9][a-z0-9_-]*$/, "O ID da tool deve usar letras minúsculas, números, '-' ou '_'")
@@ -86,19 +93,22 @@ export const WorkflowArtifactsConfigSchema = z.object({
 });
 export const StageArtifactInputSchema = z.object({
     key: ArtifactKeySchema,
+    as: ArtifactKeySchema.optional(),
     inject: z.enum(["inline", "path"]).default("inline"),
     required: z.boolean().default(true),
     label: z.string().min(1).optional(),
 });
 export const StageArtifactOutputSchema = z.object({
     key: ArtifactKeySchema,
+    from: ArtifactKeySchema.optional(),
     path: z.string().min(1).optional(),
     mode: z.enum(["capture", "file"]).default("capture"),
     required: z.boolean().default(true),
     required_sections: z.array(z.string().trim().min(1)).default([]),
     description: z.string().min(1).optional(),
 });
-export const StageKindSchema = z.enum(["agent", "script"]).default("agent");
+export const StageKindSchema = z.enum(["agent", "script", "workflow"]).default("agent");
+export const WorkflowGatePolicySchema = z.enum(["inherit", "skip"]).default("inherit");
 export const EnvVarNameSchema = z
     .string()
     .regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "Nome de variável de ambiente inválido");
@@ -173,6 +183,8 @@ export const WorkflowStageSchema = z
     kind: StageKindSchema,
     title: z.string().min(1),
     description: z.string().optional(),
+    workflow: WorkflowIdSchema.optional(),
+    gates: WorkflowGatePolicySchema,
     agent: z.string().min(1).optional(),
     subagents: z.array(z.string().min(1)).default([]),
     skills: z.array(z.string().min(1)).default([]),
@@ -213,67 +225,150 @@ export const WorkflowStageSchema = z
             names.add(name);
         });
     }
-    if (stage.kind === "script") {
-        if (Boolean(stage.command) === Boolean(stage.script)) {
+    if (stage.kind === "workflow") {
+        if (!stage.workflow) {
             ctx.addIssue({
                 code: z.ZodIssueCode.custom,
-                path: ["command"],
-                message: `Etapa de script "${stage.id}" deve informar exatamente um entre "command" ou "script".`,
+                path: ["workflow"],
+                message: `Etapa de sub-workflow "${stage.id}" exige o campo "workflow".`,
             });
         }
-        if (stage.skills.length > 0 ||
+        if (stage.agent ||
+            stage.prompt_template ||
+            stage.command ||
+            stage.script ||
+            stage.args.length > 0 ||
+            stage.timeout_ms !== undefined ||
+            stage.env.length > 0 ||
+            stage.skills.length > 0 ||
             stage.optional_skills.length > 0 ||
             stage.subagents.length > 0 ||
             stage.custom_tools.length > 0 ||
-            stage.mcp_servers.length > 0) {
+            stage.mcp_servers.length > 0 ||
+            stage.model ||
+            stage.reasoning_effort) {
             ctx.addIssue({
                 code: z.ZodIssueCode.custom,
                 path: ["kind"],
-                message: `Etapa de script "${stage.id}" não usa skills, custom_tools, mcp_servers nem subagentes.`,
+                message: `Etapa de sub-workflow "${stage.id}" não aceita campos de agente nem de script (agent, prompt_template, command, script, skills, tools, mcp_servers, model).`,
             });
         }
-        if (stage.model || stage.reasoning_effort) {
+        if (stage.artifact_key) {
             ctx.addIssue({
                 code: z.ZodIssueCode.custom,
-                path: ["kind"],
-                message: `Etapa de script "${stage.id}" não usa modelo ou reasoning_effort.`,
+                path: ["artifact_key"],
+                message: `Etapa de sub-workflow "${stage.id}" deve exportar artefatos com outputs, sem artifact_key.`,
             });
         }
+        const mappedInputTargets = new Set();
+        stage.inputs.forEach((inp, idx) => {
+            const targetKey = inp.as ?? inp.key;
+            if (mappedInputTargets.has(targetKey)) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    path: ["inputs", idx, inp.as ? "as" : "key"],
+                    message: `Chave de entrada mapeada duplicada "${targetKey}" na etapa "${stage.id}".`,
+                });
+            }
+            mappedInputTargets.add(targetKey);
+        });
     }
     else {
-        if (!stage.agent) {
+        if (stage.gates === "skip") {
             ctx.addIssue({
                 code: z.ZodIssueCode.custom,
-                path: ["agent"],
-                message: `Etapa "${stage.id}" (kind="agent") exige o campo "agent".`,
+                path: ["gates"],
+                message: `O campo "gates" só é aceito em etapas kind="workflow" (etapa "${stage.id}").`,
             });
         }
-        if (!stage.prompt_template) {
+        if (stage.workflow) {
             ctx.addIssue({
                 code: z.ZodIssueCode.custom,
-                path: ["prompt_template"],
-                message: `Etapa "${stage.id}" (kind="agent") exige o campo "prompt_template".`,
+                path: ["workflow"],
+                message: `O campo "workflow" só é aceito em etapas com kind="workflow" (etapa "${stage.id}").`,
             });
         }
-        if (stage.command || stage.script) {
-            ctx.addIssue({
-                code: z.ZodIssueCode.custom,
-                path: ["command"],
-                message: `Etapa "${stage.id}" (kind="agent") não aceita "command" nem "script"; use kind="script".`,
-            });
+        stage.inputs.forEach((inp, idx) => {
+            if (inp.as) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    path: ["inputs", idx, "as"],
+                    message: `O campo "as" em inputs só é aceito em etapas kind="workflow" (etapa "${stage.id}").`,
+                });
+            }
+        });
+        stage.outputs.forEach((out, idx) => {
+            if (out.from) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    path: ["outputs", idx, "from"],
+                    message: `O campo "from" em outputs só é aceito em etapas kind="workflow" (etapa "${stage.id}").`,
+                });
+            }
+        });
+        if (stage.kind === "script") {
+            if (Boolean(stage.command) === Boolean(stage.script)) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    path: ["command"],
+                    message: `Etapa de script "${stage.id}" deve informar exatamente um entre "command" ou "script".`,
+                });
+            }
+            if (stage.skills.length > 0 ||
+                stage.optional_skills.length > 0 ||
+                stage.subagents.length > 0 ||
+                stage.custom_tools.length > 0 ||
+                stage.mcp_servers.length > 0) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    path: ["kind"],
+                    message: `Etapa de script "${stage.id}" não usa skills, custom_tools, mcp_servers nem subagentes.`,
+                });
+            }
+            if (stage.model || stage.reasoning_effort) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    path: ["kind"],
+                    message: `Etapa de script "${stage.id}" não usa modelo ou reasoning_effort.`,
+                });
+            }
+        }
+        else {
+            if (!stage.agent) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    path: ["agent"],
+                    message: `Etapa "${stage.id}" (kind="agent") exige o campo "agent".`,
+                });
+            }
+            if (!stage.prompt_template) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    path: ["prompt_template"],
+                    message: `Etapa "${stage.id}" (kind="agent") exige o campo "prompt_template".`,
+                });
+            }
+            if (stage.command || stage.script) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    path: ["command"],
+                    message: `Etapa "${stage.id}" (kind="agent") não aceita "command" nem "script"; use kind="script".`,
+                });
+            }
         }
     }
 });
 export const WorkflowDefinitionSchema = z
     .object({
-    id: z.string().min(1).regex(/^[a-z0-9-]+$/, "O ID do workflow deve usar kebab-case"),
+    id: WorkflowIdSchema,
     name: z.string().min(1),
     description: z.string().min(1),
     version: z.string().default("1.0"),
     default_reasoning_effort: ReasoningEffortSchema.optional(),
     default_model: ModelIdSchema.optional(),
     artifacts: WorkflowArtifactsConfigSchema.optional(),
-    routing: WorkflowRoutingSchema,
+    routing: WorkflowRoutingSchema.optional(),
+    dependencies: safeStringRecordSchema(WorkflowIdSchema, "dependencies").default({}),
     stages: z.array(WorkflowStageSchema).min(1),
 })
     .superRefine((workflow, ctx) => {
@@ -300,7 +395,7 @@ export const WorkflowDefinitionSchema = z
                 });
             }
             outputKeys.add(output.key);
-            if (output.mode === "capture") {
+            if (stage.kind !== "workflow" && output.mode === "capture") {
                 captureCount += 1;
                 if (captureCount > 1) {
                     ctx.addIssue({

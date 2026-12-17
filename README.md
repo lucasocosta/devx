@@ -6,10 +6,11 @@ Orquestrador CLI/TUI para desenvolvimento de software assistido por IA com **Nod
 
 Para configurar workflows, artefatos, scripts, tools e MCP em detalhes, consulte os guias:
 
-- **[Arquitetura, Agentes e TUI](docs/arquitetura.md)** — isolamento de janela de contexto por etapa, carregamento sob demanda, precedência de diretórios e atalhos da TUI.
-- **[Workflows, Artefatos e Hooks](docs/workflows-e-artefatos.md)** — referência completa de `workflows/*.toml`, `inputs`/`outputs`, `required_sections`, hooks `before`/`after`, gates HITL e retomada (`--artifact` / `--from-stage`).
-- **[Scripts, Validadores e Tools Customizadas](docs/scripts-e-tools.md)** — etapas `kind = "script"`, validadores determinísticos, contrato JSON `stdin`/`stdout` e `tools/*.toml`.
-- **[Configuração e Servidores MCP](docs/mcp-e-configuracao.md)** — `config.toml` global/local, modelos, `reasoning_effort`, `[mcp_servers.<id>]` (`stdio`/`http`/`sse`), `.devx/mcp/*.toml` e placeholders `${VAR}`.
+- **[Arquitetura, Agentes e TUI](docs/arquitetura.md)** — isolamento de janela de contexto por etapa, carregamento sob demanda, catálogo global (`~/.devx/`) e atalhos da TUI.
+- **[Distribuição e Sub-workflows](docs/distribuicao-e-subworkflows.md)** — instalação via Git (`devx workflow add/list/update/remove`), store versionado, pacotes autocontidos e composição `kind = "workflow"`.
+- **[Workflows, Artefatos e Hooks](docs/workflows-e-artefatos.md)** — referência completa de `<id>/workflow.toml`, `inputs`/`outputs`, `required_sections`, hooks `before`/`after`, sub-workflows, gates HITL e retomada (`--artifact` / `--from-stage`).
+- **[Scripts, Validadores e Tools Customizadas](docs/scripts-e-tools.md)** — etapas `kind = "script"`, validadores determinísticos, contrato JSON `stdin`/`stdout` e `tools/<id>.toml` dentro do workflow.
+- **[Configuração e Servidores MCP](docs/mcp-e-configuracao.md)** — `config.toml` global/local, modelos, `reasoning_effort`, `[mcp_servers.<id>]` (`stdio`/`http`/`sse`) e placeholders `${VAR}`.
 
 ## Instalação (direto do GitHub)
 
@@ -32,7 +33,7 @@ Para instalar uma versão específica, atualizar ou remover:
 
 ```bash
 # Fixar uma versão específica:
-npm install -g https://github.com/lucasocosta/devx/releases/download/v0.3.1/devx.tgz
+npm install -g https://github.com/lucasocosta/devx/releases/download/v0.4.0/devx.tgz
 
 # Atualizar para a versão mais recente:
 npm install -g https://github.com/lucasocosta/devx/releases/latest/download/devx.tgz
@@ -61,21 +62,27 @@ npm link                 # opcional: aponta o comando global `devx` para este re
 
 ## Destaques
 
-- **Workflows TOML em PT-BR** (`workflows/*.toml` e overrides por projeto em `.devx/workflows/*.toml`):
-  - `quick-fix.toml` (`simple` — Correção Rápida)
-  - `feature.toml` (`standard` — Entrega de Feature: analisar e planejar + gate HITL -> desenvolver -> testar <-> corrigir -> revisão de código + gate HITL)
-  - `architecture.toml` (`complex` — Arquitetura e Alto Risco: plano arquitetural + subagentes + auditoria de segurança + gates críticos)
-  - `sdd.toml` (`standard`/`complex` — **Spec-Driven Development**: `spec` -> `plan` -> `tasks` -> `implement` -> `test` -> `review` com artefatos persistidos em `.devx/specs/<slug>/`, handoff `inline`/`path` e validação de seções obrigatórias)
-- **Roteamento Adaptativo**: classifica automaticamente a complexidade da tarefa (`simple` | `standard` | `complex`) e seleciona o workflow TOML correspondente (ou aceita `--workflow <id>`).
+- **Workflows em Pacotes Autocontidos + Distribuição via Git + Sub-workflows**:
+  - Catálogo 100% global (`~/.devx/` + embutidos), sem sobrescritas implícitas por repositório. Cada workflow é uma pasta (`<id>/workflow.toml`) que pode embutir seus próprios `agents/`, `skills/`, `tools/` e `scripts/` privados.
+  - **Distribuição via Git com store versionado**: `devx workflow add github:org/repo//subpath#v1`, `devx workflow list`, `devx workflow update` e `devx workflow remove <id>`, com lockfile em `~/.devx/workflows.lock.toml` e coexistência de versões diferentes para dependências em diamante.
+  - **Composição de workflows (`kind = "workflow"`)**: um workflow embutido ou instalado como raiz pode rodar sozinho ou ser chamado como etapa de outro (com mapeamento de `inputs`/`outputs` e política de `gates = "inherit" | "skip"`).
+  - **Workflows embutidos**:
+    - `quick-fix` (`simple` — Correção Rápida)
+    - `feature` (`standard` — Entrega de Feature: `plan` + gate → `implement` → `test` via sub-workflow `verify-and-test` ↔ `implement` → `review` + gate)
+    - `architecture` (`complex` — Arquitetura e Alto Risco: plano arquitetural + subagentes + auditoria de segurança + gates críticos)
+    - `sdd` (`standard`/`complex` — **Spec-Driven Development**: `spec` → `plan` → `tasks` → `implement` → `test` via sub-workflow `verify-and-test` → `review`, com artefatos persistidos em `.devx/specs/<slug>/`)
+    - `verify-and-test` (somente manual / sub-workflow reutilizável de testes e verificação)
+- **Roteamento Adaptativo**: classifica automaticamente a complexidade da tarefa (`simple` | `standard` | `complex`) e seleciona o workflow correspondente (ou aceita `--workflow <id>`). Workflows sem `[routing]` ficam disponíveis apenas por seleção explícita ou composição.
 - **Carregamento Estritamente sob Demanda (Agentes, Skills, Tools e MCP)**:
-  - `AgentRegistry` (`agents/*.toml`), `SkillRegistry` (`skills/<id>/SKILL.md`), `ToolRegistry` (`tools/*.toml` / `.devx/tools/*.toml`) e `McpRegistry` (`config.toml`, `mcp/*.toml` e `.devx/mcp/*.toml`) indexam arquivos individuais pelo nome. As definições em `config.toml` são lidas junto com a configuração.
+  - Cada workflow resolve agentes, skills e ferramentas na própria pasta e depois nos embutidos. Scripts são relativos ao pacote que os declara e executam no projeto alvo.
+  - Servidores MCP são declarados em `[mcp_servers.<id>]` em `~/.devx/config.toml` ou `<repo>/.devx/config.toml` e ativados apenas nas etapas/agentes que os referenciam em `mcp_servers = [...]`.
   - Cada etapa carrega **apenas** os recursos declarados para ela (e só inicializa o Copilot SDK quando realmente necessário).
 - **Etapas de Script, Hooks Determinísticos e Tools Customizadas**:
   - **Etapas `kind = "script"`**: executam comandos ou scripts `.mjs`/`.ts`/`.sh`/`.py` sem chamar LLM (`shell: false`, ambiente sanitizado, timeout e isolamento em `--mock`/`--replay`).
   - **Hooks `[[stages.before]]` e `[[stages.after]]`**: validam pré-requisitos e resultados (complementando ou substituindo `required_sections`), transformando falhas em feedback automático de retry e revalidando edições manuais em gates HITL.
-  - **Custom Script Tools (`tools/<id>.toml`)**: expõem scripts do repositório como ferramentas nativas do Copilot SDK 2.0 (`defineTool`) com validação estrita de argumentos.
+  - **Custom Script Tools (`tools/<id>.toml`)**: expõem scripts do workflow como ferramentas nativas do Copilot SDK 2.0 (`defineTool`) com validação estrita de argumentos.
 - **Servidores MCP por Etapa/Agente**:
-  - Suporte a servidores MCP `stdio`/`local` e `http`/`sse` em `[mcp_servers.<id>]` (`~/.devx/config.toml` ou `.devx/config.toml`) e `.devx/mcp/<id>.toml`, com expansão tardia de `${VAR}` e escopo explícito via `mcp_servers = [...]`.
+  - Suporte a servidores MCP `stdio`/`local` e `http`/`sse` em `[mcp_servers.<id>]` (`~/.devx/config.toml` ou `.devx/config.toml`), com expansão tardia de `${VAR}` e escopo explícito via `mcp_servers = [...]`.
 - **TUI Full-Screen Stream-First (Ink + React)**:
   - Modo tela cheia em alternate screen buffer (usa a largura do terminal, mantém a barra de comunicação no rodapé, reserva a última linha para a quebra de linha do Ink e restaura o shell ao sair).
   - Contador ao vivo de **AI Credits gastos na sessão** (`⚡ X AI credits`, lido de `assistant.usage` do Copilot SDK 2.0) no cabeçalho e resumo de chamadas e tokens em `[Ctrl+D]`.
@@ -106,10 +113,17 @@ devx models effort planner=high
 devx models effort planner=auto
 devx models effort reset
 
-# Validar workflows, referências e definições de agentes principais, ferramentas e servidores MCP usados
+# Gerenciar workflows globais (~/.devx/)
+devx workflow add github:minha-org/devx-workflows//workflows/meu-fluxo#v1.0.0
+devx workflow add ./caminho/local/meu-workflow
+devx workflow list
+devx workflow update meu-fluxo
+devx workflow remove meu-fluxo
+
+# Validar workflows, sub-workflows, scripts e recursos referenciados sem executá-los
 devx validate
 
-# Listar workflows, agentes, skills, ferramentas e servidores MCP descobertos
+# Listar workflows (embutidos e instalados), agentes, skills, ferramentas e servidores MCP descobertos
 devx list
 
 # Executar tarefa diretamente na TUI com Copilot SDK 2.0 (ou override de modelo)

@@ -5,6 +5,7 @@ import { McpRegistry } from "./core/mcp-registry.js";
 import { SkillRegistry } from "./core/skill-registry.js";
 import { ToolRegistry } from "./core/tool-registry.js";
 import { WorkflowRegistry } from "./core/workflow-registry.js";
+import { WorkflowStore } from "./core/workflow-store.js";
 import { WorkflowEngine } from "./core/workflow-engine.js";
 import type { AgentRuntime } from "./runtime/agent-runtime.js";
 import { CopilotSdkRuntime } from "./runtime/copilot-runtime.js";
@@ -26,6 +27,7 @@ export * from "./core/tool-registry.js";
 export * from "./core/mcp-registry.js";
 export * from "./core/agent-registry.js";
 export * from "./core/workflow-registry.js";
+export * from "./core/workflow-store.js";
 export * from "./core/workflow-engine.js";
 export * from "./runtime/agent-runtime.js";
 export * from "./runtime/copilot-runtime.js";
@@ -38,39 +40,19 @@ export * from "./integrations/provider.js";
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-export function resolveDefaultDirectories(workingDirectory: string): {
+export function resolveDefaultDirectories(_workingDirectory?: string): {
   workflowDirs: string[];
   agentDirs: string[];
   skillDirs: string[];
   toolDirs: string[];
   mcpDirs: string[];
 } {
-  const cwd = path.resolve(workingDirectory);
   return {
-    workflowDirs: [
-      path.join(PACKAGE_ROOT, "workflows"),
-      path.join(cwd, "workflows"),
-      path.join(cwd, ".devx", "workflows"),
-    ],
-    agentDirs: [
-      path.join(PACKAGE_ROOT, "agents"),
-      path.join(cwd, "agents"),
-      path.join(cwd, ".devx", "agents"),
-    ],
-    skillDirs: [
-      path.join(PACKAGE_ROOT, "skills"),
-      path.join(cwd, "skills"),
-      path.join(cwd, ".devx", "skills"),
-    ],
-    toolDirs: [
-      path.join(PACKAGE_ROOT, "tools"),
-      path.join(cwd, "tools"),
-      path.join(cwd, ".devx", "tools"),
-    ],
-    mcpDirs: [
-      path.join(cwd, "mcp"),
-      path.join(cwd, ".devx", "mcp"),
-    ],
+    workflowDirs: [path.join(PACKAGE_ROOT, "workflows")],
+    agentDirs: [path.join(PACKAGE_ROOT, "agents")],
+    skillDirs: [path.join(PACKAGE_ROOT, "skills")],
+    toolDirs: [path.join(PACKAGE_ROOT, "tools")],
+    mcpDirs: [],
   };
 }
 
@@ -82,6 +64,7 @@ export interface CreateHarnessOptions {
   toolDirs?: string[];
   mcpDirs?: string[];
   homeDir?: string;
+  workflowStore?: WorkflowStore;
   runtime?: AgentRuntime;
   scriptExecutor?: ScriptExecutor;
   mock?: boolean;
@@ -91,6 +74,7 @@ export interface CreateHarnessOptions {
 
 export function createHarness(options: CreateHarnessOptions): {
   workflowRegistry: WorkflowRegistry;
+  workflowStore: WorkflowStore;
   agentRegistry: AgentRegistry;
   skillRegistry: SkillRegistry;
   toolRegistry: ToolRegistry;
@@ -101,12 +85,20 @@ export function createHarness(options: CreateHarnessOptions): {
   engine: WorkflowEngine;
 } {
   const defaults = resolveDefaultDirectories(options.workingDirectory);
+  const workflowStore = options.workflowStore ?? new WorkflowStore({ homeDir: options.homeDir });
   const workflowRegistry = new WorkflowRegistry(
     options.workflowDirs ?? defaults.workflowDirs,
+    {
+      builtinDirs: defaults.workflowDirs,
+      workflowStore: options.workflowDirs ? undefined : workflowStore,
+    },
   );
   const agentRegistry = new AgentRegistry(options.agentDirs ?? defaults.agentDirs);
   const skillRegistry = new SkillRegistry(options.skillDirs ?? defaults.skillDirs);
-  const toolRegistry = new ToolRegistry(options.toolDirs ?? defaults.toolDirs);
+  const toolRegistry = new ToolRegistry(
+    options.toolDirs ?? defaults.toolDirs,
+    { [path.join(PACKAGE_ROOT, "tools")]: PACKAGE_ROOT },
+  );
   const mcpRegistry = new McpRegistry({
     workingDirectory: options.workingDirectory,
     directories: options.mcpDirs ?? defaults.mcpDirs,
@@ -131,6 +123,7 @@ export function createHarness(options: CreateHarnessOptions): {
 
   return {
     workflowRegistry,
+    workflowStore,
     agentRegistry,
     skillRegistry,
     toolRegistry,

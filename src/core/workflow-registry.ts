@@ -1,12 +1,33 @@
-import { readdir } from "node:fs/promises";
+import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
 import { WorkflowDefinitionSchema, type WorkflowDefinition } from "./schemas.js";
+import { resolveScriptInvocation } from "./script-executor.js";
 import { parseTomlFile } from "./toml.js";
 import type { TaskComplexity } from "./types.js";
-import type { AgentRegistry } from "./agent-registry.js";
+import { AgentRegistry } from "./agent-registry.js";
 import type { McpRegistry } from "./mcp-registry.js";
-import type { SkillRegistry } from "./skill-registry.js";
-import { toolIdError, type ToolRegistry } from "./tool-registry.js";
+import { SkillRegistry } from "./skill-registry.js";
+import { ToolRegistry, toolIdError } from "./tool-registry.js";
+import type { WorkflowStore } from "./workflow-store.js";
+
+export type WorkflowSourceKind = "builtin" | "installed" | "custom-dir";
+
+export const MAX_WORKFLOW_DEPTH = 5;
+
+export interface ResolvedWorkflowEntry {
+  workflow: WorkflowDefinition;
+  filePath: string;
+  rootDir: string;
+  isFolderBundle: boolean;
+  scriptRoot?: string;
+  privateAgentDir?: string;
+  privateSkillDir?: string;
+  privateToolDir?: string;
+  sourceKind: WorkflowSourceKind;
+  nodeKey?: string;
+  /** Exact resolved child entries by dependency ID (populated by WorkflowStore in Fase 3). */
+  dependencyEntries?: Record<string, ResolvedWorkflowEntry>;
+}
 
 export interface WorkflowReferenceValidationResult {
   valid: boolean;
@@ -15,8 +36,15 @@ export interface WorkflowReferenceValidationResult {
 
 export interface AdaptiveSelectionResult {
   workflow: WorkflowDefinition;
+  entry?: ResolvedWorkflowEntry;
   complexity: TaskComplexity;
   reason: string;
+}
+
+export interface ScopedWorkflowRegistries {
+  agentRegistry: AgentRegistry;
+  skillRegistry: SkillRegistry;
+  toolRegistry?: ToolRegistry;
 }
 
 const COMPLEX_KEYWORDS = [
@@ -114,33 +142,289 @@ export function scoreRoute(
   return { score, matchedKeywords };
 }
 
-export class WorkflowRegistry {
-  private readonly directories: string[];
-  private readonly workflows = new Map<string, { workflow: WorkflowDefinition; filePath: string }>();
-  private discovered = false;
+export interface AutomaticRouteCandidate {
+  id: string;
+  routing?: { complexities: TaskComplexity[]; keywords?: string[]; priority?: number };
+}
 
-  constructor(directories: string[]) {
-    this.directories = directories.map((dir) => path.resolve(dir));
+/**
+ * Shared automatic workflow selector used by both WorkflowRegistry and ComposeView.
+ * Workflows without `routing` (or with empty complexities) are manual-only and excluded.
+ */
+export function selectAutomaticWorkflow<T extends AutomaticRouteCandidate>(
+  candidates: readonly T[],
+  task: string,
+  complexity?: TaskComplexity,
+): { selected?: T; matchedKeywords: string[]; score: number } {
+  const eligible = candidates.filter((wf) => wf.routing && wf.routing.complexities.length > 0);
+  if (eligible.length === 0) {
+    return { selected: undefined, matchedKeywords: [], score: -Infinity };
+  }
+  complexity ??= classifyTaskComplexity(task).complexity;
+
+  let best: T | undefined;
+  let bestScore = -Infinity;
+  let bestKeywords: string[] = [];
+
+  for (const wf of eligible) {
+    const { score, matchedKeywords } = scoreRoute(task, complexity, wf.routing!);
+    if (score > bestScore || (score === bestScore && best && wf.id.localeCompare(best.id) < 0)) {
+      bestScore = score;
+      best = wf;
+      bestKeywords = matchedKeywords;
+    }
   }
 
-  async discover(): Promise<void> {
-    this.workflows.clear();
+  return { selected: best, matchedKeywords: bestKeywords, score: bestScore };
+}
+
+async function probeSafeSubdir(rootDir: string, subdirName: string): Promise<string | undefined> {
+  const candidate = path.join(rootDir, subdirName);
+  try {
+    const stat = await lstat(candidate);
+    if (stat.isSymbolicLink()) {
+      throw new Error(`Diretório inseguro (symlink) encontrado no workflow: "${candidate}".`);
+    }
+    if (!stat.isDirectory()) throw new Error(`Diretório de recursos inválido: "${candidate}".`);
+    return candidate;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw err;
+  }
+}
+
+export class WorkflowRegistry {
+  private readonly directories: string[];
+  private readonly builtinDirs: Set<string>;
+  private readonly workflowStore?: WorkflowStore;
+  private discovery?: Promise<void>;
+  private builtins = new Map<string, ResolvedWorkflowEntry>();
+  private workflows = new Map<string, ResolvedWorkflowEntry>();
+  private readonly scopedAgents = new Map<string, AgentRegistry>();
+  private readonly scopedSkills = new Map<string, SkillRegistry>();
+  private readonly scopedTools = new Map<string, ToolRegistry>();
+  private discovered = false;
+
+  constructor(
+    directories: string[],
+    options: { builtinDirs?: string[]; workflowStore?: WorkflowStore } = {},
+  ) {
+    this.directories = directories.map((dir) => path.resolve(dir));
+    this.builtinDirs = new Set((options.builtinDirs ?? []).map((dir) => path.resolve(dir)));
+    this.workflowStore = options.workflowStore;
+  }
+
+  getDirectories(): string[] {
+    return [...this.directories];
+  }
+
+  discover(): Promise<void> {
+    this.discovery ??= this.scan().finally(() => { this.discovery = undefined; });
+    return this.discovery;
+  }
+
+  private async scan(): Promise<void> {
+    this.discovered = false;
+    const builtins = new Map<string, ResolvedWorkflowEntry>();
+    const workflows = new Map<string, ResolvedWorkflowEntry>();
     for (const rootDir of this.directories) {
       let entries;
       try {
         entries = await readdir(rootDir, { withFileTypes: true });
-      } catch {
-        continue;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw err;
       }
 
+      // Separate search roots retain override precedence. Within one root IDs must be unique.
+      const files = new Map<string, string>();
+      const register = (entry: ResolvedWorkflowEntry) => {
+        const id = entry.workflow.id;
+        const previous = files.get(id);
+        if (previous) throw new Error(`Workflow duplicado "${id}": ${previous} e ${entry.filePath}.`);
+        files.set(id, entry.filePath);
+        if (entry.sourceKind === "builtin") builtins.set(id, entry);
+        workflows.set(id, entry);
+      };
+      const sourceKind: WorkflowSourceKind = this.builtinDirs.has(rootDir) ? "builtin" : "custom-dir";
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+
       for (const entry of entries) {
-        if (!entry.isFile() || !entry.name.endsWith(".toml")) continue;
-        const filePath = path.join(rootDir, entry.name);
-        const workflow = await parseTomlFile(filePath, WorkflowDefinitionSchema);
-        this.workflows.set(workflow.id, { workflow, filePath });
+        if (entry.isSymbolicLink()) {
+          throw new Error(`Symlink de workflow inseguro: "${path.join(rootDir, entry.name)}".`);
+        }
+
+        if (entry.isDirectory()) {
+          const workflowDir = path.join(rootDir, entry.name);
+          const manifestPath = path.join(workflowDir, "workflow.toml");
+          let manifestStat;
+          try {
+            manifestStat = await lstat(manifestPath);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+            throw err;
+          }
+          if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
+            throw new Error(`Manifesto de workflow inválido ou inseguro: "${manifestPath}".`);
+          }
+          const workflow = await parseTomlFile(manifestPath, WorkflowDefinitionSchema);
+          if (workflow.id !== entry.name) {
+            throw new Error(
+              `Incompatibilidade de ID de workflow em ${manifestPath}: pasta "${entry.name}" != id "${workflow.id}".`,
+            );
+          }
+          const [privateAgentDir, privateSkillDir, privateToolDir] = await Promise.all([
+            probeSafeSubdir(workflowDir, "agents"),
+            probeSafeSubdir(workflowDir, "skills"),
+            probeSafeSubdir(workflowDir, "tools"),
+          ]);
+          register({
+            workflow,
+            filePath: manifestPath,
+            rootDir: workflowDir,
+            isFolderBundle: true,
+            scriptRoot: workflowDir,
+            privateAgentDir,
+            privateSkillDir,
+            privateToolDir,
+            sourceKind,
+          });
+          continue;
+        }
+
+        if (sourceKind === "custom-dir" && entry.isFile() && entry.name.endsWith(".toml")) {
+          const filePath = path.join(rootDir, entry.name);
+          const workflow = await parseTomlFile(filePath, WorkflowDefinitionSchema);
+          register({
+            workflow,
+            filePath,
+            rootDir,
+            isFolderBundle: false,
+            sourceKind,
+          });
+        }
       }
     }
+    if (this.workflowStore) {
+      const lock = await this.workflowStore.readLock();
+      const loadedNodeEntries = new Map<string, ResolvedWorkflowEntry>();
+
+      const loadLockNode = async (
+        nodeKey: string,
+        expectedId?: string,
+        activeStack: string[] = [],
+      ): Promise<ResolvedWorkflowEntry> => {
+        if (activeStack.includes(nodeKey)) {
+          throw new Error(`Ciclo detectado no lockfile de workflows (${[...activeStack, nodeKey].join(" -> ")}).`);
+        }
+        const existing = loadedNodeEntries.get(nodeKey);
+        if (existing) {
+          if (expectedId && existing.workflow.id !== expectedId) {
+            throw new Error(
+              `Lockfile inconsistente: esperado id "${expectedId}" no nó "${nodeKey}", encontrado "${existing.workflow.id}".`,
+            );
+          }
+          return existing;
+        }
+        const lockNode = lock.nodes[nodeKey];
+        if (!lockNode) {
+          throw new Error(
+            `Instalação corrompida no lockfile (${this.workflowStore!.lockFilePath}): nó "${nodeKey}" ausente.`,
+          );
+        }
+        if (expectedId && lockNode.id !== expectedId) {
+          throw new Error(
+            `Instalação corrompida no lockfile: aresta esperava "${expectedId}", mas nó "${nodeKey}" declara "${lockNode.id}".`,
+          );
+        }
+        const workflowDir = this.workflowStore!.resolveNodeStorePath(lockNode);
+        const dirStat = await lstat(workflowDir).catch(() => undefined);
+        if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+          throw new Error(
+            `Workflow instalado "${lockNode.id}" (${nodeKey}) ausente ou corrompido em "${workflowDir}". Execute \`devx workflow update\` ou reinstale a raiz afetada.`,
+          );
+        }
+        await this.workflowStore!.verifyNode(lockNode);
+        const manifestPath = path.join(workflowDir, "workflow.toml");
+        const manifestStat = await lstat(manifestPath).catch(() => undefined);
+        if (!manifestStat || manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
+          throw new Error(`Manifesto ausente ou inseguro para workflow instalado "${lockNode.id}": "${manifestPath}".`);
+        }
+        const workflow = await parseTomlFile(manifestPath, WorkflowDefinitionSchema);
+        if (workflow.version !== lockNode.version ||
+            Object.keys(workflow.dependencies).length !== Object.keys(lockNode.deps).length ||
+            Object.entries(workflow.dependencies).some(([id, source]) => {
+              const edge = lockNode.deps[id];
+              return !edge || (edge.startsWith("builtin:") || source.trim().startsWith("builtin:")) && edge !== source.trim();
+            })) {
+          throw new Error(`Lockfile incompatível com o manifesto "${manifestPath}".`);
+        }
+        if (workflow.id !== lockNode.id) {
+          throw new Error(
+            `Manifesto adulterado em "${manifestPath}": lock esperava "${lockNode.id}", encontrado "${workflow.id}".`,
+          );
+        }
+        const [privateAgentDir, privateSkillDir, privateToolDir] = await Promise.all([
+          probeSafeSubdir(workflowDir, "agents"),
+          probeSafeSubdir(workflowDir, "skills"),
+          probeSafeSubdir(workflowDir, "tools"),
+        ]);
+
+        const dependencyEntries: Record<string, ResolvedWorkflowEntry> = {};
+        const nextStack = [...activeStack, nodeKey];
+        for (const [depId, depTarget] of Object.entries(lockNode.deps).sort(([a], [b]) => a.localeCompare(b))) {
+          if (depTarget.startsWith("builtin:")) {
+            const builtinId = depTarget.slice("builtin:".length);
+            const builtinEntry = builtins.get(builtinId);
+            if (!builtinEntry) {
+              throw new Error(
+                `Workflow instalado "${lockNode.id}" depende do built-in inexistente "${builtinId}".`,
+              );
+            }
+            dependencyEntries[depId] = builtinEntry;
+          } else {
+            dependencyEntries[depId] = await loadLockNode(depTarget, depId, nextStack);
+          }
+        }
+
+        const resolved: ResolvedWorkflowEntry = {
+          workflow,
+          filePath: manifestPath,
+          rootDir: workflowDir,
+          isFolderBundle: true,
+          scriptRoot: workflowDir,
+          privateAgentDir,
+          privateSkillDir,
+          privateToolDir,
+          sourceKind: "installed",
+          nodeKey,
+          dependencyEntries,
+        };
+        loadedNodeEntries.set(nodeKey, resolved);
+        return resolved;
+      };
+
+      for (const [rootId, rootNodeKey] of Object.entries(lock.roots).sort(([a], [b]) => a.localeCompare(b))) {
+        if (builtins.has(rootId)) {
+          throw new Error(
+            `Colisão entre workflow instalado "${rootId}" e um workflow built-in do devx. Remova o instalado com \`devx workflow remove ${rootId}\`.`,
+          );
+        }
+        const entry = await loadLockNode(rootNodeKey, rootId);
+        workflows.set(rootId, entry);
+      }
+    }
+
+    this.builtins = builtins;
+    this.workflows = workflows;
+    this.scopedAgents.clear();
+    this.scopedSkills.clear();
+    this.scopedTools.clear();
     this.discovered = true;
+  }
+
+  async retainForRun(entry?: ResolvedWorkflowEntry): Promise<(() => Promise<void>) | undefined> {
+    if (entry?.nodeKey) return this.workflowStore?.retainGraph(entry.nodeKey);
   }
 
   async ensureDiscovered(): Promise<void> {
@@ -155,8 +439,18 @@ export class WorkflowRegistry {
       .sort((a, b) => a.id.localeCompare(b.id));
   }
 
+  listEntries(): ResolvedWorkflowEntry[] {
+    return Array.from(this.workflows.values()).sort((a, b) =>
+      a.workflow.id.localeCompare(b.workflow.id),
+    );
+  }
+
   get(id: string): WorkflowDefinition | undefined {
     return this.workflows.get(id)?.workflow;
+  }
+
+  getEntry(id: string): ResolvedWorkflowEntry | undefined {
+    return this.workflows.get(id);
   }
 
   getFilePath(id: string): string | undefined {
@@ -164,8 +458,108 @@ export class WorkflowRegistry {
   }
 
   /**
-   * Validates that every agent, subagent, skill, custom tool, and MCP server referenced in a TOML workflow
-   * exists in the discovered registries — without eagerly loading their full bodies!
+   * Resolves a child workflow referenced by a `kind = "workflow"` stage.
+   * Prefers exact edge resolution (`parentEntry.dependencyEntries`) when installed via lockfile,
+   * supports `builtin:<id>` declarations, and falls back to active workflows by ID.
+   */
+  resolveChildWorkflowEntry(
+    parentEntry: ResolvedWorkflowEntry | undefined,
+    childWorkflowId: string,
+  ): ResolvedWorkflowEntry | undefined {
+    const pinned = parentEntry?.dependencyEntries?.[childWorkflowId];
+    if (pinned) return pinned;
+
+    const depSpec = parentEntry?.workflow.dependencies?.[childWorkflowId];
+    if (depSpec && depSpec.startsWith("builtin:")) {
+      const targetId = depSpec.slice("builtin:".length);
+      return (this.builtinDirs.size ? this.builtins : this.workflows).get(targetId);
+    }
+
+    if (parentEntry?.sourceKind === "installed") return this.builtins.get(childWorkflowId);
+    return this.workflows.get(childWorkflowId);
+  }
+
+  /**
+   * Checks recursively whether a workflow (or any composed descendant) contains
+   * `kind = "script"` stages or `before`/`after` hooks.
+   */
+  workflowTreeHasScriptsOrHooks(
+    entry: ResolvedWorkflowEntry | undefined,
+    visited = new Set<string>(),
+  ): boolean {
+    if (!entry) return false;
+    const key = entry.nodeKey ?? entry.filePath ?? entry.workflow.id;
+    if (visited.has(key)) return false;
+    visited.add(key);
+    for (const stage of entry.workflow.stages) {
+      if (stage.kind === "script" || stage.before.length > 0 || stage.after.length > 0) {
+        return true;
+      }
+      if (stage.kind === "workflow" && stage.workflow) {
+        const child = this.resolveChildWorkflowEntry(entry, stage.workflow);
+        if (this.workflowTreeHasScriptsOrHooks(child, visited)) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Returns resource registries scoped to a workflow bundle.
+   * When the workflow has no private resource directories, returns the shared base registries
+   * directly so lazy caches and telemetry remain intact.
+   */
+  resolveScopedRegistries(
+    entry: ResolvedWorkflowEntry | undefined,
+    base: ScopedWorkflowRegistries,
+  ): ScopedWorkflowRegistries {
+    if (!entry || !entry.isFolderBundle) {
+      return base;
+    }
+
+    let agentRegistry = base.agentRegistry;
+    if (entry.privateAgentDir) {
+      const cacheKey = JSON.stringify([entry.privateAgentDir, base.agentRegistry.getDirectories()]);
+      let scoped = this.scopedAgents.get(cacheKey);
+      if (!scoped) {
+        scoped = new AgentRegistry([...base.agentRegistry.getDirectories(), entry.privateAgentDir], entry.privateAgentDir);
+        this.scopedAgents.set(cacheKey, scoped);
+      }
+      agentRegistry = scoped;
+    }
+
+    let skillRegistry = base.skillRegistry;
+    if (entry.privateSkillDir) {
+      const cacheKey = JSON.stringify([entry.privateSkillDir, base.skillRegistry.getDirectories()]);
+      let scoped = this.scopedSkills.get(cacheKey);
+      if (!scoped) {
+        scoped = new SkillRegistry([...base.skillRegistry.getDirectories(), entry.privateSkillDir], entry.privateSkillDir);
+        this.scopedSkills.set(cacheKey, scoped);
+      }
+      skillRegistry = scoped;
+    }
+
+    let toolRegistry = base.toolRegistry;
+    if (entry.privateToolDir) {
+      const baseDirs = base.toolRegistry?.getDirectories() ?? [];
+      const baseScriptRoots = base.toolRegistry?.getScriptRootsByDir() ?? {};
+      const cacheKey = JSON.stringify([entry.privateToolDir, entry.rootDir, baseDirs, baseScriptRoots]);
+      let scoped = this.scopedTools.get(cacheKey);
+      if (!scoped) {
+        scoped = new ToolRegistry([...baseDirs, entry.privateToolDir], {
+          ...baseScriptRoots,
+          [entry.privateToolDir]: entry.rootDir,
+        }, entry.privateToolDir);
+        this.scopedTools.set(cacheKey, scoped);
+      }
+      toolRegistry = scoped;
+    }
+
+    return { agentRegistry, skillRegistry, toolRegistry };
+  }
+
+  /**
+   * Validates that every agent, subagent, skill, custom tool, MCP server, and composed sub-workflow
+   * referenced in a TOML workflow exists in the discovered registries — without eagerly loading full bodies!
    */
   async validateReferences(
     workflow: WorkflowDefinition,
@@ -176,71 +570,196 @@ export class WorkflowRegistry {
       validateToolDefinitions?: boolean;
       mcpRegistry?: McpRegistry;
       validateMcpDefinitions?: boolean;
+      entry?: ResolvedWorkflowEntry;
+      _activeStack?: string[];
+      _activeLabels?: string[];
+      _validatedNodes?: Set<string>;
+      _depth?: number;
+      _pathPrefix?: string;
     } = {},
   ): Promise<WorkflowReferenceValidationResult> {
+    await this.ensureDiscovered();
+    const entry = options.entry ?? this.workflows.get(workflow.id);
+    const nodeIdentity = entry?.nodeKey ?? entry?.filePath ?? workflow.id;
+    const activeStack = options._activeStack ?? [nodeIdentity];
+    const activeLabels = options._activeLabels ?? [workflow.id];
+    const validatedNodes = options._validatedNodes ?? new Set<string>();
+    const depth = options._depth ?? 0;
+    const prefix = options._pathPrefix ? `${options._pathPrefix} › ` : "";
+
+    const scoped = this.resolveScopedRegistries(entry, {
+      agentRegistry,
+      skillRegistry,
+      toolRegistry,
+    });
+    const scopedAgents = scoped.agentRegistry;
+    const scopedSkills = scoped.skillRegistry;
+    const scopedTools = scoped.toolRegistry;
     const mcpRegistry = options.mcpRegistry;
     await Promise.all([
-      agentRegistry.ensureDiscovered(),
-      skillRegistry.ensureDiscovered(),
-      toolRegistry?.ensureDiscovered(),
+      scopedAgents.ensureDiscovered(),
+      scopedSkills.ensureDiscovered(),
+      scopedTools?.ensureDiscovered(),
       mcpRegistry?.ensureDiscovered(),
     ]);
     const errors: string[] = [];
+    if (entry?.privateToolDir && scopedTools) {
+      for (const err of scopedTools.getDiscoveryErrors(entry.privateToolDir)) {
+        errors.push(`${prefix}${err}`);
+      }
+    }
 
     for (const stage of workflow.stages) {
+      if (options.validateToolDefinitions && entry?.scriptRoot) {
+        for (const item of [stage, ...stage.before, ...stage.after]) {
+          if (!item.script) continue;
+          try {
+            await resolveScriptInvocation({ script: item.script, workingDirectory: entry.scriptRoot });
+          } catch (err) {
+            errors.push(`${prefix}Etapa "${stage.id}", script "${item.script}": ${err instanceof Error ? err.message : err}`);
+          }
+        }
+      }
       if (stage.kind === "script") {
         continue;
       }
-      if (!stage.agent || !agentRegistry.has(stage.agent)) {
-        errors.push(`A etapa "${stage.id}" referencia um agente inexistente "${stage.agent ?? "(ausente)"}"`);
+      if (stage.kind === "workflow") {
+        const childId = stage.workflow!;
+        const childEntry = this.resolveChildWorkflowEntry(entry, childId);
+        if (!childEntry) {
+          errors.push(
+            `${prefix}A etapa "${stage.id}" referencia um sub-workflow inexistente "${childId}".`,
+          );
+          continue;
+        }
+        const childIdentity = childEntry.nodeKey ?? childEntry.filePath ?? childEntry.workflow.id;
+        if (activeStack.includes(childIdentity)) {
+          const chain = [...activeLabels, childEntry.workflow.id].join(" -> ");
+          errors.push(`${prefix}Ciclo de workflows detectado na etapa "${stage.id}": ${chain}.`);
+          continue;
+        }
+        if (depth + 1 > MAX_WORKFLOW_DEPTH) {
+          errors.push(
+            `${prefix}Profundidade máxima de sub-workflows (${MAX_WORKFLOW_DEPTH}) excedida na etapa "${stage.id}" ("${childId}").`,
+          );
+          continue;
+        }
+
+        // Validate that every exported output maps from an artifact produced by the child workflow.
+        const childProducedKeys = new Set<string>();
+        for (const childStage of childEntry.workflow.stages) {
+          if (!childStage.outputs.length && (childStage.kind === "agent" || childStage.artifact_key)) {
+            childProducedKeys.add(childStage.artifact_key ?? childStage.id);
+          }
+          for (const out of childStage.outputs) childProducedKeys.add(out.key);
+        }
+        for (const out of stage.outputs) {
+          const sourceKey = out.from ?? out.key;
+          if (!childProducedKeys.has(sourceKey)) {
+            errors.push(
+              `${prefix}A etapa "${stage.id}" exporta "${out.key}" a partir de "${sourceKey}", mas o sub-workflow "${childId}" não produz esse artefato.`,
+            );
+          }
+        }
+
+        // The same node can be valid on a short branch and exceed the depth limit on another.
+        const validationKey = JSON.stringify([...activeStack, childIdentity]);
+        if (!validatedNodes.has(validationKey)) {
+          validatedNodes.add(validationKey);
+          const childCheck = await this.validateReferences(
+            childEntry.workflow,
+            agentRegistry,
+            skillRegistry,
+            toolRegistry,
+            {
+              ...options,
+              entry: childEntry,
+              _activeStack: [...activeStack, childIdentity],
+              _activeLabels: [...activeLabels, childEntry.workflow.id],
+              _validatedNodes: validatedNodes,
+              _depth: depth + 1,
+              _pathPrefix: `${prefix}${stage.id} › ${childEntry.workflow.id}`,
+            },
+          );
+          errors.push(...childCheck.errors);
+        }
+        continue;
+      }
+      if (!stage.agent || !scopedAgents.has(stage.agent)) {
+        errors.push(`${prefix}A etapa "${stage.id}" referencia um agente inexistente "${stage.agent ?? "(ausente)"}"`);
       }
       for (const sub of stage.subagents) {
-        if (!agentRegistry.has(sub)) {
-          errors.push(`A etapa "${stage.id}" referencia um subagente inexistente "${sub}"`);
+        if (!scopedAgents.has(sub)) {
+          errors.push(`${prefix}A etapa "${stage.id}" referencia um subagente inexistente "${sub}"`);
         }
       }
       for (const skill of stage.skills) {
-        if (!skillRegistry.has(skill)) {
-          errors.push(`A etapa "${stage.id}" referencia uma skill obrigatória inexistente "${skill}"`);
+        if (!scopedSkills.has(skill)) {
+          errors.push(`${prefix}A etapa "${stage.id}" referencia uma skill obrigatória inexistente "${skill}"`);
         }
       }
       for (const optSkill of stage.optional_skills) {
-        if (!skillRegistry.has(optSkill)) {
-          errors.push(`A etapa "${stage.id}" referencia uma skill opcional inexistente "${optSkill}"`);
+        if (!scopedSkills.has(optSkill)) {
+          errors.push(`${prefix}A etapa "${stage.id}" referencia uma skill opcional inexistente "${optSkill}"`);
         }
       }
+      const skillIds = new Set([...stage.skills, ...stage.optional_skills]);
       const toolIds = new Set(stage.custom_tools);
       const mcpIds = new Set(stage.mcp_servers);
       const shouldValidateDefinitions = Boolean(options.validateToolDefinitions || options.validateMcpDefinitions);
       // Only explicit CLI validation reads definitions. Running a workflow stays lazy.
-      if (shouldValidateDefinitions && stage.agent && agentRegistry.has(stage.agent)) {
-        try {
-          const agent = await agentRegistry.loadAgent(stage.agent, { stageId: stage.id });
-          for (const id of agent.custom_tools) toolIds.add(id);
-          for (const id of agent.mcp_servers) mcpIds.add(id);
-        } catch (err) {
-          errors.push(`Etapa "${stage.id}", agente "${stage.agent}": ${err instanceof Error ? err.message : err}`);
-        }
-      }
-      for (const toolId of toolIds) {
-        const context = `Etapa "${stage.id}", agente "${stage.agent}"`;
-        const error = toolIdError(toolId);
-        if (error) {
-          errors.push(`${context}: ${error}`);
-        } else if (!toolRegistry?.has(toolId)) {
-          errors.push(`${context}: tool customizada inexistente "${toolId}".`);
-        } else if (options.validateToolDefinitions) {
+      if (shouldValidateDefinitions) {
+        for (const id of new Set([stage.agent, ...stage.subagents])) {
+          if (!id || !scopedAgents.has(id)) continue;
+          const context = `${prefix}Etapa "${stage.id}", agente "${id}"`;
           try {
-            await toolRegistry.loadTool(toolId, { stageId: stage.id });
+            const agent = await scopedAgents.loadAgent(id, { stageId: stage.id });
+            for (const skill of agent.default_skills) {
+              skillIds.add(skill);
+              if (!scopedSkills.has(skill)) errors.push(`${context}: skill inexistente "${skill}".`);
+            }
+            if (id === stage.agent) {
+              for (const tool of agent.custom_tools) toolIds.add(tool);
+              for (const server of agent.mcp_servers) mcpIds.add(server);
+            }
           } catch (err) {
             errors.push(`${context}: ${err instanceof Error ? err.message : err}`);
           }
         }
       }
+      if (shouldValidateDefinitions) {
+        for (const id of skillIds) {
+          if (!scopedSkills.has(id)) continue;
+          try {
+            await scopedSkills.loadSkill(id, { stageId: stage.id, trigger: "stage-required" });
+          } catch (err) {
+            errors.push(`${prefix}Etapa "${stage.id}", skill "${id}": ${err instanceof Error ? err.message : err}`);
+          }
+        }
+      }
+      for (const toolId of toolIds) {
+        const context = `${prefix}Etapa "${stage.id}", agente "${stage.agent}"`;
+        const error = toolIdError(toolId);
+        if (error) {
+          errors.push(`${context}: ${error}`);
+        } else if (!scopedTools?.has(toolId)) {
+          errors.push(`${context}: tool customizada inexistente "${toolId}".`);
+        } else if (options.validateToolDefinitions) {
+          try {
+            const tool = await scopedTools.loadTool(toolId, { stageId: stage.id });
+            const root = scopedTools.getScriptRoot(toolId);
+            if (root && tool.script) await resolveScriptInvocation({ script: tool.script, workingDirectory: root });
+          } catch (err) {
+            errors.push(`${context}, tool "${toolId}": ${err instanceof Error ? err.message : err}`);
+          }
+        }
+      }
       for (const mcpId of mcpIds) {
-        const context = `Etapa "${stage.id}", agente "${stage.agent}"`;
+        const context = `${prefix}Etapa "${stage.id}", agente "${stage.agent}"`;
         if (!mcpRegistry?.has(mcpId)) {
-          errors.push(`${context}: servidor MCP inexistente "${mcpId}".`);
+          errors.push(
+            `${context}: servidor MCP inexistente "${mcpId}". Configure [mcp_servers.${mcpId}] em ~/.devx/config.toml ou .devx/config.toml e rode devx validate.`,
+          );
         } else if (options.validateMcpDefinitions) {
           try {
             await mcpRegistry.loadServer(mcpId, { stageId: stage.id });
@@ -248,6 +767,23 @@ export class WorkflowRegistry {
             errors.push(`${context}: ${err instanceof Error ? err.message : err}`);
           }
         }
+      }
+    }
+
+    // Explicit validation also covers pinned dependencies not called by a stage.
+    if (options.validateToolDefinitions && entry?.dependencyEntries) {
+      for (const [id, child] of Object.entries(entry.dependencyEntries)) {
+        if (workflow.stages.some((stage) => stage.workflow === id) || !child.nodeKey) continue;
+        const check = await this.validateReferences(child.workflow, agentRegistry, skillRegistry, toolRegistry, {
+          ...options,
+          entry: child,
+          _activeStack: [...activeStack, child.nodeKey],
+          _activeLabels: [...activeLabels, child.workflow.id],
+          _validatedNodes: validatedNodes,
+          _depth: depth + 1,
+          _pathPrefix: `${prefix}dependencies › ${id}`,
+        });
+        errors.push(...check.errors);
       }
     }
 
@@ -274,17 +810,18 @@ export class WorkflowRegistry {
       : classifyTaskComplexity(task);
 
     if (options.workflowId) {
-      const explicit = this.get(options.workflowId);
-      if (!explicit) {
+      const explicitEntry = this.getEntry(options.workflowId);
+      if (!explicitEntry) {
         const available = this.list()
           .map((w) => w.id)
           .join(", ");
         throw new Error(`Workflow desconhecido "${options.workflowId}". Disponíveis: ${available || "(nenhum)"}`);
       }
       return {
-        workflow: explicit,
+        workflow: explicitEntry.workflow,
+        entry: explicitEntry,
         complexity: classified.complexity,
-        reason: `Workflow selecionado explicitamente "${explicit.id}"`,
+        reason: `Workflow selecionado explicitamente "${explicitEntry.workflow.id}"`,
       };
     }
 
@@ -293,24 +830,21 @@ export class WorkflowRegistry {
       throw new Error("Nenhum workflow TOML encontrado");
     }
 
-    let bestWorkflow: WorkflowDefinition | undefined;
-    let bestScore = -Infinity;
-    let bestReason = classified.reason;
-
-    for (const wf of candidates) {
-      const { score, matchedKeywords } = scoreRoute(task, classified.complexity, wf.routing);
-      if (score > bestScore) {
-        bestScore = score;
-        bestWorkflow = wf;
-        bestReason =
-          matchedKeywords.length > 0
-            ? `${classified.reason}. Palavras-chave encontradas: ${matchedKeywords.join(", ")}`
-            : `${classified.reason}. Rota por complexidade "${classified.complexity}"`;
-      }
+    const auto = selectAutomaticWorkflow(candidates, task, classified.complexity);
+    if (!auto.selected) {
+      throw new Error(
+        "Nenhum workflow elegível para roteamento automático. Informe um workflow com --workflow <id>.",
+      );
     }
 
+    const bestReason =
+      auto.matchedKeywords.length > 0
+        ? `${classified.reason}. Palavras-chave encontradas: ${auto.matchedKeywords.join(", ")}`
+        : `${classified.reason}. Rota por complexidade "${classified.complexity}"`;
+
     return {
-      workflow: bestWorkflow!,
+      workflow: auto.selected,
+      entry: this.getEntry(auto.selected.id),
       complexity: classified.complexity,
       reason: bestReason,
     };

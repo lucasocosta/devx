@@ -187,11 +187,17 @@ export const StagePipeline: React.FC<StagePipelineProps> = ({
                   {stage.title}
                 </Text>{" "}
                 <Text dimColor>
-                  ({stage.kind === "script" ? "script" : `agente: ${stage.agent}`}
-                  {stage.kind !== "script" && (stage.model || stage.reasoningEffort)
+                  ({stage.kind === "script"
+                    ? "script"
+                    : stage.kind === "workflow"
+                      ? `workflow: ${stage.agent}`
+                      : `agente: ${stage.agent}`}
+                  {stage.kind !== "script" && stage.kind !== "workflow" && (stage.model || stage.reasoningEffort)
                     ? `, modelo: ${stage.model ?? "auto"}`
                     : ""}
-                  {stage.kind !== "script" && stage.reasoningEffort ? ` (${stage.reasoningEffort})` : ""}
+                  {stage.kind !== "script" && stage.kind !== "workflow" && stage.reasoningEffort
+                    ? ` (${stage.reasoningEffort})`
+                    : ""}
                   {stage.attempt ? `, tentativa #${stage.attempt}` : ""}
                   {stage.gate === "approval" ? ", aprovação humana" : ""})
                 </Text>

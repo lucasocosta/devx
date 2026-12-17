@@ -84,6 +84,7 @@ export function createCopilotScriptTool(tool, ctx) {
                     label: `tool:${tool.id}`,
                     command: tool.command,
                     script: tool.script,
+                    scriptRoot: ctx.scriptRoot,
                     args: tool.args,
                     workingDirectory: ctx.workingDirectory,
                     stdin: stdinPayload,
@@ -171,6 +172,7 @@ export function buildCopilotSessionOptions(request, options = {}) {
         const executor = request.scriptExecutor ?? new LocalScriptExecutor();
         toolDefs = customTools.map((tool) => createCopilotScriptTool(tool, {
             workingDirectory: request.sandbox.workingDirectory,
+            scriptRoot: request.customToolScriptRoots?.[tool.id],
             workflowId: request.workflowId,
             stageId: request.stageId,
             agentId: request.agent.id,

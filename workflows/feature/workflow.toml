@@ -3,6 +3,9 @@ name = "Entrega de Funcionalidade"
 description = "Fluxo balanceado: análise do repositório, plano aprovado pelo humano, implementação, ciclo de testes automatizados e code review."
 version = "1.0"
 
+[dependencies]
+verify-and-test = "builtin:verify-and-test"
+
 [routing]
 complexities = ["standard"]
 keywords = ["feature", "funcionalidade", "implement", "implementar", "add", "adicionar", "criar", "endpoint", "component", "componente"]
@@ -52,23 +55,26 @@ Feedback ou falhas de teste para corrigir (se houver):
 
 [[stages]]
 id = "test"
+kind = "workflow"
 title = "Testar e Verificar"
-description = "Cria e executa testes automatizados para validar a implementação."
-agent = "tester"
-skills = ["automated-testing"]
-artifact_key = "test_report"
+description = "Executa o sub-workflow reutilizável verify-and-test para validar a implementação."
+workflow = "verify-and-test"
 gate = "none"
 max_attempts = 3
 on_fail = "implement"
-prompt_template = """
-Valide a implementação com testes automatizados rápidos e determinísticos (relatório em português do Brasil).
 
-Tarefa: {{task}}
-Plano: {{artifacts.plan}}
-Implementação: {{artifacts.implementation}}
+[[stages.inputs]]
+key = "plan"
+inject = "inline"
 
-Se algum teste falhar ou faltar cobertura relevante, reporte diagnósticos concretos e inclua STATUS: FAIL.
-"""
+[[stages.inputs]]
+key = "implementation"
+inject = "inline"
+
+[[stages.outputs]]
+key = "test_report"
+from = "test_report"
+required = true
 
 [[stages]]
 id = "review"

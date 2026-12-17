@@ -115,16 +115,24 @@ export async function writeWorkspaceArtifact(absolutePath, workingDirectory, con
         await file.close();
     }
 }
-export async function assertWorkspaceRegularFile(workingDirectory, targetPath, label = "script") {
+export async function assertRegularFileUnderRoot(rootDir, targetPath, label = "script") {
     if (!targetPath.trim() || isReservedWorkspacePath(targetPath)) {
-        throw new Error(`Caminho inválido (${label}): "${targetPath}" deve ser relativo ao diretório de trabalho.`);
+        throw new Error(`Caminho inválido (${label}): "${targetPath}" deve ser relativo ao diretório raiz.`);
     }
-    const safePath = await assertPathWithinRoot(workingDirectory, targetPath.replaceAll("\\", "/"), label);
+    const root = path.resolve(rootDir);
+    const rootStat = await lstat(root);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+        throw new Error(`Diretório raiz inválido ou inseguro (${label}): "${root}".`);
+    }
+    const safePath = await assertPathWithinRoot(root, targetPath.replaceAll("\\", "/"), label);
     const stat = await lstat(safePath);
     if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink > 1) {
         throw new Error(`Arquivo inválido ou inseguro (${label}): "${targetPath}".`);
     }
     return safePath;
+}
+export async function assertWorkspaceRegularFile(workingDirectory, targetPath, label = "script") {
+    return assertRegularFileUnderRoot(workingDirectory, targetPath, label);
 }
 export async function readArtifactFileIfExists(filePath, workingDirectory) {
     const safePath = await assertPathWithinRoot(workingDirectory, filePath, "leitura");

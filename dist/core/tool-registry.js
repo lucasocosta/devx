@@ -1,4 +1,4 @@
-import { readdir } from "node:fs/promises";
+import { readResourceDirectory } from "./resource-directory.js";
 import path from "node:path";
 import { ToolIdSchema, ToolDefinitionSchema } from "./schemas.js";
 import { parseTomlFile } from "./toml.js";
@@ -43,58 +43,75 @@ export function toolIdError(id) {
 }
 const MAX_TOOL_ARGS_JSON_BYTES = 64 * 1024;
 /**
- * Lazy on-demand registry for custom script tools (`tools/<id>.toml`, `.devx/tools/<id>.toml`).
+ * Lazy on-demand registry for custom script tools (`tools/<id>.toml`).
  * Discovery indexes filenames only without reading or parsing TOML bodies until a stage needs them.
  */
 export class ToolRegistry {
+    privateDir;
     directories;
+    scriptRootsByDir;
     discoveredPaths = new Map();
+    discoveredScriptRoots = new Map();
     cache = new Map();
     loadEvents = [];
     diskReadCount = 0;
     discovery;
     pending = new Map();
-    discoveryErrors = new Set();
-    getDiscoveryErrors() {
-        return [...this.discoveryErrors].sort();
+    discoveryErrors = new Map();
+    getDiscoveryErrors(directory) {
+        return [...this.discoveryErrors].filter(([, dir]) => !directory || dir === directory)
+            .map(([error]) => error).sort();
     }
-    constructor(directories) {
+    constructor(directories, scriptRootsByDir, privateDir) {
+        this.privateDir = privateDir;
         this.directories = directories.map((dir) => path.resolve(dir));
+        this.scriptRootsByDir = new Map(Object.entries(scriptRootsByDir ?? {}).map(([dir, root]) => [path.resolve(dir), path.resolve(root)]));
+    }
+    getDirectories() {
+        return [...this.directories];
+    }
+    getScriptRootsByDir() {
+        return Object.fromEntries(this.scriptRootsByDir.entries());
+    }
+    getScriptRoot(id) {
+        return this.discoveredScriptRoots.get(id);
     }
     discover() {
-        this.discovery = this.scanDirectories();
+        this.discovery ??= this.scanDirectories().finally(() => { this.discovery = undefined; });
         return this.discovery;
     }
+    discovered = false;
     async scanDirectories() {
+        this.discovered = false;
         this.pending.clear();
         this.discoveredPaths.clear();
+        this.discoveredScriptRoots.clear();
         this.cache.clear();
         this.discoveryErrors.clear();
         this.loadEvents.length = 0;
         this.diskReadCount = 0;
         for (const rootDir of this.directories) {
-            let entries;
-            try {
-                entries = await readdir(rootDir, { withFileTypes: true });
-            }
-            catch {
-                continue;
-            }
+            const isPrivate = rootDir === this.privateDir;
+            const entries = await readResourceDirectory(rootDir, isPrivate);
+            const scriptRoot = this.scriptRootsByDir.get(rootDir);
             for (const entry of entries) {
                 if (!entry.isFile() || !entry.name.endsWith(".toml"))
                     continue;
                 const id = entry.name.slice(0, -".toml".length);
                 const error = toolIdError(id);
                 if (error) {
-                    this.discoveryErrors.add(`${error} (${path.join(rootDir, entry.name)})`);
+                    this.discoveryErrors.set(`${error} (${path.join(rootDir, entry.name)})`, rootDir);
                     continue;
                 }
                 this.discoveredPaths.set(id, path.join(rootDir, entry.name));
+                this.discoveredScriptRoots.set(id, scriptRoot);
             }
         }
+        this.discovered = true;
     }
     async ensureDiscovered() {
-        await (this.discovery ?? this.discover());
+        if (!this.discovered)
+            await this.discover();
     }
     listAvailableIds() {
         return Array.from(this.discoveredPaths.keys()).sort();

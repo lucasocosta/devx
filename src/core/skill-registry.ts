@@ -1,4 +1,5 @@
-import { open, readdir, readFile, stat } from "node:fs/promises";
+import { readResourceDirectory } from "./resource-directory.js";
+import { open, lstat, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import type { SkillProvider, SkillProviderDescriptor } from "@microsoft/copilot-sdk";
 import { SkillMetadataSchema, type LoadedSkill, type SkillMetadata } from "./schemas.js";
@@ -177,34 +178,44 @@ export class SkillRegistry {
   private readonly loadedCache = new Map<string, LoadedSkill>();
   private readonly loadEvents: LoadedResourceEvent[] = [];
   private discovered = false;
+  private discovery?: Promise<void>;
   private diskBodyReads = 0;
 
-  constructor(directories: string[]) {
+  constructor(directories: string[], private readonly privateDir?: string) {
     this.directories = directories.map((dir) => path.resolve(dir));
+  }
+
+  getDirectories(): string[] {
+    return [...this.directories];
   }
 
   /**
    * Discovers skill folders without reading any SKILL.md content.
-   * Later directories take precedence over earlier ones (project overrides built-in).
+   * Later directories take precedence over earlier ones (private overrides shared).
    */
-  async discover(): Promise<void> {
+  discover(): Promise<void> {
+    this.discovery ??= this.scan().finally(() => { this.discovery = undefined; });
+    return this.discovery;
+  }
+
+  private async scan(): Promise<void> {
+    this.discovered = false;
     this.loadedCache.clear();
     this.descriptorCache.clear();
     this.index.clear();
     for (const rootDir of this.directories) {
-      let entries;
-      try {
-        entries = await readdir(rootDir, { withFileTypes: true });
-      } catch {
-        continue;
-      }
+      const isPrivate = rootDir === this.privateDir;
+      const entries = await readResourceDirectory(rootDir, isPrivate);
 
       for (const entry of entries) {
         if (!entry.isDirectory()) continue;
         const skillDir = path.join(rootDir, entry.name);
         const skillFile = path.join(skillDir, "SKILL.md");
         try {
-          const info = await stat(skillFile);
+          const info = await (isPrivate ? lstat(skillFile) : stat(skillFile));
+          if (isPrivate && (!info.isFile() || info.nlink > 1)) {
+            throw new Error(`Skill privada inválida ou insegura: "${skillFile}".`);
+          }
           if (info.isFile()) {
             this.index.set(entry.name, {
               id: entry.name,
@@ -212,8 +223,8 @@ export class SkillRegistry {
               filePath: skillFile,
             });
           }
-        } catch {
-          // Directory without SKILL.md is ignored.
+        } catch (err) {
+          if (isPrivate || (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
         }
       }
     }

@@ -1,0 +1,49 @@
+id = "verify-and-test"
+name = "Verificação e Testes Automatizados"
+description = "Workflow reutilizável para criar e executar testes automatizados, validar critérios de aceite e produzir relatório de verificação (pode rodar sozinho com -w verify-and-test ou como sub-workflow)."
+version = "1.0"
+
+[[stages]]
+id = "test"
+title = "Testar e Verificar"
+description = "Cria e executa testes automatizados rápidos e determinísticos para validar a implementação."
+agent = "tester"
+skills = ["automated-testing"]
+gate = "none"
+max_attempts = 1
+prompt_template = """
+Valide a implementação com testes automatizados rápidos e determinísticos (relatório em português do Brasil).
+
+Tarefa: {{task}}
+
+Se algum critério de aceite ou teste falhar, ou faltar cobertura relevante, reporte diagnósticos concretos e inclua STATUS: FAIL.
+"""
+
+[[stages.inputs]]
+key = "spec"
+label = "Especificação (Critérios de Aceite)"
+inject = "path"
+required = false
+
+[[stages.inputs]]
+key = "plan"
+label = "Plano"
+inject = "inline"
+required = false
+
+[[stages.inputs]]
+key = "tasks"
+label = "Lista de Tarefas"
+inject = "path"
+required = false
+
+[[stages.inputs]]
+key = "implementation"
+label = "Resumo da Implementação"
+inject = "inline"
+required = false
+
+[[stages.outputs]]
+key = "test_report"
+mode = "capture"
+required = true

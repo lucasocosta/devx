@@ -1,4 +1,4 @@
-import { scoreRoute } from "../../core/workflow-registry.js";
+import { selectAutomaticWorkflow } from "../../core/workflow-registry.js";
 import { complexityLabels } from "../../core/labels.js";
 import React from "react";
 import { Box, Text } from "ink";
@@ -58,11 +58,17 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   const matchedWorkflow =
     selectedWorkflowChoice !== "auto"
       ? availableWorkflows.find((w) => w.id === selectedWorkflowChoice)
-      : detectedComplexity
-        ? [...availableWorkflows].sort((a, b) =>
-            scoreRoute(taskDraft, detectedComplexity, b).score - scoreRoute(taskDraft, detectedComplexity, a).score,
-          )[0]
-        : availableWorkflows[0];
+      : selectAutomaticWorkflow(
+          availableWorkflows.map((w) => ({
+            ...w,
+            routing:
+              w.complexities.length > 0
+                ? { complexities: w.complexities, keywords: w.keywords, priority: w.priority }
+                : undefined,
+          })),
+          taskDraft,
+          detectedComplexity,
+        ).selected;
 
   const gateCount =
     matchedWorkflow?.stages?.filter((s) => s.gate === "approval").length ?? 0;
@@ -139,7 +145,11 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                   {" "}{matchedWorkflow.id}{" "}
                 </Text>
                 <Text color="magenta">
-                  ({detectedComplexity ? complexityLabels[detectedComplexity] : matchedWorkflow.complexities.map((c) => complexityLabels[c]).join("/")})
+                  ({matchedWorkflow.complexities.length === 0
+                    ? "manual"
+                    : detectedComplexity
+                      ? complexityLabels[detectedComplexity]
+                      : matchedWorkflow.complexities.map((c) => complexityLabels[c]).join("/")})
                 </Text>
               </Text>
               <Text dimColor wrap="truncate-end">
@@ -173,7 +183,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
             )}
           </>
         ) : (
-          <Text dimColor>Nenhum workflow TOML encontrado.</Text>
+          <Text dimColor>{availableWorkflows.length ? "Selecione um workflow manualmente." : "Nenhum workflow TOML encontrado."}</Text>
         )}
 
         <Box marginTop={initialArtifacts || fromStage ? 0 : 1} justifyContent="space-between" gap={2}>

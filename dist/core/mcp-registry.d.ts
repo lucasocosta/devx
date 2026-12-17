@@ -32,7 +32,7 @@ export declare function resolveMcpServerForSdk(serverId: string, definition: Mcp
 /**
  * Lazy on-demand registry for MCP servers configured in:
  * 1. `~/.devx/config.toml` and `<cwd>/.devx/config.toml` under `[mcp_servers.<id>]`
- * 2. Standalone TOML files under `mcp/<id>.toml` and `.devx/mcp/<id>.toml` (filenames indexed lazily)
+ * 2. Standalone TOML files in explicitly configured directories (filenames indexed lazily)
  */
 export declare class McpRegistry {
     private readonly workingDirectory;

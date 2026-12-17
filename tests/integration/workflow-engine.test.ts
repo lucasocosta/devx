@@ -29,7 +29,7 @@ describe("WorkflowEngine full orchestration flows", () => {
         "implement#1": {
           output: "Implemented export service (missing edge case).",
         },
-        "test#1": {
+        "test#1/verify-and-test/test#1": {
           status: "failed",
           error: "Expected empty CSV to include header row",
           output: "STATUS: FAIL - empty CSV edge case failed",
@@ -40,7 +40,7 @@ describe("WorkflowEngine full orchestration flows", () => {
             output: "Fixed empty CSV header handling.",
           };
         },
-        "test#2": {
+        "test#2/verify-and-test/test#1": {
           status: "passed",
           output: "STATUS: PASS - 14/14 tests passed in 180ms",
         },

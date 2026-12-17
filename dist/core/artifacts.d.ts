@@ -24,6 +24,7 @@ export declare function resolveWorkspaceArtifactPath(template: string, context: 
     relativePath: string;
 }>;
 export declare function writeWorkspaceArtifact(absolutePath: string, workingDirectory: string, content: string): Promise<void>;
+export declare function assertRegularFileUnderRoot(rootDir: string, targetPath: string, label?: string): Promise<string>;
 export declare function assertWorkspaceRegularFile(workingDirectory: string, targetPath: string, label?: string): Promise<string>;
 export declare function readArtifactFileIfExists(filePath: string, workingDirectory: string): Promise<string | undefined>;
 /** Match complete headings outside Markdown code fences, allowing numbering and accents. */

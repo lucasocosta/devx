@@ -1,17 +1,40 @@
 import { type WorkflowDefinition } from "./schemas.js";
 import type { TaskComplexity } from "./types.js";
-import type { AgentRegistry } from "./agent-registry.js";
+import { AgentRegistry } from "./agent-registry.js";
 import type { McpRegistry } from "./mcp-registry.js";
-import type { SkillRegistry } from "./skill-registry.js";
-import { type ToolRegistry } from "./tool-registry.js";
+import { SkillRegistry } from "./skill-registry.js";
+import { ToolRegistry } from "./tool-registry.js";
+import type { WorkflowStore } from "./workflow-store.js";
+export type WorkflowSourceKind = "builtin" | "installed" | "custom-dir";
+export declare const MAX_WORKFLOW_DEPTH = 5;
+export interface ResolvedWorkflowEntry {
+    workflow: WorkflowDefinition;
+    filePath: string;
+    rootDir: string;
+    isFolderBundle: boolean;
+    scriptRoot?: string;
+    privateAgentDir?: string;
+    privateSkillDir?: string;
+    privateToolDir?: string;
+    sourceKind: WorkflowSourceKind;
+    nodeKey?: string;
+    /** Exact resolved child entries by dependency ID (populated by WorkflowStore in Fase 3). */
+    dependencyEntries?: Record<string, ResolvedWorkflowEntry>;
+}
 export interface WorkflowReferenceValidationResult {
     valid: boolean;
     errors: string[];
 }
 export interface AdaptiveSelectionResult {
     workflow: WorkflowDefinition;
+    entry?: ResolvedWorkflowEntry;
     complexity: TaskComplexity;
     reason: string;
+}
+export interface ScopedWorkflowRegistries {
+    agentRegistry: AgentRegistry;
+    skillRegistry: SkillRegistry;
+    toolRegistry?: ToolRegistry;
 }
 export declare function classifyTaskComplexity(task: string): {
     complexity: TaskComplexity;
@@ -25,24 +48,79 @@ export declare function scoreRoute(task: string, complexity: TaskComplexity, rou
     score: number;
     matchedKeywords: string[];
 };
+export interface AutomaticRouteCandidate {
+    id: string;
+    routing?: {
+        complexities: TaskComplexity[];
+        keywords?: string[];
+        priority?: number;
+    };
+}
+/**
+ * Shared automatic workflow selector used by both WorkflowRegistry and ComposeView.
+ * Workflows without `routing` (or with empty complexities) are manual-only and excluded.
+ */
+export declare function selectAutomaticWorkflow<T extends AutomaticRouteCandidate>(candidates: readonly T[], task: string, complexity?: TaskComplexity): {
+    selected?: T;
+    matchedKeywords: string[];
+    score: number;
+};
 export declare class WorkflowRegistry {
     private readonly directories;
-    private readonly workflows;
+    private readonly builtinDirs;
+    private readonly workflowStore?;
+    private discovery?;
+    private builtins;
+    private workflows;
+    private readonly scopedAgents;
+    private readonly scopedSkills;
+    private readonly scopedTools;
     private discovered;
-    constructor(directories: string[]);
+    constructor(directories: string[], options?: {
+        builtinDirs?: string[];
+        workflowStore?: WorkflowStore;
+    });
+    getDirectories(): string[];
     discover(): Promise<void>;
+    private scan;
+    retainForRun(entry?: ResolvedWorkflowEntry): Promise<(() => Promise<void>) | undefined>;
     ensureDiscovered(): Promise<void>;
     list(): WorkflowDefinition[];
+    listEntries(): ResolvedWorkflowEntry[];
     get(id: string): WorkflowDefinition | undefined;
+    getEntry(id: string): ResolvedWorkflowEntry | undefined;
     getFilePath(id: string): string | undefined;
     /**
-     * Validates that every agent, subagent, skill, custom tool, and MCP server referenced in a TOML workflow
-     * exists in the discovered registries — without eagerly loading their full bodies!
+     * Resolves a child workflow referenced by a `kind = "workflow"` stage.
+     * Prefers exact edge resolution (`parentEntry.dependencyEntries`) when installed via lockfile,
+     * supports `builtin:<id>` declarations, and falls back to active workflows by ID.
+     */
+    resolveChildWorkflowEntry(parentEntry: ResolvedWorkflowEntry | undefined, childWorkflowId: string): ResolvedWorkflowEntry | undefined;
+    /**
+     * Checks recursively whether a workflow (or any composed descendant) contains
+     * `kind = "script"` stages or `before`/`after` hooks.
+     */
+    workflowTreeHasScriptsOrHooks(entry: ResolvedWorkflowEntry | undefined, visited?: Set<string>): boolean;
+    /**
+     * Returns resource registries scoped to a workflow bundle.
+     * When the workflow has no private resource directories, returns the shared base registries
+     * directly so lazy caches and telemetry remain intact.
+     */
+    resolveScopedRegistries(entry: ResolvedWorkflowEntry | undefined, base: ScopedWorkflowRegistries): ScopedWorkflowRegistries;
+    /**
+     * Validates that every agent, subagent, skill, custom tool, MCP server, and composed sub-workflow
+     * referenced in a TOML workflow exists in the discovered registries — without eagerly loading full bodies!
      */
     validateReferences(workflow: WorkflowDefinition, agentRegistry: AgentRegistry, skillRegistry: SkillRegistry, toolRegistry?: ToolRegistry, options?: {
         validateToolDefinitions?: boolean;
         mcpRegistry?: McpRegistry;
         validateMcpDefinitions?: boolean;
+        entry?: ResolvedWorkflowEntry;
+        _activeStack?: string[];
+        _activeLabels?: string[];
+        _validatedNodes?: Set<string>;
+        _depth?: number;
+        _pathPrefix?: string;
     }): Promise<WorkflowReferenceValidationResult>;
     /**
      * Adaptively picks the best TOML workflow for a task, or resolves an explicit workflow ID.

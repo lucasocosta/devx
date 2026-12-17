@@ -77,6 +77,7 @@ function combineAbortSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | un
 
 export interface CopilotScriptToolContext {
   workingDirectory: string;
+  scriptRoot?: string;
   workflowId: string;
   stageId: string;
   agentId: string;
@@ -137,6 +138,7 @@ export function createCopilotScriptTool(
           label: `tool:${tool.id}`,
           command: tool.command,
           script: tool.script,
+          scriptRoot: ctx.scriptRoot,
           args: tool.args,
           workingDirectory: ctx.workingDirectory,
           stdin: stdinPayload,
@@ -245,6 +247,7 @@ export function buildCopilotSessionOptions(
     toolDefs = customTools.map((tool) =>
       createCopilotScriptTool(tool, {
         workingDirectory: request.sandbox.workingDirectory,
+        scriptRoot: request.customToolScriptRoots?.[tool.id],
         workflowId: request.workflowId,
         stageId: request.stageId,
         agentId: request.agent.id,

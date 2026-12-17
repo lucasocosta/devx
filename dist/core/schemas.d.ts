@@ -9,6 +9,7 @@ export declare const GateModeSchema: z.ZodDefault<z.ZodEnum<{
     approval: "approval";
 }>>;
 export declare const AgentIdSchema: z.ZodString;
+export declare const WorkflowIdSchema: z.ZodString;
 export declare const ToolIdSchema: z.ZodString;
 export declare const McpServerIdSchema: z.ZodString;
 export declare const ArtifactKeySchema: z.ZodString;
@@ -102,6 +103,7 @@ export declare const WorkflowArtifactsConfigSchema: z.ZodObject<{
 export type WorkflowArtifactsConfig = z.infer<typeof WorkflowArtifactsConfigSchema>;
 export declare const StageArtifactInputSchema: z.ZodObject<{
     key: z.ZodString;
+    as: z.ZodOptional<z.ZodString>;
     inject: z.ZodDefault<z.ZodEnum<{
         path: "path";
         inline: "inline";
@@ -112,6 +114,7 @@ export declare const StageArtifactInputSchema: z.ZodObject<{
 export type StageArtifactInput = z.infer<typeof StageArtifactInputSchema>;
 export declare const StageArtifactOutputSchema: z.ZodObject<{
     key: z.ZodString;
+    from: z.ZodOptional<z.ZodString>;
     path: z.ZodOptional<z.ZodString>;
     mode: z.ZodDefault<z.ZodEnum<{
         file: "file";
@@ -125,8 +128,14 @@ export type StageArtifactOutput = z.infer<typeof StageArtifactOutputSchema>;
 export declare const StageKindSchema: z.ZodDefault<z.ZodEnum<{
     script: "script";
     agent: "agent";
+    workflow: "workflow";
 }>>;
 export type StageKind = z.infer<typeof StageKindSchema>;
+export declare const WorkflowGatePolicySchema: z.ZodDefault<z.ZodEnum<{
+    inherit: "inherit";
+    skip: "skip";
+}>>;
+export type WorkflowGatePolicy = z.infer<typeof WorkflowGatePolicySchema>;
 export declare const EnvVarNameSchema: z.ZodString;
 export declare const McpStdioServerSchema: z.ZodObject<{
     tools: z.ZodOptional<z.ZodArray<z.ZodString>>;
@@ -238,9 +247,15 @@ export declare const WorkflowStageSchema: z.ZodObject<{
     kind: z.ZodDefault<z.ZodEnum<{
         script: "script";
         agent: "agent";
+        workflow: "workflow";
     }>>;
     title: z.ZodString;
     description: z.ZodOptional<z.ZodString>;
+    workflow: z.ZodOptional<z.ZodString>;
+    gates: z.ZodDefault<z.ZodEnum<{
+        inherit: "inherit";
+        skip: "skip";
+    }>>;
     agent: z.ZodOptional<z.ZodString>;
     subagents: z.ZodDefault<z.ZodArray<z.ZodString>>;
     skills: z.ZodDefault<z.ZodArray<z.ZodString>>;
@@ -256,6 +271,7 @@ export declare const WorkflowStageSchema: z.ZodObject<{
     artifact_key: z.ZodOptional<z.ZodString>;
     inputs: z.ZodDefault<z.ZodArray<z.ZodObject<{
         key: z.ZodString;
+        as: z.ZodOptional<z.ZodString>;
         inject: z.ZodDefault<z.ZodEnum<{
             path: "path";
             inline: "inline";
@@ -265,6 +281,7 @@ export declare const WorkflowStageSchema: z.ZodObject<{
     }, z.core.$strip>>>;
     outputs: z.ZodDefault<z.ZodArray<z.ZodObject<{
         key: z.ZodString;
+        from: z.ZodOptional<z.ZodString>;
         path: z.ZodOptional<z.ZodString>;
         mode: z.ZodDefault<z.ZodEnum<{
             file: "file";
@@ -327,7 +344,7 @@ export declare const WorkflowDefinitionSchema: z.ZodObject<{
     artifacts: z.ZodOptional<z.ZodObject<{
         dir: z.ZodDefault<z.ZodString>;
     }, z.core.$strip>>;
-    routing: z.ZodObject<{
+    routing: z.ZodOptional<z.ZodObject<{
         complexities: z.ZodArray<z.ZodEnum<{
             simple: "simple";
             standard: "standard";
@@ -335,15 +352,22 @@ export declare const WorkflowDefinitionSchema: z.ZodObject<{
         }>>;
         keywords: z.ZodDefault<z.ZodArray<z.ZodString>>;
         priority: z.ZodDefault<z.ZodNumber>;
-    }, z.core.$strip>;
+    }, z.core.$strip>>;
+    dependencies: z.ZodDefault<z.ZodPipe<z.ZodUnknown, z.ZodRecord<z.ZodString, z.ZodString>>>;
     stages: z.ZodArray<z.ZodObject<{
         id: z.ZodString;
         kind: z.ZodDefault<z.ZodEnum<{
             script: "script";
             agent: "agent";
+            workflow: "workflow";
         }>>;
         title: z.ZodString;
         description: z.ZodOptional<z.ZodString>;
+        workflow: z.ZodOptional<z.ZodString>;
+        gates: z.ZodDefault<z.ZodEnum<{
+            inherit: "inherit";
+            skip: "skip";
+        }>>;
         agent: z.ZodOptional<z.ZodString>;
         subagents: z.ZodDefault<z.ZodArray<z.ZodString>>;
         skills: z.ZodDefault<z.ZodArray<z.ZodString>>;
@@ -359,6 +383,7 @@ export declare const WorkflowDefinitionSchema: z.ZodObject<{
         artifact_key: z.ZodOptional<z.ZodString>;
         inputs: z.ZodDefault<z.ZodArray<z.ZodObject<{
             key: z.ZodString;
+            as: z.ZodOptional<z.ZodString>;
             inject: z.ZodDefault<z.ZodEnum<{
                 path: "path";
                 inline: "inline";
@@ -368,6 +393,7 @@ export declare const WorkflowDefinitionSchema: z.ZodObject<{
         }, z.core.$strip>>>;
         outputs: z.ZodDefault<z.ZodArray<z.ZodObject<{
             key: z.ZodString;
+            from: z.ZodOptional<z.ZodString>;
             path: z.ZodOptional<z.ZodString>;
             mode: z.ZodDefault<z.ZodEnum<{
                 file: "file";

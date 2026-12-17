@@ -4,7 +4,7 @@ import type { McpRegistry } from "./mcp-registry.js";
 import type { SkillRegistry } from "./skill-registry.js";
 import type { ToolRegistry } from "./tool-registry.js";
 import type { ArtifactRecord, HarnessEventListener, HumanApprovalHandler, TaskComplexity, WorkflowRunState } from "./types.js";
-import type { WorkflowRegistry } from "./workflow-registry.js";
+import { type WorkflowRegistry } from "./workflow-registry.js";
 import type { AgentRuntime } from "../runtime/agent-runtime.js";
 import { type ScriptExecutor } from "./script-executor.js";
 import type { ExecutionSandbox } from "../sandbox/sandbox.js";
@@ -92,4 +92,6 @@ export declare class WorkflowEngine {
     private running;
     run(options: WorkflowRunOptions): Promise<WorkflowRunState>;
     private runWorkflow;
+    private executeSelection;
+    private executeWorkflowFrame;
 }

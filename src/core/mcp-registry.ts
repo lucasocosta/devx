@@ -124,7 +124,7 @@ export function resolveMcpServerForSdk(
 /**
  * Lazy on-demand registry for MCP servers configured in:
  * 1. `~/.devx/config.toml` and `<cwd>/.devx/config.toml` under `[mcp_servers.<id>]`
- * 2. Standalone TOML files under `mcp/<id>.toml` and `.devx/mcp/<id>.toml` (filenames indexed lazily)
+ * 2. Standalone TOML files in explicitly configured directories (filenames indexed lazily)
  */
 export class McpRegistry {
   private readonly workingDirectory: string;
@@ -143,12 +143,7 @@ export class McpRegistry {
   constructor(options: McpRegistryOptions) {
     this.workingDirectory = path.resolve(options.workingDirectory);
     this.homeDir = options.homeDir ?? os.homedir();
-    this.directories = (
-      options.directories ?? [
-        path.join(this.workingDirectory, "mcp"),
-        path.join(this.workingDirectory, ".devx", "mcp"),
-      ]
-    ).map((dir) => path.resolve(dir));
+    this.directories = (options.directories ?? []).map((dir) => path.resolve(dir));
     this.preconfiguredServers = options.configServers;
   }
 

@@ -79,7 +79,11 @@ describe("MCP Servers (Fase 4)", () => {
   it("rastreia a origem por ID, respeita precedência e compartilha a descoberta inicial", async () => {
     const homeDir = await makeTempDir("devx-home-");
     const cwd = await makeTempDir("devx-proj-");
-    const registry = new McpRegistry({ workingDirectory: cwd, homeDir });
+    const registry = new McpRegistry({
+      workingDirectory: cwd,
+      homeDir,
+      directories: [path.join(cwd, ".devx", "mcp")],
+    });
     await registry.discover();
     expect(registry.listAvailableIds()).toEqual([]);
     await saveDevxConfig(homeDir, { mcp_servers: {
@@ -96,7 +100,14 @@ describe("MCP Servers (Fase 4)", () => {
     for (const dir of ["mcp", ".devx/mcp"]) {
       await mkdir(path.join(cwd, dir), { recursive: true });
       await writeFile(path.join(cwd, dir, "api.toml"), `command = "${dir}"`);
-      const fresh = new McpRegistry({ workingDirectory: cwd, homeDir });
+      // Default McpRegistry ignores standalone local mcp/ directories unless explicitly passed.
+      const defaultRegistry = new McpRegistry({ workingDirectory: cwd, homeDir });
+      expect(await defaultRegistry.loadServer("api", { stageId: "a" })).toMatchObject({ command: "local" });
+      const fresh = new McpRegistry({
+        workingDirectory: cwd,
+        homeDir,
+        directories: [path.join(cwd, "mcp"), path.join(cwd, ".devx", "mcp")],
+      });
       const results = await Promise.all(["a", "b"].map(stageId => fresh.loadServer("api", { stageId })));
       expect(results[0]).toMatchObject({ command: dir });
       expect(results[0]).toBe(results[1]);
@@ -262,7 +273,11 @@ url = "https://mismatch.example.com/mcp"
       "utf8",
     );
 
-    const registry = new McpRegistry({ workingDirectory: cwd, homeDir });
+    const registry = new McpRegistry({
+      workingDirectory: cwd,
+      homeDir,
+      directories: [path.join(cwd, ".devx", "mcp")],
+    });
     await registry.discover();
 
     expect(registry.getFileDiskReadCount()).toBe(0);

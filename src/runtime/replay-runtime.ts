@@ -10,6 +10,7 @@ import type {
 
 export interface RecordedStageInteraction {
   key: string;
+  callPath?: string;
   workflowId: string;
   stageId: string;
   attempt: number;
@@ -20,7 +21,7 @@ export interface RecordedStageInteraction {
 }
 
 export interface CassetteFile {
-  version: 1;
+  version: 1 | 2;
   recordedAt: string;
   interactions: RecordedStageInteraction[];
 }
@@ -46,6 +47,7 @@ export class RecordReplayRuntime implements AgentRuntime {
   private recordedInteractions: RecordedStageInteraction[] = [];
   private replayMap = new Map<string, RecordedStageInteraction>();
   private loaded = false;
+  private replayVersion?: CassetteFile["version"];
 
   constructor(options: RecordReplayRuntimeOptions) {
     this.mode = options.mode;
@@ -60,6 +62,7 @@ export class RecordReplayRuntime implements AgentRuntime {
   }
 
   async start(): Promise<void> {
+    this.loaded = false;
     if (this.mode === "record") {
       this.recordedInteractions = [];
       await this.innerRuntime?.start?.();
@@ -69,8 +72,15 @@ export class RecordReplayRuntime implements AgentRuntime {
 
     const raw = await readFile(this.cassettePath, "utf8");
     const cassette = JSON.parse(raw) as CassetteFile;
+    if (cassette.version !== 1 && cassette.version !== 2) {
+      throw new Error(`Versão de cassette não suportada (${String((cassette as { version?: unknown }).version)}) em ${this.cassettePath}.`);
+    }
+    this.replayVersion = cassette.version;
     this.replayMap.clear();
     for (const item of cassette.interactions) {
+      if (this.replayMap.has(item.key)) {
+        throw new Error(`Chave duplicada "${item.key}" no cassette ${this.cassettePath}.`);
+      }
       this.replayMap.set(item.key, item);
     }
     this.loaded = true;
@@ -84,9 +94,12 @@ export class RecordReplayRuntime implements AgentRuntime {
   }
 
   async executeStage(request: StageRunRequest): Promise<StageRunResponse> {
-    const key = `${request.workflowId}:${request.stageId}#${request.attempt}`;
+    const key = request.callPath ?? `${request.workflowId}:${request.stageId}#${request.attempt}`;
 
     if (this.mode === "record") {
+      if (this.recordedInteractions.some((item) => item.key === key)) {
+        throw new Error(`Interação duplicada ao gravar cassette para "${key}".`);
+      }
       const capturedEvents: HarnessEvent[] = [];
       const response = await this.innerRuntime!.executeStage({
         ...request,
@@ -98,6 +111,7 @@ export class RecordReplayRuntime implements AgentRuntime {
 
       this.recordedInteractions.push({
         key,
+        ...(request.callPath ? { callPath: request.callPath } : {}),
         workflowId: request.workflowId,
         stageId: request.stageId,
         attempt: request.attempt,
@@ -114,7 +128,13 @@ export class RecordReplayRuntime implements AgentRuntime {
       await this.start();
     }
 
-    const recorded = this.replayMap.get(key);
+    let recorded = this.replayMap.get(key);
+    // Before composition these two built-ins ran the tester directly at the parent attempt.
+    if (!recorded && this.replayVersion === 1 &&
+        (request.rootWorkflowId === "feature" || request.rootWorkflowId === "sdd")) {
+      const legacy = request.callPath?.match(/^test#(\d+)\/verify-and-test\/test#1$/);
+      if (legacy) recorded = this.replayMap.get(`${request.rootWorkflowId}:test#${legacy[1]}`);
+    }
     if (!recorded) {
       throw new Error(
         `Gravação ausente para "${key}" em ${this.cassettePath}. Chaves disponíveis: ${Array.from(this.replayMap.keys()).join(", ")}`,
@@ -122,10 +142,11 @@ export class RecordReplayRuntime implements AgentRuntime {
     }
 
     for (const event of recorded.events) {
+      request.signal?.throwIfAborted();
       if (event.type === "skill.invoked") {
         // Trigger lazy skill loading telemetry during replay as well.
         await request.skillProvider.readSkill(event.skillName, {
-          signal: new AbortController().signal,
+          signal: request.signal ?? new AbortController().signal,
         });
       }
       request.emit(event);
@@ -140,8 +161,9 @@ export class RecordReplayRuntime implements AgentRuntime {
       if (!this.loaded || !this.recordedInteractions.length) return;
       this.loaded = false;
       await mkdir(path.dirname(this.cassettePath), { recursive: true });
+      const hasScoped = this.recordedInteractions.some((i) => Boolean(i.callPath));
       const cassette: CassetteFile = {
-        version: 1,
+        version: hasScoped ? 2 : 1,
         recordedAt: new Date().toISOString(),
         interactions: this.recordedInteractions,
       };

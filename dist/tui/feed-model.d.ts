@@ -82,7 +82,7 @@ export type FeedRow = {
     selectable: true;
     summaryText: string;
     badgeText?: string;
-    badgeColor?: "gray" | "green" | "yellow" | "red" | "blue";
+    badgeColor?: "gray" | "green" | "yellow" | "red" | "blue" | "magenta";
     durationText: string;
 } | {
     id: string;
@@ -126,6 +126,7 @@ export type FeedRow = {
     selectable: false;
 };
 export declare function createStageRunRecord(params: {
+    key?: string;
     stageId: string;
     stageTitle: string;
     stageKind?: StageExecutionKind;

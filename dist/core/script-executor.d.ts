@@ -3,8 +3,13 @@ export interface ScriptExecutionRequest {
     label?: string;
     /** Direct argv command (e.g. ["node", "scripts/check.mjs"]). Mutually exclusive with `script`. */
     command?: string[];
-    /** Workspace-relative script file path (e.g. ".devx/scripts/check.mjs"). Mutually exclusive with `command`. */
+    /** Relative script file path (e.g. "scripts/check.mjs"). Mutually exclusive with `command`. */
     script?: string;
+    /**
+     * Internal root directory for resolving `script` (e.g. an installed workflow folder).
+     * Defaults to `workingDirectory`. Process `cwd` always remains `workingDirectory`.
+     */
+    scriptRoot?: string;
     /** Optional extra arguments appended to `script` or `command`. */
     args?: string[];
     workingDirectory: string;
@@ -32,7 +37,7 @@ export interface ScriptExecutor {
     execute(request: ScriptExecutionRequest): Promise<ScriptExecutionResult>;
 }
 export declare function buildSanitizedEnv(allowEnv?: string[], extraEnv?: Record<string, string>, sourceEnv?: NodeJS.ProcessEnv): Record<string, string>;
-export declare function resolveScriptInvocation(request: Pick<ScriptExecutionRequest, "command" | "script" | "args" | "workingDirectory">): Promise<{
+export declare function resolveScriptInvocation(request: Pick<ScriptExecutionRequest, "command" | "script" | "scriptRoot" | "args" | "workingDirectory">): Promise<{
     bin: string;
     argv: string[];
     displayCommand: string;

@@ -116,12 +116,20 @@ export const AgentModal: React.FC<AgentModalProps> = ({
   const overviewLines = useMemo<ModalLine[]>(() => {
     const lines: ModalLine[] = [];
     const isScript = stageRun.stageKind === "script";
+    const isWorkflow = stageRun.stageKind === "workflow";
 
     if (isScript) {
       lines.push({ key: "script-h", text: "Execução Determinística (Script Local)", bold: true, color: "cyan" });
       lines.push({
         key: "script-info",
         text: `⚡ 0 AI credits · sem chamada LLM · tentativa #${stageRun.attempt} · gate: ${stageRun.gate === "approval" ? "aprovação humana" : "nenhum"}`,
+        dimColor: true,
+      });
+    } else if (isWorkflow) {
+      lines.push({ key: "wf-h", text: `Sub-workflow Composto (${stageRun.agentId})`, bold: true, color: "magenta" });
+      lines.push({
+        key: "wf-info",
+        text: `Tentativa #${stageRun.attempt} · gate: ${stageRun.gate === "approval" ? "aprovação humana" : "nenhum"} · detalhes das sub-etapas no feed`,
         dimColor: true,
       });
     } else {
@@ -574,7 +582,9 @@ export const AgentModal: React.FC<AgentModalProps> = ({
               <Text bold color="cyan">
                 {stageRun.stageKind === "script"
                   ? `Script · ${stageRun.stageTitle}`
-                  : `Agente · ${stageRun.stageTitle} (${stageRun.agentId})`}
+                  : stageRun.stageKind === "workflow"
+                    ? `Workflow · ${stageRun.stageTitle} (${stageRun.agentId})`
+                    : `Agente · ${stageRun.stageTitle} (${stageRun.agentId})`}
               </Text>
               {stageRun.model ? (
                 <Text color="magenta">

@@ -5,18 +5,22 @@ export interface DiscoveredAgentEntry {
     filePath: string;
 }
 export declare class AgentRegistry {
+    private readonly privateDir?;
     private readonly directories;
     private readonly index;
     private readonly loadedCache;
     private readonly loadEvents;
     private discovered;
+    private discovery?;
     private diskReads;
-    constructor(directories: string[]);
+    constructor(directories: string[], privateDir?: string | undefined);
+    getDirectories(): string[];
     /**
      * Scans agent directories for `*.toml` files without reading or parsing them eagerly.
-     * Later directories override earlier ones (e.g., `.devx/agents` overrides built-in `agents`).
+     * Later directories override earlier ones (private overrides shared).
      */
     discover(): Promise<void>;
+    private scan;
     ensureDiscovered(): Promise<void>;
     listAvailableIds(): string[];
     has(id: string): boolean;

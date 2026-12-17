@@ -1,4 +1,4 @@
-import { readdir } from "node:fs/promises";
+import { readResourceDirectory } from "./resource-directory.js";
 import path from "node:path";
 import { ToolIdSchema, ToolDefinitionSchema, type ToolDefinition } from "./schemas.js";
 import { parseTomlFile } from "./toml.js";
@@ -53,61 +53,82 @@ export interface ToolLoadContext {
 }
 
 /**
- * Lazy on-demand registry for custom script tools (`tools/<id>.toml`, `.devx/tools/<id>.toml`).
+ * Lazy on-demand registry for custom script tools (`tools/<id>.toml`).
  * Discovery indexes filenames only without reading or parsing TOML bodies until a stage needs them.
  */
 export class ToolRegistry {
   private readonly directories: string[];
+  private readonly scriptRootsByDir: Map<string, string>;
   private readonly discoveredPaths = new Map<string, string>();
+  private readonly discoveredScriptRoots = new Map<string, string | undefined>();
   private readonly cache = new Map<string, ToolDefinition>();
   private readonly loadEvents: LoadedResourceEvent[] = [];
   private diskReadCount = 0;
   private discovery?: Promise<void>;
   private readonly pending = new Map<string, Promise<ToolDefinition>>();
-  private readonly discoveryErrors = new Set<string>();
+  private readonly discoveryErrors = new Map<string, string>();
 
-  getDiscoveryErrors(): string[] {
-    return [...this.discoveryErrors].sort();
+  getDiscoveryErrors(directory?: string): string[] {
+    return [...this.discoveryErrors].filter(([, dir]) => !directory || dir === directory)
+      .map(([error]) => error).sort();
   }
 
-  constructor(directories: string[]) {
+  constructor(directories: string[], scriptRootsByDir?: Record<string, string>, private readonly privateDir?: string) {
     this.directories = directories.map((dir) => path.resolve(dir));
+    this.scriptRootsByDir = new Map(
+      Object.entries(scriptRootsByDir ?? {}).map(([dir, root]) => [path.resolve(dir), path.resolve(root)]),
+    );
+  }
+
+  getDirectories(): string[] {
+    return [...this.directories];
+  }
+
+  getScriptRootsByDir(): Record<string, string> {
+    return Object.fromEntries(this.scriptRootsByDir.entries());
+  }
+
+  getScriptRoot(id: string): string | undefined {
+    return this.discoveredScriptRoots.get(id);
   }
 
   discover(): Promise<void> {
-    this.discovery = this.scanDirectories();
+    this.discovery ??= this.scanDirectories().finally(() => { this.discovery = undefined; });
     return this.discovery;
   }
 
+  private discovered = false;
+
   private async scanDirectories(): Promise<void> {
+    this.discovered = false;
     this.pending.clear();
     this.discoveredPaths.clear();
+    this.discoveredScriptRoots.clear();
     this.cache.clear();
     this.discoveryErrors.clear();
     this.loadEvents.length = 0;
     this.diskReadCount = 0;
     for (const rootDir of this.directories) {
-      let entries;
-      try {
-        entries = await readdir(rootDir, { withFileTypes: true });
-      } catch {
-        continue;
-      }
+      const isPrivate = rootDir === this.privateDir;
+      const entries = await readResourceDirectory(rootDir, isPrivate);
+      const scriptRoot = this.scriptRootsByDir.get(rootDir);
       for (const entry of entries) {
         if (!entry.isFile() || !entry.name.endsWith(".toml")) continue;
         const id = entry.name.slice(0, -".toml".length);
         const error = toolIdError(id);
         if (error) {
-          this.discoveryErrors.add(`${error} (${path.join(rootDir, entry.name)})`);
+          this.discoveryErrors.set(`${error} (${path.join(rootDir, entry.name)})`, rootDir);
           continue;
         }
         this.discoveredPaths.set(id, path.join(rootDir, entry.name));
+        this.discoveredScriptRoots.set(id, scriptRoot);
       }
     }
+    this.discovered = true;
   }
 
   async ensureDiscovered(): Promise<void> {
-    await (this.discovery ?? this.discover());
+    if (!this.discovered) await this.discover();
   }
 
   listAvailableIds(): string[] {

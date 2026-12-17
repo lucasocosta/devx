@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   MockAgentRuntime,
   createHarness,
+  resolveDefaultDirectories,
   type HarnessEvent,
 } from "../../src/index.js";
 import { parseCliArgs } from "../../src/cli.js";
@@ -272,7 +273,11 @@ mode = "capture"
         },
       });
 
-      const { engine } = createHarness({ workingDirectory: tmpDir, runtime });
+      const { engine } = createHarness({
+        workingDirectory: tmpDir,
+        workflowDirs: [path.join(tmpDir, ".devx", "workflows")],
+        runtime,
+      });
       const state = await engine.run({
         task: "Criar contrato",
         workflowId: "file-mode",
@@ -287,7 +292,11 @@ mode = "capture"
       expect(state.artifactRecords?.["openapi"]?.source).toBe("stage-file");
 
       // Path traversal must throw a clear security error
-      const { engine: badEngine } = createHarness({ workingDirectory: tmpDir, runtime: new MockAgentRuntime() });
+      const { engine: badEngine } = createHarness({
+        workingDirectory: tmpDir,
+        workflowDirs: [path.join(tmpDir, ".devx", "workflows")],
+        runtime: new MockAgentRuntime(),
+      });
       await expect(
         badEngine.run({
           task: "Tentar escapar",
@@ -371,10 +380,12 @@ key = "data"
       return { output: "" };
     },
   } }), { stop: vi.fn(async () => {}) });
-  const harness = createHarness({ workingDirectory, runtime });
+  const workflowsDir = path.join(workingDirectory, ".devx", "workflows");
+  const workflowDirs = [...resolveDefaultDirectories().workflowDirs, workflowsDir];
+  const harness = createHarness({ workingDirectory, workflowDirs, runtime });
   const dispose = vi.spyOn(harness.sandbox, "dispose");
   return {
-    engine: harness.engine, runtime, dispose,
+    engine: harness.engine, runtime, dispose, workflowDirs,
     options: { workingDirectory, workflowId: "contract", task: "contract", autoApprove: true },
     cleanup: () => rm(workingDirectory, { recursive: true, force: true }),
   };
@@ -488,10 +499,10 @@ it("blocks path handoff if an intervening stage changed the approved spec", asyn
 });
 
 it("does not publish failed runtime responses under undeclared stage keys", async () => {
-  const { options, cleanup } = await fixture();
+  const { options, workflowDirs, cleanup } = await fixture();
   try {
     const runtime = new MockAgentRuntime({ scripts: { produce: { status: "failed", output: "failure" } } });
-    const { engine } = createHarness({ workingDirectory: options.workingDirectory, runtime });
+    const { engine } = createHarness({ workingDirectory: options.workingDirectory, workflowDirs, runtime });
     const state = await engine.run(options);
     expect(state.status).toBe("failed");
     expect(state.artifacts).toEqual({});
