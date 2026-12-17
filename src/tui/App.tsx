@@ -723,7 +723,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           return;
         }
         if (key.tab) {
-          const next = (workflowChoiceIdxRef.current + 1) % workflowChoicesRef.current.length;
+          const total = workflowChoicesRef.current.length;
+          const delta = key.shift ? -1 : 1;
+          const next = (workflowChoiceIdxRef.current + delta + total) % total;
           workflowChoiceIdxRef.current = next;
           setWorkflowChoiceIdx(next);
           return;

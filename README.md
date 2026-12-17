@@ -32,7 +32,7 @@ Para instalar uma versão específica, atualizar ou remover:
 
 ```bash
 # Fixar uma versão específica:
-npm install -g https://github.com/lucasocosta/devx/releases/download/v0.3.0/devx.tgz
+npm install -g https://github.com/lucasocosta/devx/releases/download/v0.3.1/devx.tgz
 
 # Atualizar para a versão mais recente:
 npm install -g https://github.com/lucasocosta/devx/releases/latest/download/devx.tgz

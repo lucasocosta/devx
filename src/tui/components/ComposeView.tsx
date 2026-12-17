@@ -89,8 +89,17 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         </Box>
         <Box justifyContent="space-between" gap={2}>
           <Text wrap="truncate-end">
-            Workflow: <Text bold color="black" backgroundColor="cyan">{` ${selectedWorkflowChoice} `}</Text>
-            <Text dimColor> {workflowChoices.filter((id) => id !== selectedWorkflowChoice).join(" ")}</Text>
+            Workflow:{" "}
+            {workflowChoices.map((id, idx) => (
+              <React.Fragment key={id}>
+                {idx > 0 ? <Text> </Text> : null}
+                {id === selectedWorkflowChoice ? (
+                  <Text bold color="black" backgroundColor="cyan">{` ${id} `}</Text>
+                ) : (
+                  <Text dimColor>{id}</Text>
+                )}
+              </React.Fragment>
+            ))}
           </Text>
           <Box flexShrink={0}><Text dimColor>[Tab] trocar</Text></Box>
         </Box>

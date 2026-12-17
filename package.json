@@ -1,6 +1,6 @@
 {
   "name": "devx",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "AI-assisted software development orchestration harness (CLI/TUI) powered by Microsoft Copilot SDK 2.0",
   "type": "module",
   "main": "./dist/index.js",

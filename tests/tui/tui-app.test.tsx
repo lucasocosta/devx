@@ -1116,3 +1116,69 @@ it("quebra a lista de tools customizadas na modal de agente a 80x24", async () =
     expect(frame).toContain("Skills exigidas: nenhuma");
   } finally { app.unmount(); }
 });
+
+it("mantém a ordem fixa dos workflows e move apenas o destaque com Tab e Shift+Tab", async () => {
+  const harness = createHarness({ workingDirectory: process.cwd(), mock: true });
+  await Promise.all([
+    harness.workflowRegistry.discover(),
+    harness.agentRegistry.discover(),
+    harness.skillRegistry.discover(),
+  ]);
+  const workflows = harness.workflowRegistry.list().map((w) => ({
+    id: w.id,
+    name: w.name,
+    complexities: w.routing.complexities,
+    stageCount: w.stages.length,
+    stages: w.stages.map((s) => ({ id: s.id, title: s.title, gate: s.gate })),
+  }));
+  const app = render(
+    <HarnessApp
+      engine={harness.engine}
+      runOptions={{ workingDirectory: process.cwd() }}
+      runtimeName="mock"
+      sandboxKind="local"
+      availableWorkflows={workflows}
+      availableAgentsCount={harness.agentRegistry.listAvailableIds().length}
+      availableSkillsCount={harness.skillRegistry.listAvailableIds().length}
+      interactiveLoop={true}
+    />,
+  );
+  const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+  const workflowLine = (frame: string) =>
+    stripAnsi(frame).split("\n").find((line) => line.includes("Workflow:")) ?? "";
+  try {
+    const initial = await waitForFrame(
+      () => app.lastFrame(),
+      (f) => f.includes("O que vamos construir ou corrigir agora?"),
+    );
+    expect(workflowLine(initial)).toContain("Workflow:  auto  architecture feature quick-fix sdd");
+
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Tab move o destaque para o segundo item sem reordenar a lista
+    app.stdin.write("\t");
+    const afterFirstTab = await waitForFrame(
+      () => app.lastFrame(),
+      (f) => stripAnsi(f).includes("Workflow selecionado: architecture"),
+    );
+    expect(workflowLine(afterFirstTab)).toContain("Workflow: auto  architecture  feature quick-fix sdd");
+
+    // Novo Tab avança para feature mantendo auto e architecture na frente
+    app.stdin.write("\t");
+    const afterSecondTab = await waitForFrame(
+      () => app.lastFrame(),
+      (f) => stripAnsi(f).includes("Workflow selecionado: feature"),
+    );
+    expect(workflowLine(afterSecondTab)).toContain("Workflow: auto architecture  feature  quick-fix sdd");
+
+    // Shift+Tab volta para architecture mantendo a mesma ordem
+    app.stdin.write("\x1b[Z");
+    const afterShiftTab = await waitForFrame(
+      () => app.lastFrame(),
+      (f) => stripAnsi(f).includes("Workflow selecionado: architecture"),
+    );
+    expect(workflowLine(afterShiftTab)).toContain("Workflow: auto  architecture  feature quick-fix sdd");
+  } finally {
+    app.unmount();
+  }
+});
