@@ -32,7 +32,7 @@ export interface HumanApprovalRequest {
 export type HumanApprovalHandler = (request: HumanApprovalRequest) => Promise<GateDecision> | GateDecision;
 export type StageStatus = "pending" | "running" | "awaiting_approval" | "completed" | "failed" | "skipped";
 export interface LoadedResourceEvent {
-    kind: "agent" | "skill";
+    kind: "agent" | "skill" | "tool" | "mcp";
     id: string;
     stageId: string;
     trigger: "stage-required" | "stage-optional" | "agent-default" | "runtime-on-demand";
@@ -40,8 +40,10 @@ export interface LoadedResourceEvent {
     sourcePath: string;
     timestamp: string;
 }
+export type StageExecutionKind = "agent" | "script";
 export interface StageExecutionResult {
     stageId: string;
+    stageKind?: StageExecutionKind;
     agentId: string;
     status: "passed" | "failed" | "skipped" | "aborted";
     output: string;
@@ -52,6 +54,7 @@ export interface StageExecutionResult {
     durationMs: number;
     producedArtifacts?: ProducedArtifactRef[];
     artifactContents?: Record<string, string>;
+    gateAction?: GateAction;
     error?: string;
 }
 export type AiCreditsStatus = "complete" | "partial" | "unavailable";
@@ -111,18 +114,22 @@ export type HarnessEvent = {
         title: string;
         agent: string;
         gate: GateMode;
+        kind?: StageExecutionKind;
     }>;
 } | {
     type: "stage.started";
     timestamp: string;
     stageId: string;
     stageTitle: string;
+    stageKind?: StageExecutionKind;
     agentId: string;
     model?: string;
     reasoningEffort?: string;
     attempt: number;
     requiredSkills: string[];
     optionalSkills: string[];
+    customTools?: string[];
+    mcpServers?: string[];
     subagents: string[];
 } | {
     type: "resource.loaded";

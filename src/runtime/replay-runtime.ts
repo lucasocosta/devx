@@ -39,6 +39,7 @@ export interface RecordReplayRuntimeOptions {
  */
 export class RecordReplayRuntime implements AgentRuntime {
   readonly name: string;
+  readonly scriptMode?: AgentRuntime["scriptMode"];
   private readonly mode: "record" | "replay";
   private readonly cassettePath: string;
   private readonly innerRuntime?: AgentRuntime;
@@ -48,6 +49,7 @@ export class RecordReplayRuntime implements AgentRuntime {
 
   constructor(options: RecordReplayRuntimeOptions) {
     this.mode = options.mode;
+    this.scriptMode = options.mode === "replay" ? "blocked" : options.innerRuntime?.scriptMode;
     this.cassettePath = path.resolve(options.cassettePath);
     this.innerRuntime = options.innerRuntime;
     this.name = `cassette-${options.mode}`;

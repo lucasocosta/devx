@@ -28,6 +28,7 @@ export interface RecordReplayRuntimeOptions {
  */
 export declare class RecordReplayRuntime implements AgentRuntime {
     readonly name: string;
+    readonly scriptMode?: AgentRuntime["scriptMode"];
     private readonly mode;
     private readonly cassettePath;
     private readonly innerRuntime?;

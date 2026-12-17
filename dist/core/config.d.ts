@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { type ReasoningEffort } from "./schemas.js";
+import { type McpServerDefinition, type ReasoningEffort } from "./schemas.js";
 export declare const DevxConfigSchema: z.ZodObject<{
     default_reasoning_effort: z.ZodOptional<z.ZodEnum<{
         low: "low";
@@ -15,6 +15,35 @@ export declare const DevxConfigSchema: z.ZodObject<{
     }>>>;
     default_model: z.ZodOptional<z.ZodString>;
     agent_models: z.ZodDefault<z.ZodRecord<z.ZodString, z.ZodString>>;
+    mcp_servers: z.ZodDefault<z.ZodPipe<z.ZodUnknown, z.ZodRecord<z.ZodString, z.ZodUnion<readonly [z.ZodObject<{
+        tools: z.ZodOptional<z.ZodArray<z.ZodString>>;
+        timeout: z.ZodOptional<z.ZodNumber>;
+        defer_tools: z.ZodOptional<z.ZodEnum<{
+            never: "never";
+            auto: "auto";
+        }>>;
+        type: z.ZodEnum<{
+            http: "http";
+            sse: "sse";
+        }>;
+        url: z.ZodString;
+        headers: z.ZodDefault<z.ZodPipe<z.ZodUnknown, z.ZodRecord<z.ZodString, z.ZodString>>>;
+    }, z.core.$strict>, z.ZodObject<{
+        tools: z.ZodOptional<z.ZodArray<z.ZodString>>;
+        timeout: z.ZodOptional<z.ZodNumber>;
+        defer_tools: z.ZodOptional<z.ZodEnum<{
+            never: "never";
+            auto: "auto";
+        }>>;
+        type: z.ZodDefault<z.ZodEnum<{
+            stdio: "stdio";
+            local: "local";
+        }>>;
+        command: z.ZodString;
+        args: z.ZodDefault<z.ZodArray<z.ZodString>>;
+        env: z.ZodDefault<z.ZodPipe<z.ZodUnknown, z.ZodRecord<z.ZodString, z.ZodString>>>;
+        working_directory: z.ZodOptional<z.ZodString>;
+    }, z.core.$strict>]>>>>;
 }, z.core.$strict>;
 export type DevxConfig = z.infer<typeof DevxConfigSchema>;
 export interface LoadedDevxConfig {
@@ -22,6 +51,7 @@ export interface LoadedDevxConfig {
     userConfigPath: string;
     projectConfigPath: string;
     loadedFrom: string[];
+    mcpServerSources: Record<string, string>;
 }
 export declare function resolveUserConfigPath(homeDir?: string): string;
 export declare function resolveProjectConfigPath(workingDirectory: string): string;
@@ -41,6 +71,10 @@ export interface SaveDevxConfigPatch {
      * Per-agent overrides to merge; set an agent value to `null` to remove it.
      */
     agent_models?: Record<string, string | null>;
+    /**
+     * Optional MCP server updates; set an entry to `null` to remove it.
+     */
+    mcp_servers?: Record<string, McpServerDefinition | null>;
 }
 /**
  * Updates `<workingDirectory>/.devx/config.toml` (or `targetPath` when specified) cleanly.

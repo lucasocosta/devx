@@ -1,4 +1,4 @@
-import type { ContextWindowUsage, GateMode, ProducedArtifactRef, StageStatus, ToolFileEdit, UsageMetrics } from "../core/types.js";
+import type { ContextWindowUsage, GateMode, ProducedArtifactRef, StageExecutionKind, StageStatus, ToolFileEdit, UsageMetrics } from "../core/types.js";
 import type { StageSummaryItem } from "./components/StagePipeline.js";
 export interface ToolCallRecord {
     toolCallId: string;
@@ -30,6 +30,7 @@ export interface StageRunRecord {
     key: string;
     stageId: string;
     stageTitle: string;
+    stageKind?: StageExecutionKind;
     agentId: string;
     attempt: number;
     gate: GateMode;
@@ -40,6 +41,8 @@ export interface StageRunRecord {
     durationMs?: number;
     requiredSkills: string[];
     optionalSkills: string[];
+    customTools?: string[];
+    mcpServers?: string[];
     loadedSkills: Array<{
         id: string;
         trigger: string;
@@ -79,7 +82,7 @@ export type FeedRow = {
     selectable: true;
     summaryText: string;
     badgeText?: string;
-    badgeColor?: "gray" | "green" | "yellow" | "red";
+    badgeColor?: "gray" | "green" | "yellow" | "red" | "blue";
     durationText: string;
 } | {
     id: string;
@@ -125,6 +128,7 @@ export type FeedRow = {
 export declare function createStageRunRecord(params: {
     stageId: string;
     stageTitle: string;
+    stageKind?: StageExecutionKind;
     agentId: string;
     attempt: number;
     gate: GateMode;
@@ -132,6 +136,8 @@ export declare function createStageRunRecord(params: {
     reasoningEffort?: string;
     requiredSkills: string[];
     optionalSkills: string[];
+    customTools?: string[];
+    mcpServers?: string[];
     startedAtMs?: number;
 }): StageRunRecord;
 export declare function buildFeedRows(params: {

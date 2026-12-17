@@ -1,0 +1,414 @@
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import {
+  BlockedScriptExecutor,
+  LocalScriptExecutor,
+  MockAgentRuntime,
+  MockScriptExecutor,
+  TomlValidationError,
+  WorkflowDefinitionSchema,
+  buildSanitizedEnv,
+  createHarness,
+  parseTomlString,
+} from "../../src/index.js";
+
+describe("Fase 1: ScriptExecutor & Script Stages (kind='script')", () => {
+  it("executes real .mjs script stages without starting the LLM runtime, passes JSON stdin, and persists outputs", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "devx-script-stage-"));
+    try {
+      await mkdir(path.join(tmpDir, ".devx", "scripts"), { recursive: true });
+      await mkdir(path.join(tmpDir, ".devx", "workflows"), { recursive: true });
+
+      await writeFile(
+        path.join(tmpDir, ".devx", "scripts", "fetch.mjs"),
+        `import fs from "node:fs";
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+const allowed = process.env.DEVX_TEST_TOKEN ?? "missing";
+const leaked = process.env.DEVX_TEST_SECRET ?? "not-leaked";
+process.stdout.write(\`# Contexto\\nTarefa: \${input.task}\\nToken: \${allowed}\\nSecret: \${leaked}\\n\`);
+`,
+        "utf8",
+      );
+
+      await writeFile(
+        path.join(tmpDir, ".devx", "scripts", "check.mjs"),
+        `import fs from "node:fs";
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+if (!input.artifactPaths?.ctx || input.artifacts?.ctx) {
+  process.stderr.write("Esperava inject=path para ctx");
+  process.exit(1);
+}
+process.stdout.write("OK:" + input.artifactPaths.ctx);
+`,
+        "utf8",
+      );
+
+      await writeFile(
+        path.join(tmpDir, ".devx", "workflows", "script-only.toml"),
+        `
+id = "script-only"
+name = "Somente Scripts"
+description = "Workflow determinístico sem LLM"
+
+[artifacts]
+dir = ".devx/specs/{{run_slug}}"
+
+[routing]
+complexities = ["simple"]
+
+[[stages]]
+id = "fetch"
+kind = "script"
+title = "Coletar Dados"
+script = ".devx/scripts/fetch.mjs"
+env = ["DEVX_TEST_TOKEN"]
+
+[[stages.outputs]]
+key = "ctx"
+path = "{{artifacts_dir}}/ctx.md"
+mode = "capture"
+
+[[stages]]
+id = "verify"
+kind = "script"
+title = "Verificar Caminho"
+script = ".devx/scripts/check.mjs"
+
+[[stages.inputs]]
+key = "ctx"
+inject = "path"
+`,
+        "utf8",
+      );
+
+      vi.stubEnv("DEVX_TEST_TOKEN", "ok-token");
+      vi.stubEnv("DEVX_TEST_SECRET", "top-secret");
+      try {
+        const startSpy = vi.fn(async () => {});
+        const stopSpy = vi.fn(async () => {});
+        const runtime = Object.assign(new MockAgentRuntime(), {
+          start: startSpy,
+          stop: stopSpy,
+        });
+
+        const { engine } = createHarness({
+          workingDirectory: tmpDir,
+          runtime,
+          scriptExecutor: new LocalScriptExecutor(),
+        });
+
+        const state = await engine.run({
+          task: "Rodar pipeline determinístico",
+          workflowId: "script-only",
+          workingDirectory: tmpDir,
+          autoApprove: true,
+        });
+
+        expect(state.status).toBe("completed");
+        // Pure script workflow must NEVER start the LLM runtime!
+        expect(startSpy).not.toHaveBeenCalled();
+        expect(stopSpy).not.toHaveBeenCalled();
+        expect(runtime.calls).toHaveLength(0);
+
+        const ctxOnDisk = await readFile(path.join(state.artifactsDir!, "ctx.md"), "utf8");
+        expect(ctxOnDisk).toContain("Token: ok-token");
+        expect(ctxOnDisk).toContain("Secret: not-leaked");
+        // Stage `verify` had no outputs/artifact_key -> does NOT pollute state.artifacts!
+        expect(state.artifacts["verify"]).toBeUndefined();
+        expect(state.stageResults[1]?.output).toContain("OK:.devx/specs/");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("routes script stage failure via on_fail back to developer agent with stderr feedback", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "devx-script-onfail-"));
+    try {
+      await mkdir(path.join(tmpDir, ".devx", "scripts"), { recursive: true });
+      await mkdir(path.join(tmpDir, ".devx", "workflows"), { recursive: true });
+
+      const markerPath = path.join(tmpDir, "fixed.txt");
+      await writeFile(
+        path.join(tmpDir, ".devx", "scripts", "verify.mjs"),
+        `import fs from "node:fs";
+if (!fs.existsSync("fixed.txt")) {
+  process.stderr.write("Falta o arquivo fixed.txt");
+  process.exit(1);
+}
+process.stdout.write("Tudo validado!");
+`,
+        "utf8",
+      );
+
+      await writeFile(
+        path.join(tmpDir, ".devx", "workflows", "hybrid.toml"),
+        `
+id = "hybrid"
+name = "Híbrido Agente + Script"
+description = "Agente implementa e script valida"
+
+[routing]
+complexities = ["simple"]
+
+[[stages]]
+id = "implement"
+title = "Implementar"
+agent = "developer"
+max_attempts = 3
+prompt_template = "Implemente: {{task}}\\n{{feedback}}"
+
+[[stages]]
+id = "verify"
+kind = "script"
+title = "Validar"
+script = ".devx/scripts/verify.mjs"
+on_fail = "implement"
+max_attempts = 3
+`,
+        "utf8",
+      );
+
+      const runtime = new MockAgentRuntime({
+        scripts: {
+          "implement#1": { output: "Primeira tentativa sem fixed.txt." },
+          "implement#2": async () => {
+            await writeFile(markerPath, "ok", "utf8");
+            return { output: "Criei fixed.txt conforme feedback." };
+          },
+        },
+      });
+
+      const { engine } = createHarness({
+        workingDirectory: tmpDir,
+        runtime,
+        scriptExecutor: new LocalScriptExecutor(),
+      });
+
+      const state = await engine.run({
+        task: "Criar marcador",
+        workflowId: "hybrid",
+        workingDirectory: tmpDir,
+        autoApprove: true,
+      });
+
+      expect(state.status).toBe("completed");
+      expect(runtime.calls).toHaveLength(2);
+      expect(runtime.calls[1]?.prompt).toContain("Falta o arquivo fixed.txt");
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces timeout, path traversal protection, env sanitization, and mock/replay executors", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "devx-script-sec-"));
+    try {
+      const local = new LocalScriptExecutor();
+      const escaped = await local.execute({
+        script: "../outside.mjs",
+        workingDirectory: tmpDir,
+      });
+      expect(escaped.exitCode).toBeNull();
+      expect(escaped.error).toMatch(/escapa|inválido/i);
+
+      const timedOut = await local.execute({
+        command: [process.execPath, "-e", "setTimeout(() => {}, 5000)"],
+        workingDirectory: tmpDir,
+        timeoutMs: 80,
+      });
+      expect(timedOut.timedOut).toBe(true);
+      expect(timedOut.error).toContain("Tempo limite");
+
+      const env = buildSanitizedEnv(
+        ["MY_SAFE_VAR"],
+        { DEVX_STAGE_ID: "check" },
+        { PATH: "/usr/bin", NODE_OPTIONS: "--require evil.js", MY_SAFE_VAR: "123", SECRET: "nope" },
+      );
+      expect(env.MY_SAFE_VAR).toBe("123");
+      expect(env.DEVX_STAGE_ID).toBe("check");
+      expect(env.NODE_OPTIONS).toBeUndefined();
+      expect(env.SECRET).toBeUndefined();
+
+      const mockExec = new MockScriptExecutor({ "s#1": { exitCode: 0, stdout: "mocked" } });
+      const mockRes = await mockExec.execute({ label: "s#1", command: ["false"], workingDirectory: tmpDir });
+      expect(mockRes.exitCode).toBe(0);
+      expect(mockRes.stdout).toBe("mocked");
+
+      const blocked = new BlockedScriptExecutor();
+      const blockedRes = await blocked.execute({ command: ["echo", "hi"], workingDirectory: tmpDir });
+      expect(blockedRes.exitCode).toBeNull();
+      expect(blockedRes.error).toContain("replay");
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not publish rejected/skipped gate candidates into state.artifacts and validates script schema rules", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "devx-gate-publish-"));
+    try {
+      const runtime = new MockAgentRuntime({
+        scripts: {
+          "plan#1": { output: "Plano rejeitado." },
+          "plan#2": { output: "Plano aprovado." },
+          implement: { output: "Ok." },
+          test: { output: "Ok." },
+          review: { output: "Ok." },
+        },
+      });
+      const { engine } = createHarness({ workingDirectory: tmpDir, runtime });
+      let sawPlanArtifactBeforeApprove = false;
+      const savedDuringRun: string[] = [];
+      engine.subscribe((ev) => {
+        if (ev.type === "artifact.saved") savedDuringRun.push(`${ev.key}:${ev.content}`);
+      });
+
+      const state = await engine.run({
+        task: "Validar publicação após gate",
+        workflowId: "feature",
+        workingDirectory: tmpDir,
+        approvalHandler: async (req) => {
+          if (req.stageId === "plan" && req.attempt === 1) {
+            sawPlanArtifactBeforeApprove = savedDuringRun.some((s) => s.includes("Plano rejeitado"));
+            return { action: "revise", feedback: "Melhore o plano" };
+          }
+          return { action: "approve" };
+        },
+      });
+
+      expect(state.status).toBe("completed");
+      expect(sawPlanArtifactBeforeApprove).toBe(false);
+      expect(state.artifacts["plan"]).toBe("Plano aprovado.");
+
+      // Schema rejects script stage with both script & command, or missing both
+      expect(() =>
+        parseTomlString(
+          `
+id = "bad-script"
+name = "Bad"
+description = "Bad"
+[routing]
+complexities = ["simple"]
+[[stages]]
+id = "s1"
+kind = "script"
+title = "S1"
+command = ["echo", "a"]
+script = "a.mjs"
+`,
+          WorkflowDefinitionSchema,
+        ),
+      ).toThrow(TomlValidationError);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+async function scriptFixture(stage: string) {
+  const workingDirectory = await mkdtemp(path.join(os.tmpdir(), "devx-stage-contract-"));
+  const workflows = path.join(workingDirectory, ".devx", "workflows");
+  await mkdir(workflows, { recursive: true });
+  await writeFile(path.join(workflows, "contract.toml"), `
+id = "contract"
+name = "Contract"
+description = "Contract"
+[routing]
+complexities = ["simple"]
+[[stages]]
+id = "generate"
+kind = "script"
+title = "Generate"
+command = ["node", "-e", "process.exit(9)"]
+${stage}
+`);
+  return {
+    workingDirectory, workflowId: "contract", task: "test",
+    cleanup: () => rm(workingDirectory, { recursive: true, force: true }),
+  };
+}
+
+const fileOutput = `
+[[stages.outputs]]
+key = "report"
+mode = "file"
+path = "report.md"
+`;
+
+it.each(["revise", "skip", "abort", "approve"] as const)("publishes only approved script files (%s)", async action => {
+  const { cleanup, ...options } = await scriptFixture('gate = "approval"\n' + fileOutput);
+  try {
+    const report = path.join(options.workingDirectory, "report.md");
+    const scriptExecutor = new MockScriptExecutor({
+      "generate#1": async () => {
+        await writeFile(report, "draft");
+        return { stdout: "diagnostic" };
+      },
+      "generate#2": { stdout: "no new file" },
+    });
+    const { engine } = createHarness({ ...options, mock: true, scriptExecutor });
+    const saved: string[] = [];
+    engine.subscribe(event => { if (event.type === "artifact.saved") saved.push(event.content!); });
+    const state = await engine.run({ ...options, approvalHandler: async req => {
+      expect(req.output).toBe("draft");
+      expect(saved).toEqual([]);
+      if (action === "approve") await writeFile(report, "edited");
+      return { action };
+    } });
+    const result = state.stageResults[0]!;
+    expect(result.gateAction).toBe(action);
+    expect(result.output).toBe("diagnostic");
+    if (action === "approve") {
+      expect(saved).toEqual(["edited"]);
+      expect(result.artifactContents).toEqual({ report: "edited" });
+      expect(state.artifacts).toEqual(result.artifactContents);
+      expect(result.producedArtifacts?.[0]?.path).toBe(report);
+    } else {
+      expect(result.producedArtifacts).toBeUndefined();
+      expect(result.artifactContents).toBeUndefined();
+      expect(state.artifacts).toEqual({});
+      expect(saved).toEqual([]);
+      if (action === "revise") {
+        expect(state.status).toBe("failed");
+        expect(state.stageResults[1]?.error).toContain("não foi atualizado");
+      }
+    }
+  } finally { await cleanup(); }
+});
+
+it("ignores unchanged optional files and re-reads approved capture edits", async () => {
+  const { cleanup, ...options } = await scriptFixture('gate = "approval"\n' + fileOutput + `
+required = false
+[[stages.outputs]]
+key = "summary"
+mode = "capture"
+`);
+  try {
+    await writeFile(path.join(options.workingDirectory, "report.md"), "old");
+    const { engine } = createHarness({ ...options, mock: true });
+    const state = await engine.run({ ...options, approvalHandler: async req => {
+      expect(req.producedArtifacts).toHaveLength(1);
+      await writeFile(req.producedArtifacts![0]!.path!, "edited capture");
+      return { action: "approve" };
+    } });
+    expect(state.artifacts).toEqual({ summary: "edited capture" });
+    expect(state.stageResults[0]).toMatchObject({ output: "edited capture", artifactContents: state.artifacts });
+  } finally { await cleanup(); }
+});
+
+it("keeps scripts mocked when recording and blocked during replay", async () => {
+  const { cleanup, ...options } = await scriptFixture("max_attempts = 1");
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const { runCli } = await import("../../src/cli.js");
+    const args = ["run", "test", "--workflow", "contract", "--cwd", options.workingDirectory, "--mock", "--headless", "-y"];
+    const cassette = path.join(options.workingDirectory, "cassette.json");
+    expect(await runCli([...args, "--record", cassette])).toBe(0);
+    expect(await runCli([...args, "--replay", cassette])).not.toBe(0);
+    expect([...log.mock.calls, ...error.mock.calls].flat().join(" ")).toContain("replay");
+  } finally { log.mockRestore(); error.mockRestore(); await cleanup(); }
+});

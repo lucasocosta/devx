@@ -423,6 +423,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             ...createStageRunRecord({
               stageId: summary.id,
               stageTitle: summary.title,
+              stageKind: summary.kind,
               agentId: summary.agent,
               attempt: 0,
               gate: summary.gate,
@@ -1034,6 +1035,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           const record = createStageRunRecord({
             stageId: event.stageId,
             stageTitle: event.stageTitle,
+            stageKind: event.stageKind,
             agentId: event.agentId,
             attempt: event.attempt,
             gate: stageGatesRef.current[event.stageId] ?? "none",
@@ -1041,6 +1043,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             reasoningEffort: event.reasoningEffort,
             requiredSkills: event.requiredSkills,
             optionalSkills: event.optionalSkills,
+            customTools: event.customTools,
+            mcpServers: event.mcpServers,
             startedAtMs,
           });
           record.loadedSkills = bufferedSkills;
@@ -1057,7 +1061,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           const r = event.resource;
           if (r.kind === "agent") {
             setLoadedAgents((prev) => (prev.includes(r.id) ? prev : [...prev, r.id]));
-          } else {
+          } else if (r.kind === "skill") {
             setLoadedSkills((prev) => (prev.includes(r.id) ? prev : [...prev, r.id]));
             const stageKey = activeStageKeys.current.get(r.stageId);
             const skillEntry = { id: r.id, trigger: r.trigger, fromCache: r.fromCache };
@@ -1402,7 +1406,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         case "stage.completed": {
           const nextStatus =
             event.result.status === "passed"
-              ? "completed"
+              ? event.result.gateAction === "revise" ? "skipped" : "completed"
               : event.result.status === "skipped"
                 ? "skipped"
                 : "failed";
@@ -1453,7 +1457,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           const contents = Object.entries(event.result.artifactContents ?? {});
           const content = contents.length
             ? contents.map(([key, text]) => contents.length > 1 ? `## ${key}\n${text}` : text).join("\n\n")
-            : event.result.output;
+            : event.result.stageKind === "script"
+              ? ""
+              : event.result.output;
           if (content.trim() && nextStatus === "completed") {
             const stageTitle =
               stageTitlesRef.current[event.result.stageId] ?? event.result.stageId;

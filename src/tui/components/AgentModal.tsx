@@ -115,77 +115,98 @@ export const AgentModal: React.FC<AgentModalProps> = ({
 
   const overviewLines = useMemo<ModalLine[]>(() => {
     const lines: ModalLine[] = [];
-    const ctx = stageRun.contextWindow;
-    const badge = formatContextBadge(ctx);
+    const isScript = stageRun.stageKind === "script";
 
-    lines.push({ key: "ctx-h", text: "Janela de Contexto (sessão isolada desta etapa)", bold: true, color: "cyan" });
-    if (ctx && badge) {
-      const barWidth = Math.max(12, Math.min(24, innerWidth - 46));
-      const bar = renderContextBar(badge.percent, barWidth);
-      const msgs = typeof ctx.messagesLength === "number" ? ` · ${ctx.messagesLength} msgs` : "";
-      const compactions = typeof ctx.compactions === "number" ? ` · ${ctx.compactions} compact.` : "";
-      const est = ctx.estimated ? " (estimado)" : "";
+    if (isScript) {
+      lines.push({ key: "script-h", text: "Execução Determinística (Script Local)", bold: true, color: "cyan" });
       lines.push({
-        key: "ctx-bar",
-        text: `${bar} ${badge.percent}% · ${formatCompactTokens(ctx.currentTokens)} / ${formatCompactTokens(ctx.tokenLimit)} tokens${msgs}${compactions}${est}`,
-        color: badge.color === "gray" ? "white" : badge.color,
-        bold: badge.percent >= 60,
-      });
-      const breakdown = formatContextBreakdown(ctx);
-      if (breakdown) {
-        lines.push({ key: "ctx-brk", text: breakdown, dimColor: true });
-      }
-    } else {
-      lines.push({
-        key: "ctx-na",
-        text:
-          stageRun.status === "running"
-            ? "Aguardando telemetria de janela de contexto do provedor..."
-            : "Janela de contexto não reportada pelo provedor nesta execução.",
+        key: "script-info",
+        text: `⚡ 0 AI credits · sem chamada LLM · tentativa #${stageRun.attempt} · gate: ${stageRun.gate === "approval" ? "aprovação humana" : "nenhum"}`,
         dimColor: true,
       });
-    }
-
-    lines.push({ key: "sp-1", text: " " });
-    lines.push({ key: "usage-h", text: "Consumo desta etapa", bold: true, color: "yellow" });
-    if (stageRun.usage.calls > 0) {
-      const cachePct =
-        stageRun.usage.inputTokens > 0 && stageRun.usage.cacheReadTokens > 0
-          ? ` (cache ${Math.round((stageRun.usage.cacheReadTokens / stageRun.usage.inputTokens) * 100)}%)`
-          : "";
-      const detail = formatUsageDetails(stageRun.usage);
-      for (const [idx, wrapped] of wrapAnsi(`⚡ ${detail}${cachePct}`, innerWidth, { hard: true }).split("\n").entries()) {
-        lines.push({ key: `usage-${idx}`, text: wrapped, color: "white" });
-      }
     } else {
-      lines.push({
-        key: "usage-0",
-        text: `⚡ ${formatAiCreditsBadge(stageRun.usage)} · aguardando primeira chamada LLM`,
-        dimColor: true,
-      });
-    }
+      const ctx = stageRun.contextWindow;
+      const badge = formatContextBadge(ctx);
 
-    lines.push({ key: "sp-2", text: " " });
-    lines.push({ key: "scope-h", text: "Escopo & Recursos sob demanda", bold: true, color: "green" });
-    const reqSkills = stageRun.requiredSkills.length > 0 ? stageRun.requiredSkills.join(", ") : "nenhuma";
-    const invokedExtras = stageRun.invokedSkills.filter((s) => !stageRun.requiredSkills.includes(s));
-    const optUnused = stageRun.optionalSkills.filter((s) => !stageRun.invokedSkills.includes(s));
-    const skillParts = [`Skills exigidas: ${reqSkills}`];
-    if (invokedExtras.length > 0) skillParts.push(`invocadas: ${invokedExtras.join(", ")}`);
-    if (optUnused.length > 0) skillParts.push(`opcionais: ${optUnused.join(", ")}`);
-    for (const [idx, wrapped] of wrapAnsi(skillParts.join(" · "), innerWidth, { hard: true }).split("\n").entries()) {
-      lines.push({ key: `skills-${idx}`, text: wrapped });
-    }
+      lines.push({ key: "ctx-h", text: "Janela de Contexto (sessão isolada desta etapa)", bold: true, color: "cyan" });
+      if (ctx && badge) {
+        const barWidth = Math.max(12, Math.min(24, innerWidth - 46));
+        const bar = renderContextBar(badge.percent, barWidth);
+        const msgs = typeof ctx.messagesLength === "number" ? ` · ${ctx.messagesLength} msgs` : "";
+        const compactions = typeof ctx.compactions === "number" ? ` · ${ctx.compactions} compact.` : "";
+        const est = ctx.estimated ? " (estimado)" : "";
+        lines.push({
+          key: "ctx-bar",
+          text: `${bar} ${badge.percent}% · ${formatCompactTokens(ctx.currentTokens)} / ${formatCompactTokens(ctx.tokenLimit)} tokens${msgs}${compactions}${est}`,
+          color: badge.color === "gray" ? "white" : badge.color,
+          bold: badge.percent >= 60,
+        });
+        const breakdown = formatContextBreakdown(ctx);
+        if (breakdown) {
+          lines.push({ key: "ctx-brk", text: breakdown, dimColor: true });
+        }
+      } else {
+        lines.push({
+          key: "ctx-na",
+          text:
+            stageRun.status === "running"
+              ? "Aguardando telemetria de janela de contexto do provedor..."
+              : "Janela de contexto não reportada pelo provedor nesta execução.",
+          dimColor: true,
+        });
+      }
 
-    const subText =
-      stageRun.subagents.length > 0
-        ? stageRun.subagents.map((s) => `${s.displayName} (${s.status})`).join(", ")
-        : "nenhum";
-    const modelLabel = stageRun.model ?? "auto";
-    const effortLabel = stageRun.reasoningEffort ? ` (${stageRun.reasoningEffort})` : "";
-    const metadata = `Modelo: ${modelLabel}${effortLabel} · Tentativa: #${stageRun.attempt} · Gate: ${stageRun.gate === "approval" ? "aprovação humana" : "nenhum"} · Subagentes: ${subText}`;
-    for (const [idx, text] of wrapAnsi(metadata, innerWidth, { hard: true }).split("\n").entries()) {
-      lines.push({ key: `meta-${idx}`, text, dimColor: true });
+      lines.push({ key: "sp-1", text: " " });
+      lines.push({ key: "usage-h", text: "Consumo desta etapa", bold: true, color: "yellow" });
+      if (stageRun.usage.calls > 0) {
+        const cachePct =
+          stageRun.usage.inputTokens > 0 && stageRun.usage.cacheReadTokens > 0
+            ? ` (cache ${Math.round((stageRun.usage.cacheReadTokens / stageRun.usage.inputTokens) * 100)}%)`
+            : "";
+        const detail = formatUsageDetails(stageRun.usage);
+        for (const [idx, wrapped] of wrapAnsi(`${detail}${cachePct}`, innerWidth, { hard: true }).split("\n").entries()) {
+          lines.push({ key: `usage-${idx}`, text: wrapped, color: "white" });
+        }
+      } else {
+        lines.push({
+          key: "usage-0",
+          text: `${formatAiCreditsBadge(stageRun.usage)} · aguardando primeira chamada LLM`,
+          dimColor: true,
+        });
+      }
+
+      lines.push({ key: "sp-2", text: " " });
+      lines.push({ key: "scope-h", text: "Escopo & Recursos sob demanda", bold: true, color: "green" });
+      const reqSkills = stageRun.requiredSkills.length > 0 ? stageRun.requiredSkills.join(", ") : "nenhuma";
+      const invokedExtras = stageRun.invokedSkills.filter((s) => !stageRun.requiredSkills.includes(s));
+      const optUnused = stageRun.optionalSkills.filter((s) => !stageRun.invokedSkills.includes(s));
+      const skillParts = [`Skills exigidas: ${reqSkills}`];
+      if (invokedExtras.length > 0) skillParts.push(`invocadas: ${invokedExtras.join(", ")}`);
+      if (optUnused.length > 0) skillParts.push(`opcionais: ${optUnused.join(", ")}`);
+      for (const [idx, wrapped] of wrapAnsi(skillParts.join(" · "), innerWidth, { hard: true }).split("\n").entries()) {
+        lines.push({ key: `skills-${idx}`, text: wrapped });
+      }
+      if (stageRun.customTools && stageRun.customTools.length > 0) {
+        for (const [idx, wrapped] of wrapAnsi(`Tools customizadas: ${stageRun.customTools.join(", ")}`, innerWidth, { hard: true }).split("\n").entries()) {
+          lines.push({ key: `ctools-${idx}`, text: wrapped });
+        }
+      }
+      if (stageRun.mcpServers && stageRun.mcpServers.length > 0) {
+        for (const [idx, wrapped] of wrapAnsi(`Servidores MCP: ${stageRun.mcpServers.join(", ")}`, innerWidth, { hard: true }).split("\n").entries()) {
+          lines.push({ key: `mcps-${idx}`, text: wrapped });
+        }
+      }
+
+      const subText =
+        stageRun.subagents.length > 0
+          ? stageRun.subagents.map((s) => `${s.displayName} (${s.status})`).join(", ")
+          : "nenhum";
+      const modelLabel = stageRun.model ?? "auto";
+      const effortLabel = stageRun.reasoningEffort ? ` (${stageRun.reasoningEffort})` : "";
+      const metadata = `Modelo: ${modelLabel}${effortLabel} · Tentativa: #${stageRun.attempt} · Gate: ${stageRun.gate === "approval" ? "aprovação humana" : "nenhum"} · Subagentes: ${subText}`;
+      for (const [idx, text] of wrapAnsi(metadata, innerWidth, { hard: true }).split("\n").entries()) {
+        lines.push({ key: `meta-${idx}`, text, dimColor: true });
+      }
     }
 
     lines.push({ key: "sp-3", text: " " });
@@ -551,7 +572,9 @@ export const AgentModal: React.FC<AgentModalProps> = ({
           <Box flexShrink={1}>
             <Text wrap="truncate-end">
               <Text bold color="cyan">
-                Agente · {stageRun.stageTitle} ({stageRun.agentId})
+                {stageRun.stageKind === "script"
+                  ? `Script · ${stageRun.stageTitle}`
+                  : `Agente · ${stageRun.stageTitle} (${stageRun.agentId})`}
               </Text>
               {stageRun.model ? (
                 <Text color="magenta">

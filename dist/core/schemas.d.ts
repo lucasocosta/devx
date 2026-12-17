@@ -9,6 +9,8 @@ export declare const GateModeSchema: z.ZodDefault<z.ZodEnum<{
     approval: "approval";
 }>>;
 export declare const AgentIdSchema: z.ZodString;
+export declare const ToolIdSchema: z.ZodString;
+export declare const McpServerIdSchema: z.ZodString;
 export declare const ArtifactKeySchema: z.ZodString;
 export declare const ModelIdSchema: z.ZodString;
 export declare const ReasoningEffortSchema: z.ZodEnum<{
@@ -32,10 +34,59 @@ export declare const AgentDefinitionSchema: z.ZodObject<{
     }>>;
     max_tool_turns: z.ZodOptional<z.ZodNumber>;
     tools: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    custom_tools: z.ZodDefault<z.ZodArray<z.ZodString>>;
+    mcp_servers: z.ZodDefault<z.ZodArray<z.ZodString>>;
     default_skills: z.ZodDefault<z.ZodArray<z.ZodString>>;
     prompt: z.ZodString;
 }, z.core.$strip>;
 export type AgentDefinition = z.infer<typeof AgentDefinitionSchema>;
+export declare const ToolParameterSchema: z.ZodObject<{
+    type: z.ZodDefault<z.ZodEnum<{
+        string: "string";
+        number: "number";
+        boolean: "boolean";
+        object: "object";
+        array: "array";
+    }>>;
+    description: z.ZodString;
+    required: z.ZodDefault<z.ZodBoolean>;
+    enum: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    items_type: z.ZodOptional<z.ZodEnum<{
+        string: "string";
+        number: "number";
+        boolean: "boolean";
+    }>>;
+}, z.core.$strip>;
+export type ToolParameterDefinition = z.infer<typeof ToolParameterSchema>;
+export declare const ToolDefinitionSchema: z.ZodObject<{
+    id: z.ZodString;
+    title: z.ZodOptional<z.ZodString>;
+    description: z.ZodString;
+    command: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    script: z.ZodOptional<z.ZodString>;
+    args: z.ZodDefault<z.ZodArray<z.ZodString>>;
+    timeout_ms: z.ZodDefault<z.ZodNumber>;
+    env: z.ZodDefault<z.ZodArray<z.ZodString>>;
+    read_only: z.ZodDefault<z.ZodBoolean>;
+    parameters: z.ZodDefault<z.ZodPipe<z.ZodUnknown, z.ZodRecord<z.ZodString, z.ZodObject<{
+        type: z.ZodDefault<z.ZodEnum<{
+            string: "string";
+            number: "number";
+            boolean: "boolean";
+            object: "object";
+            array: "array";
+        }>>;
+        description: z.ZodString;
+        required: z.ZodDefault<z.ZodBoolean>;
+        enum: z.ZodOptional<z.ZodArray<z.ZodString>>;
+        items_type: z.ZodOptional<z.ZodEnum<{
+            string: "string";
+            number: "number";
+            boolean: "boolean";
+        }>>;
+    }, z.core.$strip>>>>;
+}, z.core.$strip>;
+export type ToolDefinition = z.infer<typeof ToolDefinitionSchema>;
 export declare const WorkflowRoutingSchema: z.ZodObject<{
     complexities: z.ZodArray<z.ZodEnum<{
         simple: "simple";
@@ -71,15 +122,137 @@ export declare const StageArtifactOutputSchema: z.ZodObject<{
     description: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>;
 export type StageArtifactOutput = z.infer<typeof StageArtifactOutputSchema>;
+export declare const StageKindSchema: z.ZodDefault<z.ZodEnum<{
+    script: "script";
+    agent: "agent";
+}>>;
+export type StageKind = z.infer<typeof StageKindSchema>;
+export declare const EnvVarNameSchema: z.ZodString;
+export declare const McpStdioServerSchema: z.ZodObject<{
+    tools: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    timeout: z.ZodOptional<z.ZodNumber>;
+    defer_tools: z.ZodOptional<z.ZodEnum<{
+        never: "never";
+        auto: "auto";
+    }>>;
+    type: z.ZodDefault<z.ZodEnum<{
+        stdio: "stdio";
+        local: "local";
+    }>>;
+    command: z.ZodString;
+    args: z.ZodDefault<z.ZodArray<z.ZodString>>;
+    env: z.ZodDefault<z.ZodPipe<z.ZodUnknown, z.ZodRecord<z.ZodString, z.ZodString>>>;
+    working_directory: z.ZodOptional<z.ZodString>;
+}, z.core.$strict>;
+export type McpStdioServerDefinition = z.infer<typeof McpStdioServerSchema>;
+export declare const MCP_ENV_PLACEHOLDER: RegExp;
+export declare function isValidMcpUrl(value: string): boolean;
+export declare const McpHttpServerSchema: z.ZodObject<{
+    tools: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    timeout: z.ZodOptional<z.ZodNumber>;
+    defer_tools: z.ZodOptional<z.ZodEnum<{
+        never: "never";
+        auto: "auto";
+    }>>;
+    type: z.ZodEnum<{
+        http: "http";
+        sse: "sse";
+    }>;
+    url: z.ZodString;
+    headers: z.ZodDefault<z.ZodPipe<z.ZodUnknown, z.ZodRecord<z.ZodString, z.ZodString>>>;
+}, z.core.$strict>;
+export type McpHttpServerDefinition = z.infer<typeof McpHttpServerSchema>;
+export declare const McpServerDefinitionSchema: z.ZodUnion<readonly [z.ZodObject<{
+    tools: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    timeout: z.ZodOptional<z.ZodNumber>;
+    defer_tools: z.ZodOptional<z.ZodEnum<{
+        never: "never";
+        auto: "auto";
+    }>>;
+    type: z.ZodEnum<{
+        http: "http";
+        sse: "sse";
+    }>;
+    url: z.ZodString;
+    headers: z.ZodDefault<z.ZodPipe<z.ZodUnknown, z.ZodRecord<z.ZodString, z.ZodString>>>;
+}, z.core.$strict>, z.ZodObject<{
+    tools: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    timeout: z.ZodOptional<z.ZodNumber>;
+    defer_tools: z.ZodOptional<z.ZodEnum<{
+        never: "never";
+        auto: "auto";
+    }>>;
+    type: z.ZodDefault<z.ZodEnum<{
+        stdio: "stdio";
+        local: "local";
+    }>>;
+    command: z.ZodString;
+    args: z.ZodDefault<z.ZodArray<z.ZodString>>;
+    env: z.ZodDefault<z.ZodPipe<z.ZodUnknown, z.ZodRecord<z.ZodString, z.ZodString>>>;
+    working_directory: z.ZodOptional<z.ZodString>;
+}, z.core.$strict>]>;
+export type McpServerDefinition = z.infer<typeof McpServerDefinitionSchema>;
+export declare const McpServerFileSchema: z.ZodUnion<readonly [z.ZodObject<{
+    tools: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    timeout: z.ZodOptional<z.ZodNumber>;
+    defer_tools: z.ZodOptional<z.ZodEnum<{
+        never: "never";
+        auto: "auto";
+    }>>;
+    type: z.ZodEnum<{
+        http: "http";
+        sse: "sse";
+    }>;
+    url: z.ZodString;
+    headers: z.ZodDefault<z.ZodPipe<z.ZodUnknown, z.ZodRecord<z.ZodString, z.ZodString>>>;
+    id: z.ZodOptional<z.ZodString>;
+}, z.core.$strict>, z.ZodObject<{
+    tools: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    timeout: z.ZodOptional<z.ZodNumber>;
+    defer_tools: z.ZodOptional<z.ZodEnum<{
+        never: "never";
+        auto: "auto";
+    }>>;
+    type: z.ZodDefault<z.ZodEnum<{
+        stdio: "stdio";
+        local: "local";
+    }>>;
+    command: z.ZodString;
+    args: z.ZodDefault<z.ZodArray<z.ZodString>>;
+    env: z.ZodDefault<z.ZodPipe<z.ZodUnknown, z.ZodRecord<z.ZodString, z.ZodString>>>;
+    working_directory: z.ZodOptional<z.ZodString>;
+    id: z.ZodOptional<z.ZodString>;
+}, z.core.$strict>]>;
+export type McpServerFileDefinition = z.infer<typeof McpServerFileSchema>;
+export declare const StageHookSchema: z.ZodObject<{
+    name: z.ZodString;
+    command: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    script: z.ZodOptional<z.ZodString>;
+    args: z.ZodDefault<z.ZodArray<z.ZodString>>;
+    timeout_ms: z.ZodOptional<z.ZodNumber>;
+    env: z.ZodDefault<z.ZodArray<z.ZodString>>;
+}, z.core.$strip>;
+export type StageHookDefinition = z.infer<typeof StageHookSchema>;
 export declare const WorkflowStageSchema: z.ZodObject<{
     id: z.ZodString;
+    kind: z.ZodDefault<z.ZodEnum<{
+        script: "script";
+        agent: "agent";
+    }>>;
     title: z.ZodString;
     description: z.ZodOptional<z.ZodString>;
-    agent: z.ZodString;
+    agent: z.ZodOptional<z.ZodString>;
     subagents: z.ZodDefault<z.ZodArray<z.ZodString>>;
     skills: z.ZodDefault<z.ZodArray<z.ZodString>>;
     optional_skills: z.ZodDefault<z.ZodArray<z.ZodString>>;
-    prompt_template: z.ZodString;
+    custom_tools: z.ZodDefault<z.ZodArray<z.ZodString>>;
+    mcp_servers: z.ZodDefault<z.ZodArray<z.ZodString>>;
+    prompt_template: z.ZodOptional<z.ZodString>;
+    command: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    script: z.ZodOptional<z.ZodString>;
+    args: z.ZodDefault<z.ZodArray<z.ZodString>>;
+    timeout_ms: z.ZodOptional<z.ZodNumber>;
+    env: z.ZodDefault<z.ZodArray<z.ZodString>>;
     artifact_key: z.ZodOptional<z.ZodString>;
     inputs: z.ZodDefault<z.ZodArray<z.ZodObject<{
         key: z.ZodString;
@@ -100,6 +273,22 @@ export declare const WorkflowStageSchema: z.ZodObject<{
         required: z.ZodDefault<z.ZodBoolean>;
         required_sections: z.ZodDefault<z.ZodArray<z.ZodString>>;
         description: z.ZodOptional<z.ZodString>;
+    }, z.core.$strip>>>;
+    before: z.ZodDefault<z.ZodArray<z.ZodObject<{
+        name: z.ZodString;
+        command: z.ZodOptional<z.ZodArray<z.ZodString>>;
+        script: z.ZodOptional<z.ZodString>;
+        args: z.ZodDefault<z.ZodArray<z.ZodString>>;
+        timeout_ms: z.ZodOptional<z.ZodNumber>;
+        env: z.ZodDefault<z.ZodArray<z.ZodString>>;
+    }, z.core.$strip>>>;
+    after: z.ZodDefault<z.ZodArray<z.ZodObject<{
+        name: z.ZodString;
+        command: z.ZodOptional<z.ZodArray<z.ZodString>>;
+        script: z.ZodOptional<z.ZodString>;
+        args: z.ZodDefault<z.ZodArray<z.ZodString>>;
+        timeout_ms: z.ZodOptional<z.ZodNumber>;
+        env: z.ZodDefault<z.ZodArray<z.ZodString>>;
     }, z.core.$strip>>>;
     gate: z.ZodDefault<z.ZodEnum<{
         none: "none";
@@ -149,13 +338,24 @@ export declare const WorkflowDefinitionSchema: z.ZodObject<{
     }, z.core.$strip>;
     stages: z.ZodArray<z.ZodObject<{
         id: z.ZodString;
+        kind: z.ZodDefault<z.ZodEnum<{
+            script: "script";
+            agent: "agent";
+        }>>;
         title: z.ZodString;
         description: z.ZodOptional<z.ZodString>;
-        agent: z.ZodString;
+        agent: z.ZodOptional<z.ZodString>;
         subagents: z.ZodDefault<z.ZodArray<z.ZodString>>;
         skills: z.ZodDefault<z.ZodArray<z.ZodString>>;
         optional_skills: z.ZodDefault<z.ZodArray<z.ZodString>>;
-        prompt_template: z.ZodString;
+        custom_tools: z.ZodDefault<z.ZodArray<z.ZodString>>;
+        mcp_servers: z.ZodDefault<z.ZodArray<z.ZodString>>;
+        prompt_template: z.ZodOptional<z.ZodString>;
+        command: z.ZodOptional<z.ZodArray<z.ZodString>>;
+        script: z.ZodOptional<z.ZodString>;
+        args: z.ZodDefault<z.ZodArray<z.ZodString>>;
+        timeout_ms: z.ZodOptional<z.ZodNumber>;
+        env: z.ZodDefault<z.ZodArray<z.ZodString>>;
         artifact_key: z.ZodOptional<z.ZodString>;
         inputs: z.ZodDefault<z.ZodArray<z.ZodObject<{
             key: z.ZodString;
@@ -176,6 +376,22 @@ export declare const WorkflowDefinitionSchema: z.ZodObject<{
             required: z.ZodDefault<z.ZodBoolean>;
             required_sections: z.ZodDefault<z.ZodArray<z.ZodString>>;
             description: z.ZodOptional<z.ZodString>;
+        }, z.core.$strip>>>;
+        before: z.ZodDefault<z.ZodArray<z.ZodObject<{
+            name: z.ZodString;
+            command: z.ZodOptional<z.ZodArray<z.ZodString>>;
+            script: z.ZodOptional<z.ZodString>;
+            args: z.ZodDefault<z.ZodArray<z.ZodString>>;
+            timeout_ms: z.ZodOptional<z.ZodNumber>;
+            env: z.ZodDefault<z.ZodArray<z.ZodString>>;
+        }, z.core.$strip>>>;
+        after: z.ZodDefault<z.ZodArray<z.ZodObject<{
+            name: z.ZodString;
+            command: z.ZodOptional<z.ZodArray<z.ZodString>>;
+            script: z.ZodOptional<z.ZodString>;
+            args: z.ZodDefault<z.ZodArray<z.ZodString>>;
+            timeout_ms: z.ZodOptional<z.ZodNumber>;
+            env: z.ZodDefault<z.ZodArray<z.ZodString>>;
         }, z.core.$strip>>>;
         gate: z.ZodDefault<z.ZodEnum<{
             none: "none";

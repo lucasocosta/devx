@@ -1,0 +1,150 @@
+# Configuração Geral e Servidores MCP
+
+O `devx` lê configurações em **dois níveis** (mesclados automaticamente, com prioridade para o projeto):
+
+1. **Global do usuário**: `~/.devx/config.toml`
+2. **Local do projeto**: `<repositório>/.devx/config.toml`
+
+Além disso, servidores MCP podem ser declarados tanto em `config.toml` (`[mcp_servers.<id>]`) quanto em arquivos individuais sob `.devx/mcp/<id>.toml` (ou `mcp/<id>.toml`).
+
+---
+
+## 1. Modelos e Nível de Raciocínio (`config.toml`)
+
+```toml
+default_model = "claude-sonnet-4.5"
+default_reasoning_effort = "medium"
+
+[agent_models]
+planner = "claude-opus-4.5"
+developer = "gpt-5.4"
+
+[agent_efforts]
+planner = "high"
+tester = "low"
+```
+
+### Ordem de precedência para o agente principal
+- **Modelo**: `--model` da CLI → `stage.model` → `workflow.default_model` → `[agent_models].<agente>` → `agent.model` → `default_model` do config.
+- **Nível de raciocínio**: `--effort` da CLI → `stage.reasoning_effort` → `workflow.default_reasoning_effort` → `[agent_efforts].<agente>` → `agent.reasoning_effort` → `default_reasoning_effort` do config.
+
+### Comandos rápidos da CLI
+```bash
+devx models                          # lista modelos disponíveis na conta Copilot + config atual
+devx models set claude-sonnet-4.5    # salva default_model em .devx/config.toml
+devx models set planner=gpt-5.4      # define modelo específico para um agente
+devx models reset [agente]           # remove override local e herda ~/.devx/config.toml
+devx models effort high              # salva default_reasoning_effort
+devx models effort planner=xhigh     # define effort para um agente
+devx models effort reset [agente]    # remove override local de effort
+```
+
+> Na TUI, pressione **`Ctrl+P`** para escolher modelo e effort interativamente. Salvar modelo ou effort em `.devx/config.toml` **preserva os valores** de todos os seus `[mcp_servers.*]` e placeholders `${VAR}`.
+
+### Variáveis de ambiente da CLI
+- `DEVX_STAGE_TIMEOUT_MS`: tempo limite (em milissegundos) de espera por etapa no Copilot SDK (padrão: `600000` = 10 minutos).
+
+---
+
+## 2. Configurando Servidores MCP
+
+Para um mesmo ID, vale a última definição encontrada nesta ordem: `~/.devx/config.toml`, `<cwd>/.devx/config.toml`, `<cwd>/mcp/<id>.toml`, `<cwd>/.devx/mcp/<id>.toml`. O ID começa com letra minúscula ou número e pode conter `-` e `_`. Os nomes `constructor` e `prototype` são reservados.
+
+Use apenas definições de confiança. Servidores locais executam comandos no seu computador. O campo `timeout` aceita de 1 a 3.600.000 milissegundos.
+
+O `devx` suporta servidores MCP **locais (`stdio` / `local`)** e **remotos (`http` / `sse`)**, integrados diretamente ao Copilot SDK 2.0 no escopo da etapa/agente.
+
+### Opção A: Em `~/.devx/config.toml` ou `.devx/config.toml`
+
+```toml
+# Servidor local (stdio)
+[mcp_servers.postgres]
+type = "stdio"                       # "stdio" (padrão) ou "local"
+command = "node"
+args = ["scripts/postgres-mcp.mjs"]  # servidor fornecido pelo projeto
+working_directory = "."              # opcional (relativo ao workspace)
+tools = ["query", "list_tables"]     # opcional: lista explícita de tools (omitir ou ["*"] libera todas; [] libera nenhuma)
+timeout = 15000                      # opcional: timeout por chamada em ms
+defer_tools = "never"                # opcional: "auto" | "never"
+
+[mcp_servers.postgres.env]
+DATABASE_URL = "${DATABASE_URL}"
+PGSSLMODE = "require"
+
+# Servidor remoto (http ou sse)
+[mcp_servers.github]
+type = "http"                        # "http" ou "sse"
+url = "https://api.githubcopilot.com/mcp"
+tools = ["get_issue", "search_code"]
+timeout = 20000
+
+[mcp_servers.github.headers]
+Authorization = "Bearer ${GITHUB_MCP_TOKEN}"
+```
+
+### Opção B: Arquivos individuais em `.devx/mcp/<id>.toml` (carregamento preguiçoso)
+
+Ideal para versionar definições compartilhadas pelo time sem tocar no `config.toml` pessoal:
+
+`.devx/mcp/crm.toml`:
+```toml
+type = "stdio"
+command = "node"
+args = ["scripts/crm-mcp.mjs"]
+tools = ["buscar_clientes", "consultar_cliente"]
+
+[env]
+CRM_API_KEY = "${CRM_API_KEY}"
+```
+
+- O ID do servidor é inferido do nome do arquivo (`crm`). Se você declarar `id = "crm"` no arquivo, ele deve coincidir com o nome do arquivo.
+- Arquivos em `.devx/mcp/*.toml` só são lidos do disco quando uma etapa realmente utiliza aquele servidor (ou ao rodar `devx validate`).
+
+---
+
+## 3. Segurança de Segredos (`${VAR}`) e Override por Projeto
+
+- **Nunca escreva tokens em texto puro** no repositório: use placeholders `${NOME_DA_VARIAVEL}` nos valores de `env` e `headers`, em `command`, `args`, `url` ou `working_directory`. Prefira variáveis de ambiente a argumentos de processo para segredos. Uma URL como `https://${MCP_HOST}/${TENANT}/mcp` é validada novamente após a expansão.
+- **Expansão tardia**: o `devx` **não** expande `${VAR}` ao salvar o `config.toml`, nem em execuções `--mock`/`--replay`, nem em eventos/logs. Os placeholders só são resolvidos em memória no momento exato de abrir a sessão real no Copilot SDK.
+- **Erro claro sem vazamento**: se uma variável referenciada não estiver definida no ambiente, o `devx` falha antes de abrir a sessão informando o servidor, o campo e o nome da variável ausente.
+- **Override isolado por ID**: se `~/.devx/config.toml` e `<cwd>/.devx/config.toml` definirem o mesmo ID de servidor MCP (ex.: `github`), a definição do projeto **substitui integralmente** a global, evitando que headers/tokens globais vazem para uma URL local diferente.
+
+---
+
+## 4. Conectando Servidores MCP às Etapas e Agentes
+
+Para evitar excesso de ferramentas no contexto do modelo, servidores MCP só ficam ativos nas etapas ou agentes que os declaram explicitamente:
+
+O agente principal recebe a união dos IDs da etapa e do próprio agente, sem duplicatas. Se o agente restringir `tools`, o devx acrescenta as ferramentas MCP no [formato do Copilot](https://docs.github.com/en/copilot/reference/custom-agents-configuration), por exemplo `github/get_issue`. Se o servidor omitir `tools`, o devx acrescenta `github/*`. Com `tools = []` no servidor, nenhuma ferramenta dele é acrescentada. A configuração MCP não é copiada para os subagentes.
+
+### Por etapa (recomendado — em `workflows/*.toml` ou `.devx/workflows/*.toml`)
+```toml
+[[stages]]
+id = "spec"
+title = "Especificação"
+agent = "planner"
+mcp_servers = ["github", "crm"]
+prompt_template = "Consulte a issue no GitHub e o contexto no CRM para criar a spec: {{task}}"
+```
+
+### Por agente (em `agents/*.toml` ou `.devx/agents/*.toml`)
+```toml
+id = "planner"
+name = "Planejador"
+role = "planner"
+description = "Analisa requisitos e planeja a solução."
+mcp_servers = ["github"]
+tools = ["view", "grep", "glob"]
+prompt = "..."
+```
+
+### Validação e Diagnóstico
+```bash
+# Mostra todos os servidores MCP descobertos (config.toml + mcp/*.toml + .devx/mcp/*.toml)
+devx list
+
+# Valida referências das etapas e dos agentes principais sem conectar aos servidores
+devx validate
+```
+
+Na TUI, abra a **Modal do Agente (`Ctrl+O`)** para confirmar quais `Servidores MCP` e `Tools customizadas` foram declarados para aquela etapa. A lista não confirma a conexão.

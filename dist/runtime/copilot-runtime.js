@@ -1,4 +1,8 @@
-import { CopilotClient, approveAll, } from "@microsoft/copilot-sdk";
+import { CopilotClient, approveAll, defineTool, } from "@microsoft/copilot-sdk";
+import { MCP_ENV_PLACEHOLDER } from "../core/schemas.js";
+import { resolveMcpServerForSdk } from "../core/mcp-registry.js";
+import { LocalScriptExecutor } from "../core/script-executor.js";
+import { buildToolJsonSchema, toolIdError, validateToolArguments } from "../core/tool-registry.js";
 const standardEfforts = {
     supportsReasoningEffort: true,
     supportedReasoningEfforts: ["low", "medium", "high"],
@@ -21,12 +25,118 @@ export function mapAgentToCopilotCustomAgent(agent, preloadSkillNames, modelOver
         displayName: agent.name,
         description: agent.description,
         prompt: agent.prompt,
-        tools: agent.tools ?? null,
+        tools: agent.tools ? [...agent.tools] : null,
         skills: preloadSkillNames.length > 0 ? preloadSkillNames : undefined,
         model: modelOverride ?? agent.model,
         ...(agent.reasoning_effort && { reasoningEffort: agent.reasoning_effort }),
         maxToolTurns: agent.max_tool_turns,
     };
+}
+function combineAbortSignals(a, b) {
+    if (a && b)
+        return AbortSignal.any([a, b]);
+    return a ?? b;
+}
+/**
+ * Wraps a declarative TOML script tool into a Copilot SDK 2.0 Tool definition
+ * backed by the injected ScriptExecutor (so mock/replay/timeout/env isolation apply).
+ */
+export function createCopilotScriptTool(tool, ctx) {
+    const error = toolIdError(tool.id);
+    if (error)
+        throw new Error(error);
+    return defineTool(tool.id, {
+        title: tool.title ?? tool.id,
+        description: tool.description,
+        parameters: buildToolJsonSchema(tool),
+        exposure: ctx.exposure,
+        defer: "never",
+        ...(tool.read_only ? { idempotent: true } : {}),
+        handler: async (rawArgs, invocation) => {
+            const validation = validateToolArguments(tool, rawArgs);
+            if (!validation.ok) {
+                return {
+                    resultType: "failure",
+                    textResultForLlm: validation.error,
+                    error: validation.error,
+                };
+            }
+            const signal = combineAbortSignals(ctx.signal, invocation?.signal);
+            if (signal?.aborted) {
+                return {
+                    resultType: "failure",
+                    textResultForLlm: `Execução da tool "${tool.id}" cancelada.`,
+                    error: "Execução cancelada.",
+                };
+            }
+            const effectiveAgentId = invocation?.agentId ?? ctx.agentId;
+            const stdinPayload = JSON.stringify({
+                kind: "tool",
+                toolId: tool.id,
+                workflowId: ctx.workflowId,
+                stageId: ctx.stageId,
+                agentId: effectiveAgentId,
+                workingDirectory: ctx.workingDirectory,
+                args: validation.value,
+            });
+            try {
+                const res = await ctx.scriptExecutor.execute({
+                    label: `tool:${tool.id}`,
+                    command: tool.command,
+                    script: tool.script,
+                    args: tool.args,
+                    workingDirectory: ctx.workingDirectory,
+                    stdin: stdinPayload,
+                    timeoutMs: tool.timeout_ms,
+                    allowEnv: tool.env,
+                    extraEnv: {
+                        DEVX_TOOL_ID: tool.id,
+                        DEVX_WORKFLOW_ID: ctx.workflowId,
+                        DEVX_STAGE_ID: ctx.stageId,
+                        DEVX_AGENT_ID: effectiveAgentId,
+                    },
+                    signal,
+                });
+                if (res.timedOut) {
+                    const msg = res.error ?? `Tool "${tool.id}" excedeu o limite de ${tool.timeout_ms}ms.`;
+                    return {
+                        resultType: "timeout",
+                        textResultForLlm: msg,
+                        error: msg,
+                    };
+                }
+                if (res.aborted || signal?.aborted) {
+                    const message = `Execução da tool "${tool.id}" cancelada.`;
+                    return { resultType: "failure", textResultForLlm: message, error: message };
+                }
+                if (res.error || res.exitCode !== 0) {
+                    const detail = [
+                        res.error,
+                        res.stderr.trim() ? `stderr:\n${res.stderr.trim()}` : "",
+                        res.stdout.trim() ? `stdout:\n${res.stdout.trim()}` : "",
+                    ]
+                        .filter(Boolean)
+                        .join("\n\n");
+                    const message = detail || `Tool "${tool.id}" falhou (exit ${res.exitCode ?? "null"}).`;
+                    return {
+                        resultType: "failure",
+                        textResultForLlm: message,
+                        error: res.error ?? message,
+                    };
+                }
+                const out = res.stdout.trim();
+                return out || "ok";
+            }
+            catch (err) {
+                const message = err instanceof Error ? err.message : String(err);
+                return {
+                    resultType: "failure",
+                    textResultForLlm: `Erro ao executar tool "${tool.id}": ${message}`,
+                    error: message,
+                };
+            }
+        },
+    });
 }
 /**
  * Pure builder translating a workflow stage + lazily loaded agents/skills into
@@ -42,6 +152,52 @@ export function buildCopilotSessionOptions(request, options = {}) {
     const reasoningEffort = requested === "auto" ? undefined : requested;
     const primaryAgentConfig = mapAgentToCopilotCustomAgent({ ...request.agent, reasoning_effort: reasoningEffort }, requiredSkillNames, effectiveModel);
     const subagentConfigs = request.subagents.map((sub) => mapAgentToCopilotCustomAgent(sub, sub.default_skills));
+    const seenToolIds = new Set();
+    const customTools = [];
+    for (const tool of request.customTools ?? []) {
+        if (seenToolIds.has(tool.id))
+            continue;
+        seenToolIds.add(tool.id);
+        customTools.push(tool);
+    }
+    let toolDefs;
+    if (customTools.length > 0) {
+        const customToolIds = customTools.map((t) => t.id);
+        const isRestrictedAgent = Array.isArray(primaryAgentConfig.tools);
+        const exposure = isRestrictedAgent ? "explicit" : "automatic";
+        if (isRestrictedAgent && primaryAgentConfig.tools) {
+            primaryAgentConfig.tools = Array.from(new Set([...primaryAgentConfig.tools, ...customToolIds]));
+        }
+        const executor = request.scriptExecutor ?? new LocalScriptExecutor();
+        toolDefs = customTools.map((tool) => createCopilotScriptTool(tool, {
+            workingDirectory: request.sandbox.workingDirectory,
+            workflowId: request.workflowId,
+            stageId: request.stageId,
+            agentId: request.agent.id,
+            exposure,
+            scriptExecutor: executor,
+            signal: request.signal,
+        }));
+    }
+    const mcpEntries = Object.entries(request.mcpServers ?? {});
+    if (mcpEntries.length > 0) {
+        const resolvedMcp = {};
+        for (const [serverId, serverDef] of mcpEntries) {
+            resolvedMcp[serverId] = resolveMcpServerForSdk(serverId, serverDef, {
+                workingDirectory: request.sandbox.workingDirectory,
+                sourceEnv: options.sourceEnv,
+            });
+        }
+        primaryAgentConfig.mcpServers = resolvedMcp;
+        if (primaryAgentConfig.tools) {
+            const allowed = new Set(primaryAgentConfig.tools);
+            for (const [id, server] of mcpEntries) {
+                for (const tool of server.tools ?? ["*"])
+                    allowed.add(`${id}/${tool}`);
+            }
+            primaryAgentConfig.tools = [...allowed];
+        }
+    }
     return {
         events: { streaming: true },
         clientName: "devx-harness",
@@ -54,6 +210,7 @@ export function buildCopilotSessionOptions(request, options = {}) {
             selected: request.agent.id,
             includedBuiltinAgents: [],
         },
+        ...(toolDefs && toolDefs.length > 0 ? { tools: { definitions: toolDefs } } : {}),
         skills: {
             enabled: true,
             includedBuiltinSkills: [],
@@ -72,6 +229,12 @@ export function buildCopilotSessionOptions(request, options = {}) {
                     : "Nenhuma skill pré-carregada para esta etapa.",
                 request.optionalSkillIds.length > 0
                     ? `Skills opcionais adicionais disponíveis sob demanda via ferramenta de skill: ${request.optionalSkillIds.join(", ")}.`
+                    : "",
+                customTools.length > 0
+                    ? `Tools customizadas disponíveis nesta etapa: ${customTools.map((t) => t.id).join(", ")}.`
+                    : "",
+                mcpEntries.length > 0
+                    ? `Servidores MCP configurados nesta etapa: ${mcpEntries.map(([id]) => id).join(", ")}.`
                     : "",
             ]
                 .filter(Boolean)
@@ -144,11 +307,28 @@ export class CopilotSdkRuntime {
     }
     async runSession(client, request) {
         request.signal?.throwIfAborted();
-        const sessionOptions = buildCopilotSessionOptions(request, {
+        const toolsController = new AbortController();
+        const sessionOptions = buildCopilotSessionOptions({
+            ...request,
+            signal: combineAbortSignals(request.signal, toolsController.signal),
+        }, {
             defaultModel: this.options.defaultModel,
             permissionHandler: this.options.permissionHandler,
         });
-        const session = await client.createSession(sessionOptions);
+        // O SDK pode repetir URLs, argumentos ou cabeçalhos em diagnósticos.
+        const secrets = new Set();
+        for (const match of JSON.stringify(request.mcpServers ?? {}).matchAll(MCP_ENV_PLACEHOLDER)) {
+            const value = process.env[match[1]];
+            if (value)
+                secrets.add(value);
+        }
+        const values = [...secrets].sort((a, b) => b.length - a.length);
+        const redact = (message) => values.reduce((text, secret) => text.replaceAll(secret, "[oculto]"), message);
+        const session = await client.createSession(sessionOptions).catch((error) => {
+            if (!values.length)
+                throw error;
+            throw new Error(redact(error instanceof Error ? error.message : String(error)));
+        });
         const invokedSkills = new Set(request.requiredSkills.map((s) => s.metadata.name));
         const toolStarts = new Map();
         const seenUsageIds = new Set();
@@ -213,13 +393,14 @@ export class CopilotSdkRuntime {
                         kind: String(e.kind),
                         path: e.path,
                     }));
+                    const toolError = event.data.error?.message ? redact(event.data.error.message) : undefined;
                     const rawDetailed = event.data.result?.detailedContent ??
                         event.data.result?.content ??
-                        event.data.error?.message;
+                        toolError;
                     const detailedOutput = typeof rawDetailed === "string" && rawDetailed.trim()
-                        ? truncateOutput(rawDetailed, 8_000)
+                        ? truncateOutput(redact(rawDetailed), 8_000)
                         : undefined;
-                    const resultSummary = summarizeToolResult(event.data.success, event.data.result?.content, fileEdits, event.data.error?.message);
+                    const resultSummary = summarizeToolResult(event.data.success, event.data.result?.content ? redact(event.data.result.content) : undefined, fileEdits, toolError);
                     request.emit({
                         type: "tool.completed",
                         timestamp: now,
@@ -232,7 +413,7 @@ export class CopilotSdkRuntime {
                         resultSummary,
                         detailedOutput,
                         fileEdits,
-                        error: event.data.error?.message,
+                        error: toolError,
                     });
                     break;
                 }
@@ -266,7 +447,7 @@ export class CopilotSdkRuntime {
                         conversationTokens: event.data.conversationTokens,
                         systemTokens: event.data.systemTokens,
                         success: event.data.success,
-                        error: event.data.error,
+                        error: event.data.error ? redact(event.data.error) : undefined,
                     });
                     break;
                 }
@@ -339,7 +520,7 @@ export class CopilotSdkRuntime {
                 case "session.error": {
                     if (event.agentId)
                         break;
-                    sessionError = event.data.message;
+                    sessionError = redact(event.data.message);
                     break;
                 }
                 default:
@@ -374,18 +555,21 @@ export class CopilotSdkRuntime {
         catch (err) {
             const message = err instanceof Error ? err.message : String(err);
             const timedOut = /timeout|timed out/i.test(message);
-            if (timedOut)
+            if (timedOut) {
+                toolsController.abort();
                 await session.abort?.().catch(() => { });
+            }
             return {
                 status: "failed",
                 output: streamedOutput,
                 invokedSkills: Array.from(invokedSkills),
                 error: timedOut
                     ? `Tempo limite de ${timeoutMs} ms excedido na etapa "${request.stageId}". Ajuste DEVX_STAGE_TIMEOUT_MS.`
-                    : message,
+                    : redact(message),
             };
         }
         finally {
+            toolsController.abort();
             request.signal?.removeEventListener("abort", abort);
             try {
                 unsubscribe?.();

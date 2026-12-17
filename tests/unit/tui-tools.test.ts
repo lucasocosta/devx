@@ -214,3 +214,13 @@ it("isolates the same tool ID across retries and bounds retained payloads", () =
   expect(limited.tools.map((item) => item.toolCallId)).toEqual(["same", "last"]);
   expect(formatContextBadge({ currentTokens: NaN, tokenLimit: 100 })).toBeUndefined();
 });
+
+it("formats a hook with its phase, name and command on one line", () => {
+  expect(formatToolAction({
+    toolName: "hook", toolTitle: "before:  prepare\nreport",
+    displayCommand: "node  check.mjs", status: "running",
+  })).toEqual({
+    category: "command", verb: "hook", target: "before: prepare report · node check.mjs",
+    liveText: "executando hook: before: prepare report",
+  });
+});

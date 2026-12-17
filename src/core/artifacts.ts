@@ -100,6 +100,12 @@ export function interpolateArtifactTemplate(
   );
 }
 
+function isReservedWorkspacePath(value: string): boolean {
+  return path.win32.isAbsolute(value) || /[:\x00]/.test(value) ||
+    value.split(/[\\/]/).some((part) => part === ".." || (/[. ]$/.test(part) && part !== ".") ||
+      /^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i.test(part));
+}
+
 /**
  * Resolves a workflow/stage artifact path template strictly inside `workingDirectory`.
  */
@@ -112,9 +118,7 @@ export async function resolveWorkspaceArtifactPath(
   if (!expanded) {
     throw new Error(`Caminho de artefato vazio (${label}).`);
   }
-  if (path.win32.isAbsolute(expanded) || expanded.includes(":") ||
-      expanded.split(/[\\/]/).some((part) => part === ".." || /[. ]$/.test(part) && part !== "." ||
-        /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))) {
+  if (isReservedWorkspacePath(expanded)) {
     throw new Error(`Caminho de artefato inválido (${label}): "${expanded}" é reservado ou escapa do diretório de trabalho.`);
   }
   const absolutePath = await assertPathWithinRoot(context.workingDirectory, expanded.replaceAll("\\", "/"), label);
@@ -141,6 +145,22 @@ export async function writeWorkspaceArtifact(
   } finally {
     await file.close();
   }
+}
+
+export async function assertWorkspaceRegularFile(
+  workingDirectory: string,
+  targetPath: string,
+  label = "script",
+): Promise<string> {
+  if (!targetPath.trim() || isReservedWorkspacePath(targetPath)) {
+    throw new Error(`Caminho inválido (${label}): "${targetPath}" deve ser relativo ao diretório de trabalho.`);
+  }
+  const safePath = await assertPathWithinRoot(workingDirectory, targetPath.replaceAll("\\", "/"), label);
+  const stat = await lstat(safePath);
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink > 1) {
+    throw new Error(`Arquivo inválido ou inseguro (${label}): "${targetPath}".`);
+  }
+  return safePath;
 }
 
 export async function readArtifactFileIfExists(filePath: string, workingDirectory: string): Promise<string | undefined> {

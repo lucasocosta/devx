@@ -1,0 +1,265 @@
+# Guia de Scripts, Validadores e Tools Customizadas
+
+O `devx` oferece um **executor unificado de scripts** (`ScriptExecutor`) que alimenta três recursos complementares:
+
+1. **Etapas puras de script (`kind = "script"`)**: executam passos determinísticos no workflow sem chamar LLM.
+2. **Hooks de etapa (`[[stages.before]]` e `[[stages.after]]`)**: validam pré-requisitos e resultados antes/depois de qualquer etapa.
+3. **Tools customizadas (`tools/<id>.toml` / `.devx/tools/<id>.toml`)**: expõem scripts do seu projeto como ferramentas nativas que os agentes podem invocar via Copilot SDK 2.0 (`defineTool`).
+
+---
+
+## 1. Formato Padronizado de Scripts
+
+Todos os três mecanismos aceitam **exatamente um** entre `script` ou `command`:
+
+### Opção A: `script` (recomendado para scripts do repositório)
+Aponta para um arquivo regular dentro do workspace (caminhos absolutos fora do workspace, `..` escapando da raiz e symlinks são recusados):
+
+- **`.mjs` / `.js` / `.cjs`**: executado automaticamente com `process.execPath` (Node.js 22+ atual).
+- **`.ts`** exige Node.js 22.6 ou superior e usa a remoção nativa de tipos.
+- **`.sh`**: executado via `bash`.
+- **`.py`**: executado via `python3` (ou `python` no Windows).
+- **`.ps1`** usa `pwsh -NoProfile -File`. Para outras extensões, use `command` com o interpretador desejado.
+
+> **Recomendação**: prefira **`.mjs` (Node.js 22+)** para scripts portáteis (Linux, macOS e Windows) sem dependências extras.
+
+### Opção B: `command` (comandos nativos em formato argv)
+Array de strings executado diretamente sem shell intermediário (`shell: false`):
+
+```toml
+command = ["npm", "test"]
+# ou
+# command = ["npx", "tsc", "--noEmit"]
+```
+
+### Variáveis de ambiente e execução
+
+Execute apenas projetos de confiança. Scripts e comandos rodam com as permissões do usuário local. O filtro de ambiente do executor de scripts não se aplica a servidores MCP.
+- **Sem shell**: `shell: false` sempre na criação do processo.
+- **Ambiente sanitizado**: apenas variáveis básicas do sistema (`PATH`, `HOME`, `TMPDIR`, etc.) são herdadas por padrão. Variáveis de injeção (`NODE_OPTIONS`, `LD_PRELOAD`, `PYTHONPATH`, etc.) são bloqueadas.
+- **Allowlist explícita**: para passar segredos ou variáveis do projeto (ex.: `JIRA_TOKEN`, `DATABASE_URL`), declare seus nomes em `env = ["JIRA_TOKEN"]`.
+- **Timeout e cancelamento**: todo script respeita `timeout_ms` e encerra a árvore de processos em caso de timeout ou cancelamento (`Ctrl+C` / abort).
+- **Mock e Replay**:
+  - Com `--mock`, o `MockScriptExecutor` simula scripts sem disparar processos reais.
+  - Com `--replay`, o `BlockedScriptExecutor` bloqueia execução real de scripts para garantir reprodução 100% offline.
+
+---
+
+## 2. Contrato de Entrada e Saída (stdin / stdout / stderr / exit code)
+
+Todo script recebe contexto estruturado em **JSON via `stdin`** e variáveis `DEVX_*` no ambiente:
+
+| Canal | Convenção |
+| --- | --- |
+| **`stdin`** | Objeto JSON com o contexto da execução (veja abaixo) |
+| **`stdout`** | Saída principal (vira o artefato em `kind = "script"` ou o retorno para o agente em Custom Tools) |
+| **`stderr`** | Mensagens de erro / diagnóstico (usado como feedback em falhas) |
+| **Exit code `0`** | Sucesso |
+| **Exit code != `0`** | Falha (em `after`, dispara retry com feedback; em Custom Tool, devolve `resultType: "failure"` ao modelo) |
+
+### Variáveis `DEVX_*` disponíveis
+
+`DEVX_ARTIFACTS_DIR` só é definida quando há um diretório de artefatos.
+- Etapas `kind = "script"`: `DEVX_WORKFLOW_ID`, `DEVX_STAGE_ID`, `DEVX_ATTEMPT`, `DEVX_ARTIFACTS_DIR`
+- Hooks `before` / `after`: `DEVX_WORKFLOW_ID`, `DEVX_STAGE_ID`, `DEVX_ATTEMPT`, `DEVX_HOOK_PHASE` (`before` | `after`), `DEVX_HOOK_NAME`, `DEVX_ARTIFACTS_DIR`
+- Custom Tools: `DEVX_TOOL_ID`, `DEVX_WORKFLOW_ID`, `DEVX_STAGE_ID`, `DEVX_AGENT_ID`
+
+---
+
+## 3. Exemplo 1 — Etapa Pura de Script (`kind = "script"`)
+
+Trecho de `.devx/workflows/ci-flow.toml` com uma etapa anterior de ID `implement`:
+
+```toml
+[[stages]]
+id = "typecheck-and-test"
+kind = "script"
+title = "Validar Build e Testes"
+command = ["npm", "run", "typecheck"]
+timeout_ms = 120000
+on_fail = "implement"
+```
+
+Ou usando um script `.mjs` que lê artefatos e produz um relatório salvo em disco:
+
+```toml
+[[stages]]
+id = "gerar-resumo"
+kind = "script"
+title = "Gerar Resumo de Métricas"
+script = ".devx/scripts/metrics.mjs"
+args = ["--format", "markdown"]
+env = ["CI_BUILD_ID"]
+
+  [[stages.inputs]]
+  key = "spec"
+  inject = "path"
+
+  [[stages.outputs]]
+  key = "metrics"
+  path = "{{artifacts_dir}}/metrics.md"
+  mode = "capture"
+```
+
+Payload recebido via `stdin` em etapas `kind = "script"`:
+```json
+{
+  "kind": "stage",
+  "workflowId": "ci-flow",
+  "stageId": "gerar-resumo",
+  "attempt": 1,
+  "task": "Adicionar exportação CSV",
+  "workingDirectory": "/repo",
+  "artifactsDir": ".devx/specs/adicionar-exportacao-csv",
+  "artifacts": {},
+  "feedback": null,
+  "interventions": [],
+  "artifactPaths": { "spec": ".devx/specs/adicionar-exportacao-csv/spec.md" },
+  "outputTargets": { "metrics": ".devx/specs/adicionar-exportacao-csv/metrics.md" }
+}
+```
+
+---
+
+## 4. Exemplo 2 — Validador em Hook `[[stages.after]]`
+
+Os hooks recebem `kind = "hook"`, `phase`, `hookName` e o contexto da etapa. Em `after`, também recebem a saída e os artefatos produzidos.
+
+No workflow:
+
+```toml
+[[stages]]
+id = "spec"
+title = "Especificação"
+agent = "planner"
+max_attempts = 3
+prompt_template = "Gere a especificação técnica em Markdown para: {{task}}"
+
+  [[stages.outputs]]
+  key = "spec"
+  path = "{{artifacts_dir}}/spec.md"
+  mode = "capture"
+
+  [[stages.after]]
+  name = "validar-criterios"
+  script = ".devx/scripts/validate-spec.mjs"
+```
+
+Script `.devx/scripts/validate-spec.mjs`:
+
+```js
+import { readFileSync } from "node:fs";
+
+const payload = JSON.parse(readFileSync(0, "utf8"));
+const spec = payload.artifacts?.spec ?? "";
+
+const errors = [];
+if (!/##\s+Critérios de Aceite/i.test(spec)) {
+  errors.push('Falta a seção "## Critérios de Aceite".');
+}
+if ((spec.match(/^- \[ \]/gm) ?? []).length < 2) {
+  errors.push("Inclua pelo menos 2 critérios de aceite em formato checklist (- [ ] ...).");
+}
+
+if (errors.length > 0) {
+  console.error(errors.join("\n"));
+  process.exit(1);
+}
+
+console.log("Spec validada com sucesso.");
+```
+
+Se sair com código `1`, o `stderr` vira `{{feedback}}` automaticamente e o `WorkflowEngine` pede ao agente que corrija a spec na tentativa seguinte.
+
+---
+
+## 5. Exemplo 3 — Custom Script Tools (`tools/<id>.toml` / `.devx/tools/<id>.toml`)
+
+Você pode transformar qualquer script do projeto em uma **ferramenta chamável pelo agente**.
+
+### 5.1 Declarar a tool em `.devx/tools/buscar_issue.toml`
+
+> O nome do arquivo (`buscar_issue.toml`) deve coincidir com o campo `id = "buscar_issue"`. IDs que colidem com ferramentas nativas do SDK (`view`, `edit`, `create`, `bash`, `shell`, `grep`, `glob`, `skill`, `task`, etc.) são recusados automaticamente.
+
+```toml
+id = "buscar_issue"
+title = "Buscar Issue no Tracker"
+description = "Consulta título, descrição e status de uma issue interna pelo código."
+script = ".devx/scripts/buscar-issue.mjs"
+timeout_ms = 15000
+env = ["TRACKER_TOKEN"]
+read_only = true
+
+[parameters.issue_id]
+type = "string"               # string | number | boolean | array | object
+description = "Código da issue (ex: PROJ-123)"
+required = true
+
+[parameters.formato]
+type = "string"
+description = "Formato do resumo retornado"
+enum = ["resumido", "completo"]
+```
+
+Para parâmetros do tipo `array`, você pode especificar `items_type = "string" | "number" | "boolean"`.
+
+### 5.2 Implementar o script `.devx/scripts/buscar-issue.mjs`
+
+```js
+import { readFileSync } from "node:fs";
+
+const payload = JSON.parse(readFileSync(0, "utf8"));
+const { issue_id, formato = "resumido" } = payload.args;
+
+const token = process.env.TRACKER_TOKEN;
+if (!token) {
+  console.error("TRACKER_TOKEN não configurado.");
+  process.exit(1);
+}
+
+// Consulte sua API interna / CLI / banco e imprima o resultado em stdout
+console.log(JSON.stringify({
+  id: issue_id,
+  formato,
+  status: "open",
+  resumo: "Exemplo de retorno estruturado para o agente",
+}));
+```
+
+Payload recebido via `stdin` em Custom Tools:
+```json
+{
+  "kind": "tool",
+  "toolId": "buscar_issue",
+  "workflowId": "sdd",
+  "stageId": "spec",
+  "agentId": "planner",
+  "workingDirectory": "/repo",
+  "args": {
+    "issue_id": "PROJ-123",
+    "formato": "resumido"
+  }
+}
+```
+
+### 5.3 Vincular a tool a uma etapa ou agente
+
+No workflow (recomendado — escopo por etapa):
+```toml
+[[stages]]
+id = "spec"
+title = "Especificação"
+agent = "planner"
+custom_tools = ["buscar_issue"]
+prompt_template = "Consulte a issue informada e escreva a spec: {{task}}"
+```
+
+Ou no agente (`agents/<id>.toml` / `.devx/agents/<id>.toml`):
+```toml
+custom_tools = ["buscar_issue"]
+```
+
+### 5.4 Validação e visibilidade
+- Os argumentos enviados pelo modelo são validados pelo `devx` antes de invocar o script (tipos, campos obrigatórios, `enum`, `items_type`, chaves desconhecidas e limite de 64 KB).
+- Em erro de validação, exit code != 0 ou timeout, o `devx` devolve um `ToolResultObject` (`resultType: "failure"` ou `"timeout"`) para que o agente entenda o erro e consiga se recuperar.
+- Use `devx list` para ver as tools descobertas e `devx validate` para validar as definições referenciadas pelas etapas e seus agentes principais.

@@ -49,7 +49,7 @@ export type StageStatus =
   | "skipped";
 
 export interface LoadedResourceEvent {
-  kind: "agent" | "skill";
+  kind: "agent" | "skill" | "tool" | "mcp";
   id: string;
   stageId: string;
   trigger: "stage-required" | "stage-optional" | "agent-default" | "runtime-on-demand";
@@ -58,8 +58,11 @@ export interface LoadedResourceEvent {
   timestamp: string;
 }
 
+export type StageExecutionKind = "agent" | "script";
+
 export interface StageExecutionResult {
   stageId: string;
+  stageKind?: StageExecutionKind;
   agentId: string;
   status: "passed" | "failed" | "skipped" | "aborted";
   output: string;
@@ -70,6 +73,7 @@ export interface StageExecutionResult {
   durationMs: number;
   producedArtifacts?: ProducedArtifactRef[];
   artifactContents?: Record<string, string>;
+  gateAction?: GateAction;
   error?: string;
 }
 
@@ -131,19 +135,22 @@ export type HarnessEvent =
       workflowName: string;
       complexity: TaskComplexity;
       task: string;
-      stages: Array<{ id: string; title: string; agent: string; gate: GateMode }>;
+      stages: Array<{ id: string; title: string; agent: string; gate: GateMode; kind?: StageExecutionKind }>;
     }
   | {
       type: "stage.started";
       timestamp: string;
       stageId: string;
       stageTitle: string;
+      stageKind?: StageExecutionKind;
       agentId: string;
       model?: string;
       reasoningEffort?: string;
       attempt: number;
       requiredSkills: string[];
       optionalSkills: string[];
+      customTools?: string[];
+      mcpServers?: string[];
       subagents: string[];
     }
   | {

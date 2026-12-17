@@ -1,4 +1,4 @@
-import { jsxs as _jsxs, jsx as _jsx } from "react/jsx-runtime";
+import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Box, Text } from "ink";
 import wrapAnsi from "wrap-ansi";
@@ -53,74 +53,95 @@ export const AgentModal = ({ stageRun, initialTab = "overview", initialToolCallI
     const statusVis = stageStatusBadge(stageRun.status, spinnerFrame);
     const overviewLines = useMemo(() => {
         const lines = [];
-        const ctx = stageRun.contextWindow;
-        const badge = formatContextBadge(ctx);
-        lines.push({ key: "ctx-h", text: "Janela de Contexto (sessão isolada desta etapa)", bold: true, color: "cyan" });
-        if (ctx && badge) {
-            const barWidth = Math.max(12, Math.min(24, innerWidth - 46));
-            const bar = renderContextBar(badge.percent, barWidth);
-            const msgs = typeof ctx.messagesLength === "number" ? ` · ${ctx.messagesLength} msgs` : "";
-            const compactions = typeof ctx.compactions === "number" ? ` · ${ctx.compactions} compact.` : "";
-            const est = ctx.estimated ? " (estimado)" : "";
+        const isScript = stageRun.stageKind === "script";
+        if (isScript) {
+            lines.push({ key: "script-h", text: "Execução Determinística (Script Local)", bold: true, color: "cyan" });
             lines.push({
-                key: "ctx-bar",
-                text: `${bar} ${badge.percent}% · ${formatCompactTokens(ctx.currentTokens)} / ${formatCompactTokens(ctx.tokenLimit)} tokens${msgs}${compactions}${est}`,
-                color: badge.color === "gray" ? "white" : badge.color,
-                bold: badge.percent >= 60,
-            });
-            const breakdown = formatContextBreakdown(ctx);
-            if (breakdown) {
-                lines.push({ key: "ctx-brk", text: breakdown, dimColor: true });
-            }
-        }
-        else {
-            lines.push({
-                key: "ctx-na",
-                text: stageRun.status === "running"
-                    ? "Aguardando telemetria de janela de contexto do provedor..."
-                    : "Janela de contexto não reportada pelo provedor nesta execução.",
+                key: "script-info",
+                text: `⚡ 0 AI credits · sem chamada LLM · tentativa #${stageRun.attempt} · gate: ${stageRun.gate === "approval" ? "aprovação humana" : "nenhum"}`,
                 dimColor: true,
             });
         }
-        lines.push({ key: "sp-1", text: " " });
-        lines.push({ key: "usage-h", text: "Consumo desta etapa", bold: true, color: "yellow" });
-        if (stageRun.usage.calls > 0) {
-            const cachePct = stageRun.usage.inputTokens > 0 && stageRun.usage.cacheReadTokens > 0
-                ? ` (cache ${Math.round((stageRun.usage.cacheReadTokens / stageRun.usage.inputTokens) * 100)}%)`
-                : "";
-            const detail = formatUsageDetails(stageRun.usage);
-            for (const [idx, wrapped] of wrapAnsi(`⚡ ${detail}${cachePct}`, innerWidth, { hard: true }).split("\n").entries()) {
-                lines.push({ key: `usage-${idx}`, text: wrapped, color: "white" });
-            }
-        }
         else {
-            lines.push({
-                key: "usage-0",
-                text: `⚡ ${formatAiCreditsBadge(stageRun.usage)} · aguardando primeira chamada LLM`,
-                dimColor: true,
-            });
-        }
-        lines.push({ key: "sp-2", text: " " });
-        lines.push({ key: "scope-h", text: "Escopo & Recursos sob demanda", bold: true, color: "green" });
-        const reqSkills = stageRun.requiredSkills.length > 0 ? stageRun.requiredSkills.join(", ") : "nenhuma";
-        const invokedExtras = stageRun.invokedSkills.filter((s) => !stageRun.requiredSkills.includes(s));
-        const optUnused = stageRun.optionalSkills.filter((s) => !stageRun.invokedSkills.includes(s));
-        const skillParts = [`Skills exigidas: ${reqSkills}`];
-        if (invokedExtras.length > 0)
-            skillParts.push(`invocadas: ${invokedExtras.join(", ")}`);
-        if (optUnused.length > 0)
-            skillParts.push(`opcionais: ${optUnused.join(", ")}`);
-        for (const [idx, wrapped] of wrapAnsi(skillParts.join(" · "), innerWidth, { hard: true }).split("\n").entries()) {
-            lines.push({ key: `skills-${idx}`, text: wrapped });
-        }
-        const subText = stageRun.subagents.length > 0
-            ? stageRun.subagents.map((s) => `${s.displayName} (${s.status})`).join(", ")
-            : "nenhum";
-        const modelLabel = stageRun.model ?? "auto";
-        const effortLabel = stageRun.reasoningEffort ? ` (${stageRun.reasoningEffort})` : "";
-        const metadata = `Modelo: ${modelLabel}${effortLabel} · Tentativa: #${stageRun.attempt} · Gate: ${stageRun.gate === "approval" ? "aprovação humana" : "nenhum"} · Subagentes: ${subText}`;
-        for (const [idx, text] of wrapAnsi(metadata, innerWidth, { hard: true }).split("\n").entries()) {
-            lines.push({ key: `meta-${idx}`, text, dimColor: true });
+            const ctx = stageRun.contextWindow;
+            const badge = formatContextBadge(ctx);
+            lines.push({ key: "ctx-h", text: "Janela de Contexto (sessão isolada desta etapa)", bold: true, color: "cyan" });
+            if (ctx && badge) {
+                const barWidth = Math.max(12, Math.min(24, innerWidth - 46));
+                const bar = renderContextBar(badge.percent, barWidth);
+                const msgs = typeof ctx.messagesLength === "number" ? ` · ${ctx.messagesLength} msgs` : "";
+                const compactions = typeof ctx.compactions === "number" ? ` · ${ctx.compactions} compact.` : "";
+                const est = ctx.estimated ? " (estimado)" : "";
+                lines.push({
+                    key: "ctx-bar",
+                    text: `${bar} ${badge.percent}% · ${formatCompactTokens(ctx.currentTokens)} / ${formatCompactTokens(ctx.tokenLimit)} tokens${msgs}${compactions}${est}`,
+                    color: badge.color === "gray" ? "white" : badge.color,
+                    bold: badge.percent >= 60,
+                });
+                const breakdown = formatContextBreakdown(ctx);
+                if (breakdown) {
+                    lines.push({ key: "ctx-brk", text: breakdown, dimColor: true });
+                }
+            }
+            else {
+                lines.push({
+                    key: "ctx-na",
+                    text: stageRun.status === "running"
+                        ? "Aguardando telemetria de janela de contexto do provedor..."
+                        : "Janela de contexto não reportada pelo provedor nesta execução.",
+                    dimColor: true,
+                });
+            }
+            lines.push({ key: "sp-1", text: " " });
+            lines.push({ key: "usage-h", text: "Consumo desta etapa", bold: true, color: "yellow" });
+            if (stageRun.usage.calls > 0) {
+                const cachePct = stageRun.usage.inputTokens > 0 && stageRun.usage.cacheReadTokens > 0
+                    ? ` (cache ${Math.round((stageRun.usage.cacheReadTokens / stageRun.usage.inputTokens) * 100)}%)`
+                    : "";
+                const detail = formatUsageDetails(stageRun.usage);
+                for (const [idx, wrapped] of wrapAnsi(`${detail}${cachePct}`, innerWidth, { hard: true }).split("\n").entries()) {
+                    lines.push({ key: `usage-${idx}`, text: wrapped, color: "white" });
+                }
+            }
+            else {
+                lines.push({
+                    key: "usage-0",
+                    text: `${formatAiCreditsBadge(stageRun.usage)} · aguardando primeira chamada LLM`,
+                    dimColor: true,
+                });
+            }
+            lines.push({ key: "sp-2", text: " " });
+            lines.push({ key: "scope-h", text: "Escopo & Recursos sob demanda", bold: true, color: "green" });
+            const reqSkills = stageRun.requiredSkills.length > 0 ? stageRun.requiredSkills.join(", ") : "nenhuma";
+            const invokedExtras = stageRun.invokedSkills.filter((s) => !stageRun.requiredSkills.includes(s));
+            const optUnused = stageRun.optionalSkills.filter((s) => !stageRun.invokedSkills.includes(s));
+            const skillParts = [`Skills exigidas: ${reqSkills}`];
+            if (invokedExtras.length > 0)
+                skillParts.push(`invocadas: ${invokedExtras.join(", ")}`);
+            if (optUnused.length > 0)
+                skillParts.push(`opcionais: ${optUnused.join(", ")}`);
+            for (const [idx, wrapped] of wrapAnsi(skillParts.join(" · "), innerWidth, { hard: true }).split("\n").entries()) {
+                lines.push({ key: `skills-${idx}`, text: wrapped });
+            }
+            if (stageRun.customTools && stageRun.customTools.length > 0) {
+                for (const [idx, wrapped] of wrapAnsi(`Tools customizadas: ${stageRun.customTools.join(", ")}`, innerWidth, { hard: true }).split("\n").entries()) {
+                    lines.push({ key: `ctools-${idx}`, text: wrapped });
+                }
+            }
+            if (stageRun.mcpServers && stageRun.mcpServers.length > 0) {
+                for (const [idx, wrapped] of wrapAnsi(`Servidores MCP: ${stageRun.mcpServers.join(", ")}`, innerWidth, { hard: true }).split("\n").entries()) {
+                    lines.push({ key: `mcps-${idx}`, text: wrapped });
+                }
+            }
+            const subText = stageRun.subagents.length > 0
+                ? stageRun.subagents.map((s) => `${s.displayName} (${s.status})`).join(", ")
+                : "nenhum";
+            const modelLabel = stageRun.model ?? "auto";
+            const effortLabel = stageRun.reasoningEffort ? ` (${stageRun.reasoningEffort})` : "";
+            const metadata = `Modelo: ${modelLabel}${effortLabel} · Tentativa: #${stageRun.attempt} · Gate: ${stageRun.gate === "approval" ? "aprovação humana" : "nenhum"} · Subagentes: ${subText}`;
+            for (const [idx, text] of wrapAnsi(metadata, innerWidth, { hard: true }).split("\n").entries()) {
+                lines.push({ key: `meta-${idx}`, text, dimColor: true });
+            }
         }
         lines.push({ key: "sp-3", text: " " });
         lines.push({ key: "act-h", text: "Atividade & Arquivos", bold: true, color: "blue" });
@@ -427,6 +448,8 @@ export const AgentModal = ({ stageRun, initialTab = "overview", initialToolCallI
     }, [modalMouse, switchTab, toggleTool]);
     const startLine = activeLines.length === 0 ? 0 : clampedScroll + 1;
     const endLine = Math.min(activeLines.length, clampedScroll + visibleLines.length);
-    return (_jsx(Box, { flexDirection: "column", marginTop: 1, width: "100%", children: _jsxs(Box, { flexDirection: "column", borderStyle: "round", borderColor: "cyan", paddingX: 1, width: "100%", children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [_jsxs(Text, { bold: true, color: "cyan", children: ["Agente \u00B7 ", stageRun.stageTitle, " (", stageRun.agentId, ")"] }), stageRun.model ? (_jsxs(Text, { color: "magenta", children: [" ", "\u00B7 ", stageRun.model, stageRun.reasoningEffort ? ` (${stageRun.reasoningEffort})` : ""] })) : null, _jsxs(Text, { color: statusVis.color, children: [" ", "\u00B7 ", statusVis.icon, " ", statusVis.label] }), elapsedLabel ? _jsxs(Text, { dimColor: true, children: [" \u00B7 ", elapsedLabel] }) : null] }) }), _jsx(Box, { flexShrink: 0, children: _jsx(Text, { dimColor: true, children: "[Esc] fechar" }) })] }), _jsxs(Box, { justifyContent: "space-between", gap: 2, marginBottom: 1, width: "100%", children: [_jsxs(Box, { gap: 2, flexShrink: 0, children: [_jsx(Text, { bold: tab === "overview", color: tab === "overview" ? "black" : "white", backgroundColor: tab === "overview" ? "cyanBright" : undefined, dimColor: tab !== "overview", children: labels[0] }), _jsx(Text, { bold: tab === "actions", color: tab === "actions" ? "black" : "white", backgroundColor: tab === "actions" ? "cyanBright" : undefined, dimColor: tab !== "actions", children: labels[1] }), _jsx(Text, { bold: tab === "output", color: tab === "output" ? "black" : "white", backgroundColor: tab === "output" ? "cyanBright" : undefined, dimColor: tab !== "output", children: labels[2] })] }), _jsx(Box, { flexShrink: 1, children: _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["linhas ", startLine, "-", endLine, " / ", activeLines.length, " \u25B2\u25BC"] }) })] }), _jsx(Box, { flexDirection: "column", height: maxContentLines, overflow: "hidden", width: "100%", children: visibleLines.map((line) => (_jsx(Text, { bold: line.bold, color: line.color, dimColor: line.dimColor, wrap: "truncate-end", children: line.text }, line.key))) }), _jsx(Box, { marginTop: 1, width: "100%", children: _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["[\u2190/\u2192 / Tab / 1-3] Abas \u00B7 [\u2191/\u2193] ", tab === "actions" ? "Selecionar · [Enter] Detalhe" : "Rolar", " \u00B7 [Esc] Fechar"] }) })] }) }));
+    return (_jsx(Box, { flexDirection: "column", marginTop: 1, width: "100%", children: _jsxs(Box, { flexDirection: "column", borderStyle: "round", borderColor: "cyan", paddingX: 1, width: "100%", children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [_jsx(Text, { bold: true, color: "cyan", children: stageRun.stageKind === "script"
+                                            ? `Script · ${stageRun.stageTitle}`
+                                            : `Agente · ${stageRun.stageTitle} (${stageRun.agentId})` }), stageRun.model ? (_jsxs(Text, { color: "magenta", children: [" ", "\u00B7 ", stageRun.model, stageRun.reasoningEffort ? ` (${stageRun.reasoningEffort})` : ""] })) : null, _jsxs(Text, { color: statusVis.color, children: [" ", "\u00B7 ", statusVis.icon, " ", statusVis.label] }), elapsedLabel ? _jsxs(Text, { dimColor: true, children: [" \u00B7 ", elapsedLabel] }) : null] }) }), _jsx(Box, { flexShrink: 0, children: _jsx(Text, { dimColor: true, children: "[Esc] fechar" }) })] }), _jsxs(Box, { justifyContent: "space-between", gap: 2, marginBottom: 1, width: "100%", children: [_jsxs(Box, { gap: 2, flexShrink: 0, children: [_jsx(Text, { bold: tab === "overview", color: tab === "overview" ? "black" : "white", backgroundColor: tab === "overview" ? "cyanBright" : undefined, dimColor: tab !== "overview", children: labels[0] }), _jsx(Text, { bold: tab === "actions", color: tab === "actions" ? "black" : "white", backgroundColor: tab === "actions" ? "cyanBright" : undefined, dimColor: tab !== "actions", children: labels[1] }), _jsx(Text, { bold: tab === "output", color: tab === "output" ? "black" : "white", backgroundColor: tab === "output" ? "cyanBright" : undefined, dimColor: tab !== "output", children: labels[2] })] }), _jsx(Box, { flexShrink: 1, children: _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["linhas ", startLine, "-", endLine, " / ", activeLines.length, " \u25B2\u25BC"] }) })] }), _jsx(Box, { flexDirection: "column", height: maxContentLines, overflow: "hidden", width: "100%", children: visibleLines.map((line) => (_jsx(Text, { bold: line.bold, color: line.color, dimColor: line.dimColor, wrap: "truncate-end", children: line.text }, line.key))) }), _jsx(Box, { marginTop: 1, width: "100%", children: _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["[\u2190/\u2192 / Tab / 1-3] Abas \u00B7 [\u2191/\u2193] ", tab === "actions" ? "Selecionar · [Enter] Detalhe" : "Rolar", " \u00B7 [Esc] Fechar"] }) })] }) }));
 };
 //# sourceMappingURL=AgentModal.js.map

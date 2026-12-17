@@ -164,7 +164,7 @@ Uso:
   devx models effort [agente=]<nível>  Salva o nível de raciocínio ou remove com auto
   devx models effort reset [agente]    Remove o nível local
   devx models reset [agente]           Remove o modelo local e herda a configuração global
-  devx list [--cwd <dir>]              Lista workflows TOML, agentes e skills descobertos
+  devx list [--cwd <dir>]              Lista workflows, agentes, skills, ferramentas e servidores MCP
   devx validate [--cwd <dir>]          Valida workflows TOML e referências cruzadas
 
 Opções:
@@ -393,6 +393,8 @@ export async function runCli(argv: string[]): Promise<number> {
       harness.workflowRegistry.discover(),
       harness.agentRegistry.discover(),
       harness.skillRegistry.discover(),
+      harness.toolRegistry.discover(),
+      harness.mcpRegistry.discover(),
     ]);
 
     console.log("Workflows (TOML):");
@@ -405,6 +407,14 @@ export async function runCli(argv: string[]): Promise<number> {
     console.log(`  ${harness.agentRegistry.listAvailableIds().join(", ")}`);
     console.log("\nSkills (sob demanda, nenhum conteúdo lido):");
     console.log(`  ${harness.skillRegistry.listAvailableIds().join(", ")}`);
+    for (const error of harness.toolRegistry.getDiscoveryErrors()) console.warn(error);
+    const toolIds = harness.toolRegistry.listAvailableIds();
+    console.log("\nTools customizadas (sob demanda, nenhum arquivo lido):");
+    console.log(`  ${toolIds.length > 0 ? toolIds.join(", ") : "(nenhuma)"}`);
+    for (const error of harness.mcpRegistry.getDiscoveryErrors()) console.warn(error);
+    const mcpIds = harness.mcpRegistry.listAvailableIds();
+    console.log("\nServidores MCP (config.toml / mcp/*.toml / .devx/mcp/*.toml):");
+    console.log(`  ${mcpIds.length > 0 ? mcpIds.join(", ") : "(nenhum)"}`);
     return 0;
   }
 
@@ -413,14 +423,27 @@ export async function runCli(argv: string[]): Promise<number> {
       harness.workflowRegistry.discover(),
       harness.agentRegistry.discover(),
       harness.skillRegistry.discover(),
+      harness.toolRegistry.discover(),
+      harness.mcpRegistry.discover(),
     ]);
 
-    let hasErrors = false;
+    const discoveryErrors = [
+      ...harness.toolRegistry.getDiscoveryErrors(),
+      ...harness.mcpRegistry.getDiscoveryErrors(),
+    ];
+    for (const error of discoveryErrors) console.error(error);
+    let hasErrors = discoveryErrors.length > 0;
     for (const wf of harness.workflowRegistry.list()) {
       const check = await harness.workflowRegistry.validateReferences(
         wf,
         harness.agentRegistry,
         harness.skillRegistry,
+        harness.toolRegistry,
+        {
+          validateToolDefinitions: true,
+          mcpRegistry: harness.mcpRegistry,
+          validateMcpDefinitions: true,
+        },
       );
       if (check.valid) {
         console.log(`✓ ${wf.id} (${wf.stages.length} etapas) — válido`);
@@ -437,6 +460,8 @@ export async function runCli(argv: string[]): Promise<number> {
       harness.workflowRegistry.discover(),
       harness.agentRegistry.discover(),
       harness.skillRegistry.discover(),
+      harness.toolRegistry.discover(),
+      harness.mcpRegistry.discover(),
     ]);
 
     if (parsed.headless || !process.stdout.isTTY || !process.stdin.isTTY) {
@@ -509,15 +534,28 @@ export async function runCli(argv: string[]): Promise<number> {
           );
           break;
         case "stage.started":
+          if (event.stageKind === "script") {
+            console.log(`[etapa] ${event.stageId} (script, tentativa=${event.attempt})`);
+          } else {
+            console.log(
+              `[etapa] ${event.stageId} (agente=${event.agentId}, modelo=${event.model ?? "auto"}, effort=${event.reasoningEffort ?? "auto"}, tentativa=${event.attempt}, skills=[${event.requiredSkills.join(",")}])`,
+            );
+          }
+          break;
+        case "resource.loaded": {
+          const kindLabel =
+            event.resource.kind === "agent"
+              ? "agente"
+              : event.resource.kind === "tool"
+                ? "tool"
+                : event.resource.kind === "mcp"
+                  ? "mcp"
+                  : "skill";
           console.log(
-            `[etapa] ${event.stageId} (agente=${event.agentId}, modelo=${event.model ?? "auto"}, effort=${event.reasoningEffort ?? "auto"}, tentativa=${event.attempt}, skills=[${event.requiredSkills.join(",")}])`,
+            `  [sob demanda] ${kindLabel} "${event.resource.id}" (${triggerLabel(event.resource.trigger)})`,
           );
           break;
-        case "resource.loaded":
-          console.log(
-            `  [sob demanda] ${event.resource.kind === "agent" ? "agente" : "skill"} "${event.resource.id}" (${triggerLabel(event.resource.trigger)})`,
-          );
-          break;
+        }
         case "skill.invoked":
           console.log(`  [skill] invocada "${event.skillName}" (${triggerLabel(event.trigger)})`);
           break;

@@ -1,5 +1,6 @@
-import { CopilotClient, type CopilotClientOptions, type CreateSessionOptions, type CustomAgentConfig, type PermissionHandler } from "@microsoft/copilot-sdk";
-import type { AgentDefinition } from "../core/schemas.js";
+import { CopilotClient, type CopilotClientOptions, type CreateSessionOptions, type CustomAgentConfig, type PermissionHandler, type Tool, type ToolExposure } from "@microsoft/copilot-sdk";
+import { type AgentDefinition, type ToolDefinition } from "../core/schemas.js";
+import { type ScriptExecutor } from "../core/script-executor.js";
 import type { AgentRuntime, RuntimeModelInfo, StageRunRequest, StageRunResponse } from "./agent-runtime.js";
 export declare const FALLBACK_COPILOT_MODELS: RuntimeModelInfo[];
 export interface CopilotSdkRuntimeOptions {
@@ -13,6 +14,20 @@ export interface CopilotSdkRuntimeOptions {
     clientFactory?: () => CopilotClient;
 }
 export declare function mapAgentToCopilotCustomAgent(agent: AgentDefinition, preloadSkillNames: string[], modelOverride?: string): CustomAgentConfig;
+export interface CopilotScriptToolContext {
+    workingDirectory: string;
+    workflowId: string;
+    stageId: string;
+    agentId: string;
+    exposure: ToolExposure;
+    scriptExecutor: ScriptExecutor;
+    signal?: AbortSignal;
+}
+/**
+ * Wraps a declarative TOML script tool into a Copilot SDK 2.0 Tool definition
+ * backed by the injected ScriptExecutor (so mock/replay/timeout/env isolation apply).
+ */
+export declare function createCopilotScriptTool(tool: ToolDefinition, ctx: CopilotScriptToolContext): Tool<unknown>;
 /**
  * Pure builder translating a workflow stage + lazily loaded agents/skills into
  * Microsoft Copilot SDK 2.0 CreateSessionOptions.
@@ -23,6 +38,7 @@ export declare function mapAgentToCopilotCustomAgent(agent: AgentDefinition, pre
 export declare function buildCopilotSessionOptions(request: StageRunRequest, options?: {
     defaultModel?: string;
     permissionHandler?: PermissionHandler;
+    sourceEnv?: NodeJS.ProcessEnv;
 }): CreateSessionOptions;
 export declare class CopilotSdkRuntime implements AgentRuntime {
     readonly name = "copilot-sdk-2.0";

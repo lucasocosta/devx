@@ -2,10 +2,11 @@ import React from "react";
 import wrapAnsi from "wrap-ansi";
 import { Box, Text, useStdout } from "ink";
 import { formatUsageDetails } from "../../core/usage.js";
-import type { GateMode, StageStatus, UsageMetrics } from "../../core/types.js";
+import type { GateMode, StageExecutionKind, StageStatus, UsageMetrics } from "../../core/types.js";
 
 export interface StageSummaryItem {
   id: string;
+  kind?: StageExecutionKind;
   title: string;
   agent: string;
   model?: string;
@@ -186,9 +187,11 @@ export const StagePipeline: React.FC<StagePipelineProps> = ({
                   {stage.title}
                 </Text>{" "}
                 <Text dimColor>
-                  (agente: {stage.agent}
-                  {stage.model || stage.reasoningEffort ? `, modelo: ${stage.model ?? "auto"}` : ""}
-                  {stage.reasoningEffort ? ` (${stage.reasoningEffort})` : ""}
+                  ({stage.kind === "script" ? "script" : `agente: ${stage.agent}`}
+                  {stage.kind !== "script" && (stage.model || stage.reasoningEffort)
+                    ? `, modelo: ${stage.model ?? "auto"}`
+                    : ""}
+                  {stage.kind !== "script" && stage.reasoningEffort ? ` (${stage.reasoningEffort})` : ""}
                   {stage.attempt ? `, tentativa #${stage.attempt}` : ""}
                   {stage.gate === "approval" ? ", aprovação humana" : ""})
                 </Text>

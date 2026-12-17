@@ -4,7 +4,9 @@ import { WorkflowDefinitionSchema, type WorkflowDefinition } from "./schemas.js"
 import { parseTomlFile } from "./toml.js";
 import type { TaskComplexity } from "./types.js";
 import type { AgentRegistry } from "./agent-registry.js";
+import type { McpRegistry } from "./mcp-registry.js";
 import type { SkillRegistry } from "./skill-registry.js";
+import { toolIdError, type ToolRegistry } from "./tool-registry.js";
 
 export interface WorkflowReferenceValidationResult {
   valid: boolean;
@@ -162,20 +164,35 @@ export class WorkflowRegistry {
   }
 
   /**
-   * Validates that every agent, subagent, and skill referenced in a TOML workflow
+   * Validates that every agent, subagent, skill, custom tool, and MCP server referenced in a TOML workflow
    * exists in the discovered registries — without eagerly loading their full bodies!
    */
   async validateReferences(
     workflow: WorkflowDefinition,
     agentRegistry: AgentRegistry,
     skillRegistry: SkillRegistry,
+    toolRegistry?: ToolRegistry,
+    options: {
+      validateToolDefinitions?: boolean;
+      mcpRegistry?: McpRegistry;
+      validateMcpDefinitions?: boolean;
+    } = {},
   ): Promise<WorkflowReferenceValidationResult> {
-    await Promise.all([agentRegistry.ensureDiscovered(), skillRegistry.ensureDiscovered()]);
+    const mcpRegistry = options.mcpRegistry;
+    await Promise.all([
+      agentRegistry.ensureDiscovered(),
+      skillRegistry.ensureDiscovered(),
+      toolRegistry?.ensureDiscovered(),
+      mcpRegistry?.ensureDiscovered(),
+    ]);
     const errors: string[] = [];
 
     for (const stage of workflow.stages) {
-      if (!agentRegistry.has(stage.agent)) {
-        errors.push(`A etapa "${stage.id}" referencia um agente inexistente "${stage.agent}"`);
+      if (stage.kind === "script") {
+        continue;
+      }
+      if (!stage.agent || !agentRegistry.has(stage.agent)) {
+        errors.push(`A etapa "${stage.id}" referencia um agente inexistente "${stage.agent ?? "(ausente)"}"`);
       }
       for (const sub of stage.subagents) {
         if (!agentRegistry.has(sub)) {
@@ -190,6 +207,46 @@ export class WorkflowRegistry {
       for (const optSkill of stage.optional_skills) {
         if (!skillRegistry.has(optSkill)) {
           errors.push(`A etapa "${stage.id}" referencia uma skill opcional inexistente "${optSkill}"`);
+        }
+      }
+      const toolIds = new Set(stage.custom_tools);
+      const mcpIds = new Set(stage.mcp_servers);
+      const shouldValidateDefinitions = Boolean(options.validateToolDefinitions || options.validateMcpDefinitions);
+      // Only explicit CLI validation reads definitions. Running a workflow stays lazy.
+      if (shouldValidateDefinitions && stage.agent && agentRegistry.has(stage.agent)) {
+        try {
+          const agent = await agentRegistry.loadAgent(stage.agent, { stageId: stage.id });
+          for (const id of agent.custom_tools) toolIds.add(id);
+          for (const id of agent.mcp_servers) mcpIds.add(id);
+        } catch (err) {
+          errors.push(`Etapa "${stage.id}", agente "${stage.agent}": ${err instanceof Error ? err.message : err}`);
+        }
+      }
+      for (const toolId of toolIds) {
+        const context = `Etapa "${stage.id}", agente "${stage.agent}"`;
+        const error = toolIdError(toolId);
+        if (error) {
+          errors.push(`${context}: ${error}`);
+        } else if (!toolRegistry?.has(toolId)) {
+          errors.push(`${context}: tool customizada inexistente "${toolId}".`);
+        } else if (options.validateToolDefinitions) {
+          try {
+            await toolRegistry.loadTool(toolId, { stageId: stage.id });
+          } catch (err) {
+            errors.push(`${context}: ${err instanceof Error ? err.message : err}`);
+          }
+        }
+      }
+      for (const mcpId of mcpIds) {
+        const context = `Etapa "${stage.id}", agente "${stage.agent}"`;
+        if (!mcpRegistry?.has(mcpId)) {
+          errors.push(`${context}: servidor MCP inexistente "${mcpId}".`);
+        } else if (options.validateMcpDefinitions) {
+          try {
+            await mcpRegistry.loadServer(mcpId, { stageId: stage.id });
+          } catch (err) {
+            errors.push(`${context}: ${err instanceof Error ? err.message : err}`);
+          }
         }
       }
     }

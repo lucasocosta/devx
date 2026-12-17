@@ -8,6 +8,7 @@ import path from "node:path";
  */
 export class RecordReplayRuntime {
     name;
+    scriptMode;
     mode;
     cassettePath;
     innerRuntime;
@@ -16,6 +17,7 @@ export class RecordReplayRuntime {
     loaded = false;
     constructor(options) {
         this.mode = options.mode;
+        this.scriptMode = options.mode === "replay" ? "blocked" : options.innerRuntime?.scriptMode;
         this.cassettePath = path.resolve(options.cassettePath);
         this.innerRuntime = options.innerRuntime;
         this.name = `cassette-${options.mode}`;

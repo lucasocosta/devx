@@ -76,6 +76,7 @@ export interface MockAgentRuntimeOptions {
 
 export class MockAgentRuntime implements AgentRuntime {
   readonly name = "mock-deterministic";
+  readonly scriptMode = "mock";
   readonly calls: StageRunRequest[] = [];
   private readonly scripts: Record<string, StageScriptHandler>;
   private readonly defaultDelayMs: number;

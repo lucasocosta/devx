@@ -1,7 +1,9 @@
 import { type WorkflowDefinition } from "./schemas.js";
 import type { TaskComplexity } from "./types.js";
 import type { AgentRegistry } from "./agent-registry.js";
+import type { McpRegistry } from "./mcp-registry.js";
 import type { SkillRegistry } from "./skill-registry.js";
+import { type ToolRegistry } from "./tool-registry.js";
 export interface WorkflowReferenceValidationResult {
     valid: boolean;
     errors: string[];
@@ -34,10 +36,14 @@ export declare class WorkflowRegistry {
     get(id: string): WorkflowDefinition | undefined;
     getFilePath(id: string): string | undefined;
     /**
-     * Validates that every agent, subagent, and skill referenced in a TOML workflow
+     * Validates that every agent, subagent, skill, custom tool, and MCP server referenced in a TOML workflow
      * exists in the discovered registries — without eagerly loading their full bodies!
      */
-    validateReferences(workflow: WorkflowDefinition, agentRegistry: AgentRegistry, skillRegistry: SkillRegistry): Promise<WorkflowReferenceValidationResult>;
+    validateReferences(workflow: WorkflowDefinition, agentRegistry: AgentRegistry, skillRegistry: SkillRegistry, toolRegistry?: ToolRegistry, options?: {
+        validateToolDefinitions?: boolean;
+        mcpRegistry?: McpRegistry;
+        validateMcpDefinitions?: boolean;
+    }): Promise<WorkflowReferenceValidationResult>;
     /**
      * Adaptively picks the best TOML workflow for a task, or resolves an explicit workflow ID.
      */

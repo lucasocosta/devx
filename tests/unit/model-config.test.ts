@@ -192,6 +192,7 @@ it("serializa alterações concorrentes e rejeita IDs inválidos sem corromper o
       default_model: 'modelo-"a"\\b',
       agent_models: { tester: "teste", developer: "desenvolvimento" },
       agent_efforts: {},
+      mcp_servers: {},
     });
   } finally {
     await rm(dir, { recursive: true, force: true });

@@ -2,6 +2,14 @@ import { z } from "zod";
 export const ComplexitySchema = z.enum(["simple", "standard", "complex"]);
 export const GateModeSchema = z.enum(["none", "approval"]).default("none");
 export const AgentIdSchema = z.string().regex(/^[a-z0-9-]+$/, "O ID do agente deve usar kebab-case");
+export const ToolIdSchema = z
+    .string()
+    .regex(/^[a-z0-9][a-z0-9_-]*$/, "O ID da tool deve usar letras minúsculas, números, '-' ou '_'")
+    .refine((id) => id !== "__proto__" && id !== "constructor" && id !== "prototype", "ID de tool reservado");
+export const McpServerIdSchema = z
+    .string()
+    .regex(/^[a-z0-9][a-z0-9_-]*$/, "O ID do servidor MCP deve usar letras minúsculas, números, '-' ou '_'")
+    .refine((id) => id !== "__proto__" && id !== "constructor" && id !== "prototype", "ID de servidor MCP reservado");
 export const ArtifactKeySchema = z
     .string()
     .regex(/^[a-zA-Z0-9_-]+$/, "A chave do artefato deve usar apenas letras, números, '-' ou '_'")
@@ -19,8 +27,54 @@ export const AgentDefinitionSchema = z.object({
     reasoning_effort: ReasoningEffortSchema.optional(),
     max_tool_turns: z.number().int().positive().optional(),
     tools: z.array(z.string().min(1)).optional(),
+    custom_tools: z.array(ToolIdSchema).default([]),
+    mcp_servers: z.array(McpServerIdSchema).default([]),
     default_skills: z.array(z.string().min(1)).default([]),
     prompt: z.string().min(1),
+});
+export const ToolParameterSchema = z.object({
+    type: z.enum(["string", "number", "boolean", "array", "object"]).default("string"),
+    description: z.string().trim().min(1),
+    required: z.boolean().default(false),
+    enum: z.array(z.string().min(1)).min(1).optional(),
+    items_type: z.enum(["string", "number", "boolean"]).optional(),
+}).superRefine((param, ctx) => {
+    if (param.enum && param.type !== "string") {
+        ctx.addIssue({ code: "custom", path: ["enum"], message: "enum exige um parâmetro do tipo string." });
+    }
+    if (param.enum && new Set(param.enum).size !== param.enum.length) {
+        ctx.addIssue({ code: "custom", path: ["enum"], message: "enum não aceita valores repetidos." });
+    }
+    if (param.items_type && param.type !== "array") {
+        ctx.addIssue({ code: "custom", path: ["items_type"], message: "items_type exige um parâmetro do tipo array." });
+    }
+});
+export const ToolDefinitionSchema = z
+    .object({
+    id: ToolIdSchema,
+    title: z.string().trim().min(1).optional(),
+    description: z.string().trim().min(1),
+    command: z.array(z.string().min(1)).min(1).optional(),
+    script: z.string().trim().min(1).optional(),
+    args: z.array(z.string()).default([]),
+    timeout_ms: z.number().int().positive().max(300_000).default(30_000),
+    env: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "Nome de variável de ambiente inválido")).default([]),
+    read_only: z.boolean().default(false),
+    parameters: z.unknown().refine((value) => !value || typeof value !== "object" ||
+        !["__proto__", "constructor", "prototype"].some((key) => Object.hasOwn(value, key)), "Nome de parâmetro reservado.").pipe(z.record(z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/, "Nome de parâmetro inválido"), ToolParameterSchema))
+        .default({}),
+})
+    .superRefine((tool, ctx) => {
+    if (Boolean(tool.command) === Boolean(tool.script)) {
+        ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["command"],
+            message: `Tool "${tool.id}" deve informar exatamente um entre "command" ou "script".`,
+        });
+    }
+    if (tool.command && !tool.command[0]?.trim()) {
+        ctx.addIssue({ code: "custom", path: ["command"], message: "O executável não pode ser vazio." });
+    }
 });
 export const WorkflowRoutingSchema = z.object({
     complexities: z.array(ComplexitySchema).min(1),
@@ -44,18 +98,98 @@ export const StageArtifactOutputSchema = z.object({
     required_sections: z.array(z.string().trim().min(1)).default([]),
     description: z.string().min(1).optional(),
 });
-export const WorkflowStageSchema = z.object({
+export const StageKindSchema = z.enum(["agent", "script"]).default("agent");
+export const EnvVarNameSchema = z
+    .string()
+    .regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "Nome de variável de ambiente inválido");
+function safeStringRecordSchema(keySchema, label) {
+    return z
+        .unknown()
+        .refine((value) => !value ||
+        typeof value !== "object" ||
+        !["__proto__", "constructor", "prototype"].some((k) => Object.hasOwn(value, k)), `Chave reservada em ${label}.`)
+        .pipe(z.record(keySchema, z.string()));
+}
+const McpServerBaseFields = {
+    tools: z.array(z.string().trim().min(1)).optional(),
+    timeout: z.number().int().positive().max(3_600_000).optional(),
+    defer_tools: z.enum(["auto", "never"]).optional(),
+};
+export const McpStdioServerSchema = z.strictObject({
+    type: z.enum(["stdio", "local"]).default("stdio"),
+    command: z.string().trim().min(1, "command do servidor MCP não pode ser vazio"),
+    args: z.array(z.string()).default([]),
+    env: safeStringRecordSchema(EnvVarNameSchema, "env").default({}),
+    working_directory: z.string().trim().min(1).optional(),
+    ...McpServerBaseFields,
+});
+export const MCP_ENV_PLACEHOLDER = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+export function isValidMcpUrl(value) {
+    return /^https?:\/\/[^/?#\\]/i.test(value) && !/[\s\\\p{Cc}]/u.test(value) &&
+        !value.includes("${") && URL.canParse(value);
+}
+function isMcpUrlTemplate(value) {
+    // A variável inicial pode representar o endereço inteiro, inclusive o protocolo.
+    const sample = value.replace(/^\$\{[A-Za-z_][A-Za-z0-9_]*\}/, "https://example.org")
+        .replace(/:\$\{[A-Za-z_][A-Za-z0-9_]*\}/g, ":1")
+        .replace(MCP_ENV_PLACEHOLDER, "example");
+    return isValidMcpUrl(sample);
+}
+export const McpHttpServerSchema = z.strictObject({
+    type: z.enum(["http", "sse"]),
+    url: z
+        .string()
+        .trim()
+        .refine(isMcpUrlTemplate, "URL de servidor MCP inválida. Use http:// ou https://."),
+    headers: safeStringRecordSchema(z.string().trim().min(1), "headers").default({}),
+    ...McpServerBaseFields,
+});
+export const McpServerDefinitionSchema = z.union([McpHttpServerSchema, McpStdioServerSchema]);
+export const McpServerFileSchema = z.union([
+    McpHttpServerSchema.extend({ id: McpServerIdSchema.optional() }),
+    McpStdioServerSchema.extend({ id: McpServerIdSchema.optional() }),
+]);
+export const StageHookSchema = z
+    .object({
+    name: z.string().trim().min(1),
+    command: z.array(z.string().min(1)).min(1).optional(),
+    script: z.string().trim().min(1).optional(),
+    args: z.array(z.string()).default([]),
+    timeout_ms: z.number().int().positive().max(3_600_000).optional(),
+    env: z.array(EnvVarNameSchema).default([]),
+})
+    .superRefine((hook, ctx) => {
+    if (Boolean(hook.command) === Boolean(hook.script)) {
+        ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["command"],
+            message: `Hook "${hook.name}" deve informar exatamente um entre "command" ou "script".`,
+        });
+    }
+});
+export const WorkflowStageSchema = z
+    .object({
     id: z.string().min(1).regex(/^[a-z0-9-]+$/, "O ID da etapa deve usar kebab-case"),
+    kind: StageKindSchema,
     title: z.string().min(1),
     description: z.string().optional(),
-    agent: z.string().min(1),
+    agent: z.string().min(1).optional(),
     subagents: z.array(z.string().min(1)).default([]),
     skills: z.array(z.string().min(1)).default([]),
     optional_skills: z.array(z.string().min(1)).default([]),
-    prompt_template: z.string().min(1),
+    custom_tools: z.array(ToolIdSchema).default([]),
+    mcp_servers: z.array(McpServerIdSchema).default([]),
+    prompt_template: z.string().min(1).optional(),
+    command: z.array(z.string().min(1)).min(1).optional(),
+    script: z.string().trim().min(1).optional(),
+    args: z.array(z.string()).default([]),
+    timeout_ms: z.number().int().positive().max(3_600_000).optional(),
+    env: z.array(EnvVarNameSchema).default([]),
     artifact_key: ArtifactKeySchema.optional(),
     inputs: z.array(StageArtifactInputSchema).default([]),
     outputs: z.array(StageArtifactOutputSchema).default([]),
+    before: z.array(StageHookSchema).default([]),
+    after: z.array(StageHookSchema).default([]),
     gate: GateModeSchema,
     gate_message: z.string().optional(),
     max_attempts: z.number().int().min(1).max(10).default(2),
@@ -64,6 +198,71 @@ export const WorkflowStageSchema = z.object({
     when_complexity: z.array(ComplexitySchema).optional(),
     model: ModelIdSchema.optional(),
     reasoning_effort: ReasoningEffortSchema.optional(),
+})
+    .superRefine((stage, ctx) => {
+    for (const phase of ["before", "after"]) {
+        const names = new Set();
+        stage[phase].forEach(({ name }, index) => {
+            if (names.has(name)) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    path: [phase, index, "name"],
+                    message: `Hook ${phase} duplicado "${name}" na etapa "${stage.id}".`,
+                });
+            }
+            names.add(name);
+        });
+    }
+    if (stage.kind === "script") {
+        if (Boolean(stage.command) === Boolean(stage.script)) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["command"],
+                message: `Etapa de script "${stage.id}" deve informar exatamente um entre "command" ou "script".`,
+            });
+        }
+        if (stage.skills.length > 0 ||
+            stage.optional_skills.length > 0 ||
+            stage.subagents.length > 0 ||
+            stage.custom_tools.length > 0 ||
+            stage.mcp_servers.length > 0) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["kind"],
+                message: `Etapa de script "${stage.id}" não usa skills, custom_tools, mcp_servers nem subagentes.`,
+            });
+        }
+        if (stage.model || stage.reasoning_effort) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["kind"],
+                message: `Etapa de script "${stage.id}" não usa modelo ou reasoning_effort.`,
+            });
+        }
+    }
+    else {
+        if (!stage.agent) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["agent"],
+                message: `Etapa "${stage.id}" (kind="agent") exige o campo "agent".`,
+            });
+        }
+        if (!stage.prompt_template) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["prompt_template"],
+                message: `Etapa "${stage.id}" (kind="agent") exige o campo "prompt_template".`,
+            });
+        }
+        if (stage.command || stage.script) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["command"],
+                message: `Etapa "${stage.id}" (kind="agent") não aceita "command" nem "script"; use kind="script".`,
+            });
+        }
+    }
 });
 export const WorkflowDefinitionSchema = z
     .object({

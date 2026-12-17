@@ -6,6 +6,7 @@ export function createStageRunRecord(params) {
         key: `${params.stageId}#${params.attempt}`,
         stageId: params.stageId,
         stageTitle: params.stageTitle,
+        stageKind: params.stageKind ?? "agent",
         agentId: params.agentId,
         attempt: params.attempt,
         gate: params.gate,
@@ -15,6 +16,8 @@ export function createStageRunRecord(params) {
         startedAtMs: params.startedAtMs ?? Date.now(),
         requiredSkills: [...params.requiredSkills],
         optionalSkills: [...params.optionalSkills],
+        ...(params.customTools && params.customTools.length > 0 ? { customTools: [...params.customTools] } : {}),
+        ...(params.mcpServers && params.mcpServers.length > 0 ? { mcpServers: [...params.mcpServers] } : {}),
         loadedSkills: [],
         invokedSkills: [],
         subagents: [],
@@ -58,8 +61,8 @@ export function buildFeedRows(params) {
             expanded,
             selectable: true,
             summaryText,
-            badgeText: badge?.text ?? "[info]",
-            badgeColor: badge?.color ?? "gray",
+            badgeText: stage.stageKind === "script" ? "[script]" : (badge?.text ?? "[info]"),
+            badgeColor: stage.stageKind === "script" ? "blue" : (badge?.color ?? "gray"),
             durationText,
         });
         if (expanded) {

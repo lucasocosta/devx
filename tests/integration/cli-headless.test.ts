@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -167,5 +167,77 @@ it("salva, lista, sobrescreve e remove o nível de raciocínio sem alterar o mod
     log.mockRestore();
     error.mockRestore();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("lista apenas IDs válidos e diagnostica colisões e tools ausentes do agente", async () => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), "devx-cli-tools-"));
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await mkdir(path.join(cwd, "tools"));
+    await mkdir(path.join(cwd, "agents"));
+    await writeFile(path.join(cwd, "tools", "lookup.toml"), "TOML inválido");
+    await writeFile(path.join(cwd, "tools", "view.toml"), "TOML inválido");
+    await writeFile(path.join(cwd, "agents", "developer.toml"), `
+id = "developer"
+name = "Dev"
+role = "dev"
+description = "Teste"
+prompt = "Teste"
+custom_tools = ["ausente", "lookup"]
+`);
+    expect(await runCli(["list", "--cwd", cwd])).toBe(0);
+    expect(log).toHaveBeenCalledWith("  lookup");
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/view.*nativa/));
+    expect(await runCli(["validate", "--cwd", cwd])).toBe(1);
+    expect(error).toHaveBeenCalledWith(expect.stringMatching(/developer.*ausente/));
+    expect(error).toHaveBeenCalledWith(expect.stringMatching(/Sintaxe TOML inválida.*lookup/));
+  } finally {
+    log.mockRestore();
+    warn.mockRestore();
+    error.mockRestore();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+it("validate apresenta erros de descoberta e de MCP da etapa e do agente", async () => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), "devx-cli-mcp-"));
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    for (const dir of ["workflows", "agents", "mcp"]) await mkdir(path.join(cwd, dir));
+    await writeFile(path.join(cwd, "mcp", "ID inválido.toml"), "");
+    await writeFile(path.join(cwd, "mcp", "quebrado.toml"), 'type = "http"\nurl = "ftp://example.org"');
+    await writeFile(path.join(cwd, "agents", "analista.toml"), `
+id = "analista"
+name = "Analista"
+role = "analista"
+description = "Teste"
+prompt = "Teste"
+mcp_servers = ["ausente"]
+`);
+    await writeFile(path.join(cwd, "workflows", "teste.toml"), `
+id = "teste"
+name = "Teste"
+description = "Teste"
+[routing]
+complexities = ["standard"]
+[[stages]]
+id = "analisar"
+title = "Analisar"
+agent = "analista"
+prompt_template = "{{task}}"
+mcp_servers = ["quebrado"]
+`);
+    expect(await runCli(["validate", "--cwd", cwd])).toBe(1);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("ID inválido.toml"));
+    expect(error).toHaveBeenCalledWith(expect.stringMatching(/analisar.*analista.*quebrado.toml/));
+    expect(error).toHaveBeenCalledWith(expect.stringMatching(/analisar.*analista.*ausente/));
+  } finally {
+    log.mockRestore();
+    error.mockRestore();
+    await rm(cwd, { recursive: true, force: true });
   }
 });

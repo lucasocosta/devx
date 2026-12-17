@@ -1,6 +1,15 @@
 # devx
 
-Orquestrador CLI/TUI para desenvolvimento de software assistido por IA com **Node.js 22+**, **TypeScript**, **Ink + React**, **Microsoft Copilot SDK 2.0** (`@microsoft/copilot-sdk`) e **TOML workflows** com carregamento estritamente sob demanda de agentes e skills (100% em PT-BR).
+Orquestrador CLI/TUI para desenvolvimento de software assistido por IA com **Node.js 22+**, **TypeScript**, **Ink + React**, **Microsoft Copilot SDK 2.0** (`@microsoft/copilot-sdk`) e **workflows em TOML** com carregamento estritamente sob demanda de agentes, skills, tools customizadas e servidores MCP (100% em PT-BR).
+
+## Documentação Completa (`docs/`)
+
+Para configurar workflows, artefatos, scripts, tools e MCP em detalhes, consulte os guias:
+
+- **[Arquitetura, Agentes e TUI](docs/arquitetura.md)** — isolamento de janela de contexto por etapa, carregamento sob demanda, precedência de diretórios e atalhos da TUI.
+- **[Workflows, Artefatos e Hooks](docs/workflows-e-artefatos.md)** — referência completa de `workflows/*.toml`, `inputs`/`outputs`, `required_sections`, hooks `before`/`after`, gates HITL e retomada (`--artifact` / `--from-stage`).
+- **[Scripts, Validadores e Tools Customizadas](docs/scripts-e-tools.md)** — etapas `kind = "script"`, validadores determinísticos, contrato JSON `stdin`/`stdout` e `tools/*.toml`.
+- **[Configuração e Servidores MCP](docs/mcp-e-configuracao.md)** — `config.toml` global/local, modelos, `reasoning_effort`, `[mcp_servers.<id>]` (`stdio`/`http`/`sse`), `.devx/mcp/*.toml` e placeholders `${VAR}`.
 
 ## Instalação (direto do GitHub)
 
@@ -23,7 +32,7 @@ Para instalar uma versão específica, atualizar ou remover:
 
 ```bash
 # Fixar uma versão específica:
-npm install -g https://github.com/lucasocosta/devx/releases/download/v0.2.7/devx.tgz
+npm install -g https://github.com/lucasocosta/devx/releases/download/v0.3.0/devx.tgz
 
 # Atualizar para a versão mais recente:
 npm install -g https://github.com/lucasocosta/devx/releases/latest/download/devx.tgz
@@ -36,8 +45,8 @@ npm uninstall -g devx
 
 ```bash
 npx github:lucasocosta/devx
-npx github:lucasocosta/devx -- --help
-npx github:lucasocosta/devx -- models --mock
+npx github:lucasocosta/devx --help
+npx github:lucasocosta/devx models --mock
 ```
 
 ### Desenvolvimento local (a partir do clone)
@@ -58,19 +67,25 @@ npm link                 # opcional: aponta o comando global `devx` para este re
   - `architecture.toml` (`complex` — Arquitetura e Alto Risco: plano arquitetural + subagentes + auditoria de segurança + gates críticos)
   - `sdd.toml` (`standard`/`complex` — **Spec-Driven Development**: `spec` -> `plan` -> `tasks` -> `implement` -> `test` -> `review` com artefatos persistidos em `.devx/specs/<slug>/`, handoff `inline`/`path` e validação de seções obrigatórias)
 - **Roteamento Adaptativo**: classifica automaticamente a complexidade da tarefa (`simple` | `standard` | `complex`) e seleciona o workflow TOML correspondente (ou aceita `--workflow <id>`).
-- **Carregamento Estritamente sob Demanda (Agentes e Skills)**:
-  - `AgentRegistry` (`agents/*.toml`) e `SkillRegistry` (`skills/<id>/SKILL.md`) descobrem IDs sem ler os corpos completos antecipadamente.
-  - Cada etapa carrega **apenas** os agentes e skills declarados para ela; skills opcionais ficam descarregadas e são expostas via `SkillProvider` do Copilot SDK 2.0.
+- **Carregamento Estritamente sob Demanda (Agentes, Skills, Tools e MCP)**:
+  - `AgentRegistry` (`agents/*.toml`), `SkillRegistry` (`skills/<id>/SKILL.md`), `ToolRegistry` (`tools/*.toml` / `.devx/tools/*.toml`) e `McpRegistry` (`config.toml`, `mcp/*.toml` e `.devx/mcp/*.toml`) indexam arquivos individuais pelo nome. As definições em `config.toml` são lidas junto com a configuração.
+  - Cada etapa carrega **apenas** os recursos declarados para ela (e só inicializa o Copilot SDK quando realmente necessário).
+- **Etapas de Script, Hooks Determinísticos e Tools Customizadas**:
+  - **Etapas `kind = "script"`**: executam comandos ou scripts `.mjs`/`.ts`/`.sh`/`.py` sem chamar LLM (`shell: false`, ambiente sanitizado, timeout e isolamento em `--mock`/`--replay`).
+  - **Hooks `[[stages.before]]` e `[[stages.after]]`**: validam pré-requisitos e resultados (complementando ou substituindo `required_sections`), transformando falhas em feedback automático de retry e revalidando edições manuais em gates HITL.
+  - **Custom Script Tools (`tools/<id>.toml`)**: expõem scripts do repositório como ferramentas nativas do Copilot SDK 2.0 (`defineTool`) com validação estrita de argumentos.
+- **Servidores MCP por Etapa/Agente**:
+  - Suporte a servidores MCP `stdio`/`local` e `http`/`sse` em `[mcp_servers.<id>]` (`~/.devx/config.toml` ou `.devx/config.toml`) e `.devx/mcp/<id>.toml`, com expansão tardia de `${VAR}` e escopo explícito via `mcp_servers = [...]`.
 - **TUI Full-Screen Stream-First (Ink + React)**:
   - Modo tela cheia em alternate screen buffer (usa a largura do terminal, mantém a barra de comunicação no rodapé, reserva a última linha para a quebra de linha do Ink e restaura o shell ao sair).
   - Contador ao vivo de **AI Credits gastos na sessão** (`⚡ X AI credits`, lido de `assistant.usage` do Copilot SDK 2.0) no cabeçalho e resumo de chamadas e tokens em `[Ctrl+D]`.
   - **Feed agrupado por agente/etapa (accordion inline)** com chamadas de ferramentas unificadas e legíveis em PT-BR (`leu`, `editou`, `buscou`, `comando`), preview inline de ações, badge de pressão de contexto (`[XX% ctx]`) e linha viva para o agente em andamento.
-  - **Modal do Agente (`[Ctrl+O]` ou clique na etapa / badge `[XX% ctx]`)** com 3 abas (`Visão Geral`, `Ações`, `Saída`), barra e detalhamento da **janela de contexto real** (`session.usage_info` / `session.compaction_complete`), consumo isolado da etapa, skills carregadas e arquivos modificados.
+  - **Modal do Agente (`[Ctrl+O]` ou clique no indicador `[XX% ctx]`)** com 3 abas (`Visão Geral`, `Ações`, `Saída`), barra e detalhamento da **janela de contexto real** (`session.usage_info` / `session.compaction_complete`), consumo isolado da etapa, skills carregadas e arquivos modificados.
   - **Suporte a cliques e rolagem de mouse SGR** (com `[Ctrl+T]` para pausar/reativar captura de mouse e restauração garantida ao sair).
   - Stepper horizontal em 1 linha com spinner e tempo por etapa, drawer expansível de detalhes (`[Ctrl+D]`), streaming ao vivo, abas `[Tab]` (`Atividade` / `Artefatos`) com scroll real (`↑/↓`, `PgUp/PgDn`).
   - **Canal interativo fixo** na base para enviar ajustes/orientações ao agente ao vivo durante a execução (`Enter`).
   - **Gates HITL** com leitura completa com scroll, revisão inline (`[r]`), aprovação (`[a/Enter]`), pular (`[s]`) e abortar (`[q]`).
-  - **Seletor de Modelo interativo** (`[Ctrl+P]`) na tela inicial com persistência em `.devx/config.toml` / `~/.devx/config.toml` e suporte a modelos por papel (`[agent_models]`).
+  - **Seletor de Modelo interativo** (`[Ctrl+P]`) na tela inicial com persistência em `.devx/config.toml` e suporte a modelos por papel (`[agent_models]`).
 - **Arquitetura Extensível**: pronta para sandboxes isolados em Kubernetes (`src/sandbox/kubernetes-sandbox.ts`) e integrações GitLab/Jira (`src/integrations/provider.ts`).
 
 ## Uso
@@ -91,10 +106,10 @@ devx models effort planner=high
 devx models effort planner=auto
 devx models effort reset
 
-# Validar workflows TOML e referências cruzadas (lazy, zero leituras de corpo)
+# Validar workflows, referências e definições de agentes principais, ferramentas e servidores MCP usados
 devx validate
 
-# Listar workflows, agentes e skills descobertos
+# Listar workflows, agentes, skills, ferramentas e servidores MCP descobertos
 devx list
 
 # Executar tarefa diretamente na TUI com Copilot SDK 2.0 (ou override de modelo)
@@ -153,14 +168,14 @@ devx run "Exportar CSV" -w sdd -a spec=docs/spec.md -a plan=docs/plan.md --from-
 
 Use uma chave por arquivo dentro do diretório de trabalho. Os arquivos devem ter conteúdo e cumprir as seções exigidas pelo workflow. Caminhos com links simbólicos são recusados. O SDD exige os títulos `## Objetivo`, `## Requisitos` e `## Critérios de Aceite`. A validação ignora maiúsculas, acentos e numeração dos títulos.
 
-Sem `--from-stage`, o motor pula na primeira passagem as etapas cujas saídas obrigatórias já foram fornecidas. Uma etapa com apenas saídas opcionais continua sendo executada. A etapa indicada em `--from-stage` é executada mesmo se já houver um artefato. Na TUI interativa, essas opções valem apenas para a primeira tarefa.
+Sem `--from-stage`, o motor pula na primeira passagem as etapas de agente sem hooks cujas saídas obrigatórias já foram fornecidas. Uma etapa com apenas saídas opcionais continua sendo executada. A etapa indicada em `--from-stage` é executada mesmo se já houver um artefato. Na TUI interativa, essas opções valem apenas para a primeira tarefa.
 
 Durante a aprovação, você pode editar os arquivos salvos. Ao aprovar, o motor relê e valida as alterações antes de continuar. Se a pasta da tarefa já existir, o SDD acrescenta o ID da execução ao nome da nova pasta.
 
 ## Testes Automatizados (4 Camadas)
 
 ```bash
-npm test          # Camadas 1-3: Unit + Engine/Mock + Record/Replay + Ink TUI (109 testes)
+npm test          # Camadas 1 a 3 de testes unitários, integração, reprodução e TUI
 npm run typecheck # Verificação estrita de TypeScript
-npm run test:live # Camada 4 (opt-in): Smoke test real no Copilot SDK 2.0
+npm run test:live # Camada 4 opcional com teste real no Copilot SDK 2.0
 ```

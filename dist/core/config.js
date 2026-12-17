@@ -4,12 +4,19 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { parseTomlFile } from "./toml.js";
-import { ModelIdSchema, AgentIdSchema, ReasoningEffortSchema } from "./schemas.js";
+import { ModelIdSchema, AgentIdSchema, McpServerIdSchema, McpServerDefinitionSchema, ReasoningEffortSchema, } from "./schemas.js";
+const McpServersRecordSchema = z
+    .unknown()
+    .refine((value) => !value ||
+    typeof value !== "object" ||
+    !["__proto__", "constructor", "prototype"].some((k) => Object.hasOwn(value, k)), "ID de servidor MCP reservado.")
+    .pipe(z.record(McpServerIdSchema, McpServerDefinitionSchema));
 export const DevxConfigSchema = z.strictObject({
     default_reasoning_effort: ReasoningEffortSchema.optional(),
     agent_efforts: z.record(AgentIdSchema, ReasoningEffortSchema).default({}),
     default_model: ModelIdSchema.optional(),
     agent_models: z.record(AgentIdSchema, ModelIdSchema).default({}),
+    mcp_servers: McpServersRecordSchema.default({}),
 });
 export function resolveUserConfigPath(homeDir = os.homedir()) {
     return path.join(path.resolve(homeDir), ".devx", "config.toml");
@@ -35,9 +42,11 @@ export async function loadDevxConfig(workingDirectory, homeDir = os.homedir()) {
     const userConfigPath = resolveUserConfigPath(homeDir);
     const projectConfigPath = resolveProjectConfigPath(workingDirectory);
     const loadedFrom = [];
+    const mcpServerSources = {};
     let merged = {
         agent_models: {},
         agent_efforts: {},
+        mcp_servers: {},
     };
     const uniquePaths = Array.from(new Set([userConfigPath, projectConfigPath]));
     for (const cfgPath of uniquePaths) {
@@ -46,6 +55,8 @@ export async function loadDevxConfig(workingDirectory, homeDir = os.homedir()) {
         }
         const parsed = await parseTomlFile(cfgPath, DevxConfigSchema);
         loadedFrom.push(cfgPath);
+        for (const id of Object.keys(parsed.mcp_servers))
+            mcpServerSources[id] = cfgPath;
         merged = {
             default_reasoning_effort: parsed.default_reasoning_effort ?? merged.default_reasoning_effort,
             agent_efforts: { ...merged.agent_efforts, ...parsed.agent_efforts },
@@ -54,6 +65,11 @@ export async function loadDevxConfig(workingDirectory, homeDir = os.homedir()) {
                 ...merged.agent_models,
                 ...parsed.agent_models,
             },
+            // Replace each MCP server definition wholesale by ID so project overrides never mix global headers/env with local URL/command.
+            mcp_servers: {
+                ...merged.mcp_servers,
+                ...parsed.mcp_servers,
+            },
         };
     }
     return {
@@ -61,10 +77,67 @@ export async function loadDevxConfig(workingDirectory, homeDir = os.homedir()) {
         userConfigPath,
         projectConfigPath,
         loadedFrom,
+        mcpServerSources,
     };
 }
 function escapeTomlString(value) {
-    return value.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+    return value
+        .replaceAll("\\", "\\\\")
+        .replaceAll('"', '\\"')
+        .replaceAll("\n", "\\n")
+        .replaceAll("\r", "\\r")
+        .replaceAll("\t", "\\t")
+        .replace(/[\x00-\x1f\x7f]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+function formatTomlKey(key) {
+    return /^[A-Za-z0-9_-]+$/.test(key) ? key : `"${escapeTomlString(key)}"`;
+}
+function formatTomlStringArray(values) {
+    return `[${values.map((v) => `"${escapeTomlString(v)}"`).join(", ")}]`;
+}
+function serializeMcpServerToml(id, server) {
+    const out = [`[mcp_servers.${formatTomlKey(id)}]`];
+    out.push(`type = "${escapeTomlString(server.type)}"`);
+    if ("url" in server) {
+        out.push(`url = "${escapeTomlString(server.url)}"`);
+    }
+    else {
+        out.push(`command = "${escapeTomlString(server.command)}"`);
+        if (server.args.length > 0) {
+            out.push(`args = ${formatTomlStringArray(server.args)}`);
+        }
+        if (server.working_directory) {
+            out.push(`working_directory = "${escapeTomlString(server.working_directory)}"`);
+        }
+    }
+    if (server.tools !== undefined) {
+        out.push(`tools = ${formatTomlStringArray(server.tools)}`);
+    }
+    if (server.timeout !== undefined) {
+        out.push(`timeout = ${server.timeout}`);
+    }
+    if (server.defer_tools !== undefined) {
+        out.push(`defer_tools = "${server.defer_tools}"`);
+    }
+    if ("url" in server) {
+        const headerEntries = Object.entries(server.headers).sort(([a], [b]) => a.localeCompare(b));
+        if (headerEntries.length > 0) {
+            out.push("", `[mcp_servers.${formatTomlKey(id)}.headers]`);
+            for (const [k, v] of headerEntries) {
+                out.push(`${formatTomlKey(k)} = "${escapeTomlString(v)}"`);
+            }
+        }
+    }
+    else {
+        const envEntries = Object.entries(server.env).sort(([a], [b]) => a.localeCompare(b));
+        if (envEntries.length > 0) {
+            out.push("", `[mcp_servers.${formatTomlKey(id)}.env]`);
+            for (const [k, v] of envEntries) {
+                out.push(`${formatTomlKey(k)} = "${escapeTomlString(v)}"`);
+            }
+        }
+    }
+    return out;
 }
 export function serializeDevxConfigToml(config) {
     config = DevxConfigSchema.parse(config);
@@ -94,6 +167,12 @@ export function serializeDevxConfigToml(config) {
             lines.push(`${agentId} = "${escapeTomlString(modelId)}"`);
         }
     }
+    const mcpEntries = Object.entries(config.mcp_servers).sort(([a], [b]) => a.localeCompare(b));
+    for (const [serverId, server] of mcpEntries) {
+        if (lines.length > 1)
+            lines.push("");
+        lines.push(...serializeMcpServerToml(serverId, server));
+    }
     return `${lines.join("\n")}\n`;
 }
 const pendingWrites = new Map();
@@ -114,7 +193,7 @@ export async function saveDevxConfig(workingDirectory, patch, targetPath) {
     }
 }
 async function updateConfig(filePath, patch) {
-    let current = { agent_models: {}, agent_efforts: {} };
+    let current = { agent_models: {}, agent_efforts: {}, mcp_servers: {} };
     if (await fileExists(filePath)) {
         current = await parseTomlFile(filePath, DevxConfigSchema);
     }
@@ -143,6 +222,18 @@ async function updateConfig(filePath, patch) {
         else
             efforts[id] = effort;
     }
+    const nextMcpServers = { ...current.mcp_servers };
+    if (patch.mcp_servers) {
+        for (const [serverId, serverDef] of Object.entries(patch.mcp_servers)) {
+            McpServerIdSchema.parse(serverId);
+            if (serverDef === null) {
+                delete nextMcpServers[serverId];
+            }
+            else {
+                nextMcpServers[serverId] = McpServerDefinitionSchema.parse(serverDef);
+            }
+        }
+    }
     const nextEffort = patch.default_reasoning_effort === undefined
         ? current.default_reasoning_effort : patch.default_reasoning_effort;
     const nextConfig = DevxConfigSchema.parse({
@@ -150,6 +241,7 @@ async function updateConfig(filePath, patch) {
         agent_efforts: efforts,
         ...(nextDefaultModel ? { default_model: nextDefaultModel } : {}),
         agent_models: nextAgentModels,
+        mcp_servers: nextMcpServers,
     });
     await mkdir(path.dirname(filePath), { recursive: true });
     const temporary = `${filePath}.${randomUUID()}.tmp`;

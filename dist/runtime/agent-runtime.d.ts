@@ -1,5 +1,6 @@
 import type { SkillProvider } from "@microsoft/copilot-sdk";
-import type { AgentDefinition, LoadedSkill, ReasoningEffort } from "../core/schemas.js";
+import type { AgentDefinition, LoadedSkill, McpServerDefinition, ReasoningEffort, ToolDefinition } from "../core/schemas.js";
+import type { ScriptExecutor } from "../core/script-executor.js";
 import type { HarnessEvent } from "../core/types.js";
 import type { SandboxContext } from "../sandbox/sandbox.js";
 export interface StageRunRequest {
@@ -21,6 +22,9 @@ export interface StageRunRequest {
      * Scoped lazy Copilot SDK 2.0 SkillProvider containing only this stage's allowed skills.
      */
     skillProvider: SkillProvider;
+    customTools?: ToolDefinition[];
+    mcpServers?: Record<string, McpServerDefinition>;
+    scriptExecutor?: ScriptExecutor;
     sandbox: SandboxContext;
     model?: string;
     reasoningEffort?: ReasoningEffort | "auto";
@@ -45,6 +49,7 @@ export interface RuntimeModelInfo {
 }
 export interface AgentRuntime {
     readonly name: string;
+    readonly scriptMode?: "mock" | "blocked";
     start?(): Promise<void>;
     listModels?(): Promise<RuntimeModelInfo[]>;
     executeStage(request: StageRunRequest): Promise<StageRunResponse>;

@@ -1,7 +1,8 @@
 import React from "react";
-import type { GateMode, StageStatus, UsageMetrics } from "../../core/types.js";
+import type { GateMode, StageExecutionKind, StageStatus, UsageMetrics } from "../../core/types.js";
 export interface StageSummaryItem {
     id: string;
+    kind?: StageExecutionKind;
     title: string;
     agent: string;
     model?: string;

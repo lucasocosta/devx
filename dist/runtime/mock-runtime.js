@@ -1,6 +1,7 @@
 import { FALLBACK_COPILOT_MODELS } from "./copilot-runtime.js";
 export class MockAgentRuntime {
     name = "mock-deterministic";
+    scriptMode = "mock";
     calls = [];
     scripts;
     defaultDelayMs;

@@ -1,3 +1,5 @@
+import { AgentModal } from "../../src/tui/components/AgentModal.js";
+import { createStageRunRecord } from "../../src/tui/feed-model.js";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -1050,4 +1052,67 @@ it("mostra artefatos a 80x24 e só usa os parâmetros de retomada na primeira ex
     app.unmount();
     await rm(workingDirectory, { recursive: true, force: true });
   }
+});
+
+it("abre o accordion e a modal de script a 80x24 sem publicar stdout na aba Artefatos", async () => {
+  const workingDirectory = await mkdtemp(path.join(os.tmpdir(), "devx-script-ui-"));
+  try {
+    await writeFile(path.join(workingDirectory, "local.toml"), `
+id = "local"
+name = "Local"
+description = "Local"
+[routing]
+complexities = ["simple"]
+[[stages]]
+id = "check"
+kind = "script"
+title = "Verificar"
+command = ["node", "check.mjs"]
+`);
+    const { engine } = createHarness({ workingDirectory, mock: true, workflowDirs: [workingDirectory] });
+    const app = render(<HarnessApp engine={engine} runtimeName="mock" sandboxKind="local" interactiveLoop fullScreen
+      runOptions={{ workingDirectory, task: "teste", workflowId: "local", initialArtifacts: { seed: { content: "SEED_APPROVED" } }, autoApprove: true }} />);
+    const wait = (text: string) => waitForFrame(app.lastFrame, f => f.includes(text) && f.split("\n").length === 23);
+    try {
+      await vi.waitFor(() => expect(app.stdout.listenerCount("resize")).toBeGreaterThan(0));
+      Object.defineProperties(app.stdout, { rows: { value: 24 }, columns: { value: 80 } });
+      app.stdout.emit("resize");
+      const frame = await wait("[script]");
+      checkViewport(frame, 80, 24);
+      const row = frame.split("\n").findIndex(line => line.includes("[script]")) + 1;
+      app.stdin.write(`\x1b[<0;10;${row}M`);
+      const expanded = await wait("node check.mjs");
+      checkViewport(expanded, 80, 24);
+      const badge = expanded.split("\n").find(line => line.includes("[script]"))!;
+      const column = stringWidth(badge.split("[script]")[0]!) + 2;
+      app.stdin.write(`\x1b[<0;${column};${row}M`);
+      const modal = await wait("Script · Verificar");
+      checkViewport(modal, 80, 24);
+      expect(modal).toContain("sem chamada LLM");
+      expect(modal).not.toContain("Janela de Contexto");
+      app.stdin.write("\x1b");
+      await wait("[script]");
+      app.stdin.write("\t");
+      const artifacts = await wait("SEED_APPROVED");
+      checkViewport(artifacts, 80, 24);
+      expect(artifacts).not.toContain("[mock-script]");
+    } finally { app.unmount(); }
+  } finally { await rm(workingDirectory, { recursive: true, force: true }); }
+});
+
+it("quebra a lista de tools customizadas na modal de agente a 80x24", async () => {
+  const record = createStageRunRecord({
+    stageId: "work", stageTitle: "Executar", agentId: "worker", attempt: 1, gate: "none",
+    requiredSkills: [], optionalSkills: [], customTools: ["lookup", "a".repeat(96), "outra"],
+  });
+  const app = render(<AgentModal stageRun={record} maxContentLines={16} onClose={() => {}} />);
+  try {
+    await vi.waitFor(() => expect(app.stdout.listenerCount("resize")).toBeGreaterThan(0));
+    Object.defineProperties(app.stdout, { rows: { value: 24 }, columns: { value: 80 } });
+    app.stdout.emit("resize");
+    const frame = await waitForFrame(app.lastFrame, f => f.includes("Tools customizadas") && f.includes("outra") && stringWidth(f.split("\n")[1]!) === 80);
+    expect(frame.split("\n").length).toBeLessThanOrEqual(24);
+    expect(frame.split("\n").filter(line => stringWidth(line) > 80)).toEqual([]);
+    expect(frame).toContain("Skills exigidas: nenhuma");
+  } finally { app.unmount(); }
 });

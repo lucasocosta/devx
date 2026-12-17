@@ -15,7 +15,7 @@ const EDIT_TOOLS = new Set([
     "replace_file_content",
     "multi_replace_file_content",
 ]);
-const COMMAND_TOOLS = new Set(["bash", "shell", "powershell", "local_shell", "run_command", "terminal", "exec"]);
+const COMMAND_TOOLS = new Set(["hook", "script", "bash", "shell", "powershell", "local_shell", "run_command", "terminal", "exec"]);
 export function classifyToolCategory(toolName, readOnly) {
     const lower = toolName.toLowerCase();
     if (READ_TOOLS.has(lower))
@@ -143,6 +143,17 @@ export function formatToolAction(tool, workingDirectory) {
             verb: tool.mcpServer.slice(0, 10),
             target,
             liveText: `${tool.mcpServer}: ${target}`,
+        };
+    }
+    if (lower === "hook") {
+        const label = tool.toolTitle?.replace(/\s+/g, " ").trim() || "hook";
+        const cmd = tool.displayCommand?.replace(/\s+/g, " ").trim();
+        const target = cmd ? `${label} · ${cmd}` : label;
+        return {
+            category: "command",
+            verb: "hook",
+            target,
+            liveText: `executando hook: ${label}`,
         };
     }
     if (category === "command") {

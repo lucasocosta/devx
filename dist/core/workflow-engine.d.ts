@@ -1,16 +1,22 @@
 import type { AgentRegistry } from "./agent-registry.js";
 import type { ReasoningEffort, StageArtifactInput, StageArtifactOutput } from "./schemas.js";
+import type { McpRegistry } from "./mcp-registry.js";
 import type { SkillRegistry } from "./skill-registry.js";
+import type { ToolRegistry } from "./tool-registry.js";
 import type { ArtifactRecord, HarnessEventListener, HumanApprovalHandler, TaskComplexity, WorkflowRunState } from "./types.js";
 import type { WorkflowRegistry } from "./workflow-registry.js";
 import type { AgentRuntime } from "../runtime/agent-runtime.js";
+import { type ScriptExecutor } from "./script-executor.js";
 import type { ExecutionSandbox } from "../sandbox/sandbox.js";
 import type { IntegrationProvider } from "../integrations/provider.js";
 export interface WorkflowEngineDependencies {
     workflowRegistry: WorkflowRegistry;
     agentRegistry: AgentRegistry;
     skillRegistry: SkillRegistry;
+    toolRegistry?: ToolRegistry;
+    mcpRegistry?: McpRegistry;
     runtime: AgentRuntime;
+    scriptExecutor?: ScriptExecutor;
     sandbox?: ExecutionSandbox;
     integrations?: IntegrationProvider[];
 }
@@ -67,7 +73,10 @@ export declare class WorkflowEngine {
     private readonly workflowRegistry;
     private readonly agentRegistry;
     private readonly skillRegistry;
+    private readonly toolRegistry?;
+    private readonly mcpRegistry?;
     private readonly runtime;
+    readonly scriptExecutor: ScriptExecutor;
     private readonly sandbox;
     private readonly integrations;
     private readonly listeners;

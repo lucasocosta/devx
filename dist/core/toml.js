@@ -17,7 +17,9 @@ export function parseTomlString(content, schema, filePath) {
         raw = parseTomlRaw(content);
     }
     catch (err) {
-        const detail = err instanceof Error ? err.message : String(err);
+        // O erro do analisador inclui linhas do arquivo, que podem conter credenciais.
+        const { line, column } = err;
+        const detail = line && column ? `linha ${line}, coluna ${column}` : "verifique a sintaxe";
         throw new TomlValidationError(`Sintaxe TOML inválida${filePath ? ` em ${filePath}` : ""}: ${detail}`, [detail], filePath);
     }
     const parsed = schema.safeParse(raw, { error: z.locales.pt().localeError });
