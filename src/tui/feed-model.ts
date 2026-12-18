@@ -68,6 +68,8 @@ export interface StageRunRecord {
   subagents: SubagentRunRecord[];
   tools: ToolCallRecord[];
   omittedTools?: number;
+  /** null after an agent message, undefined for older sessions without event order. */
+  lastCompletedToolId?: string | null;
   outputSummary?: string;
   output?: string;
   producedArtifacts?: ProducedArtifactRef[];
@@ -186,6 +188,18 @@ export function createStageRunRecord(params: {
     tools: [],
     usage: createEmptyUsageMetrics(),
   };
+}
+
+function collapsedToolError(stage: StageRunRecord): ToolCallRecord | undefined {
+  if (stage.status === "failed") return stage.tools.findLast((tool) => tool.status === "error");
+  if (stage.status !== "running" || stage.lastCompletedToolId === null) return;
+
+  // Tools keep their start order even when parallel calls finish out of order.
+  if (stage.lastCompletedToolId !== undefined) {
+    return stage.tools.find((tool) => tool.toolCallId === stage.lastCompletedToolId && tool.status === "error");
+  }
+  const last = stage.tools.at(-1);
+  return !stage.outputSummary && last?.status === "error" ? last : undefined;
 }
 
 export function buildFeedRows(params: {
@@ -328,10 +342,9 @@ export function buildFeedRows(params: {
         });
       }
     } else {
-      // Collapsed view: show live running tool OR error OR compact output summary (1 line max!)
-      const runningTool = [...stage.tools].reverse().find((t) => t.status === "running");
-      const failedTool = [...stage.tools].reverse().find((t) => t.status === "error");
-      if (stage.status === "running" && runningTool) {
+      const runningTool = stage.status === "running" && stage.tools.findLast((t) => t.status === "running");
+      const relevantFailedTool = collapsedToolError(stage);
+      if (runningTool) {
         const formatted = formatToolAction(runningTool, workingDirectory);
         rows.push({
           id: `live-tool:${stage.key}`,
@@ -349,13 +362,13 @@ export function buildFeedRows(params: {
           isError: true,
           selectable: false,
         });
-      } else if (failedTool) {
-        const formatted = formatToolAction(failedTool, workingDirectory);
+      } else if (relevantFailedTool) {
+        const formatted = formatToolAction(relevantFailedTool, workingDirectory);
         rows.push({
           id: `stage-tool-err:${stage.key}`,
           kind: "stage_summary",
           stageKey: stage.key,
-          text: `✗ ${formatted.verb} ${formatted.target}${failedTool.error ? ` — ${failedTool.error}` : ""}`,
+          text: `✗ ${formatted.verb} ${formatted.target}${relevantFailedTool.error ? ` — ${relevantFailedTool.error}` : ""}`,
           isError: true,
           selectable: false,
         });

@@ -76,6 +76,8 @@ export interface SessionStageRunRecord {
         ok: number;
         error: number;
     };
+    /** null after an agent message, undefined for older sessions without event order. */
+    lastCompletedToolId?: string | null;
     outputSummary?: string;
     output?: string;
     producedArtifacts?: ProducedArtifactRef[];

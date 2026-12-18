@@ -52,6 +52,8 @@ export interface StageRunRecord {
     subagents: SubagentRunRecord[];
     tools: ToolCallRecord[];
     omittedTools?: number;
+    /** null after an agent message, undefined for older sessions without event order. */
+    lastCompletedToolId?: string | null;
     outputSummary?: string;
     output?: string;
     producedArtifacts?: ProducedArtifactRef[];

@@ -497,6 +497,7 @@ export class SessionRecorder {
                 const summary = summarizeOutput(event.content);
                 if (current && summary) {
                     current.outputSummary = summary;
+                    current.lastCompletedToolId = null;
                 }
                 break;
             }
@@ -565,6 +566,7 @@ export class SessionRecorder {
                         ...(event.error ? { error: truncateText(event.error, MAX_TOOL_SUMMARY_CHARS) } : {}),
                     });
                 }
+                current.lastCompletedToolId = event.toolCallId;
                 if (event.success)
                     current.toolCounts.ok += 1;
                 else

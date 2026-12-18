@@ -617,6 +617,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                 subagents: [...run.subagents],
                 tools: run.tools.map((t) => ({ ...t })),
                 omittedTools: run.omittedTools,
+                lastCompletedToolId: run.lastCompletedToolId,
                 outputSummary: run.outputSummary,
                 output: run.output,
                 producedArtifacts: run.producedArtifacts,
@@ -1116,6 +1117,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                                 ...prev,
                                 [stageKey]: {
                                     ...current,
+                                    lastCompletedToolId: null,
                                     outputSummary: summary,
                                 },
                             };
@@ -1200,7 +1202,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                             ];
                         return {
                             ...prev,
-                            [stageKey]: withToolHistory(current, tools),
+                            [stageKey]: withToolHistory({ ...current, lastCompletedToolId: event.toolCallId }, tools),
                         };
                     });
                     break;

@@ -529,3 +529,30 @@ it("recupera a atualização interrompida e neutraliza controles do terminal na 
   expect(formatSessionDetailCli(record)).not.toMatch(/[\x1b\x07]/);
   expect((await store.get(record.runId))?.task).toBe(record.task);
 });
+
+it("preserves completion order and subsequent messages when reopening parallel tool calls", async () => {
+  const store = new SessionStore({ homeDir: tmpHome });
+  const recorder = store.createRecorder({ workingDirectory: projectA, runtimeName: "mock", sandboxKind: "local" });
+  const timestamp = new Date().toISOString();
+  const session = makeSyntheticSession({});
+  recorder.onEvent({ ...session, type: "workflow.started", timestamp });
+  const scope = { timestamp, stageId: "plan", agentId: "planner" };
+  recorder.onEvent({ ...scope, type: "stage.started", stageTitle: "Plano", requiredSkills: [],
+    optionalSkills: [], subagents: [], attempt: 1 });
+  await recorder.flush();
+  const first = { ...scope, toolCallId: "first", toolName: "view" };
+  const second = { ...first, toolCallId: "second" };
+  recorder.onEvent({ ...first, type: "tool.started" });
+  recorder.onEvent({ ...second, type: "tool.started" });
+  recorder.onEvent({ ...second, type: "tool.completed", success: true });
+  recorder.onEvent({ ...first, type: "tool.completed", success: false });
+  await store.save(recorder.currentRecord!);
+  expect((await store.get(session.runId))?.stageRuns[0]?.lastCompletedToolId).toBe("first");
+
+  recorder.onEvent({ ...scope, type: "agent.message", content: "Plano" });
+  await store.save(recorder.currentRecord!);
+  expect((await store.get(session.runId))?.stageRuns[0]).toMatchObject({
+    outputSummary: "Plano", lastCompletedToolId: null,
+    tools: [{ status: "error" }, { status: "ok" }],
+  });
+});

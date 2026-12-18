@@ -224,3 +224,68 @@ it("formats a hook with its phase, name and command on one line", () => {
     liveText: "executando hook: before: prepare report",
   });
 });
+
+describe("Collapsed stage accordion", () => {
+  const stage = createStageRunRecord({
+    stageId: "plan", stageTitle: "Plano Técnico", agentId: "architect", attempt: 1,
+    gate: "approval", requiredSkills: [], optionalSkills: [],
+  });
+  const tool = {
+    stageKey: stage.key, stageId: stage.stageId, agentId: stage.agentId,
+    toolName: "view", args: { path: "copilot-instructions.md" }, startedAtMs: 0,
+  };
+  const failed = { ...tool, toolCallId: "t1", status: "error" as const, error: "Path does not exist" };
+  const ok = { ...tool, toolCallId: "t2", status: "ok" as const };
+  const live = { ...tool, toolCallId: "t3", status: "running" as const };
+  const errorRow = {
+    kind: "stage_summary", isError: true, text: "✗ leu copilot-instructions.md — Path does not exist",
+  };
+
+  function details(overrides: Partial<typeof stage>, expanded = false) {
+    return buildFeedRows({
+      timeline: [{ kind: "stage", id: "tl-1", stageKey: stage.key }],
+      stageRuns: { [stage.key]: { ...stage, tools: [failed], ...overrides } },
+      expandedStages: new Set(expanded ? [stage.key] : []),
+      expandedTools: new Set(),
+    }).slice(1);
+  }
+
+  it.each(["completed", "awaiting_approval", "skipped"] as const)(
+    "keeps tool failures in the expanded history for %s stages",
+    (status) => {
+      const run = { status, outputSummary: "Plano técnico", lastCompletedToolId: failed.toolCallId };
+      expect(details(run)).toMatchObject([{ kind: "stage_summary", text: "Plano técnico" }]);
+      expect(details(run)[0]).not.toHaveProperty("isError", true);
+      expect(details(run, true)[0]).toMatchObject({ kind: "tool", tool: failed });
+      expect(details({ status })).toEqual([]);
+    },
+  );
+
+  it("handles older sessions without event order", () => {
+    expect(details({ status: "completed", tools: [failed, ok], outputSummary: "Plano" }))
+      .toMatchObject([{ text: "Plano" }]);
+    expect(details({ tools: [failed, ok] })).toEqual([]);
+    expect(details({})).toMatchObject([errorRow]);
+    expect(details({ outputSummary: "Plano" })).toMatchObject([{ text: "Plano" }]);
+  });
+
+  it("shows a new error over an earlier message until another message arrives", () => {
+    const run = { outputSummary: "Plano", lastCompletedToolId: failed.toolCallId };
+    expect(details(run)).toMatchObject([errorRow]);
+    expect(details({ ...run, lastCompletedToolId: null })).toMatchObject([{ text: "Plano" }]);
+  });
+
+  it("prioritizes live tools and uses completion order for parallel calls", () => {
+    for (const tools of [[live, failed], [failed, live]]) {
+      expect(details({ tools, lastCompletedToolId: failed.toolCallId })).toMatchObject([{ kind: "live_tool" }]);
+    }
+    expect(details({ tools: [ok, failed], lastCompletedToolId: ok.toolCallId })).toEqual([]);
+    expect(details({ tools: [failed, ok], lastCompletedToolId: failed.toolCallId })).toMatchObject([errorRow]);
+  });
+
+  it("prefers the stage error and falls back to a failed tool on failure", () => {
+    const run = { status: "failed" as const, tools: [failed, ok], outputSummary: "Plano" };
+    expect(details(run)).toMatchObject([errorRow]);
+    expect(details({ ...run, error: "Timeout" })).toMatchObject([{ isError: true, text: "Erro: Timeout" }]);
+  });
+});

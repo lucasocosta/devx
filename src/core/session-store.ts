@@ -105,6 +105,8 @@ export interface SessionStageRunRecord {
   tools: SessionToolCallRecord[];
   omittedTools?: number;
   toolCounts: { total: number; ok: number; error: number };
+  /** null after an agent message, undefined for older sessions without event order. */
+  lastCompletedToolId?: string | null;
   outputSummary?: string;
   output?: string;
   producedArtifacts?: ProducedArtifactRef[];
@@ -824,6 +826,7 @@ export class SessionRecorder {
         const summary = summarizeOutput(event.content);
         if (current && summary) {
           current.outputSummary = summary;
+          current.lastCompletedToolId = null;
         }
         break;
       }
@@ -887,6 +890,7 @@ export class SessionRecorder {
             ...(event.error ? { error: truncateText(event.error, MAX_TOOL_SUMMARY_CHARS) } : {}),
           });
         }
+        current.lastCompletedToolId = event.toolCallId;
         if (event.success) current.toolCounts.ok += 1;
         else current.toolCounts.error += 1;
         break;
