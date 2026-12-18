@@ -4,6 +4,7 @@ import { SkillRegistry } from "./core/skill-registry.js";
 import { ToolRegistry } from "./core/tool-registry.js";
 import { WorkflowRegistry } from "./core/workflow-registry.js";
 import { WorkflowStore } from "./core/workflow-store.js";
+import { SessionStore } from "./core/session-store.js";
 import { WorkflowEngine } from "./core/workflow-engine.js";
 import type { AgentRuntime } from "./runtime/agent-runtime.js";
 import { type ScriptExecutor } from "./core/script-executor.js";
@@ -22,6 +23,8 @@ export * from "./core/mcp-registry.js";
 export * from "./core/agent-registry.js";
 export * from "./core/workflow-registry.js";
 export * from "./core/workflow-store.js";
+export * from "./core/session-store.js";
+export * from "./core/session-format.js";
 export * from "./core/workflow-engine.js";
 export * from "./runtime/agent-runtime.js";
 export * from "./runtime/copilot-runtime.js";
@@ -47,6 +50,7 @@ export interface CreateHarnessOptions {
     mcpDirs?: string[];
     homeDir?: string;
     workflowStore?: WorkflowStore;
+    sessionStore?: SessionStore | null;
     runtime?: AgentRuntime;
     scriptExecutor?: ScriptExecutor;
     mock?: boolean;
@@ -56,6 +60,7 @@ export interface CreateHarnessOptions {
 export declare function createHarness(options: CreateHarnessOptions): {
     workflowRegistry: WorkflowRegistry;
     workflowStore: WorkflowStore;
+    sessionStore?: SessionStore;
     agentRegistry: AgentRegistry;
     skillRegistry: SkillRegistry;
     toolRegistry: ToolRegistry;

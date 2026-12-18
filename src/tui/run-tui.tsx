@@ -1,6 +1,7 @@
 import React from "react";
 import { render } from "ink";
 import type { WorkflowEngine, WorkflowRunOptions } from "../core/workflow-engine.js";
+import type { SessionStore } from "../core/session-store.js";
 import type { WorkflowRunState } from "../core/types.js";
 import type { RuntimeModelInfo } from "../runtime/agent-runtime.js";
 import { HarnessApp, type HarnessAppProps, type TuiWorkflowSummary } from "./App.js";
@@ -64,6 +65,7 @@ export async function renderTui(view: (finish: () => void) => React.ReactElement
 
 export async function runHarnessTui(options: {
   engine: WorkflowEngine;
+  sessionStore?: SessionStore;
   runOptions: Omit<WorkflowRunOptions, "approvalHandler" | "task"> & { task?: string };
   runtimeName: string;
   sandboxKind: string;
@@ -83,6 +85,7 @@ export async function runHarnessTui(options: {
   await renderTui(
     (finish) => <HarnessApp
       engine={options.engine}
+      sessionStore={options.sessionStore}
       runOptions={options.runOptions}
       runtimeName={options.runtimeName}
       sandboxKind={options.sandboxKind}

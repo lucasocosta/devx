@@ -2,11 +2,9 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   chmod,
-  constants,
   lstat,
   mkdir,
   mkdtemp,
-  open,
   readdir,
   realpath,
   readFile,
@@ -17,6 +15,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
+import { isLiveProcess, withFileLock } from "./file-lock.js";
 import {
   WorkflowDefinitionSchema,
   WorkflowIdSchema,
@@ -30,8 +29,6 @@ const MAX_STORE_FILES = 500;
 const MAX_STORE_BYTES = 20 * 1024 * 1024;
 const MAX_GRAPH_NODES = 64;
 const GIT_TIMEOUT_MS = 60_000;
-const LOCK_WAIT_MS = 5_000;
-const LOCK_STALE_MS = 60_000;
 
 export const RESERVED_BUILTIN_WORKFLOW_IDS = new Set([
   "architecture",
@@ -793,16 +790,6 @@ export interface WorkflowStoreListEntry {
   missing?: boolean;
 }
 
-function isLiveProcess(pid: number | undefined): boolean {
-  if (!pid || !Number.isSafeInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code !== "ESRCH";
-  }
-}
-
 export class WorkflowStore {
   readonly devxHomeDir: string;
   readonly storeDir: string;
@@ -898,65 +885,7 @@ export class WorkflowStore {
   }
 
   private async withStoreLock<T>(operation: () => Promise<T>): Promise<T> {
-    await mkdir(this.devxHomeDir, { recursive: true });
-    const deadline = Date.now() + LOCK_WAIT_MS;
-    const owner = JSON.stringify({ pid: process.pid, token: randomUUID(), createdAt: Date.now() });
-    while (true) {
-      try {
-        const handle = await open(this.lockMutexPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-        try {
-          await handle.writeFile(owner, "utf8");
-        } catch (err) {
-          await rm(this.lockMutexPath, { force: true });
-          throw err;
-        } finally {
-          await handle.close();
-        }
-        break;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-        try {
-          const st = await lstat(this.lockMutexPath);
-          if (!st.isFile()) throw new Error("Trava de workflows inválida.");
-          if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-            // Only one contender may reap this particular inode.
-            const guard = `${this.lockMutexPath}.${st.ino}.reap`;
-            await mkdir(guard);
-            try {
-              const current = await lstat(this.lockMutexPath);
-              if (current.ino !== st.ino || current.mtimeMs !== st.mtimeMs) continue;
-              const data = await readFile(this.lockMutexPath, "utf8");
-              let pid: number | undefined;
-              try { pid = JSON.parse(data)?.pid; } catch { /* interrupted owner write */ }
-              if (!isLiveProcess(pid)) {
-                await rm(this.lockMutexPath);
-                continue;
-              }
-            } finally {
-              await rm(guard, { recursive: true, force: true });
-            }
-          }
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code === "ENOENT") continue;
-          if (code !== "EEXIST") throw error;
-        }
-        if (Date.now() >= deadline) {
-          throw new Error(
-            `Outra operação de workflow já está em andamento (trava em ${this.lockMutexPath}). Tente novamente.`,
-          );
-        }
-        await new Promise((r) => setTimeout(r, 40));
-      }
-    }
-
-    try {
-      return await operation();
-    } finally {
-      if (await readFile(this.lockMutexPath, "utf8").catch(() => null) === owner) {
-        await rm(this.lockMutexPath, { force: true }).catch(() => {});
-      }
-    }
+    return withFileLock(this.lockMutexPath, "workflow", operation);
   }
 
   private async writeLockAtomically(lock: WorkflowsLockFile): Promise<void> {

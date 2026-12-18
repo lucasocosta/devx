@@ -9,6 +9,7 @@ import type { AgentRuntime } from "../runtime/agent-runtime.js";
 import { type ScriptExecutor } from "./script-executor.js";
 import type { ExecutionSandbox } from "../sandbox/sandbox.js";
 import type { IntegrationProvider } from "../integrations/provider.js";
+import type { SessionStore } from "./session-store.js";
 export interface WorkflowEngineDependencies {
     workflowRegistry: WorkflowRegistry;
     agentRegistry: AgentRegistry;
@@ -19,6 +20,7 @@ export interface WorkflowEngineDependencies {
     scriptExecutor?: ScriptExecutor;
     sandbox?: ExecutionSandbox;
     integrations?: IntegrationProvider[];
+    sessionStore?: SessionStore;
 }
 export type InitialArtifactInput = string | {
     path?: string;
@@ -53,6 +55,14 @@ export interface WorkflowRunOptions {
     autoApprove?: boolean;
     maxTotalSteps?: number;
     issueId?: string;
+    /**
+     * Optional prior session runId when resuming a previous execution.
+     */
+    resumedFromRunId?: string;
+    /**
+     * Set false to skip persisting this run to the session history store.
+     */
+    recordHistory?: boolean;
 }
 export declare function renderPromptTemplate(template: string, context: {
     task: string;
@@ -79,9 +89,11 @@ export declare class WorkflowEngine {
     readonly scriptExecutor: ScriptExecutor;
     private readonly sandbox;
     private readonly integrations;
+    private readonly sessionStore?;
     private readonly listeners;
     private readonly pendingInterventions;
     private activeStageId?;
+    private activeRecorder?;
     constructor(deps: WorkflowEngineDependencies);
     subscribe(listener: HarnessEventListener): () => void;
     /**

@@ -1,5 +1,6 @@
 import React from "react";
 import type { WorkflowEngine, WorkflowRunOptions } from "../core/workflow-engine.js";
+import type { SessionStore } from "../core/session-store.js";
 import type { WorkflowRunState } from "../core/types.js";
 import type { RuntimeModelInfo } from "../runtime/agent-runtime.js";
 import { type HarnessAppProps, type TuiWorkflowSummary } from "./App.js";
@@ -7,6 +8,7 @@ export declare function enterFullScreen(stdout?: NodeJS.WriteStream): () => void
 export declare function renderTui(view: (finish: () => void) => React.ReactElement, fullScreen: boolean): Promise<void>;
 export declare function runHarnessTui(options: {
     engine: WorkflowEngine;
+    sessionStore?: SessionStore;
     runOptions: Omit<WorkflowRunOptions, "approvalHandler" | "task"> & {
         task?: string;
     };

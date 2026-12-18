@@ -33,5 +33,6 @@ export interface ComposeViewProps {
     }>;
     fromStage?: string;
     workingDirectory?: string;
+    hasHistory?: boolean;
 }
 export declare const ComposeView: React.FC<ComposeViewProps>;

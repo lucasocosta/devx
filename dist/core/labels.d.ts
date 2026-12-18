@@ -7,6 +7,7 @@ export declare const statusLabels: {
     idle: string;
     passed: string;
     skipped: string;
+    pending: string;
 };
 export declare const decisionLabels: {
     approve: string;

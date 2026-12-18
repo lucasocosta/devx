@@ -6,6 +6,7 @@ import { SkillRegistry } from "./core/skill-registry.js";
 import { ToolRegistry } from "./core/tool-registry.js";
 import { WorkflowRegistry } from "./core/workflow-registry.js";
 import { WorkflowStore } from "./core/workflow-store.js";
+import { SessionStore } from "./core/session-store.js";
 import { WorkflowEngine } from "./core/workflow-engine.js";
 import { CopilotSdkRuntime } from "./runtime/copilot-runtime.js";
 import { MockAgentRuntime } from "./runtime/mock-runtime.js";
@@ -24,6 +25,8 @@ export * from "./core/mcp-registry.js";
 export * from "./core/agent-registry.js";
 export * from "./core/workflow-registry.js";
 export * from "./core/workflow-store.js";
+export * from "./core/session-store.js";
+export * from "./core/session-format.js";
 export * from "./core/workflow-engine.js";
 export * from "./runtime/agent-runtime.js";
 export * from "./runtime/copilot-runtime.js";
@@ -46,6 +49,9 @@ export function resolveDefaultDirectories(_workingDirectory) {
 export function createHarness(options) {
     const defaults = resolveDefaultDirectories(options.workingDirectory);
     const workflowStore = options.workflowStore ?? new WorkflowStore({ homeDir: options.homeDir });
+    const sessionStore = options.sessionStore === null
+        ? undefined
+        : (options.sessionStore ?? new SessionStore({ homeDir: options.homeDir }));
     const workflowRegistry = new WorkflowRegistry(options.workflowDirs ?? defaults.workflowDirs, {
         builtinDirs: defaults.workflowDirs,
         workflowStore: options.workflowDirs ? undefined : workflowStore,
@@ -71,10 +77,12 @@ export function createHarness(options) {
         scriptExecutor: options.scriptExecutor ?? (options.mock ? new MockScriptExecutor() : undefined),
         sandbox,
         integrations: options.integrations,
+        sessionStore,
     });
     return {
         workflowRegistry,
         workflowStore,
+        sessionStore,
         agentRegistry,
         skillRegistry,
         toolRegistry,

@@ -54,7 +54,9 @@ export class RecordReplayRuntime implements AgentRuntime {
     this.scriptMode = options.mode === "replay" ? "blocked" : options.innerRuntime?.scriptMode;
     this.cassettePath = path.resolve(options.cassettePath);
     this.innerRuntime = options.innerRuntime;
-    this.name = `cassette-${options.mode}`;
+    this.name = options.mode === "record" && this.scriptMode === "mock"
+      ? "mock-cassette-record"
+      : `cassette-${options.mode}`;
 
     if (this.mode === "record" && !this.innerRuntime) {
       throw new Error('RecordReplayRuntime exige innerRuntime para gravar');

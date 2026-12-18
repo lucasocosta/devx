@@ -10,6 +10,11 @@ export interface InteractiveComposerProps {
   activeTab?: "feed" | "artifacts";
   showDetails?: boolean;
   mouseEnabled?: boolean;
+  hasHistory?: boolean;
+  historySession?: {
+    runId: string;
+    resumableFromStage?: string;
+  } | null;
 }
 
 export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
@@ -21,6 +26,8 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
   activeTab = "feed",
   showDetails = false,
   mouseEnabled = true,
+  hasHistory = false,
+  historySession = null,
 }) => {
   const isTyping = value.length > 0;
 
@@ -39,16 +46,22 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
         >
           <Box justifyContent="space-between" gap={2} width="100%">
             <Box flexShrink={1}>
-              <Text bold color={isTyping ? "cyan" : "green"} wrap="truncate-end">
-                ▸ Execução encerrada — nova tarefa
+              <Text bold color={isTyping ? "cyan" : historySession ? "yellow" : "green"} wrap="truncate-end">
+                {historySession
+                  ? `▸ Histórico (${historySession.runId}) — digite nova tarefa ou inspecione`
+                  : "▸ Execução encerrada — nova tarefa"}
               </Text>
             </Box>
             <Box flexShrink={0}>
-              <Text dimColor>Enter inicia · [Ctrl+N] início · [Esc] sair</Text>
+              <Text dimColor>
+                {historySession?.resumableFromStage
+                  ? `[Ctrl+R] retomar (${historySession.resumableFromStage}) · [Ctrl+L] lista`
+                  : "Enter inicia · [Ctrl+N] início · [Esc] sair"}
+              </Text>
             </Box>
           </Box>
           <Box width="100%">
-            <Text bold color={isTyping ? "cyan" : "green"}>
+            <Text bold color={isTyping ? "cyan" : historySession ? "yellow" : "green"}>
               {"❯ "}
             </Text>
             {isTyping ? (
@@ -58,13 +71,17 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
               </Text>
             ) : (
               <Text dimColor wrap="truncate-end">
-                Digite uma nova tarefa direto aqui, ou [Ctrl+N] / [Esc]...
+                {historySession?.resumableFromStage
+                  ? `Pressione [Ctrl+R] para retomar em "${historySession.resumableFromStage}", ou digite nova tarefa...`
+                  : "Digite uma nova tarefa direto aqui, ou [Ctrl+N] / [Esc]..."}
               </Text>
             )}
           </Box>
         </Box>
         <Text dimColor wrap="truncate-end">
-          [Enter] {isTyping ? "Rodar" : "Abrir"} · [Ctrl+O] Agente · [Ctrl+N] Início · [Esc] Sair
+          [Enter] {isTyping ? "Rodar" : "Abrir"} · [Ctrl+O] Agente
+          {historySession?.resumableFromStage ? " · [Ctrl+R] Retomar" : ""}
+          {hasHistory ? " · [Ctrl+L] Histórico" : ""} · [Ctrl+N] Início · [Esc] Sair
           {hasArtifacts ? ` · [Tab] ${activeTab === "feed" ? "Artefatos" : "Atividade"}` : ""}
           {` · [Ctrl+T] Mouse:${mouseEnabled ? "on" : "off"}`}
         </Text>

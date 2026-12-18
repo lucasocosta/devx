@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -15,6 +15,11 @@ import {
   loadDevxConfig,
   saveDevxConfig,
   WorkflowStore,
+  SessionStore,
+  buildResumePlan,
+  formatSessionListCli,
+  formatSessionDetailCli,
+  formatSessionStatsCli,
   WorkflowIdSchema,
   FALLBACK_COPILOT_MODELS,
   RecordReplayRuntime,
@@ -23,29 +28,61 @@ import {
   type AgentRuntime,
   type GateDecision,
   type HumanApprovalRequest,
+  type InitialArtifactInput,
   type RuntimeModelInfo,
   type TaskComplexity,
+  type WorkflowRunState,
 } from "./index.js";
 import { statusLabels, complexityLabels, triggerLabel } from "./core/labels.js";
 import { runHarnessTui } from "./tui/run-tui.js";
 
 export interface ParsedCliArgs {
-  command: "tui" | "run" | "list" | "validate" | "models" | "workflow" | "help";
+  command: "tui" | "run" | "list" | "validate" | "models" | "workflow" | "history" | "resume" | "help";
   subArgs?: string[];
   task?: string;
+  resumeTarget?: string;
   workflowId?: string;
   complexity?: TaskComplexity;
   model?: string;
   effort?: ReasoningEffort | "auto";
   cwd: string;
+  explicitCwd?: boolean;
   mock: boolean;
   headless: boolean;
   autoApprove: boolean;
   force: boolean;
+  all: boolean;
+  json: boolean;
+  includeSimulated: boolean;
+  realOnly: boolean;
+  limit?: number;
+  days?: number;
+  keep?: number;
+  olderThanDays?: number;
+  statusFilter?: WorkflowRunState["status"];
   initialArtifacts?: Record<string, string>;
   fromStage?: string;
   recordPath?: string;
   replayPath?: string;
+}
+
+const VALID_STATUS_FILTERS = new Set<WorkflowRunState["status"]>([
+  "completed",
+  "failed",
+  "aborted",
+  "running",
+  "awaiting_approval",
+]);
+
+function parseNonNegativeIntFlag(flag: string, raw: string, min = 0): number {
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`Valor inválido para ${flag}: "${raw}". Informe um número inteiro${min > 0 ? ` >= ${min}` : ""}.`);
+  }
+  const value = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(value) || value < min) {
+    throw new Error(`Valor inválido para ${flag}: "${raw}". Informe um número inteiro${min > 0 ? ` >= ${min}` : ""}.`);
+  }
+  return value;
 }
 
 export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): ParsedCliArgs {
@@ -56,6 +93,10 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
     headless: false,
     autoApprove: false,
     force: false,
+    all: false,
+    json: false,
+    includeSimulated: false,
+    realOnly: false,
   };
 
   const positionals: string[] = [];
@@ -72,7 +113,12 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
       positionals.push(...argv.slice(i + 1));
       break;
     }
-    if (token.startsWith("-")) flags.add(token);
+    if (token.startsWith("-")) {
+      if (flags.has(token) && token !== "-a" && token !== "--artifact") {
+        throw new Error(`Opção duplicada: ${token}.`);
+      }
+      flags.add(token);
+    }
     if (token === "--help" || token === "-h") {
       result.command = "help";
       return result;
@@ -95,6 +141,7 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
       result.effort = effort === "auto" ? effort : ReasoningEffortSchema.parse(effort);
     } else if (token === "--cwd") {
       result.cwd = path.resolve(defaultCwd, valueFor());
+      result.explicitCwd = true;
     } else if (token === "--mock") {
       result.mock = true;
     } else if (token === "--headless") {
@@ -103,6 +150,30 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
       result.autoApprove = true;
     } else if (token === "--force" || token === "-f") {
       result.force = true;
+    } else if (token === "--all") {
+      result.all = true;
+    } else if (token === "--json") {
+      result.json = true;
+    } else if (token === "--include-simulated") {
+      result.includeSimulated = true;
+    } else if (token === "--real-only") {
+      result.realOnly = true;
+    } else if (token === "--limit" || token === "-n") {
+      result.limit = parseNonNegativeIntFlag(token, valueFor(), 1);
+    } else if (token === "--days") {
+      result.days = parseNonNegativeIntFlag(token, valueFor(), 1);
+    } else if (token === "--keep") {
+      result.keep = parseNonNegativeIntFlag(token, valueFor(), 0);
+    } else if (token === "--older-than") {
+      result.olderThanDays = parseNonNegativeIntFlag(token, valueFor(), 0);
+    } else if (token === "--status") {
+      const value = valueFor() as WorkflowRunState["status"];
+      if (!VALID_STATUS_FILTERS.has(value)) {
+        throw new Error(
+          `Valor inválido para --status: "${value}". Use completed, failed, aborted, running ou awaiting_approval.`,
+        );
+      }
+      result.statusFilter = value;
     } else if (token === "--artifact" || token === "-a") {
       const raw = valueFor();
       const eqIdx = raw.indexOf("=");
@@ -134,12 +205,42 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
   if (result.force && (positionals[0] !== "workflow" || positionals[1] !== "add")) {
     throw new Error("Use --force apenas com devx workflow add.");
   }
-  if (positionals[0] === "workflow") {
-    for (const flag of flags) {
-      if (!["--cwd", "--force", "-f"].includes(flag)) throw new Error(`Opção inválida para devx workflow: ${flag}.`);
+  if (result.recordPath && result.replayPath) throw new Error("Use apenas --record ou --replay.");
+  if (result.mock && result.replayPath) throw new Error("Use apenas --mock ou --replay.");
+
+  const [command, action = "list"] = positionals;
+  const history = command === "history" || command === "sessions";
+  const allowed = new Set(["--cwd"]);
+  if (history && action !== "resume") {
+    allowed.add("--json");
+    if (action === "list" || action === "stats") {
+      for (const flag of ["--all", "--days", "--workflow", "-w"]) allowed.add(flag);
+      for (const flag of action === "list"
+        ? ["--status", "--limit", "-n", "--real-only"]
+        : ["--include-simulated"]) allowed.add(flag);
+    } else if (action === "prune" || action === "clear") {
+      for (const flag of ["--all", "--keep", "--older-than"]) allowed.add(flag);
+    } else {
+      allowed.delete("--cwd");
+    }
+  } else if (command === "workflow") {
+    allowed.add("--force");
+    allowed.add("-f");
+  } else if (command === "models") {
+    allowed.add("--mock");
+  } else if (command === "list" || command === "validate" || command === "help") {
+    if (positionals.length > 1) throw new Error(`Uso: devx ${command}`);
+  } else {
+    for (const flag of ["--workflow", "-w", "--complexity", "-c", "--model", "-m", "--effort", "-e",
+      "--mock", "--headless", "--auto-approve", "-y", "--artifact", "-a", "--from-stage",
+      "--record", "--replay"]) allowed.add(flag);
+  }
+  for (const flag of flags) {
+    if (!allowed.has(flag)) {
+      const target = history ? `history ${action}` : command ?? "interativo";
+      throw new Error(`Opção inválida para devx ${target}: ${flag}.`);
     }
   }
-  if (result.recordPath && result.replayPath) throw new Error("Use apenas --record ou --replay.");
   if (positionals.length === 0) {
     return result;
   }
@@ -158,6 +259,25 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
 
   if (first === "workflow") {
     result.command = "workflow";
+    result.subArgs = positionals.slice(1);
+    return result;
+  }
+
+  if (first === "history" || first === "sessions") {
+    if (positionals[1] === "resume") {
+      result.command = "resume";
+      result.resumeTarget = positionals[2];
+      result.subArgs = positionals.slice(2);
+      return result;
+    }
+    result.command = "history";
+    result.subArgs = positionals.slice(1);
+    return result;
+  }
+
+  if (first === "resume") {
+    result.command = "resume";
+    result.resumeTarget = positionals[1];
     result.subArgs = positionals.slice(1);
     return result;
   }
@@ -190,6 +310,13 @@ Uso:
   devx workflow list                   Lista workflows instalados e dependências com versão e origem
   devx workflow update [id]            Atualiza um workflow instalado (ou todos) e suas dependências
   devx workflow remove <id>            Remove um workflow instalado e limpa órfãos do store
+  devx sessions                        Alias de history. Na TUI interativa, use Ctrl+L
+  devx history [list] [opções]         Lista histórico de sessões (projeto atual ou --all)
+  devx history show <runId> [--json]   Mostra passos, ferramentas, artefatos e gastos da sessão
+  devx history stats [opções]          Exibe métricas consolidadas de gastos, modelos e sucesso
+  devx history delete <runId>          Remove uma sessão específica do histórico
+  devx history prune [opções]          Sem --keep ou --older-than, apaga todo o escopo
+  devx resume <runId> [opções]         Retoma a etapa pendente ou reexecuta com --from-stage
   devx list [--cwd <dir>]              Lista workflows, agentes, skills, ferramentas e servidores MCP
   devx validate [--cwd <dir>]          Valida workflows TOML e referências cruzadas
 
@@ -205,6 +332,14 @@ Opções:
   -f, --force                          Sobrescreve origem ao instalar workflow com o mesmo ID
   -a, --artifact <chave>=<caminho>     Pré-carrega artefato existente (repetível; ex: -a spec=spec.md)
       --from-stage <etapa>             Inicia o workflow diretamente a partir desta etapa
+      --all                            No histórico/métricas, inclui todos os projetos
+  -n, --limit <n>                      Limita a quantidade de sessões listadas (padrão: 20)
+      --days <n>                       Filtra sessões dos últimos N dias
+      --status <status>                Filtra por status (completed, failed, aborted, running, awaiting_approval)
+      --real-only                      Oculta execuções simuladas (--mock / --replay) na listagem
+      --include-simulated              Inclui execuções simuladas nas métricas de gastos
+      --keep <n> / --older-than <dias> Critérios de limpeza em \`devx history prune\`
+      --json                           Saída estruturada em JSON (comandos de histórico)
       --record <cassette.json>         Grava eventos do Copilot SDK para replay offline
       --replay <cassette.json>         Reproduz uma gravação local
   -h, --help                           Exibe esta ajuda
@@ -362,7 +497,163 @@ export async function runCli(argv: string[]): Promise<number> {
     return 1;
   }
 
-  const loadedConfig = await loadDevxConfig(parsed.cwd);
+  // Handle global session history commands BEFORE loading project config/runtime
+  // so a broken project .devx/config.toml never blocks inspecting history or metrics.
+  if (parsed.command === "history") {
+    const sub = parsed.subArgs ?? [];
+    const action = sub[0] ?? "list";
+    const sessionStore = new SessionStore();
+    const scopeLabel = parsed.all ? "todos os projetos" : parsed.cwd;
+
+    if (action === "list") {
+      if (sub.length > 1) {
+        console.error("Uso: devx history [list] [--all] [--limit <n>] [--status <status>] [--workflow <id>] [--days <n>] [--real-only] [--json]");
+        return 1;
+      }
+      const sessions = await sessionStore.list({
+        workingDirectory: parsed.cwd,
+        all: parsed.all,
+        status: parsed.statusFilter,
+        workflowId: parsed.workflowId,
+        realOnly: parsed.realOnly,
+        days: parsed.days,
+        limit: parsed.limit ?? 20,
+      });
+      if (parsed.json) {
+        console.log(JSON.stringify(sessions, null, 2));
+      } else {
+        console.log(formatSessionListCli(sessions, { scopeLabel, showProject: parsed.all }));
+      }
+      return 0;
+    }
+
+    if (action === "show") {
+      if (sub.length !== 2 || !sub[1]?.trim()) {
+        console.error("Uso: devx history show <runId> [--json]");
+        return 1;
+      }
+      const session = await sessionStore.get(sub[1].trim());
+      if (!session) {
+        console.error(`Sessão "${sub[1].trim()}" não encontrada no histórico.`);
+        return 1;
+      }
+      if (parsed.json) {
+        console.log(JSON.stringify(session, null, 2));
+      } else {
+        console.log(formatSessionDetailCli(session));
+      }
+      return 0;
+    }
+
+    if (action === "stats") {
+      if (sub.length > 1) {
+        console.error("Uso: devx history stats [--all] [--days <n>] [--workflow <id>] [--include-simulated] [--json]");
+        return 1;
+      }
+      const stats = await sessionStore.stats({
+        workingDirectory: parsed.cwd,
+        all: parsed.all,
+        workflowId: parsed.workflowId,
+        days: parsed.days,
+        includeSimulated: parsed.includeSimulated,
+      });
+      if (parsed.json) {
+        console.log(JSON.stringify(stats, null, 2));
+      } else {
+        console.log(formatSessionStatsCli(stats, scopeLabel));
+      }
+      return 0;
+    }
+
+    if (action === "delete" || action === "remove" || action === "rm") {
+      if (sub.length !== 2 || !sub[1]?.trim()) {
+        console.error("Uso: devx history delete <runId>");
+        return 1;
+      }
+      const removed = await sessionStore.delete(sub[1].trim());
+      if (parsed.json) {
+        console.log(JSON.stringify({ deleted: removed }, null, 2));
+      } else {
+        console.log(`✓ Sessão "${removed.runId}" removida do histórico.`);
+      }
+      return 0;
+    }
+
+    if (action === "prune" || action === "clear") {
+      if (sub.length > 1) {
+        console.error("Uso: devx history prune [--keep <n>] [--older-than <dias>] [--all]");
+        return 1;
+      }
+      const res = await sessionStore.prune({
+        workingDirectory: parsed.cwd,
+        all: parsed.all,
+        keep: parsed.keep,
+        olderThanDays: parsed.olderThanDays,
+      });
+      if (parsed.json) {
+        console.log(JSON.stringify({ removed: res.removed.map((r) => r.runId), remaining: res.remaining }, null, 2));
+      } else {
+        console.log(
+          `✓ ${res.removed.length} ${res.removed.length === 1 ? "sessão removida" : "sessões removidas"} (${scopeLabel}). Restam ${res.remaining} no histórico.`,
+        );
+      }
+      return 0;
+    }
+
+    console.error("Uso: devx history <list | show <runId> | stats | delete <runId> | prune | resume <runId>>");
+    return 1;
+  }
+
+  let effectiveCwd = parsed.cwd;
+  let effectiveTask = parsed.task;
+  let effectiveWorkflowId = parsed.workflowId;
+  let effectiveComplexity = parsed.complexity;
+  let effectiveFromStage = parsed.fromStage;
+  let effectiveInitialArtifacts: Record<string, InitialArtifactInput> | undefined = parsed.initialArtifacts;
+  let resumedFromRunId: string | undefined;
+  let resumeBanner: string | undefined;
+
+  if (parsed.command === "resume") {
+    const targetId = parsed.resumeTarget?.trim();
+    if (!targetId || (parsed.subArgs && parsed.subArgs.length > 1)) {
+      console.error("Uso: devx resume <runId> [--from-stage <etapa>] [opções]");
+      return 1;
+    }
+    const sessionStore = new SessionStore();
+    const session = await sessionStore.get(targetId);
+    if (!session) {
+      console.error(`Sessão "${targetId}" não encontrada no histórico.`);
+      return 1;
+    }
+    const plan = await buildResumePlan(session, {
+      fromStage: parsed.fromStage,
+      workingDirectory: parsed.explicitCwd ? parsed.cwd : undefined,
+      overrideKeys: Object.keys(parsed.initialArtifacts ?? {}),
+    });
+    if (!statSync(plan.workingDirectory, { throwIfNoEntry: false })?.isDirectory()) {
+      console.error(
+        `Diretório do projeto da sessão não encontrado: "${plan.workingDirectory}". Informe --cwd <dir> se o repositório foi movido.`,
+      );
+      return 1;
+    }
+    effectiveCwd = plan.workingDirectory;
+    effectiveTask = plan.task;
+    effectiveWorkflowId = parsed.workflowId ?? plan.workflowId;
+    effectiveComplexity = parsed.complexity ?? plan.complexityOverride;
+    effectiveFromStage = plan.fromStage;
+    effectiveInitialArtifacts = {
+      ...plan.initialArtifacts,
+      ...(parsed.initialArtifacts ?? {}),
+    };
+    resumedFromRunId = plan.resumedFromRunId;
+    const artNote =
+      plan.loadedArtifacts.length > 0
+        ? ` | artefatos=${plan.loadedArtifacts.map((a) => `${a.key}(${a.source === "disk" ? "disco" : "histórico"})`).join(", ")}`
+        : "";
+    resumeBanner = `[retomada] sessão ${plan.sourceRunId} → etapa "${plan.fromStage}"${artNote}`;
+  }
+
+  const loadedConfig = await loadDevxConfig(effectiveCwd);
   const devxConfig = loadedConfig.config;
 
   const modelOptions = {
@@ -523,7 +814,7 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 
   const harness = createHarness({
-    workingDirectory: parsed.cwd,
+    workingDirectory: effectiveCwd,
     runtime,
   });
 
@@ -615,13 +906,14 @@ export async function runCli(argv: string[]): Promise<number> {
 
     const state = await runHarnessTui({
       engine: harness.engine,
+      sessionStore: harness.sessionStore,
       runOptions: {
-        workingDirectory: parsed.cwd,
-        workflowId: parsed.workflowId,
-        complexityOverride: parsed.complexity,
+        workingDirectory: effectiveCwd,
+        workflowId: effectiveWorkflowId,
+        complexityOverride: effectiveComplexity,
         ...modelOptions,
-        initialArtifacts: parsed.initialArtifacts,
-        fromStage: parsed.fromStage,
+        initialArtifacts: effectiveInitialArtifacts,
+        fromStage: effectiveFromStage,
         autoApprove: parsed.autoApprove,
       },
       runtimeName: harness.runtime.name,
@@ -662,7 +954,7 @@ export async function runCli(argv: string[]): Promise<number> {
     return state && state.status !== "completed" ? 1 : 0;
   }
 
-  if (!parsed.task) {
+  if (!effectiveTask) {
     console.error("Informe a tarefa. Consulte `devx --help`.");
     return 1;
   }
@@ -670,6 +962,9 @@ export async function runCli(argv: string[]): Promise<number> {
   const useHeadless = parsed.headless || !process.stdout.isTTY || !process.stdin.isTTY;
 
   if (useHeadless) {
+    if (resumeBanner) {
+      console.log(resumeBanner);
+    }
     const unsubscribe = harness.engine.subscribe((event) => {
       const indent = "callPath" in event && event.callPath ? "  ".repeat(Math.floor(event.callPath.split("/").length / 2)) : "";
       switch (event.type) {
@@ -719,7 +1014,7 @@ export async function runCli(argv: string[]): Promise<number> {
           if (event.result.error) console.error(event.result.error);
           break;
         case "workflow.completed":
-          console.log(`[fim] workflow ${statusLabels[event.state.status]}`);
+          console.log(`[fim] workflow ${statusLabels[event.state.status]} (${event.state.runId})`);
           if (event.state.usage && event.state.usage.calls > 0) {
             console.log(`[uso] ${formatUsageDetails(event.state.usage)}`);
           }
@@ -729,13 +1024,14 @@ export async function runCli(argv: string[]): Promise<number> {
 
     const approval = createApprovalPrompt();
     const state = await harness.engine.run({
-      task: parsed.task,
-      workingDirectory: parsed.cwd,
-      workflowId: parsed.workflowId,
-      complexityOverride: parsed.complexity,
+      task: effectiveTask,
+      workingDirectory: effectiveCwd,
+      workflowId: effectiveWorkflowId,
+      complexityOverride: effectiveComplexity,
       ...modelOptions,
-      initialArtifacts: parsed.initialArtifacts,
-      fromStage: parsed.fromStage,
+      initialArtifacts: effectiveInitialArtifacts,
+      fromStage: effectiveFromStage,
+      resumedFromRunId,
       autoApprove: parsed.autoApprove,
       approvalHandler: parsed.autoApprove ? undefined : approval.ask,
     }).finally(() => {
@@ -748,14 +1044,16 @@ export async function runCli(argv: string[]): Promise<number> {
 
   const state = await runHarnessTui({
     engine: harness.engine,
+    sessionStore: harness.sessionStore,
     runOptions: {
-      task: parsed.task,
-      workingDirectory: parsed.cwd,
-      workflowId: parsed.workflowId,
-      complexityOverride: parsed.complexity,
+      task: effectiveTask,
+      workingDirectory: effectiveCwd,
+      workflowId: effectiveWorkflowId,
+      complexityOverride: effectiveComplexity,
       ...modelOptions,
-      initialArtifacts: parsed.initialArtifacts,
-      fromStage: parsed.fromStage,
+      initialArtifacts: effectiveInitialArtifacts,
+      fromStage: effectiveFromStage,
+      resumedFromRunId,
       autoApprove: parsed.autoApprove,
     },
     runtimeName: harness.runtime.name,

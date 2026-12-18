@@ -49,6 +49,40 @@ export function accumulateUsage(current, record) {
         calls,
     };
 }
+export function mergeUsageMetrics(a, b) {
+    const calls = sum(a.calls, b.calls);
+    if (calls === 0)
+        return createEmptyUsageMetrics();
+    if (a.calls === 0)
+        return { ...b };
+    if (b.calls === 0)
+        return { ...a };
+    const aiCredits = sum(a.aiCredits, b.aiCredits);
+    const aiCreditsReportedCalls = sum(a.aiCreditsReportedCalls, b.aiCreditsReportedCalls);
+    let aiCreditsStatus;
+    if (aiCreditsReportedCalls === 0) {
+        aiCreditsStatus = "unavailable";
+    }
+    else if (aiCreditsReportedCalls === calls &&
+        a.aiCreditsStatus === "complete" &&
+        b.aiCreditsStatus === "complete") {
+        aiCreditsStatus = "complete";
+    }
+    else {
+        aiCreditsStatus = "partial";
+    }
+    return {
+        aiCredits,
+        aiCreditsReportedCalls,
+        aiCreditsStatus,
+        premiumCost: sum(a.premiumCost, b.premiumCost),
+        inputTokens: sum(a.inputTokens, b.inputTokens),
+        outputTokens: sum(a.outputTokens, b.outputTokens),
+        cacheReadTokens: sum(a.cacheReadTokens, b.cacheReadTokens),
+        reasoningTokens: sum(a.reasoningTokens, b.reasoningTokens),
+        calls,
+    };
+}
 export function formatPtBrNumber(value, decimals) {
     if (!isNonNegativeFinite(value))
         return "0";

@@ -1,7 +1,7 @@
 export const statusLabels = {
   completed: "concluído", failed: "falhou", aborted: "abortado",
   running: "em execução", awaiting_approval: "aguardando aprovação", idle: "pronto",
-  passed: "aprovada", skipped: "pulada",
+  passed: "aprovada", skipped: "pulada", pending: "pendente",
 };
 
 export const decisionLabels = {

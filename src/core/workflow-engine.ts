@@ -49,6 +49,7 @@ import { BlockedScriptExecutor, LocalScriptExecutor, MockScriptExecutor, type Sc
 import type { ExecutionSandbox, SandboxContext } from "../sandbox/sandbox.js";
 import { LocalSandbox } from "../sandbox/local-sandbox.js";
 import type { IntegrationProvider } from "../integrations/provider.js";
+import type { SessionRecorder, SessionStore } from "./session-store.js";
 
 // Check freshness without deleting pre-existing workspace files or rejected drafts.
 async function fileVersion(file: string): Promise<string | undefined> {
@@ -71,6 +72,7 @@ export interface WorkflowEngineDependencies {
   scriptExecutor?: ScriptExecutor;
   sandbox?: ExecutionSandbox;
   integrations?: IntegrationProvider[];
+  sessionStore?: SessionStore;
 }
 
 export type InitialArtifactInput = string | { path?: string; content?: string };
@@ -104,6 +106,14 @@ export interface WorkflowRunOptions {
   autoApprove?: boolean;
   maxTotalSteps?: number;
   issueId?: string;
+  /**
+   * Optional prior session runId when resuming a previous execution.
+   */
+  resumedFromRunId?: string;
+  /**
+   * Set false to skip persisting this run to the session history store.
+   */
+  recordHistory?: boolean;
 }
 
 export function renderPromptTemplate(
@@ -216,9 +226,11 @@ export class WorkflowEngine {
   readonly scriptExecutor: ScriptExecutor;
   private readonly sandbox: ExecutionSandbox;
   private readonly integrations: IntegrationProvider[];
+  private readonly sessionStore?: SessionStore;
   private readonly listeners = new Set<HarnessEventListener>();
   private readonly pendingInterventions: string[] = [];
   private activeStageId?: string;
+  private activeRecorder?: SessionRecorder;
 
   constructor(deps: WorkflowEngineDependencies) {
     this.workflowRegistry = deps.workflowRegistry;
@@ -232,6 +244,7 @@ export class WorkflowEngine {
       : deps.scriptExecutor ?? (deps.runtime.scriptMode === "mock" ? new MockScriptExecutor() : new LocalScriptExecutor());
     this.sandbox = deps.sandbox ?? new LocalSandbox();
     this.integrations = deps.integrations ?? [];
+    this.sessionStore = deps.sessionStore;
   }
 
   subscribe(listener: HarnessEventListener): () => void {
@@ -257,6 +270,7 @@ export class WorkflowEngine {
   }
 
   private emit(event: HarnessEvent): void {
+    this.activeRecorder?.onEvent(event);
     for (const listener of this.listeners) {
       listener(event);
     }
@@ -267,9 +281,23 @@ export class WorkflowEngine {
   async run(options: WorkflowRunOptions): Promise<WorkflowRunState> {
     if (this.running) throw new Error("Já existe uma execução em andamento.");
     this.running = true;
+    const recorder =
+      this.sessionStore && options.recordHistory !== false
+        ? this.sessionStore.createRecorder({
+            workingDirectory: options.workingDirectory,
+            runtimeName: this.runtime.name,
+            sandboxKind: this.sandbox.kind,
+          })
+        : undefined;
+    this.activeRecorder = recorder;
     try {
-      return await this.runWorkflow(options);
+      const state = await this.runWorkflow(options);
+      return state;
+    } catch (error) {
+      await recorder?.finalizeOnError(error, options.signal?.aborted);
+      throw error;
     } finally {
+      this.activeRecorder = undefined;
       this.pendingInterventions.length = 0;
       this.running = false;
     }
@@ -334,6 +362,7 @@ export class WorkflowEngine {
 
     const state: WorkflowRunState = {
       runId,
+      ...(options.resumedFromRunId ? { resumedFromRunId: options.resumedFromRunId } : {}),
       task: enrichedTask,
       workflowId: workflow.id,
       workflowName: workflow.name,
@@ -506,6 +535,10 @@ export class WorkflowEngine {
         type: "workflow.started",
         timestamp: startedAt,
         runId,
+        ...(options.resumedFromRunId ? { resumedFromRunId: options.resumedFromRunId } : {}),
+        workingDirectory: sandboxCtx.workingDirectory,
+        runtimeName: this.runtime.name,
+        sandboxKind: this.sandbox.kind,
         workflowId: workflow.id,
         workflowName: workflow.name,
         complexity: selection.complexity,
@@ -559,11 +592,16 @@ export class WorkflowEngine {
       }
     }
 
-    this.emit({
+    const completedEvent: HarnessEvent = {
       type: "workflow.completed",
       timestamp: state.finishedAt,
       state,
-    });
+    };
+    this.activeRecorder?.onEvent(completedEvent);
+    await this.activeRecorder?.flush();
+    for (const listener of this.listeners) {
+      listener(completedEvent);
+    }
 
     for (const provider of this.integrations) {
       if (!provider.publishWorkflowSummary) continue;

@@ -1,0 +1,321 @@
+import { z } from "zod";
+import type { ArtifactRecord, ContextWindowUsage, GateAction, GateMode, HarnessEvent, ProducedArtifactRef, StageExecutionKind, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, WorkflowRunState } from "./types.js";
+export declare const SESSION_RECORD_VERSION = 1;
+export declare const SessionIdSchema: z.ZodString;
+export interface SessionStageSummary {
+    id: string;
+    title: string;
+    agent: string;
+    gate: GateMode;
+    kind?: StageExecutionKind;
+    status: StageStatus;
+    model?: string;
+    reasoningEffort?: string;
+    attempt?: number;
+    durationMs?: number;
+}
+export interface SessionToolCallRecord {
+    toolCallId: string;
+    stageKey: string;
+    stageId: string;
+    agentId: string;
+    toolName: string;
+    toolTitle?: string;
+    argsSummary?: string;
+    displayCommand?: string;
+    readOnly?: boolean;
+    mcpServer?: string;
+    status: "running" | "ok" | "error";
+    startedAtMs: number;
+    durationMs?: number;
+    resultSummary?: string;
+    detailedOutput?: string;
+    fileEdits?: ToolFileEdit[];
+    error?: string;
+}
+export interface SessionSubagentRecord {
+    toolCallId?: string;
+    name: string;
+    displayName: string;
+    status: "running" | "ok" | "error";
+}
+export interface SessionStageRunRecord {
+    key: string;
+    stageId: string;
+    stageTitle: string;
+    stageKind?: StageExecutionKind;
+    agentId: string;
+    childWorkflowId?: string;
+    attempt: number;
+    gate: GateMode;
+    model?: string;
+    reasoningEffort?: string;
+    callPath?: string;
+    rootStageId?: string;
+    parentStageKey?: string;
+    status: StageStatus;
+    startedAt: string;
+    startedAtMs: number;
+    finishedAt?: string;
+    durationMs?: number;
+    requiredSkills: string[];
+    optionalSkills: string[];
+    customTools?: string[];
+    mcpServers?: string[];
+    loadedSkills: Array<{
+        id: string;
+        trigger: string;
+        fromCache: boolean;
+    }>;
+    invokedSkills: string[];
+    subagents: SessionSubagentRecord[];
+    tools: SessionToolCallRecord[];
+    omittedTools?: number;
+    toolCounts: {
+        total: number;
+        ok: number;
+        error: number;
+    };
+    outputSummary?: string;
+    output?: string;
+    producedArtifacts?: ProducedArtifactRef[];
+    gateAction?: GateAction;
+    error?: string;
+    usage: UsageMetrics;
+    compactions?: number;
+    lastInputTokens?: number;
+    contextWindow?: ContextWindowUsage;
+}
+export type SessionTimelineItem = {
+    kind: "stage";
+    id: string;
+    stageKey: string;
+} | {
+    kind: "event";
+    id: string;
+    timestamp?: string;
+    entryKind: "info" | "decision" | "intervention" | "error";
+    label: string;
+    detail: string;
+    meta?: string;
+};
+export interface SessionResumePoint {
+    fromStage: string;
+    fromStageTitle?: string;
+    reason: string;
+    availableArtifacts: string[];
+}
+export interface SessionRecord {
+    version: typeof SESSION_RECORD_VERSION;
+    runId: string;
+    resumedFromRunId?: string;
+    workingDirectory: string;
+    task: string;
+    workflowId: string;
+    workflowName: string;
+    complexity: TaskComplexity;
+    runtimeName: string;
+    simulated: boolean;
+    sandboxKind: string;
+    status: WorkflowRunState["status"];
+    startedAt: string;
+    finishedAt?: string;
+    durationMs: number;
+    usage: UsageMetrics;
+    modelsUsed: string[];
+    usageByModel: Record<string, UsageMetrics>;
+    stages: SessionStageSummary[];
+    stageRuns: SessionStageRunRecord[];
+    timeline: SessionTimelineItem[];
+    artifacts: Record<string, string>;
+    artifactRecords: Record<string, ArtifactRecord>;
+    artifactsDir?: string;
+    loadedAgents: string[];
+    loadedSkills: string[];
+    interventions: Array<{
+        timestamp: string;
+        stageId?: string;
+        message: string;
+    }>;
+    decisions: Array<{
+        timestamp: string;
+        stageId: string;
+        callPath?: string;
+        action: GateAction;
+        feedback?: string;
+    }>;
+    error?: string;
+    resumePoint?: SessionResumePoint;
+}
+export interface SessionSummary {
+    version: typeof SESSION_RECORD_VERSION;
+    runId: string;
+    resumedFromRunId?: string;
+    workingDirectory: string;
+    task: string;
+    workflowId: string;
+    workflowName: string;
+    complexity: TaskComplexity;
+    runtimeName: string;
+    simulated: boolean;
+    sandboxKind: string;
+    status: WorkflowRunState["status"];
+    startedAt: string;
+    finishedAt?: string;
+    durationMs: number;
+    usage: UsageMetrics;
+    modelsUsed: string[];
+    usageByModel: Record<string, UsageMetrics>;
+    totalStages: number;
+    completedStages: number;
+    executedSteps: number;
+    toolCalls: number;
+    failedToolCalls: number;
+    artifactsCount: number;
+    resumableFromStage?: string;
+    error?: string;
+}
+export interface ListSessionsOptions {
+    workingDirectory?: string;
+    all?: boolean;
+    status?: WorkflowRunState["status"];
+    workflowId?: string;
+    realOnly?: boolean;
+    days?: number;
+    limit?: number;
+}
+export interface SessionStatsOptions {
+    workingDirectory?: string;
+    all?: boolean;
+    workflowId?: string;
+    days?: number;
+    includeSimulated?: boolean;
+}
+export interface WorkflowStatsEntry {
+    workflowId: string;
+    workflowName: string;
+    sessions: number;
+    completed: number;
+    failed: number;
+    aborted: number;
+    durationMs: number;
+    usage: UsageMetrics;
+}
+export interface ModelStatsEntry {
+    model: string;
+    sessions: number;
+    usage: UsageMetrics;
+}
+export interface SessionStats {
+    totalSessions: number;
+    excludedSimulatedCount: number;
+    byStatus: Record<string, number>;
+    successRate: number;
+    totalDurationMs: number;
+    averageDurationMs: number;
+    totalSteps: number;
+    totalToolCalls: number;
+    failedToolCalls: number;
+    usage: UsageMetrics;
+    byWorkflow: WorkflowStatsEntry[];
+    byModel: ModelStatsEntry[];
+}
+export interface PruneSessionsOptions {
+    workingDirectory?: string;
+    all?: boolean;
+    keep?: number;
+    olderThanDays?: number;
+    simulatedOnly?: boolean;
+}
+export interface ResumePlan {
+    sourceRunId: string;
+    workingDirectory: string;
+    task: string;
+    workflowId: string;
+    complexityOverride: TaskComplexity;
+    fromStage: string;
+    fromStageTitle?: string;
+    initialArtifacts: Record<string, {
+        path?: string;
+        content?: string;
+    }>;
+    resumedFromRunId: string;
+    loadedArtifacts: Array<{
+        key: string;
+        source: "disk" | "snapshot";
+        path?: string;
+    }>;
+}
+export interface SessionStoreOptions {
+    homeDir?: string;
+    sessionsDir?: string;
+}
+export declare function isSimulatedRuntime(runtimeName: string): boolean;
+export declare function resolveSessionsDir(homeDir?: string): string;
+export declare function computeResumePoint(record: Pick<SessionRecord, "status" | "stages" | "artifactRecords" | "artifacts">): SessionResumePoint | undefined;
+export declare function summarizeSessionRecord(record: SessionRecord): SessionSummary;
+export declare function buildResumePlan(session: SessionRecord, options?: {
+    fromStage?: string;
+    workingDirectory?: string;
+    overrideKeys?: string[];
+}): Promise<ResumePlan>;
+export declare class SessionRecorder {
+    private readonly store;
+    private readonly defaultWorkingDirectory;
+    private readonly defaultRuntimeName;
+    private readonly defaultSandboxKind;
+    private record;
+    private stageRunByKey;
+    private latestStageKeyById;
+    private activeStageKeys;
+    private pendingStageSkills;
+    private stageGates;
+    private stageTitles;
+    private seenUsageIds;
+    private timelineCounter;
+    private pendingFlush?;
+    private dirty;
+    private warned;
+    constructor(store: SessionStore, meta: {
+        workingDirectory: string;
+        runtimeName: string;
+        sandboxKind: string;
+    });
+    get currentRecord(): SessionRecord | null;
+    private scheduleCheckpoint;
+    private writeCheckpoints;
+    private buildSnapshot;
+    private pushTimelineEvent;
+    private trackModel;
+    onEvent(event: HarnessEvent): void;
+    finalizeOnError(error: unknown, aborted?: boolean): Promise<void>;
+    flush(): Promise<void>;
+}
+export declare class SessionStore {
+    readonly sessionsDir: string;
+    private readonly indexPath;
+    private writeQueue;
+    constructor(options?: SessionStoreOptions);
+    private enqueue;
+    private sessionFilePath;
+    private atomicWriteJson;
+    private readJsonFile;
+    private cachedIndex;
+    private readIndexUnsafe;
+    private rebuildIndexFromDiskUnsafe;
+    createRecorder(meta: {
+        workingDirectory: string;
+        runtimeName: string;
+        sandboxKind: string;
+    }): SessionRecorder;
+    save(record: SessionRecord): Promise<void>;
+    list(options?: ListSessionsOptions): Promise<SessionSummary[]>;
+    resolveRunId(runIdOrPrefix: string): Promise<string | undefined>;
+    get(runIdOrPrefix: string): Promise<SessionRecord | undefined>;
+    stats(options?: SessionStatsOptions): Promise<SessionStats>;
+    delete(runIdOrPrefix: string): Promise<SessionSummary>;
+    prune(options?: PruneSessionsOptions): Promise<{
+        removed: SessionSummary[];
+        remaining: number;
+    }>;
+}

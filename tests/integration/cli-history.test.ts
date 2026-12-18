@@ -1,0 +1,236 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { parseCliArgs, runCli } from "../../src/cli.js";
+import { SessionStore, type SessionRecord } from "../../src/index.js";
+
+let projectDir: string;
+let otherProjectDir: string;
+
+beforeEach(async () => {
+  projectDir = await mkdtemp(path.join(os.tmpdir(), "devx-cli-hist-a-"));
+  otherProjectDir = await mkdtemp(path.join(os.tmpdir(), "devx-cli-hist-b-"));
+});
+
+afterEach(async () => {
+  await rm(projectDir, { recursive: true, force: true });
+  await rm(otherProjectDir, { recursive: true, force: true });
+});
+
+describe("CLI history and resume commands", () => {
+  it("parses history, sessions alias, resume, and history flags cleanly", () => {
+    const h = parseCliArgs(["history", "stats", "--all", "--days", "7", "--include-simulated", "--json"]);
+    expect(h.command).toBe("history");
+    expect(h.subArgs).toEqual(["stats"]);
+    expect(h.all).toBe(true);
+    expect(h.days).toBe(7);
+    expect(h.includeSimulated).toBe(true);
+    expect(h.json).toBe(true);
+
+    const s = parseCliArgs(["sessions", "--limit", "5", "--status", "failed", "--real-only"]);
+    expect(s.command).toBe("history");
+    expect(s.limit).toBe(5);
+    expect(s.statusFilter).toBe("failed");
+    expect(s.realOnly).toBe(true);
+
+    const r1 = parseCliArgs(["resume", "run-abc123", "--from-stage", "test", "--mock", "--headless", "-y"]);
+    expect(r1.command).toBe("resume");
+    expect(r1.resumeTarget).toBe("run-abc123");
+    expect(r1.fromStage).toBe("test");
+    expect(r1.mock).toBe(true);
+
+    const r2 = parseCliArgs(["history", "resume", "run-xyz789"]);
+    expect(r2.command).toBe("resume");
+    expect(r2.resumeTarget).toBe("run-xyz789");
+
+    expect(() => parseCliArgs(["history", "--limit", "0"])).toThrow(/Valor inválido para --limit/);
+    expect(() => parseCliArgs(["history", "--status", "bogus"])).toThrow(/Valor inválido para --status/);
+  });
+
+  it("records a headless run and inspects it via history list, show, stats, delete, and prune", async () => {
+    const logs: string[] = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((...args) => {
+      logs.push(args.map(String).join(" "));
+    });
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      // 1. Execute a headless mock workflow
+      const runCode = await runCli([
+        "run",
+        "Corrigir bug no parser",
+        "--workflow",
+        "quick-fix",
+        "--mock",
+        "--headless",
+        "-y",
+        "--cwd",
+        projectDir,
+      ]);
+      expect(runCode).toBe(0);
+
+      // 2. List project history
+      logs.length = 0;
+      const listCode = await runCli(["history", "--cwd", projectDir]);
+      expect(listCode).toBe(0);
+      const listOutput = logs.join("\n");
+      expect(listOutput).toContain("Histórico de sessões");
+      expect(listOutput).toContain("quick-fix");
+      expect(listOutput).toContain("Corrigir bug no parser");
+      expect(listOutput).toContain("[mock]");
+
+      // 3. Get runId via JSON list
+      logs.length = 0;
+      expect(await runCli(["history", "list", "--cwd", projectDir, "--json"])).toBe(0);
+      const summaries = JSON.parse(logs.join("\n")) as Array<{ runId: string; workflowId: string }>;
+      expect(summaries).toHaveLength(1);
+      const runId = summaries[0]!.runId;
+
+      // 4. Show session details (both human and JSON via prefix)
+      logs.length = 0;
+      expect(await runCli(["history", "show", runId.slice(4, 10)])).toBe(0);
+      const showText = logs.join("\n");
+      expect(showText).toContain(`Sessão ${runId}`);
+      expect(showText).toContain("Métricas de uso e gastos:");
+      expect(showText).toContain("Passos executados");
+
+      logs.length = 0;
+      expect(await runCli(["history", "show", runId, "--json"])).toBe(0);
+      const detail = JSON.parse(logs.join("\n")) as SessionRecord;
+      expect(detail.runId).toBe(runId);
+      expect(detail.usage.calls).toBeGreaterThan(0);
+
+      // 5. Stats exclude simulated runs by default, include with --include-simulated
+      logs.length = 0;
+      expect(await runCli(["history", "stats", "--cwd", projectDir])).toBe(0);
+      expect(logs.join("\n")).toContain("sessão simulada foi ignorada");
+
+      logs.length = 0;
+      expect(await runCli(["history", "stats", "--cwd", projectDir, "--include-simulated"])).toBe(0);
+      const statsOutput = logs.join("\n");
+      expect(statsOutput).toContain("Sessões:       1");
+      expect(statsOutput).toContain("quick-fix");
+      expect(statsOutput).toContain("Por modelo:");
+
+      // 6. Other project sees empty history unless --all is passed
+      logs.length = 0;
+      expect(await runCli(["history", "--cwd", otherProjectDir])).toBe(0);
+      expect(logs.join("\n")).toContain("(nenhuma sessão registrada)");
+
+      logs.length = 0;
+      expect(await runCli(["history", "--cwd", otherProjectDir, "--all"])).toBe(0);
+      expect(logs.join("\n")).toContain(runId);
+
+      // 7. Delete session
+      logs.length = 0;
+      expect(await runCli(["history", "delete", runId])).toBe(0);
+      expect(logs.join("\n")).toContain(`Sessão "${runId}" removida`);
+    } finally {
+      logSpy.mockRestore();
+      errSpy.mockRestore();
+    }
+  });
+
+  it("resumes a failed session via `devx resume <runId>` starting from the failed stage", async () => {
+    const store = new SessionStore();
+    const failedSession: SessionRecord = {
+      version: 1,
+      runId: "run-fail9999",
+      workingDirectory: projectDir,
+      task: "Adicionar filtros na listagem",
+      workflowId: "feature",
+      workflowName: "Entrega de Funcionalidade",
+      complexity: "standard",
+      runtimeName: "mock",
+      simulated: true,
+      sandboxKind: "local",
+      status: "failed",
+      startedAt: new Date().toISOString(),
+      finishedAt: new Date().toISOString(),
+      durationMs: 12_000,
+      usage: {
+        aiCredits: 0.03,
+        aiCreditsReportedCalls: 2,
+        aiCreditsStatus: "complete",
+        premiumCost: 0,
+        inputTokens: 900,
+        outputTokens: 300,
+        cacheReadTokens: 0,
+        reasoningTokens: 0,
+        calls: 2,
+      },
+      modelsUsed: ["mock-model"],
+      usageByModel: {},
+      stages: [
+        { id: "plan", title: "Analisar e Planejar", agent: "planner", gate: "approval", status: "completed" },
+        { id: "implement", title: "Implementar", agent: "developer", gate: "none", status: "completed" },
+        { id: "test", title: "Testar", agent: "tester", gate: "none", status: "failed" },
+        { id: "review", title: "Revisar", agent: "reviewer", gate: "approval", status: "pending" },
+      ],
+      stageRuns: [],
+      timeline: [],
+      artifacts: {
+        plan: "## Plano salvo anteriormente",
+        implementation: "Implementação concluída anteriormente",
+      },
+      artifactRecords: {
+        plan: { key: "plan", content: "## Plano salvo anteriormente", stageId: "plan", source: "stage-capture" },
+        implementation: {
+          key: "implementation",
+          content: "Implementação concluída anteriormente",
+          stageId: "implement",
+          source: "stage-capture",
+        },
+      },
+      loadedAgents: ["planner", "developer"],
+      loadedSkills: [],
+      interventions: [],
+      decisions: [],
+      error: "Testes falharam",
+    };
+    await store.save(failedSession);
+
+    const logs: string[] = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((...args) => {
+      logs.push(args.map(String).join(" "));
+    });
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      const code = await runCli(["resume", "fail9999", "--mock", "--headless", "-y"]);
+      expect(code).toBe(0);
+      const output = logs.join("\n");
+      expect(output).toContain('[retomada] sessão run-fail9999 → etapa "test"');
+      expect(output).toContain("[etapa] test");
+      expect(output).not.toContain("[etapa] plan (");
+      expect(output).not.toContain("[etapa] implement (");
+      expect(output).toContain("[fim] workflow concluído");
+
+      const allAfter = await store.list({ workingDirectory: projectDir });
+      const resumed = allAfter.find((s) => s.resumedFromRunId === "run-fail9999");
+      expect(resumed).toBeDefined();
+      expect(resumed!.status).toBe("completed");
+      await rm(projectDir, { recursive: true, force: true });
+      expect(await runCli(["resume", "fail9999", "--mock", "-y"])).toBe(1);
+      expect(errSpy).toHaveBeenCalledWith(expect.stringContaining("--cwd"));
+      expect(await runCli(["resume", "fail9999", "--mock", "-y", "--cwd", otherProjectDir])).toBe(0);
+      expect(await store.list({ workingDirectory: otherProjectDir })).toHaveLength(1);
+    } finally {
+      logSpy.mockRestore();
+      errSpy.mockRestore();
+    }
+  });
+});
+
+it("rejeita opções sem efeito ou conflitantes antes de executar o comando", () => {
+  for (const args of [
+    ["history", "prune", "--keep", "20", "--keep", "0"],
+    ["history", "prune", "--status", "failed"], ["sessions", "clear", "--days", "2"],
+    ["history", "show", "abc", "--all"], ["history", "delete", "abc", "--limit", "1"],
+    ["history", "stats", "--real-only"], ["history", "--include-simulated"],
+    ["history", "resume", "abc", "--json"], ["resume", "abc", "--keep", "2"],
+    ["models", "--days", "3"], ["workflow", "list", "--json"], ["validate", "--all"],
+    ["run", "teste", "--json"], ["--real-only"], ["--mock", "--replay", "teste"],
+  ]) expect(() => parseCliArgs(args), args.join(" ")).toThrow();
+});

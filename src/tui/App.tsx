@@ -1,3 +1,4 @@
+import path from "node:path";
 import { statusLabels, decisionLabels } from "../core/labels.js";
 import { accumulateUsage, createEmptyUsageMetrics, formatAiCreditsBadge } from "../core/usage.js";
 import React, { useCallback, useEffect, useMemo, useLayoutEffect, useRef, useState } from "react";
@@ -5,6 +6,12 @@ import stringWidth from "string-width";
 import type { ReasoningEffort } from "../core/schemas.js";
 import { Box, Text, useApp, useInput, useStdout, type Key } from "ink";
 import type { WorkflowEngine, WorkflowRunOptions } from "../core/workflow-engine.js";
+import {
+  buildResumePlan,
+  computeResumePoint,
+  type SessionRecord,
+  type SessionStore,
+} from "../core/session-store.js";
 import type {
   GateDecision,
   GateMode,
@@ -47,6 +54,7 @@ import {
 } from "./components/ComposeView.js";
 import { InteractiveComposer } from "./components/InteractiveComposer.js";
 import { ModelPicker } from "./components/ModelPicker.js";
+import { SessionHistoryModal } from "./components/SessionHistoryModal.js";
 
 export type { TuiWorkflowStagePreview, TuiWorkflowSummary };
 
@@ -60,6 +68,7 @@ interface InspectedAgentState {
 
 export interface HarnessAppProps {
   engine: WorkflowEngine;
+  sessionStore?: SessionStore;
   runOptions: Omit<WorkflowRunOptions, "approvalHandler" | "task"> & {
     task?: string;
   };
@@ -95,6 +104,7 @@ function summarizeMessageText(content: string): string | undefined {
 
 export const HarnessApp: React.FC<HarnessAppProps> = ({
   engine,
+  sessionStore,
   runOptions,
   runtimeName,
   sandboxKind,
@@ -174,8 +184,11 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const runController = useRef<AbortController | null>(null);
   const saveVersion = useRef(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [sessionUsage, setSessionUsage] = useState<UsageMetrics>(() => createEmptyUsageMetrics());
+  const [liveUsage, setSessionUsage] = useState<UsageMetrics>(() => createEmptyUsageMetrics());
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [viewingHistorySession, setViewingHistorySession] = useState<SessionRecord | null>(null);
+  const sessionUsage = viewingHistorySession?.usage ?? liveUsage;
   const [modelsCatalog, setModelsCatalog] = useState<RuntimeModelInfo[]>(
     availableModels && availableModels.length > 0 ? availableModels : FALLBACK_COPILOT_MODELS,
   );
@@ -246,6 +259,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     ? Math.max(1, isFullScreen ? frameHeight(termRows) - 10 : Math.min(16, termRows - 13))
     : 14;
 
+  const displayedDirectory = viewingHistorySession?.workingDirectory ?? runOptions.workingDirectory;
   const feedRows = useMemo(
     () =>
       buildFeedRows({
@@ -253,10 +267,10 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         stageRuns,
         expandedStages,
         expandedTools,
-        workingDirectory: runOptions.workingDirectory,
+        workingDirectory: displayedDirectory,
         nowMs,
       }),
-    [timeline, stageRuns, expandedStages, expandedTools, runOptions.workingDirectory, nowMs],
+    [timeline, stageRuns, expandedStages, expandedTools, displayedDirectory, nowMs],
   );
 
   const artifactLines = useMemo(
@@ -300,6 +314,10 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   pendingGateRef.current = pendingGate;
   const modelPickerOpenRef = useRef(modelPickerOpen);
   modelPickerOpenRef.current = modelPickerOpen;
+  const historyOpenRef = useRef(historyOpen);
+  historyOpenRef.current = historyOpen;
+  const viewingHistorySessionRef = useRef(viewingHistorySession);
+  viewingHistorySessionRef.current = viewingHistorySession;
   const inspectedAgentRef = useRef(inspectedAgent);
   inspectedAgentRef.current = inspectedAgent;
   const composerInputRef = useRef(composerInput);
@@ -469,7 +487,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const handleMouseEvent = useCallback(
     (ev: MouseEvent) => {
       if (!tracking.current || pendingGateRef.current || modelPickerOpenRef.current) return;
-      if (inspectedAgentRef.current) {
+      if (historyOpenRef.current || inspectedAgentRef.current) {
         modalMouse.current?.(ev);
         return;
       }
@@ -597,13 +615,29 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   );
 
   const startWorkflowRun = useCallback(
-    (taskText: string, explicitWorkflowId?: string) => {
+    (
+      taskText: string,
+      explicitWorkflowId?: string,
+      extra?: {
+        fromStage?: string;
+        initialArtifacts?: WorkflowRunOptions["initialArtifacts"];
+        complexityOverride?: TaskComplexity;
+        resumedFromRunId?: string;
+        workingDirectory?: string;
+      },
+    ) => {
       const trimmed = taskText.trim();
       if (!trimmed) return;
 
       const controller = new AbortController();
       const firstRun = !runController.current;
       runController.current = controller;
+      if (viewingHistorySessionRef.current) {
+        viewingHistorySessionRef.current = null;
+        setViewingHistorySession(null);
+      }
+      historyOpenRef.current = false;
+      setHistoryOpen(false);
       setActiveStageModel(selectedModel);
       setActiveEffort(selectedEffort);
       setEffortOverride(undefined);
@@ -641,8 +675,11 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       engine
         .run({
           ...runOptions,
-          initialArtifacts: firstRun ? runOptions.initialArtifacts : undefined,
-          fromStage: firstRun ? runOptions.fromStage : undefined,
+          workingDirectory: extra?.workingDirectory ?? runOptions.workingDirectory,
+          complexityOverride: extra?.complexityOverride ?? runOptions.complexityOverride,
+          initialArtifacts: extra?.initialArtifacts ?? (firstRun ? runOptions.initialArtifacts : undefined),
+          fromStage: extra?.fromStage ?? (firstRun ? runOptions.fromStage : undefined),
+          resumedFromRunId: extra?.resumedFromRunId ?? (firstRun ? runOptions.resumedFromRunId : undefined),
           task: trimmed,
           workflowId: explicitWorkflowId,
           signal: runOptions.signal
@@ -700,6 +737,154 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const startWorkflowRunRef = useRef(startWorkflowRun);
   startWorkflowRunRef.current = startWorkflowRun;
 
+  const openHistoricalSession = useCallback((session: SessionRecord) => {
+    historyOpenRef.current = false;
+    setHistoryOpen(false);
+    viewingHistorySessionRef.current = session;
+    setViewingHistorySession(session);
+    setWorkflowId(session.workflowId);
+    setWorkflowName(session.workflowName);
+    setComplexity(session.complexity);
+    setStatus(session.status);
+    setActiveTask(session.task);
+    setActiveAgent(undefined);
+    setActiveStageModel(session.modelsUsed.at(-1));
+    setActiveEffort(session.stageRuns.at(-1)?.reasoningEffort);
+    setStreamingText("");
+    setErrorMessage(session.error ?? null);
+
+    stageTitlesRef.current = Object.fromEntries(session.stages.map((s) => [s.id, s.title]));
+    stageGatesRef.current = Object.fromEntries(session.stages.map((s) => [s.id, s.gate]));
+    setStages(
+      session.stages.map((s) => ({
+        id: s.id,
+        title: s.title,
+        agent: s.agent,
+        gate: s.gate,
+        kind: s.kind,
+        status: s.status,
+        model: s.model,
+        reasoningEffort: s.reasoningEffort,
+        attempt: s.attempt,
+        durationMs: s.durationMs,
+      })),
+    );
+
+    const hydratedRuns: Record<string, StageRunRecord> = {};
+    const latestMap: Record<string, string> = {};
+    for (const run of session.stageRuns) {
+      hydratedRuns[run.key] = {
+        key: run.key,
+        stageId: run.stageId,
+        stageTitle: run.stageTitle,
+        stageKind: run.stageKind,
+        agentId: run.agentId,
+        attempt: run.attempt,
+        gate: run.gate,
+        model: run.model,
+        reasoningEffort: run.reasoningEffort,
+        status: run.status,
+        startedAtMs: run.startedAtMs,
+        durationMs: run.durationMs,
+        requiredSkills: [...run.requiredSkills],
+        optionalSkills: [...run.optionalSkills],
+        customTools: run.customTools ? [...run.customTools] : undefined,
+        mcpServers: run.mcpServers ? [...run.mcpServers] : undefined,
+        loadedSkills: [...run.loadedSkills],
+        invokedSkills: [...run.invokedSkills],
+        subagents: [...run.subagents],
+        tools: run.tools.map((t) => ({ ...t })),
+        omittedTools: run.omittedTools,
+        outputSummary: run.outputSummary,
+        output: run.output,
+        producedArtifacts: run.producedArtifacts,
+        error: run.error,
+        usage: run.usage,
+        compactions: run.compactions,
+        lastInputTokens: run.lastInputTokens,
+        contextWindow: run.contextWindow,
+      };
+      if (!run.parentStageKey) {
+        latestMap[run.stageId] = run.key;
+      }
+    }
+    latestStageKeyByIdRef.current = latestMap;
+    setStageRuns(hydratedRuns);
+
+    const hydratedTimeline: FeedTimelineItem[] =
+      session.timeline.length > 0
+        ? session.timeline.map((item) =>
+            item.kind === "stage"
+              ? { kind: "stage", id: item.id, stageKey: item.stageKey }
+              : {
+                  kind: "event",
+                  id: item.id,
+                  entryKind: item.entryKind,
+                  label: item.label,
+                  detail: item.detail,
+                  meta: item.meta,
+                },
+          )
+        : session.stageRuns.map((run, idx) => ({
+            kind: "stage",
+            id: `hist-st-${idx}`,
+            stageKey: run.key,
+          }));
+    setTimeline(hydratedTimeline);
+
+    const hydratedArtifacts: StageArtifactItem[] = [];
+    for (const [key, rec] of Object.entries(session.artifactRecords ?? {})) {
+      if (!rec.content?.trim()) continue;
+      const stTitle = rec.stageId ? stageTitlesRef.current[rec.stageId] ?? rec.stageId : key;
+      hydratedArtifacts.push({
+        stageId: rec.stageId ?? `artifact:${key}`,
+        stageTitle: rec.source === "preloaded" ? key : `${stTitle} (${key})`,
+        agentId: rec.source === "preloaded" ? "pré-carregado" : "artefato",
+        attempt: 1,
+        content: rec.content,
+        ...(rec.relativePath || rec.path ? { paths: [rec.relativePath ?? rec.path!] } : {}),
+      });
+    }
+    setArtifacts(hydratedArtifacts);
+
+    setExpandedStages(new Set());
+    setExpandedTools(new Set());
+    setSelectedRowId(undefined);
+    selectedRowIdRef.current = undefined;
+    setInspectedAgent(null);
+    inspectedAgentRef.current = null;
+    setActiveTab("feed");
+    setScrollOffset(0);
+    setComposerInput("");
+    composerInputRef.current = "";
+    const startMs = Date.parse(session.startedAt);
+    const baseStart = Number.isFinite(startMs) ? startMs : Date.now() - session.durationMs;
+    setRunStartedAtMs(baseStart);
+    setNowMs(baseStart + session.durationMs);
+    setMode("finished");
+  }, []);
+
+  const resumeHistoricalSession = useCallback(
+    async (session: SessionRecord) => {
+      if (path.resolve(session.workingDirectory) !== path.resolve(runOptions.workingDirectory)) {
+        throw new Error(`Outro projeto. Use devx resume ${session.runId} no terminal.`);
+      }
+      const plan = await buildResumePlan(session, { workingDirectory: runOptions.workingDirectory });
+      if (!historyOpenRef.current && viewingHistorySessionRef.current !== session) return;
+      if (modeRef.current === "running") return;
+      startWorkflowRunRef.current(plan.task, plan.workflowId, {
+        fromStage: plan.fromStage,
+        initialArtifacts: plan.initialArtifacts,
+        complexityOverride: plan.complexityOverride,
+        resumedFromRunId: plan.resumedFromRunId,
+        workingDirectory: plan.workingDirectory,
+      });
+    },
+    [runOptions.workingDirectory],
+  );
+  const resumeHistoricalSessionRef = useRef(resumeHistoricalSession);
+  resumeHistoricalSessionRef.current = resumeHistoricalSession;
+
   const handleGlobalInput = useCallback(
     (input: string, key: Key) => {
       if (key.ctrl && input === "c") {
@@ -711,12 +896,17 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         setMouseEnabled((prev) => !prev);
         return;
       }
-      if (pendingGateRef.current || modelPickerOpenRef.current || inspectedAgentRef.current) {
+      if (pendingGateRef.current || modelPickerOpenRef.current || historyOpenRef.current || inspectedAgentRef.current) {
         modalInput.current?.(input, key);
         return;
       }
 
       if (modeRef.current === "compose") {
+        if (key.ctrl && input === "l" && sessionStore) {
+          historyOpenRef.current = true;
+          setHistoryOpen(true);
+          return;
+        }
         if (key.ctrl && input === "p") {
           modelPickerOpenRef.current = true;
           setModelPickerOpen(true);
@@ -893,6 +1083,21 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           return;
         }
         if (!interactiveLoop) return;
+        if (key.ctrl && input === "l" && sessionStore) {
+          historyOpenRef.current = true;
+          setHistoryOpen(true);
+          return;
+        }
+        if (key.ctrl && input === "r" && viewingHistorySessionRef.current) {
+          const hist = viewingHistorySessionRef.current;
+          const rp = computeResumePoint(hist);
+          if (rp) {
+            void resumeHistoricalSessionRef.current(hist).catch((err) =>
+              setErrorMessage(err instanceof Error ? err.message : String(err)),
+            );
+            return;
+          }
+        }
         if (key.escape) {
           if (composerInputRef.current.length > 0) {
             composerInputRef.current = "";
@@ -918,6 +1123,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           return;
         }
         if (key.ctrl && input === "n") {
+          viewingHistorySessionRef.current = null;
+          setViewingHistorySession(null);
           taskDraftRef.current = composerInputRef.current;
           setTaskDraft(taskDraftRef.current);
           setActiveTask("");
@@ -977,6 +1184,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       exit,
       interactiveLoop,
       openAgentModalForStageKey,
+      sessionStore,
       toggleStageExpanded,
       toggleToolExpanded,
     ],
@@ -1652,6 +1860,11 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   }
 
   const inspectedStageRun = inspectedAgent ? stageRuns[inspectedAgent.stageKey] : undefined;
+  const activeHistoryResumePoint = viewingHistorySession
+    ? computeResumePoint(viewingHistorySession)
+    : undefined;
+  const displayedRuntimeName = viewingHistorySession ? viewingHistorySession.runtimeName : runtimeName;
+  const displayedSandboxKind = viewingHistorySession ? viewingHistorySession.sandboxKind : sandboxKind;
 
   return (
     <Box flexDirection="column" {...rootBoxProps}>
@@ -1659,17 +1872,39 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         workflowName={workflowName}
         workflowId={mode === "compose" ? selectedWorkflowChoice : workflowId}
         complexity={mode === "compose" ? adaptivePreview?.complexity : complexity}
-        runtimeName={runtimeName}
+        runtimeName={displayedRuntimeName}
         modelName={displayedModel}
         reasoningEffort={mode === "compose" ? selectedEffort : activeEffort}
-        sandboxKind={sandboxKind}
+        sandboxKind={displayedSandboxKind}
         status={status}
         task={activeTask || taskDraft || "(aguardando tarefa do desenvolvedor)"}
         elapsedSeconds={mode === "compose" ? undefined : elapsedSeconds}
         usage={sessionUsage}
       />
 
-      {mode === "compose" ? (
+      {historyOpen && sessionStore ? (
+        <Box
+          flexDirection="column"
+          flexGrow={isFullScreen ? 1 : 0}
+          flexBasis={isFullScreen ? 0 : undefined}
+          overflow="hidden"
+        >
+          <SessionHistoryModal
+            sessionStore={sessionStore}
+            workingDirectory={runOptions.workingDirectory}
+            modalInput={modalInput}
+            modalMouse={modalMouse}
+            firstListRow={isFullScreen ? 7 : 8}
+            maxContentLines={termRows ? frameHeight(termRows) - (isFullScreen ? 2 : 4) : 18}
+            onOpenSession={openHistoricalSession}
+            onResumeSession={resumeHistoricalSession}
+            onClose={() => {
+              historyOpenRef.current = false;
+              setHistoryOpen(false);
+            }}
+          />
+        </Box>
+      ) : mode === "compose" ? (
         <Box
           flexDirection="column"
           flexGrow={isFullScreen ? 1 : 0}
@@ -1706,6 +1941,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
               initialArtifacts={runController.current ? undefined : runOptions.initialArtifacts}
               fromStage={runController.current ? undefined : runOptions.fromStage}
               workingDirectory={runOptions.workingDirectory}
+              hasHistory={Boolean(sessionStore)}
             />
           )}
         </Box>
@@ -1720,7 +1956,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             stageRun={inspectedStageRun}
             initialTab={inspectedAgent.tab}
             initialToolCallId={inspectedAgent.toolCallId}
-            workingDirectory={runOptions.workingDirectory}
+            workingDirectory={displayedDirectory}
             spinnerFrame={SPINNER_FRAMES[spinnerIdx]}
             nowMs={nowMs}
             maxContentLines={agentModalRows}
@@ -1738,8 +1974,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           <StagePipeline
             detailRows={detailRows}
             stages={stages}
-            loadedAgents={loadedAgents}
-            loadedSkills={loadedSkills}
+            loadedAgents={viewingHistorySession?.loadedAgents ?? loadedAgents}
+            loadedSkills={viewingHistorySession?.loadedSkills ?? loadedSkills}
             totalAgentsCount={availableAgentsCount}
             totalSkillsCount={availableSkillsCount}
             spinnerFrame={SPINNER_FRAMES[spinnerIdx]}
@@ -1785,6 +2021,15 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             activeTab={activeTab}
             showDetails={showDetails}
             mouseEnabled={mouseEnabled}
+            hasHistory={Boolean(sessionStore)}
+            historySession={
+              viewingHistorySession
+                ? {
+                    runId: viewingHistorySession.runId,
+                    resumableFromStage: activeHistoryResumePoint?.fromStage,
+                  }
+                : null
+            }
           />
         </>
       )}

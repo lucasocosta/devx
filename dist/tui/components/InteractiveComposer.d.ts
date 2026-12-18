@@ -8,5 +8,10 @@ export interface InteractiveComposerProps {
     activeTab?: "feed" | "artifacts";
     showDetails?: boolean;
     mouseEnabled?: boolean;
+    hasHistory?: boolean;
+    historySession?: {
+        runId: string;
+        resumableFromStage?: string;
+    } | null;
 }
 export declare const InteractiveComposer: React.FC<InteractiveComposerProps>;

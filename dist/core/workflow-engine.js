@@ -104,9 +104,11 @@ export class WorkflowEngine {
     scriptExecutor;
     sandbox;
     integrations;
+    sessionStore;
     listeners = new Set();
     pendingInterventions = [];
     activeStageId;
+    activeRecorder;
     constructor(deps) {
         this.workflowRegistry = deps.workflowRegistry;
         this.agentRegistry = deps.agentRegistry;
@@ -119,6 +121,7 @@ export class WorkflowEngine {
             : deps.scriptExecutor ?? (deps.runtime.scriptMode === "mock" ? new MockScriptExecutor() : new LocalScriptExecutor());
         this.sandbox = deps.sandbox ?? new LocalSandbox();
         this.integrations = deps.integrations ?? [];
+        this.sessionStore = deps.sessionStore;
     }
     subscribe(listener) {
         this.listeners.add(listener);
@@ -142,6 +145,7 @@ export class WorkflowEngine {
         });
     }
     emit(event) {
+        this.activeRecorder?.onEvent(event);
         for (const listener of this.listeners) {
             listener(event);
         }
@@ -151,10 +155,24 @@ export class WorkflowEngine {
         if (this.running)
             throw new Error("Já existe uma execução em andamento.");
         this.running = true;
+        const recorder = this.sessionStore && options.recordHistory !== false
+            ? this.sessionStore.createRecorder({
+                workingDirectory: options.workingDirectory,
+                runtimeName: this.runtime.name,
+                sandboxKind: this.sandbox.kind,
+            })
+            : undefined;
+        this.activeRecorder = recorder;
         try {
-            return await this.runWorkflow(options);
+            const state = await this.runWorkflow(options);
+            return state;
+        }
+        catch (error) {
+            await recorder?.finalizeOnError(error, options.signal?.aborted);
+            throw error;
         }
         finally {
+            this.activeRecorder = undefined;
             this.pendingInterventions.length = 0;
             this.running = false;
         }
@@ -199,6 +217,7 @@ export class WorkflowEngine {
         }
         const state = {
             runId,
+            ...(options.resumedFromRunId ? { resumedFromRunId: options.resumedFromRunId } : {}),
             task: enrichedTask,
             workflowId: workflow.id,
             workflowName: workflow.name,
@@ -358,6 +377,10 @@ export class WorkflowEngine {
                 type: "workflow.started",
                 timestamp: startedAt,
                 runId,
+                ...(options.resumedFromRunId ? { resumedFromRunId: options.resumedFromRunId } : {}),
+                workingDirectory: sandboxCtx.workingDirectory,
+                runtimeName: this.runtime.name,
+                sandboxKind: this.sandbox.kind,
                 workflowId: workflow.id,
                 workflowName: workflow.name,
                 complexity: selection.complexity,
@@ -409,11 +432,16 @@ export class WorkflowEngine {
                 await this.sandbox.dispose(sandboxCtx);
             }
         }
-        this.emit({
+        const completedEvent = {
             type: "workflow.completed",
             timestamp: state.finishedAt,
             state,
-        });
+        };
+        this.activeRecorder?.onEvent(completedEvent);
+        await this.activeRecorder?.flush();
+        for (const listener of this.listeners) {
+            listener(completedEvent);
+        }
         for (const provider of this.integrations) {
             if (!provider.publishWorkflowSummary)
                 continue;

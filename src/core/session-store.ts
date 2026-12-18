@@ -1,0 +1,1618 @@
+import { randomUUID } from "node:crypto";
+import { constants, lstat, mkdir, open, readdir, rename, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { z } from "zod";
+import { readArtifactFileIfExists } from "./artifacts.js";
+import { withFileLock } from "./file-lock.js";
+import { decisionLabels, statusLabels } from "./labels.js";
+import type {
+  ArtifactRecord,
+  ContextWindowUsage,
+  GateAction,
+  GateMode,
+  HarnessEvent,
+  ProducedArtifactRef,
+  StageExecutionKind,
+  StageStatus,
+  TaskComplexity,
+  ToolFileEdit,
+  UsageMetrics,
+  WorkflowRunState,
+} from "./types.js";
+import { accumulateUsage, createEmptyUsageMetrics, mergeUsageMetrics } from "./usage.js";
+
+export const SESSION_RECORD_VERSION = 1;
+const MAX_STAGE_TOOLS = 200;
+const MAX_TOOL_DETAILED_OUTPUT_CHARS = 16_384;
+const MAX_TOOL_SUMMARY_CHARS = 2_048;
+const MAX_TOOL_ARGS_CHARS = 1_024;
+const MAX_STAGE_OUTPUT_CHARS = 131_072;
+const MAX_ARTIFACT_CONTENT_CHARS = 262_144;
+const MAX_SUMMARY_TASK_CHARS = 400;
+
+export const SessionIdSchema = z
+  .string()
+  .regex(/^[a-zA-Z0-9_-]{3,80}$/, "ID de sessão inválido.")
+  .refine((id) => id.toLowerCase() !== "index", "ID de sessão reservado.");
+
+export interface SessionStageSummary {
+  id: string;
+  title: string;
+  agent: string;
+  gate: GateMode;
+  kind?: StageExecutionKind;
+  status: StageStatus;
+  model?: string;
+  reasoningEffort?: string;
+  attempt?: number;
+  durationMs?: number;
+}
+
+export interface SessionToolCallRecord {
+  toolCallId: string;
+  stageKey: string;
+  stageId: string;
+  agentId: string;
+  toolName: string;
+  toolTitle?: string;
+  argsSummary?: string;
+  displayCommand?: string;
+  readOnly?: boolean;
+  mcpServer?: string;
+  status: "running" | "ok" | "error";
+  startedAtMs: number;
+  durationMs?: number;
+  resultSummary?: string;
+  detailedOutput?: string;
+  fileEdits?: ToolFileEdit[];
+  error?: string;
+}
+
+export interface SessionSubagentRecord {
+  toolCallId?: string;
+  name: string;
+  displayName: string;
+  status: "running" | "ok" | "error";
+}
+
+export interface SessionStageRunRecord {
+  key: string;
+  stageId: string;
+  stageTitle: string;
+  stageKind?: StageExecutionKind;
+  agentId: string;
+  childWorkflowId?: string;
+  attempt: number;
+  gate: GateMode;
+  model?: string;
+  reasoningEffort?: string;
+  callPath?: string;
+  rootStageId?: string;
+  parentStageKey?: string;
+  status: StageStatus;
+  startedAt: string;
+  startedAtMs: number;
+  finishedAt?: string;
+  durationMs?: number;
+  requiredSkills: string[];
+  optionalSkills: string[];
+  customTools?: string[];
+  mcpServers?: string[];
+  loadedSkills: Array<{ id: string; trigger: string; fromCache: boolean }>;
+  invokedSkills: string[];
+  subagents: SessionSubagentRecord[];
+  tools: SessionToolCallRecord[];
+  omittedTools?: number;
+  toolCounts: { total: number; ok: number; error: number };
+  outputSummary?: string;
+  output?: string;
+  producedArtifacts?: ProducedArtifactRef[];
+  gateAction?: GateAction;
+  error?: string;
+  usage: UsageMetrics;
+  compactions?: number;
+  lastInputTokens?: number;
+  contextWindow?: ContextWindowUsage;
+}
+
+export type SessionTimelineItem =
+  | { kind: "stage"; id: string; stageKey: string }
+  | {
+      kind: "event";
+      id: string;
+      timestamp?: string;
+      entryKind: "info" | "decision" | "intervention" | "error";
+      label: string;
+      detail: string;
+      meta?: string;
+    };
+
+export interface SessionResumePoint {
+  fromStage: string;
+  fromStageTitle?: string;
+  reason: string;
+  availableArtifacts: string[];
+}
+
+export interface SessionRecord {
+  version: typeof SESSION_RECORD_VERSION;
+  runId: string;
+  resumedFromRunId?: string;
+  workingDirectory: string;
+  task: string;
+  workflowId: string;
+  workflowName: string;
+  complexity: TaskComplexity;
+  runtimeName: string;
+  simulated: boolean;
+  sandboxKind: string;
+  status: WorkflowRunState["status"];
+  startedAt: string;
+  finishedAt?: string;
+  durationMs: number;
+  usage: UsageMetrics;
+  modelsUsed: string[];
+  usageByModel: Record<string, UsageMetrics>;
+  stages: SessionStageSummary[];
+  stageRuns: SessionStageRunRecord[];
+  timeline: SessionTimelineItem[];
+  artifacts: Record<string, string>;
+  artifactRecords: Record<string, ArtifactRecord>;
+  artifactsDir?: string;
+  loadedAgents: string[];
+  loadedSkills: string[];
+  interventions: Array<{ timestamp: string; stageId?: string; message: string }>;
+  decisions: Array<{
+    timestamp: string;
+    stageId: string;
+    callPath?: string;
+    action: GateAction;
+    feedback?: string;
+  }>;
+  error?: string;
+  resumePoint?: SessionResumePoint;
+}
+
+export interface SessionSummary {
+  version: typeof SESSION_RECORD_VERSION;
+  runId: string;
+  resumedFromRunId?: string;
+  workingDirectory: string;
+  task: string;
+  workflowId: string;
+  workflowName: string;
+  complexity: TaskComplexity;
+  runtimeName: string;
+  simulated: boolean;
+  sandboxKind: string;
+  status: WorkflowRunState["status"];
+  startedAt: string;
+  finishedAt?: string;
+  durationMs: number;
+  usage: UsageMetrics;
+  modelsUsed: string[];
+  usageByModel: Record<string, UsageMetrics>;
+  totalStages: number;
+  completedStages: number;
+  executedSteps: number;
+  toolCalls: number;
+  failedToolCalls: number;
+  artifactsCount: number;
+  resumableFromStage?: string;
+  error?: string;
+}
+
+interface SessionIndexFile {
+  version: typeof SESSION_RECORD_VERSION;
+  sessions: SessionSummary[];
+}
+
+const usageSchema = z.object({
+  aiCredits: z.number().nonnegative(),
+  aiCreditsReportedCalls: z.number().nonnegative(),
+  aiCreditsStatus: z.enum(["complete", "partial", "unavailable"]),
+  premiumCost: z.number().nonnegative(),
+  inputTokens: z.number().nonnegative(),
+  outputTokens: z.number().nonnegative(),
+  cacheReadTokens: z.number().nonnegative(),
+  reasoningTokens: z.number().nonnegative(),
+  calls: z.number().nonnegative(),
+});
+
+const sessionMetadata = z.object({
+  version: z.literal(SESSION_RECORD_VERSION),
+  runId: SessionIdSchema,
+  workingDirectory: z.string().min(1),
+  task: z.string(),
+  workflowId: z.string(),
+  workflowName: z.string(),
+  runtimeName: z.string(),
+  simulated: z.boolean(),
+  status: z.enum(["idle", "running", "awaiting_approval", "completed", "failed", "aborted"]),
+  startedAt: z.string().refine((value) => Number.isFinite(Date.parse(value))),
+  durationMs: z.number().nonnegative(),
+  modelsUsed: z.array(z.string()),
+  usage: usageSchema,
+  usageByModel: z.record(z.string(), usageSchema),
+});
+
+const summarySchema = sessionMetadata.extend({
+  totalStages: z.number().nonnegative(),
+  completedStages: z.number().nonnegative(),
+  executedSteps: z.number().nonnegative(),
+  toolCalls: z.number().nonnegative(),
+  failedToolCalls: z.number().nonnegative(),
+  artifactsCount: z.number().nonnegative(),
+});
+
+const recordSchema = sessionMetadata.extend({
+  stages: z.array(z.object({ id: z.string(), title: z.string(), status: z.string() })),
+  stageRuns: z.array(z.object({
+    key: z.string(), stageId: z.string(), stageTitle: z.string(), usage: usageSchema,
+    tools: z.array(z.object({ toolName: z.string() })), toolCounts: z.object({ total: z.number(), error: z.number() }),
+    requiredSkills: z.array(z.string()), optionalSkills: z.array(z.string()),
+    loadedSkills: z.array(z.object({ id: z.string() })), invokedSkills: z.array(z.string()),
+    subagents: z.array(z.object({ name: z.string() })),
+  })),
+  timeline: z.array(z.object({ kind: z.enum(["stage", "event"]) })),
+  loadedSkills: z.array(z.string()),
+  loadedAgents: z.array(z.string()),
+  artifacts: z.record(z.string(), z.string()),
+  artifactRecords: z.record(z.string(), z.object({ content: z.string(), path: z.string().optional(), relativePath: z.string().optional() })),
+  decisions: z.array(z.object({ stageId: z.string() })),
+  interventions: z.array(z.object({ message: z.string() })),
+});
+
+export interface ListSessionsOptions {
+  workingDirectory?: string;
+  all?: boolean;
+  status?: WorkflowRunState["status"];
+  workflowId?: string;
+  realOnly?: boolean;
+  days?: number;
+  limit?: number;
+}
+
+export interface SessionStatsOptions {
+  workingDirectory?: string;
+  all?: boolean;
+  workflowId?: string;
+  days?: number;
+  includeSimulated?: boolean;
+}
+
+export interface WorkflowStatsEntry {
+  workflowId: string;
+  workflowName: string;
+  sessions: number;
+  completed: number;
+  failed: number;
+  aborted: number;
+  durationMs: number;
+  usage: UsageMetrics;
+}
+
+export interface ModelStatsEntry {
+  model: string;
+  sessions: number;
+  usage: UsageMetrics;
+}
+
+export interface SessionStats {
+  totalSessions: number;
+  excludedSimulatedCount: number;
+  byStatus: Record<string, number>;
+  successRate: number;
+  totalDurationMs: number;
+  averageDurationMs: number;
+  totalSteps: number;
+  totalToolCalls: number;
+  failedToolCalls: number;
+  usage: UsageMetrics;
+  byWorkflow: WorkflowStatsEntry[];
+  byModel: ModelStatsEntry[];
+}
+
+export interface PruneSessionsOptions {
+  workingDirectory?: string;
+  all?: boolean;
+  keep?: number;
+  olderThanDays?: number;
+  simulatedOnly?: boolean;
+}
+
+export interface ResumePlan {
+  sourceRunId: string;
+  workingDirectory: string;
+  task: string;
+  workflowId: string;
+  complexityOverride: TaskComplexity;
+  fromStage: string;
+  fromStageTitle?: string;
+  initialArtifacts: Record<string, { path?: string; content?: string }>;
+  resumedFromRunId: string;
+  loadedArtifacts: Array<{ key: string; source: "disk" | "snapshot"; path?: string }>;
+}
+
+export interface SessionStoreOptions {
+  homeDir?: string;
+  sessionsDir?: string;
+}
+
+function truncateText(value: string | undefined, maxChars: number): string | undefined {
+  if (value === undefined) return undefined;
+  if (value.length <= maxChars) return value;
+  const omitted = value.length - maxChars;
+  return `${value.slice(0, maxChars)}\n... [${omitted} caracteres truncados no histórico]`;
+}
+
+function summarizeOutput(content: string): string | undefined {
+  const cleaned = content
+    .split("\n")
+    .map((line) => line.trim().replace(/^#+\s*/, ""))
+    .find((line) => line.length > 0);
+  if (!cleaned) return undefined;
+  return cleaned.length > 130 ? `${cleaned.slice(0, 127)}...` : cleaned;
+}
+
+export function isSimulatedRuntime(runtimeName: string): boolean {
+  return (
+    runtimeName === "mock" ||
+    runtimeName.startsWith("mock-") ||
+    runtimeName === "cassette-replay"
+  );
+}
+
+function normalizeWorkingDirectory(dir: string): string {
+  return path.resolve(dir);
+}
+
+function parseTimestampMs(iso?: string): number {
+  if (!iso) return 0;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function resolveSessionsDir(homeDir = os.homedir()): string {
+  return path.join(path.resolve(homeDir), ".devx", "sessions");
+}
+
+export function computeResumePoint(
+  record: Pick<SessionRecord, "status" | "stages" | "artifactRecords" | "artifacts">,
+): SessionResumePoint | undefined {
+  if (record.status === "completed") return undefined;
+  if (record.stages.length === 0) return undefined;
+
+  const targetIdx = record.stages.findIndex(
+    (stage) => stage.status !== "completed" && stage.status !== "skipped",
+  );
+  if (targetIdx === -1) return undefined;
+
+  const target = record.stages[targetIdx]!;
+  const priorStageIds = new Set(record.stages.slice(0, targetIdx).map((s) => s.id));
+  const availableArtifacts: string[] = [];
+
+  for (const [key, artifact] of Object.entries(record.artifactRecords ?? {})) {
+    const hasContent = Boolean(artifact.content?.trim()) || Boolean(artifact.path) || Boolean(artifact.relativePath);
+    if (!hasContent) continue;
+    if (!artifact.stageId || artifact.source === "preloaded" || priorStageIds.has(artifact.stageId)) {
+      availableArtifacts.push(key);
+    }
+  }
+  for (const [key, content] of Object.entries(record.artifacts ?? {})) {
+    if (!Object.hasOwn(record.artifactRecords ?? {}, key) && content.trim().length > 0) {
+      availableArtifacts.push(key);
+    }
+  }
+
+  const reason =
+    target.status === "failed"
+      ? `Etapa "${target.id}" falhou`
+      : target.status === "awaiting_approval"
+        ? `Interrompida aguardando aprovação em "${target.id}"`
+        : target.status === "running"
+          ? `Interrompida durante "${target.id}"`
+          : `Próxima etapa pendente: "${target.id}"`;
+
+  return {
+    fromStage: target.id,
+    fromStageTitle: target.title,
+    reason,
+    availableArtifacts,
+  };
+}
+
+export function summarizeSessionRecord(record: SessionRecord): SessionSummary {
+  const completedStages = record.stages.filter(
+    (s) => s.status === "completed" || s.status === "skipped",
+  ).length;
+  const toolCalls = record.stageRuns.reduce((sum, s) => sum + (s.toolCounts?.total ?? s.tools.length), 0);
+  const failedToolCalls = record.stageRuns.reduce(
+    (sum, s) => sum + (s.toolCounts?.error ?? s.tools.filter((t) => t.status === "error").length),
+    0,
+  );
+  const resumePoint = computeResumePoint(record);
+
+  return {
+    version: SESSION_RECORD_VERSION,
+    runId: record.runId,
+    ...(record.resumedFromRunId ? { resumedFromRunId: record.resumedFromRunId } : {}),
+    workingDirectory: normalizeWorkingDirectory(record.workingDirectory),
+    task:
+      record.task.length > MAX_SUMMARY_TASK_CHARS
+        ? `${record.task.slice(0, MAX_SUMMARY_TASK_CHARS - 3)}...`
+        : record.task,
+    workflowId: record.workflowId,
+    workflowName: record.workflowName,
+    complexity: record.complexity,
+    runtimeName: record.runtimeName,
+    simulated: record.simulated,
+    sandboxKind: record.sandboxKind,
+    status: record.status,
+    startedAt: record.startedAt,
+    ...(record.finishedAt ? { finishedAt: record.finishedAt } : {}),
+    durationMs: record.durationMs,
+    usage: record.usage,
+    modelsUsed: [...record.modelsUsed],
+    usageByModel: Object.fromEntries(
+      Object.entries(record.usageByModel).map(([k, v]) => [k, { ...v }]),
+    ),
+    totalStages: record.stages.length,
+    completedStages,
+    executedSteps: record.stageRuns.length,
+    toolCalls,
+    failedToolCalls,
+    artifactsCount: Object.keys(record.artifactRecords ?? record.artifacts ?? {}).length,
+    ...(resumePoint ? { resumableFromStage: resumePoint.fromStage } : {}),
+    ...(record.error ? { error: record.error } : {}),
+  };
+}
+
+export async function buildResumePlan(
+  session: SessionRecord,
+  options: { fromStage?: string; workingDirectory?: string; overrideKeys?: string[] } = {},
+): Promise<ResumePlan> {
+  const cwd = normalizeWorkingDirectory(options.workingDirectory ?? session.workingDirectory);
+  const autoPoint = computeResumePoint(session);
+
+  let fromStage = options.fromStage;
+  let fromStageTitle: string | undefined;
+
+  if (fromStage) {
+    const matched = session.stages.find((s) => s.id === fromStage);
+    if (!matched) {
+      const available = session.stages.map((s) => s.id).join(", ");
+      throw new Error(
+        `Etapa "${fromStage}" não existe na sessão "${session.runId}" (workflow "${session.workflowId}"). Etapas disponíveis: ${available}`,
+      );
+    }
+    fromStageTitle = matched?.title;
+  } else if (autoPoint) {
+    fromStage = autoPoint.fromStage;
+    fromStageTitle = autoPoint.fromStageTitle;
+  } else if (session.status !== "completed") {
+    throw new Error(`Não há etapa pendente na sessão "${session.runId}". Informe --from-stage <etapa>.`);
+  } else {
+    throw new Error(
+      `A sessão "${session.runId}" já foi concluída (${statusLabels[session.status]}). Use --from-stage <etapa> se quiser reexecutar a partir de uma etapa específica.`,
+    );
+  }
+
+  const targetIdx = session.stages.findIndex((s) => s.id === fromStage);
+  const priorStageIds = new Set(session.stages.slice(0, targetIdx).map((s) => s.id));
+
+  const initialArtifacts: Record<string, { path?: string; content?: string }> = Object.create(null);
+  const loadedArtifacts: ResumePlan["loadedArtifacts"] = [];
+
+  const records = session.artifactRecords ?? {};
+  const overridden = new Set(options.overrideKeys);
+  const loadSnapshot = (key: string, content: string) => {
+    if (content.length > MAX_ARTIFACT_CONTENT_CHARS && content.endsWith(" caracteres truncados no histórico]")) {
+      throw new Error(`O artefato "${key}" foi truncado no histórico. Informe --artifact ${key}=<caminho>.`);
+    }
+    initialArtifacts[key] = { content };
+    loadedArtifacts.push({ key, source: "snapshot" });
+  };
+
+  for (const [key, artifact] of Object.entries(records)) {
+    const eligible =
+      !artifact.stageId || artifact.source === "preloaded" || priorStageIds.has(artifact.stageId);
+    if (!eligible || overridden.has(key)) continue;
+
+    const candidatePath =
+      artifact.relativePath
+        ? path.resolve(cwd, artifact.relativePath)
+        : artifact.path
+          ? path.resolve(artifact.path)
+          : undefined;
+
+    if (candidatePath) {
+      // Apply the same containment, symlink and hardlink checks as the engine before reading.
+      const disk = await readArtifactFileIfExists(candidatePath, cwd).catch(() => undefined);
+      if (disk?.trim()) {
+        const rel = path.relative(cwd, candidatePath);
+        initialArtifacts[key] = { path: rel };
+        loadedArtifacts.push({ key, source: "disk", path: rel });
+        continue;
+      }
+    }
+
+    if (artifact.content?.trim()) {
+      loadSnapshot(key, artifact.content);
+    }
+  }
+
+  for (const [key, content] of Object.entries(session.artifacts ?? {})) {
+    if (overridden.has(key) || Object.hasOwn(records, key) || !content.trim()) continue;
+    loadSnapshot(key, content);
+  }
+
+  return {
+    sourceRunId: session.runId,
+    workingDirectory: cwd,
+    task: session.task,
+    workflowId: session.workflowId,
+    complexityOverride: session.complexity,
+    fromStage,
+    fromStageTitle,
+    initialArtifacts,
+    resumedFromRunId: session.runId,
+    loadedArtifacts,
+  };
+}
+
+function appendBoundedTool(
+  stage: SessionStageRunRecord,
+  tool: SessionToolCallRecord,
+): void {
+  if (stage.tools.length < MAX_STAGE_TOOLS) {
+    stage.tools.push(tool);
+    return;
+  }
+  const oldestFinished = stage.tools.findIndex((t) => t.status !== "running");
+  stage.tools.splice(Math.max(0, oldestFinished), 1);
+  stage.omittedTools = (stage.omittedTools ?? 0) + 1;
+  stage.tools.push(tool);
+}
+
+export class SessionRecorder {
+  private readonly store: SessionStore;
+  private readonly defaultWorkingDirectory: string;
+  private readonly defaultRuntimeName: string;
+  private readonly defaultSandboxKind: string;
+  private record: SessionRecord | null = null;
+  private stageRunByKey = new Map<string, SessionStageRunRecord>();
+  private latestStageKeyById = new Map<string, string>();
+  private activeStageKeys = new Map<string, string>();
+  private pendingStageSkills = new Map<string, Array<{ id: string; trigger: string; fromCache: boolean }>>();
+  private stageGates = new Map<string, GateMode>();
+  private stageTitles = new Map<string, string>();
+  private seenUsageIds = new Set<string>();
+  private timelineCounter = 0;
+  private pendingFlush?: Promise<void>;
+  private dirty = false;
+  private warned = false;
+
+  constructor(
+    store: SessionStore,
+    meta: { workingDirectory: string; runtimeName: string; sandboxKind: string },
+  ) {
+    this.store = store;
+    this.defaultWorkingDirectory = normalizeWorkingDirectory(meta.workingDirectory);
+    this.defaultRuntimeName = meta.runtimeName;
+    this.defaultSandboxKind = meta.sandboxKind;
+  }
+
+  get currentRecord(): SessionRecord | null {
+    return this.record;
+  }
+
+  private scheduleCheckpoint(): void {
+    if (!this.record) return;
+    this.dirty = true;
+    if (!this.pendingFlush) this.pendingFlush = this.writeCheckpoints();
+  }
+
+  private async writeCheckpoints(): Promise<void> {
+    // Coalesce events received during disk I/O instead of retaining one full copy per event.
+    while (this.dirty) {
+      this.dirty = false;
+      try {
+        await this.store.save(this.buildSnapshot());
+      } catch (error) {
+        if (!this.warned) console.warn("Não foi possível salvar o histórico da sessão.", error);
+        this.warned = true;
+      }
+    }
+    this.pendingFlush = undefined;
+  }
+
+  private buildSnapshot(): SessionRecord {
+    const rec = this.record!;
+    const startMs = parseTimestampMs(rec.startedAt);
+    const endMs = rec.finishedAt ? parseTimestampMs(rec.finishedAt) : Date.now();
+    rec.durationMs = startMs > 0 ? Math.max(0, endMs - startMs) : rec.durationMs;
+    rec.resumePoint = computeResumePoint(rec);
+    return rec;
+  }
+
+  private pushTimelineEvent(
+    entryKind: "info" | "decision" | "intervention" | "error",
+    label: string,
+    detail: string,
+    timestamp?: string,
+    meta?: string,
+  ): void {
+    if (!this.record) return;
+    this.record.timeline.push({
+      kind: "event",
+      id: `ev-${++this.timelineCounter}`,
+      ...(timestamp ? { timestamp } : {}),
+      entryKind,
+      label,
+      detail: truncateText(detail, MAX_TOOL_SUMMARY_CHARS)!,
+      ...(meta ? { meta } : {}),
+    });
+  }
+
+  private trackModel(model?: string): void {
+    if (!this.record || !model) return;
+    if (!this.record.modelsUsed.includes(model)) {
+      this.record.modelsUsed.push(model);
+    }
+  }
+
+  onEvent(event: HarnessEvent): void {
+    if (event.type === "workflow.started") {
+      this.stageRunByKey.clear();
+      this.latestStageKeyById.clear();
+      this.activeStageKeys.clear();
+      this.pendingStageSkills.clear();
+      this.stageGates.clear();
+      this.stageTitles.clear();
+      this.seenUsageIds.clear();
+      this.timelineCounter = 0;
+
+      const runtimeName = event.runtimeName ?? this.defaultRuntimeName;
+      const workingDirectory = normalizeWorkingDirectory(
+        event.workingDirectory ?? this.defaultWorkingDirectory,
+      );
+      const sandboxKind = event.sandboxKind ?? this.defaultSandboxKind;
+
+      for (const st of event.stages) {
+        this.stageGates.set(st.id, st.gate);
+        this.stageTitles.set(st.id, st.title);
+      }
+
+      this.record = {
+        version: SESSION_RECORD_VERSION,
+        runId: event.runId,
+        ...(event.resumedFromRunId ? { resumedFromRunId: event.resumedFromRunId } : {}),
+        workingDirectory,
+        task: event.task,
+        workflowId: event.workflowId,
+        workflowName: event.workflowName,
+        complexity: event.complexity,
+        runtimeName,
+        simulated: isSimulatedRuntime(runtimeName),
+        sandboxKind,
+        status: "running",
+        startedAt: event.timestamp,
+        durationMs: 0,
+        usage: createEmptyUsageMetrics(),
+        modelsUsed: [],
+        usageByModel: Object.create(null),
+        stages: event.stages.map((s) => ({
+          id: s.id,
+          title: s.title,
+          agent: s.agent,
+          gate: s.gate,
+          kind: s.kind,
+          status: "pending",
+        })),
+        stageRuns: [],
+        timeline: [],
+        artifacts: Object.create(null),
+        artifactRecords: Object.create(null),
+        loadedAgents: [],
+        loadedSkills: [],
+        interventions: [],
+        decisions: [],
+      };
+      this.scheduleCheckpoint();
+      return;
+    }
+
+    const rec = this.record;
+    if (!rec) return;
+
+    switch (event.type) {
+      case "stage.started": {
+        const startedAtMs = parseTimestampMs(event.timestamp) || Date.now();
+        const isChild = Boolean(event.parentStageKey);
+        const stageKey = event.callPath ?? `${event.stageId}#${event.attempt}`;
+        const bufferKey = event.callPath ?? event.stageId;
+        if (!isChild) {
+          this.latestStageKeyById.set(event.stageId, stageKey);
+          const stageSummary = rec.stages.find((s) => s.id === event.stageId);
+          if (stageSummary) {
+            stageSummary.status = "running";
+            stageSummary.model = event.model ?? stageSummary.model;
+            stageSummary.reasoningEffort = event.reasoningEffort ?? stageSummary.reasoningEffort;
+            stageSummary.attempt = event.attempt;
+            stageSummary.durationMs = undefined;
+          }
+        }
+        this.activeStageKeys.set(bufferKey, stageKey);
+        const bufferedSkills = this.pendingStageSkills.get(bufferKey) ?? [];
+        this.pendingStageSkills.delete(bufferKey);
+        this.trackModel(event.model);
+
+        const stageRun: SessionStageRunRecord = {
+          key: stageKey,
+          stageId: event.stageId,
+          stageTitle: event.stageTitle,
+          stageKind: event.stageKind ?? "agent",
+          agentId: event.agentId,
+          ...(event.childWorkflowId ? { childWorkflowId: event.childWorkflowId } : {}),
+          attempt: event.attempt,
+          gate: event.gate ?? (isChild ? "none" : this.stageGates.get(event.stageId) ?? "none"),
+          ...(event.model ? { model: event.model } : {}),
+          ...(event.reasoningEffort ? { reasoningEffort: event.reasoningEffort } : {}),
+          ...(event.callPath ? { callPath: event.callPath } : {}),
+          ...(event.rootStageId ? { rootStageId: event.rootStageId } : {}),
+          ...(event.parentStageKey ? { parentStageKey: event.parentStageKey } : {}),
+          status: "running",
+          startedAt: event.timestamp,
+          startedAtMs,
+          requiredSkills: [...event.requiredSkills],
+          optionalSkills: [...event.optionalSkills],
+          ...(event.customTools && event.customTools.length > 0
+            ? { customTools: [...event.customTools] }
+            : {}),
+          ...(event.mcpServers && event.mcpServers.length > 0
+            ? { mcpServers: [...event.mcpServers] }
+            : {}),
+          loadedSkills: [...bufferedSkills],
+          invokedSkills: [],
+          subagents: [],
+          tools: [],
+          toolCounts: { total: 0, ok: 0, error: 0 },
+          usage: createEmptyUsageMetrics(),
+        };
+
+        this.stageRunByKey.set(stageKey, stageRun);
+        rec.stageRuns.push(stageRun);
+        rec.timeline.push({
+          kind: "stage",
+          id: `tl-${++this.timelineCounter}`,
+          stageKey,
+        });
+        this.scheduleCheckpoint();
+        break;
+      }
+
+      case "resource.loaded": {
+        const r = event.resource;
+        if (r.kind === "agent") {
+          if (!rec.loadedAgents.includes(r.id)) rec.loadedAgents.push(r.id);
+        } else if (r.kind === "skill") {
+          if (!rec.loadedSkills.includes(r.id)) rec.loadedSkills.push(r.id);
+          const lookupKey = event.callPath ?? r.callPath ?? r.stageId;
+          const stageKey = this.activeStageKeys.get(lookupKey);
+          const skillEntry = { id: r.id, trigger: r.trigger, fromCache: r.fromCache };
+          if (stageKey) {
+            const current = this.stageRunByKey.get(stageKey);
+            if (current && !current.loadedSkills.some((s) => s.id === r.id)) {
+              current.loadedSkills.push(skillEntry);
+            }
+          } else {
+            const list = this.pendingStageSkills.get(lookupKey) ?? [];
+            if (!list.some((s) => s.id === r.id)) {
+              list.push(skillEntry);
+              this.pendingStageSkills.set(lookupKey, list);
+            }
+          }
+        }
+        break;
+      }
+
+      case "agent.message": {
+        const stageKey = event.callPath ?? this.latestStageKeyById.get(event.stageId);
+        const current = stageKey ? this.stageRunByKey.get(stageKey) : undefined;
+        const summary = summarizeOutput(event.content);
+        if (current && summary) {
+          current.outputSummary = summary;
+        }
+        break;
+      }
+
+      case "tool.started": {
+        const stageKey = event.callPath ?? this.latestStageKeyById.get(event.stageId);
+        const current = stageKey ? this.stageRunByKey.get(stageKey) : undefined;
+        if (!stageKey || !current) break;
+        if (current.tools.some((t) => t.toolCallId === event.toolCallId)) break;
+        const startedAtMs = parseTimestampMs(event.timestamp) || Date.now();
+        current.toolCounts.total += 1;
+        appendBoundedTool(current, {
+          toolCallId: event.toolCallId,
+          stageKey,
+          stageId: event.stageId,
+          agentId: event.agentId,
+          toolName: event.toolName,
+          ...(event.toolTitle ? { toolTitle: event.toolTitle } : {}),
+          ...(event.argsSummary ? { argsSummary: truncateText(event.argsSummary, MAX_TOOL_ARGS_CHARS) } : {}),
+          ...(event.displayCommand ? { displayCommand: truncateText(event.displayCommand, MAX_TOOL_ARGS_CHARS) } : {}),
+          ...(event.readOnly !== undefined ? { readOnly: event.readOnly } : {}),
+          ...(event.mcpServer ? { mcpServer: event.mcpServer } : {}),
+          status: "running",
+          startedAtMs,
+        });
+        break;
+      }
+
+      case "tool.completed": {
+        const stageKey = event.callPath ?? this.latestStageKeyById.get(event.stageId);
+        const current = stageKey ? this.stageRunByKey.get(stageKey) : undefined;
+        if (!stageKey || !current) break;
+        const now = parseTimestampMs(event.timestamp) || Date.now();
+        const existing = current.tools.find((t) => t.toolCallId === event.toolCallId);
+        if (existing) {
+          if (existing.status !== "running") break;
+          existing.status = event.success ? "ok" : "error";
+          existing.durationMs = event.durationMs ?? Math.max(0, now - existing.startedAtMs);
+          if (event.resultSummary) {
+            existing.resultSummary = truncateText(event.resultSummary, MAX_TOOL_SUMMARY_CHARS);
+          }
+          if (event.detailedOutput) {
+            existing.detailedOutput = truncateText(event.detailedOutput, MAX_TOOL_DETAILED_OUTPUT_CHARS);
+          }
+          if (event.fileEdits) existing.fileEdits = event.fileEdits.slice(0, MAX_STAGE_TOOLS);
+          if (event.error) existing.error = truncateText(event.error, MAX_TOOL_SUMMARY_CHARS);
+        } else {
+          current.toolCounts.total += 1;
+          appendBoundedTool(current, {
+            toolCallId: event.toolCallId,
+            stageKey,
+            stageId: event.stageId,
+            agentId: event.agentId,
+            toolName: event.toolName,
+            status: event.success ? "ok" : "error",
+            startedAtMs: now,
+            durationMs: event.durationMs,
+            ...(event.resultSummary ? { resultSummary: truncateText(event.resultSummary, MAX_TOOL_SUMMARY_CHARS) } : {}),
+            ...(event.detailedOutput ? { detailedOutput: truncateText(event.detailedOutput, MAX_TOOL_DETAILED_OUTPUT_CHARS) } : {}),
+            ...(event.fileEdits ? { fileEdits: event.fileEdits.slice(0, MAX_STAGE_TOOLS) } : {}),
+            ...(event.error ? { error: truncateText(event.error, MAX_TOOL_SUMMARY_CHARS) } : {}),
+          });
+        }
+        if (event.success) current.toolCounts.ok += 1;
+        else current.toolCounts.error += 1;
+        break;
+      }
+
+      case "context.updated": {
+        const stageKey = event.callPath ?? this.latestStageKeyById.get(event.stageId);
+        const current = stageKey ? this.stageRunByKey.get(stageKey) : undefined;
+        if (!current || event.agentId !== current.agentId) break;
+        current.contextWindow = {
+          currentTokens: event.currentTokens,
+          tokenLimit: event.tokenLimit,
+          systemTokens: event.systemTokens,
+          toolDefinitionsTokens: event.toolDefinitionsTokens,
+          conversationTokens: event.conversationTokens,
+          messagesLength: event.messagesLength,
+          compactions: current.compactions ?? 0,
+          estimated: false,
+        };
+        break;
+      }
+
+      case "context.compacted": {
+        const stageKey = event.callPath ?? this.latestStageKeyById.get(event.stageId);
+        const current = stageKey ? this.stageRunByKey.get(stageKey) : undefined;
+        if (!current || event.agentId !== current.agentId || !event.success) break;
+        const prevCtx = current.contextWindow;
+        const nextCompactions = (current.compactions ?? 0) + 1;
+        current.compactions = nextCompactions;
+        const nextLimit = prevCtx?.tokenLimit ?? event.tokenLimit ?? 0;
+        const nextTokens = event.currentTokens ?? prevCtx?.currentTokens;
+        if (nextLimit > 0 && nextTokens !== undefined) {
+          current.contextWindow = {
+            ...prevCtx,
+            currentTokens: nextTokens,
+            tokenLimit: nextLimit,
+            systemTokens: event.systemTokens ?? prevCtx?.systemTokens,
+            conversationTokens: event.conversationTokens ?? prevCtx?.conversationTokens,
+            compactions: nextCompactions,
+            estimated: false,
+          };
+        }
+        break;
+      }
+
+      case "skill.invoked": {
+        if (!rec.loadedSkills.includes(event.skillName)) rec.loadedSkills.push(event.skillName);
+        const stageKey = event.callPath ?? this.latestStageKeyById.get(event.stageId);
+        const current = stageKey ? this.stageRunByKey.get(stageKey) : undefined;
+        if (current && !current.invokedSkills.includes(event.skillName)) {
+          current.invokedSkills.push(event.skillName);
+        }
+        break;
+      }
+
+      case "subagent.started": {
+        const stageKey = event.callPath ?? this.latestStageKeyById.get(event.stageId);
+        const current = stageKey ? this.stageRunByKey.get(stageKey) : undefined;
+        if (!current) break;
+        current.subagents.push({
+          ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}),
+          name: event.agentName,
+          displayName: event.displayName,
+          status: "running",
+        });
+        break;
+      }
+
+      case "subagent.completed": {
+        const stageKey = event.callPath ?? this.latestStageKeyById.get(event.stageId);
+        const current = stageKey ? this.stageRunByKey.get(stageKey) : undefined;
+        if (!current) break;
+        const sub = current.subagents.find(
+          (s) =>
+            s.status === "running" &&
+            (event.toolCallId ? s.toolCallId === event.toolCallId : s.name === event.agentName),
+        );
+        if (sub) sub.status = event.success ? "ok" : "error";
+        break;
+      }
+
+      case "gate.requested": {
+        rec.status = "awaiting_approval";
+        const rootId = event.rootStageId ?? event.request.rootStageId ?? event.request.stageId;
+        const rootSummary = rec.stages.find((s) => s.id === rootId);
+        if (rootSummary) rootSummary.status = "awaiting_approval";
+        const stageKey =
+          event.callPath ??
+          event.request.callPath ??
+          this.latestStageKeyById.get(event.request.stageId);
+        const current = stageKey ? this.stageRunByKey.get(stageKey) : undefined;
+        if (current) current.status = "awaiting_approval";
+        this.scheduleCheckpoint();
+        break;
+      }
+
+      case "gate.resolved": {
+        rec.status = "running";
+        const rootSummary = rec.stages.find((s) => s.id === (event.rootStageId ?? event.stageId));
+        if (rootSummary?.status === "awaiting_approval") rootSummary.status = "running";
+        const stageKey = event.callPath ?? this.latestStageKeyById.get(event.stageId);
+        const current = stageKey ? this.stageRunByKey.get(stageKey) : undefined;
+        if (current?.status === "awaiting_approval") current.status = "running";
+        rec.decisions.push({
+          timestamp: event.timestamp,
+          stageId: event.stageId,
+          ...(event.callPath ? { callPath: event.callPath } : {}),
+          action: event.decision.action,
+          ...(event.decision.feedback ? { feedback: truncateText(event.decision.feedback, MAX_TOOL_SUMMARY_CHARS) } : {}),
+        });
+        const stageTitle =
+          (event.callPath ? undefined : this.stageTitles.get(event.stageId)) ?? event.stageId;
+        this.pushTimelineEvent(
+          "decision",
+          "aprovação",
+          `${stageTitle}: ${decisionLabels[event.decision.action]}${
+            event.decision.feedback ? ` (${event.decision.feedback})` : ""
+          }`,
+          event.timestamp,
+        );
+        this.scheduleCheckpoint();
+        break;
+      }
+
+      case "human.intervention": {
+        rec.interventions.push({
+          timestamp: event.timestamp,
+          ...(event.stageId ? { stageId: event.stageId } : {}),
+          message: truncateText(event.message, MAX_TOOL_SUMMARY_CHARS)!,
+        });
+        this.pushTimelineEvent("intervention", "você", event.message, event.timestamp, "injetado");
+        break;
+      }
+
+      case "usage.recorded": {
+        if (event.usageId) {
+          const dedupeKey = JSON.stringify([event.sourceSessionId, event.usageId]);
+          if (this.seenUsageIds.has(dedupeKey)) break;
+          this.seenUsageIds.add(dedupeKey);
+        }
+        rec.usage = accumulateUsage(rec.usage, event);
+        const stageKey = event.callPath ?? this.latestStageKeyById.get(event.stageId);
+        const current = stageKey ? this.stageRunByKey.get(stageKey) : undefined;
+        const resolvedModel = event.model ?? current?.model ?? "desconhecido";
+        if (event.model) this.trackModel(event.model);
+        rec.usageByModel[resolvedModel] = accumulateUsage(
+          rec.usageByModel[resolvedModel] ?? createEmptyUsageMetrics(),
+          event,
+        );
+        if (current) {
+          current.usage = accumulateUsage(current.usage, event);
+          if (event.agentId === current.agentId) {
+            if (event.model) current.model = event.model;
+            if (event.inputTokens > 0) current.lastInputTokens = event.inputTokens;
+          }
+        }
+        this.scheduleCheckpoint();
+        break;
+      }
+
+      case "artifact.saved": {
+        const content = truncateText(event.content, MAX_ARTIFACT_CONTENT_CHARS) ?? "";
+        if (content) {
+          rec.artifacts[event.key] = content;
+        }
+        rec.artifactRecords[event.key] = {
+          key: event.key,
+          content,
+          ...(event.path ? { path: event.path } : {}),
+          ...(event.relativePath ? { relativePath: event.relativePath } : {}),
+          ...(event.stageId ? { stageId: event.stageId } : {}),
+          source: event.source,
+        };
+        if (event.source === "preloaded") {
+          this.pushTimelineEvent(
+            "info",
+            "artefato",
+            `${event.key}${event.relativePath ? ` (${event.relativePath})` : ""}`,
+            event.timestamp,
+            "pré-carregado",
+          );
+        }
+        this.scheduleCheckpoint();
+        break;
+      }
+
+      case "stage.completed": {
+        const isChild = Boolean(event.parentStageKey ?? event.result.parentStageKey);
+        const nextStatus: StageStatus =
+          event.result.status === "passed"
+            ? event.result.gateAction === "revise"
+              ? "skipped"
+              : "completed"
+            : event.result.status === "skipped"
+              ? "skipped"
+              : "failed";
+
+        if (!isChild) {
+          const summary = rec.stages.find((s) => s.id === event.result.stageId);
+          if (summary) {
+            summary.status = event.result.gateAction === "revise" ? "pending" : nextStatus;
+            summary.durationMs = event.result.durationMs;
+            summary.attempt = event.result.attempt;
+          }
+        }
+
+        if (event.result.attempt === 0 && nextStatus === "skipped") {
+          if (!isChild) {
+            this.pushTimelineEvent("info", event.result.stageId, event.result.output, event.timestamp);
+          }
+          this.scheduleCheckpoint();
+          break;
+        }
+
+        const stageKey =
+          event.callPath ?? event.result.callPath ?? `${event.result.stageId}#${event.result.attempt}`;
+        const lookupKey = event.callPath ?? event.result.callPath ?? event.result.stageId;
+        if (this.activeStageKeys.get(lookupKey) === stageKey) {
+          this.activeStageKeys.delete(lookupKey);
+        }
+
+        const current = this.stageRunByKey.get(stageKey);
+        if (current) {
+          current.status = nextStatus;
+          current.finishedAt = event.timestamp;
+          current.durationMs = event.result.durationMs;
+          current.invokedSkills = Array.from(
+            new Set([...current.invokedSkills, ...event.result.invokedSkills]),
+          );
+          current.output = truncateText(event.result.output, MAX_STAGE_OUTPUT_CHARS);
+          current.outputSummary = summarizeOutput(event.result.output) || current.outputSummary;
+          if (event.result.producedArtifacts) {
+            current.producedArtifacts = event.result.producedArtifacts;
+          }
+          if (event.result.gateAction) current.gateAction = event.result.gateAction;
+          if (event.result.error) {
+            current.error = truncateText(event.result.error, MAX_TOOL_SUMMARY_CHARS);
+          }
+        }
+
+        if (!isChild && event.result.artifactContents) {
+          for (const [key, content] of Object.entries(event.result.artifactContents)) {
+            const safeContent = truncateText(content, MAX_ARTIFACT_CONTENT_CHARS) ?? "";
+            if (safeContent) rec.artifacts[key] = safeContent;
+            if (!rec.artifactRecords[key] || rec.artifactRecords[key].content !== safeContent) {
+              const ref = event.result.producedArtifacts?.find((a) => a.key === key);
+              rec.artifactRecords[key] = {
+                key,
+                content: safeContent,
+                ...(ref?.path ? { path: ref.path } : {}),
+                ...(ref?.relativePath ? { relativePath: ref.relativePath } : {}),
+                stageId: event.result.stageId,
+                source: ref?.path ? "stage-file" : "stage-capture",
+              };
+            }
+          }
+        }
+
+        this.scheduleCheckpoint();
+        break;
+      }
+
+      case "workflow.completed": {
+        rec.status = event.state.status;
+        rec.finishedAt = event.state.finishedAt ?? event.timestamp;
+        if (event.state.artifactsDir) rec.artifactsDir = event.state.artifactsDir;
+        if (event.state.usage && event.state.usage.calls > rec.usage.calls) {
+          rec.usage = { ...event.state.usage };
+        }
+        for (const stage of rec.stages) {
+          const finalStatus = event.state.stageStatuses[stage.id];
+          if (finalStatus) stage.status = finalStatus;
+        }
+        for (const [key, content] of Object.entries(event.state.artifacts ?? {})) {
+          if (content && !rec.artifacts[key]) {
+            rec.artifacts[key] = truncateText(content, MAX_ARTIFACT_CONTENT_CHARS) ?? "";
+          }
+        }
+        for (const [key, artifact] of Object.entries(event.state.artifactRecords ?? {})) {
+          rec.artifactRecords[key] = {
+            ...artifact,
+            content: truncateText(artifact.content, MAX_ARTIFACT_CONTENT_CHARS) ?? "",
+          };
+        }
+        if (event.state.status === "failed" || event.state.status === "aborted") {
+          const last = event.state.stageResults.at(-1);
+          rec.error =
+            truncateText(last?.error, MAX_TOOL_SUMMARY_CHARS) ||
+            (last?.status === "failed" ? summarizeOutput(last.output) : undefined) ||
+            (event.state.status === "aborted"
+              ? "Execução abortada."
+              : "Workflow finalizado sem concluir todas as etapas.");
+        }
+        this.pushTimelineEvent(
+          event.state.status === "completed" ? "decision" : "error",
+          "workflow",
+          `Finalizado com status: ${statusLabels[event.state.status]}`,
+          event.timestamp,
+        );
+        this.scheduleCheckpoint();
+        break;
+      }
+    }
+  }
+
+  async finalizeOnError(error: unknown, aborted = false): Promise<void> {
+    if (!this.record) return;
+    if (this.record.status === "running" || this.record.status === "awaiting_approval") {
+      const isAbort = aborted || (error instanceof Error && error.name === "AbortError");
+      const message = error instanceof Error ? error.message : String(error);
+      this.record.status = isAbort ? "aborted" : "failed";
+      this.record.finishedAt = new Date().toISOString();
+      this.record.error = truncateText(
+        isAbort ? "Execução cancelada pelo usuário." : message,
+        MAX_TOOL_SUMMARY_CHARS,
+      );
+      this.pushTimelineEvent(
+        "error",
+        "workflow",
+        isAbort ? "Execução cancelada pelo usuário." : `Erro inesperado: ${message}`,
+        this.record.finishedAt,
+      );
+      this.scheduleCheckpoint();
+    }
+    await this.flush();
+  }
+
+  async flush(): Promise<void> {
+    await this.pendingFlush;
+  }
+}
+
+export class SessionStore {
+  readonly sessionsDir: string;
+  private readonly indexPath: string;
+  private writeQueue: Promise<unknown> = Promise.resolve();
+
+  constructor(options: SessionStoreOptions = {}) {
+    this.sessionsDir = path.resolve(
+      options.sessionsDir ?? resolveSessionsDir(options.homeDir),
+    );
+    this.indexPath = path.join(this.sessionsDir, "index.json");
+  }
+
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.writeQueue.catch(() => {}).then(() =>
+      withFileLock(path.join(this.sessionsDir, ".sessions.lock"), "histórico", fn),
+    );
+    this.writeQueue = next.catch(() => {});
+    return next;
+  }
+
+  private sessionFilePath(runId: string): string {
+    const valid = SessionIdSchema.parse(runId);
+    return path.join(this.sessionsDir, `${valid}.json`);
+  }
+
+  private async atomicWriteJson(targetPath: string, data: unknown): Promise<void> {
+    await mkdir(path.dirname(targetPath), { recursive: true });
+    const tmpPath = `${targetPath}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(tmpPath, `${JSON.stringify(data, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+      await rename(tmpPath, targetPath);
+      if (targetPath === this.indexPath) await rm(path.join(this.sessionsDir, ".index-dirty"), { force: true });
+    } finally {
+      await rm(tmpPath, { force: true }).catch(() => {});
+    }
+  }
+
+  private async readJsonFile(file: string): Promise<string> {
+    const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.nlink !== 1) throw new Error("Arquivo de histórico inseguro.");
+      return await handle.readFile("utf8");
+    } finally {
+      await handle.close();
+    }
+  }
+
+  private async cachedIndex(): Promise<SessionSummary[] | undefined> {
+    try {
+      const parsed = JSON.parse(await this.readJsonFile(this.indexPath)) as SessionIndexFile;
+      if (parsed?.version !== SESSION_RECORD_VERSION || !Array.isArray(parsed.sessions)) return;
+      const ids = new Set<string>();
+      for (const item of parsed.sessions) {
+        if (!summarySchema.safeParse(item).success || ids.has(item.runId)) return;
+        ids.add(item.runId);
+      }
+      // A crash between the record rename/removal and index publication leaves stale membership.
+      for (const file of await readdir(this.sessionsDir, { withFileTypes: true })) {
+        if (file.name === ".index-dirty") return;
+        if (!file.isFile() || !file.name.endsWith(".json")) continue;
+        const id = file.name.slice(0, -5);
+        if (SessionIdSchema.safeParse(id).success && !ids.delete(id)) return;
+      }
+      if (!ids.size) return parsed.sessions;
+    } catch {
+      // Missing, unreadable or malformed cache. Individual records are authoritative.
+    }
+  }
+
+  private async readIndexUnsafe(): Promise<SessionSummary[]> {
+    return (await this.cachedIndex()) ?? this.rebuildIndexFromDiskUnsafe();
+  }
+
+  private async rebuildIndexFromDiskUnsafe(): Promise<SessionSummary[]> {
+    let entries: string[];
+    try {
+      entries = await readdir(this.sessionsDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    }
+
+    const summaries: SessionSummary[] = [];
+    for (const file of entries) {
+      if (!file.endsWith(".json") || file === "index.json") continue;
+      try {
+        const id = file.slice(0, -5);
+        if (!SessionIdSchema.safeParse(id).success) continue;
+        const raw = await this.readJsonFile(path.join(this.sessionsDir, file));
+        const parsed = JSON.parse(raw) as SessionRecord;
+        if (recordSchema.safeParse(parsed).success && parsed.runId === id) {
+          summaries.push(summarizeSessionRecord(parsed));
+        }
+      } catch {
+        // Skip unreadable or partial files
+      }
+    }
+    summaries.sort((a, b) => parseTimestampMs(b.startedAt) - parseTimestampMs(a.startedAt));
+    return summaries;
+  }
+
+  createRecorder(meta: {
+    workingDirectory: string;
+    runtimeName: string;
+    sandboxKind: string;
+  }): SessionRecorder {
+    return new SessionRecorder(this, meta);
+  }
+
+  async save(record: SessionRecord): Promise<void> {
+    SessionIdSchema.parse(record.runId);
+    record = structuredClone(record);
+    const summary = summarizeSessionRecord(record);
+    await this.enqueue(async () => {
+      const current = await this.readIndexUnsafe();
+      // Updating an existing run leaves membership unchanged if publication is interrupted.
+      if (current.some((s) => s.runId === record.runId)) {
+        await this.atomicWriteJson(path.join(this.sessionsDir, ".index-dirty"), record.runId);
+      }
+      await this.atomicWriteJson(this.sessionFilePath(record.runId), record);
+      const filtered = current.filter((item) => item.runId !== summary.runId);
+      filtered.unshift(summary);
+      filtered.sort((a, b) => parseTimestampMs(b.startedAt) - parseTimestampMs(a.startedAt));
+      await this.atomicWriteJson(this.indexPath, {
+        version: SESSION_RECORD_VERSION,
+        sessions: filtered,
+      } satisfies SessionIndexFile);
+    });
+  }
+
+  async list(options: ListSessionsOptions = {}): Promise<SessionSummary[]> {
+    await this.writeQueue.catch(() => {});
+    let allSessions = await this.cachedIndex();
+    if (!allSessions) {
+      // Recheck under the writer lock to avoid publishing over a newer checkpoint.
+      allSessions = await this.enqueue(async () => {
+        const sessions = await this.readIndexUnsafe();
+        await this.atomicWriteJson(this.indexPath, { version: SESSION_RECORD_VERSION, sessions });
+        return sessions;
+      }).catch(() => this.rebuildIndexFromDiskUnsafe());
+    }
+    const targetDir =
+      !options.all && options.workingDirectory
+        ? normalizeWorkingDirectory(options.workingDirectory)
+        : undefined;
+    const cutoffMs =
+      typeof options.days === "number" && options.days > 0
+        ? Date.now() - options.days * 24 * 60 * 60 * 1000
+        : undefined;
+
+    let result = allSessions.filter((s) => {
+      if (targetDir && normalizeWorkingDirectory(s.workingDirectory) !== targetDir) return false;
+      if (options.status && s.status !== options.status) return false;
+      if (options.workflowId && s.workflowId !== options.workflowId) return false;
+      if (options.realOnly && s.simulated) return false;
+      if (cutoffMs !== undefined && parseTimestampMs(s.startedAt) < cutoffMs) return false;
+      return true;
+    });
+
+    result.sort((a, b) => parseTimestampMs(b.startedAt) - parseTimestampMs(a.startedAt));
+    if (typeof options.limit === "number" && options.limit >= 0) {
+      result = result.slice(0, options.limit);
+    }
+    return result;
+  }
+
+  async resolveRunId(runIdOrPrefix: string): Promise<string | undefined> {
+    const trimmed = runIdOrPrefix.trim();
+    if (!trimmed) return undefined;
+    if (SessionIdSchema.safeParse(trimmed).success) {
+      try {
+        if ((await lstat(this.sessionFilePath(trimmed))).isFile()) return trimmed;
+      } catch {
+        // Fallback to prefix search
+      }
+    }
+
+    const sessions = await this.list({ all: true });
+    const exact = sessions.find((s) => s.runId === trimmed);
+    if (exact) return exact.runId;
+
+    const lower = trimmed.toLowerCase();
+    const matches = sessions.filter((s) => {
+      const id = s.runId.toLowerCase();
+      const short = id.startsWith("run-") ? id.slice(4) : id;
+      return id.startsWith(lower) || short.startsWith(lower);
+    });
+
+    if (matches.length === 1) return matches[0]!.runId;
+    if (matches.length > 1) {
+      throw new Error(
+        `Prefixo de sessão ambíguo "${trimmed}": corresponde a ${matches
+          .slice(0, 5)
+          .map((m) => m.runId)
+          .join(", ")}.`,
+      );
+    }
+    return undefined;
+  }
+
+  async get(runIdOrPrefix: string): Promise<SessionRecord | undefined> {
+    await this.writeQueue.catch(() => {});
+    const resolvedId = await this.resolveRunId(runIdOrPrefix);
+    if (!resolvedId) return undefined;
+    try {
+      const raw = await this.readJsonFile(this.sessionFilePath(resolvedId));
+      const parsed = JSON.parse(raw) as SessionRecord;
+      if (!recordSchema.safeParse(parsed).success || parsed.runId !== resolvedId) return undefined;
+      parsed.resumePoint = computeResumePoint(parsed);
+      return parsed;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+  }
+
+  async stats(options: SessionStatsOptions = {}): Promise<SessionStats> {
+    const matched = await this.list({
+      workingDirectory: options.workingDirectory,
+      all: options.all,
+      workflowId: options.workflowId,
+      days: options.days,
+    });
+
+    const excludedSimulatedCount = options.includeSimulated
+      ? 0
+      : matched.filter((s) => s.simulated).length;
+    const sessions = options.includeSimulated ? matched : matched.filter((s) => !s.simulated);
+
+    const byStatus: Record<string, number> = {};
+    let totalDurationMs = 0;
+    let totalSteps = 0;
+    let totalToolCalls = 0;
+    let failedToolCalls = 0;
+    let totalUsage = createEmptyUsageMetrics();
+
+    const workflowMap = new Map<string, WorkflowStatsEntry>();
+    const modelMap = new Map<string, ModelStatsEntry>();
+
+    for (const s of sessions) {
+      byStatus[s.status] = (byStatus[s.status] ?? 0) + 1;
+      totalDurationMs += Math.max(0, s.durationMs ?? 0);
+      totalSteps += s.executedSteps ?? 0;
+      totalToolCalls += s.toolCalls ?? 0;
+      failedToolCalls += s.failedToolCalls ?? 0;
+      totalUsage = mergeUsageMetrics(totalUsage, s.usage ?? createEmptyUsageMetrics());
+
+      const wfEntry = workflowMap.get(s.workflowId) ?? {
+        workflowId: s.workflowId,
+        workflowName: s.workflowName,
+        sessions: 0,
+        completed: 0,
+        failed: 0,
+        aborted: 0,
+        durationMs: 0,
+        usage: createEmptyUsageMetrics(),
+      };
+      wfEntry.sessions += 1;
+      if (s.status === "completed") wfEntry.completed += 1;
+      else if (s.status === "failed") wfEntry.failed += 1;
+      else if (s.status === "aborted") wfEntry.aborted += 1;
+      wfEntry.durationMs += Math.max(0, s.durationMs ?? 0);
+      wfEntry.usage = mergeUsageMetrics(wfEntry.usage, s.usage ?? createEmptyUsageMetrics());
+      workflowMap.set(s.workflowId, wfEntry);
+
+      for (const [model, modelUsage] of Object.entries(s.usageByModel ?? {})) {
+        const entry = modelMap.get(model) ?? {
+          model,
+          sessions: 0,
+          usage: createEmptyUsageMetrics(),
+        };
+        entry.sessions += 1;
+        entry.usage = mergeUsageMetrics(entry.usage, modelUsage);
+        modelMap.set(model, entry);
+      }
+    }
+
+    const finishedCount =
+      (byStatus.completed ?? 0) + (byStatus.failed ?? 0) + (byStatus.aborted ?? 0);
+    const successRate =
+      finishedCount > 0 ? Math.round(((byStatus.completed ?? 0) / finishedCount) * 1000) / 10 : 0;
+
+    const byWorkflow = Array.from(workflowMap.values()).sort(
+      (a, b) => b.usage.aiCredits - a.usage.aiCredits || b.sessions - a.sessions,
+    );
+    const byModel = Array.from(modelMap.values()).sort(
+      (a, b) =>
+        b.usage.aiCredits - a.usage.aiCredits ||
+        b.usage.inputTokens + b.usage.outputTokens - (a.usage.inputTokens + a.usage.outputTokens),
+    );
+
+    return {
+      totalSessions: sessions.length,
+      excludedSimulatedCount,
+      byStatus,
+      successRate,
+      totalDurationMs,
+      averageDurationMs: sessions.length > 0 ? Math.round(totalDurationMs / sessions.length) : 0,
+      totalSteps,
+      totalToolCalls,
+      failedToolCalls,
+      usage: totalUsage,
+      byWorkflow,
+      byModel,
+    };
+  }
+
+  async delete(runIdOrPrefix: string): Promise<SessionSummary> {
+    if (!runIdOrPrefix.trim()) throw new Error("Informe um ID de sessão.");
+    return this.enqueue(async () => {
+      const current = await this.readIndexUnsafe();
+      const lower = runIdOrPrefix.trim().toLowerCase();
+      const exact = current.find((s) => s.runId === runIdOrPrefix.trim());
+      let target = exact;
+      if (!target) {
+        const matches = current.filter((s) => {
+          const id = s.runId.toLowerCase();
+          const short = id.startsWith("run-") ? id.slice(4) : id;
+          return id.startsWith(lower) || short.startsWith(lower);
+        });
+        if (matches.length > 1) {
+          throw new Error(
+            `Prefixo de sessão ambíguo "${runIdOrPrefix}": corresponde a ${matches
+              .slice(0, 5)
+              .map((m) => m.runId)
+              .join(", ")}.`,
+          );
+        }
+        target = matches[0];
+      }
+      if (!target) {
+        throw new Error(`Sessão "${runIdOrPrefix}" não encontrada no histórico.`);
+      }
+
+      await rm(this.sessionFilePath(target.runId), { force: true });
+      const next = current.filter((s) => s.runId !== target.runId);
+      await this.atomicWriteJson(this.indexPath, {
+        version: SESSION_RECORD_VERSION,
+        sessions: next,
+      } satisfies SessionIndexFile);
+      return target;
+    });
+  }
+
+  async prune(options: PruneSessionsOptions = {}): Promise<{
+    removed: SessionSummary[];
+    remaining: number;
+  }> {
+    return this.enqueue(async () => {
+      const current = await this.readIndexUnsafe();
+      const targetDir =
+        !options.all && options.workingDirectory
+          ? normalizeWorkingDirectory(options.workingDirectory)
+          : undefined;
+      const cutoffMs =
+        typeof options.olderThanDays === "number" && options.olderThanDays >= 0
+          ? Date.now() - options.olderThanDays * 24 * 60 * 60 * 1000
+          : undefined;
+
+      const scoped = current.filter(
+        (s) => (!targetDir || normalizeWorkingDirectory(s.workingDirectory) === targetDir) &&
+          (!options.simulatedOnly || s.simulated),
+      );
+      scoped.sort((a, b) => parseTimestampMs(b.startedAt) - parseTimestampMs(a.startedAt));
+
+      const toRemoveIds = new Set<string>();
+      scoped.forEach((s, idx) => {
+        const exceedsKeep = typeof options.keep === "number" && idx >= options.keep;
+        const exceedsAge = cutoffMs !== undefined && parseTimestampMs(s.startedAt) < cutoffMs;
+        const removeAll =
+          options.keep === undefined && options.olderThanDays === undefined;
+        if (removeAll || exceedsKeep || exceedsAge) {
+          toRemoveIds.add(s.runId);
+        }
+      });
+
+      const removed: SessionSummary[] = [];
+      const kept: SessionSummary[] = [];
+      for (const item of current) {
+        if (toRemoveIds.has(item.runId)) {
+          await rm(this.sessionFilePath(item.runId), { force: true });
+          removed.push(item);
+        } else {
+          kept.push(item);
+        }
+      }
+
+      await this.atomicWriteJson(this.indexPath, {
+        version: SESSION_RECORD_VERSION,
+        sessions: kept,
+      } satisfies SessionIndexFile);
+
+      return { removed, remaining: kept.length };
+    });
+  }
+}

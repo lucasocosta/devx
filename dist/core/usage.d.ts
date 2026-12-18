@@ -10,6 +10,7 @@ export interface UsageRecordInput {
 }
 export declare function createEmptyUsageMetrics(): UsageMetrics;
 export declare function accumulateUsage(current: UsageMetrics, record: UsageRecordInput): UsageMetrics;
+export declare function mergeUsageMetrics(a: UsageMetrics, b: UsageMetrics): UsageMetrics;
 export declare function formatPtBrNumber(value: number, decimals: number): string;
 export declare function formatAiCreditsNumber(credits: number): string;
 export declare function formatCompactTokens(tokens: number): string;

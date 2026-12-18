@@ -1,18 +1,29 @@
 #!/usr/bin/env node
-import { type ReasoningEffort, type TaskComplexity } from "./index.js";
+import { type ReasoningEffort, type TaskComplexity, type WorkflowRunState } from "./index.js";
 export interface ParsedCliArgs {
-    command: "tui" | "run" | "list" | "validate" | "models" | "workflow" | "help";
+    command: "tui" | "run" | "list" | "validate" | "models" | "workflow" | "history" | "resume" | "help";
     subArgs?: string[];
     task?: string;
+    resumeTarget?: string;
     workflowId?: string;
     complexity?: TaskComplexity;
     model?: string;
     effort?: ReasoningEffort | "auto";
     cwd: string;
+    explicitCwd?: boolean;
     mock: boolean;
     headless: boolean;
     autoApprove: boolean;
     force: boolean;
+    all: boolean;
+    json: boolean;
+    includeSimulated: boolean;
+    realOnly: boolean;
+    limit?: number;
+    days?: number;
+    keep?: number;
+    olderThanDays?: number;
+    statusFilter?: WorkflowRunState["status"];
     initialArtifacts?: Record<string, string>;
     fromStage?: string;
     recordPath?: string;

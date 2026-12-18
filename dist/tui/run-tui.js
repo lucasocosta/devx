@@ -61,7 +61,7 @@ export async function runHarnessTui(options) {
     const stayOpen = options.interactiveLoop ?? !options.runOptions.task;
     let resolvedState;
     let failure;
-    await renderTui((finish) => _jsx(HarnessApp, { engine: options.engine, runOptions: options.runOptions, runtimeName: options.runtimeName, sandboxKind: options.sandboxKind, availableWorkflows: options.availableWorkflows, availableAgentsCount: options.availableAgentsCount, availableSkillsCount: options.availableSkillsCount, availableModels: options.availableModels, loadModels: options.loadModels, onSaveDefaultModel: options.onSaveDefaultModel, interactiveLoop: stayOpen, fullScreen: useFullScreen, onComplete: (state) => {
+    await renderTui((finish) => _jsx(HarnessApp, { engine: options.engine, sessionStore: options.sessionStore, runOptions: options.runOptions, runtimeName: options.runtimeName, sandboxKind: options.sandboxKind, availableWorkflows: options.availableWorkflows, availableAgentsCount: options.availableAgentsCount, availableSkillsCount: options.availableSkillsCount, availableModels: options.availableModels, loadModels: options.loadModels, onSaveDefaultModel: options.onSaveDefaultModel, interactiveLoop: stayOpen, fullScreen: useFullScreen, onComplete: (state) => {
             failure = undefined;
             resolvedState = state;
             if (!stayOpen)

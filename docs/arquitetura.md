@@ -66,6 +66,7 @@ Desde a **`v0.4.0`**, o `devx` separa claramente o **catálogo global da máquin
 | **Built-ins do `devx`** | `<pacote>/workflows/<id>/`, `agents/`, `skills/`, `tools/` | 5 workflows padrão (`quick-fix`, `feature`, `architecture`, `sdd`, `verify-and-test`) e agentes/skills base |
 | **Store global** | `~/.devx/store/<id>@<hash>/` + `~/.devx/workflows.lock.toml` | Workflows auto-contidos instalados via `devx workflow add` e suas dependências versionadas |
 | **Config global** | `~/.devx/config.toml` | Modelo padrão, `reasoning_effort` e servidores MCP globais |
+| **Histórico global** | `~/.devx/sessions/` | Histórico de sessões (`index.json` + `<runId>.json`) com passos, artefatos e métricas de gastos |
 | **Config do projeto** | `<cwd>/.devx/config.toml` | Overrides de modelo/effort e servidores MCP específicos deste repositório |
 | **Artefatos do projeto** | `<cwd>/.devx/specs/<slug>/` | Artefatos gerados durante a execução (ex.: `spec.md`, `plan.md`, `tasks.md`) |
 
@@ -94,6 +95,7 @@ A TUI roda em tela cheia (*alternate screen buffer*) e restaura o terminal autom
 | Atalho / Ação | O que faz |
 | --- | --- |
 | `Ctrl+P` | Abre o seletor de modelo e nível de raciocínio (`↑/↓` modelo, `←/→` effort, `Enter` salva, `Espaço` aplica só na próxima execução) |
+| `Ctrl+L` | Abre o **Histórico de Sessões e Métricas** (inspecionar sessões passadas, ver gastos agregados, excluir ou retomar com `r` / `Ctrl+R`) |
 | `Tab` | Na tela inicial: troca o workflow. Em execução: alterna entre `Atividade` e `Artefatos` |
 | `↑` / `↓` / `PgUp` / `PgDn` | Seleciona etapas/ações e rola o feed, artefatos ou modal |
 | `Enter` (no feed, com o campo de mensagem vazio) | Expande ou recolhe o accordion da etapa ou os detalhes da chamada |
@@ -125,3 +127,14 @@ A TUI roda em tela cheia (*alternate screen buffer*) e restaura o terminal autom
 | `devx list` | Lista workflows built-in e instalados, agentes/skills base e servidores MCP |
 | `devx validate` | Valida workflows, referências e definições de ferramentas e MCP usadas pelos agentes principais e etapas |
 | `devx models` | Lista modelos disponíveis e configuração ativa de modelo/effort |
+| `devx history [list \| show \| stats \| delete \| prune]` | Consulta histórico de sessões e métricas de gastos (`~/.devx/sessions/`, filtrado pelo projeto ou `--all`) |
+| `devx resume <runId>` | Retoma a primeira etapa pendente ou reexecuta a etapa indicada por `--from-stage` |
+
+
+### Persistência e retomada de sessões
+
+O `SessionRecorder` começa em `workflow.started`. Erros de configuração anteriores a esse evento não geram sessões. Cada execução grava um arquivo JSON local com permissões `0600`. A fila agrupa eventos enquanto há uma gravação em andamento. Uma trava de arquivo serializa alterações entre processos e cada arquivo é publicado por renomeação atômica. Os registros individuais permitem reconstruir o índice, inclusive após interrupção entre duas gravações. O motor aguarda a gravação final antes de notificar os assinantes de `workflow.completed`. Uma falha de gravação gera um aviso sem interromper o workflow. A API aceita `sessionStore: null` no harness ou `recordHistory: false` em uma execução.
+
+As métricas somam o uso registrado por sessão e por modelo. O par `sourceSessionId` e `usageId` identifica chamadas repetidas. A taxa de sucesso considera apenas sessões concluídas, abortadas ou com falha. Gravações reais com `--record` entram nos totais. Simulações com `--mock` e reproduções com `--replay` exigem `history stats --include-simulated`.
+
+A retomada cria uma sessão com `resumedFromRunId`. O plano reaproveita entradas pré-carregadas e saídas das etapas anteriores. Arquivos válidos no projeto têm preferência sobre a cópia do histórico. Uma cópia truncada exige substituição por `--artifact` se o arquivo não estiver disponível. A TUI permite consultar outros projetos e restringe a retomada ao projeto aberto. A CLI usa o diretório original ou `--cwd` para um projeto movido. A listagem e as métricas também estão disponíveis por `devx sessions`.

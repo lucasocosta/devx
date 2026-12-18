@@ -36,6 +36,7 @@ export interface ComposeViewProps {
   initialArtifacts?: Record<string, string | { path?: string; content?: string }>;
   fromStage?: string;
   workingDirectory?: string;
+  hasHistory?: boolean;
 }
 
 export const ComposeView: React.FC<ComposeViewProps> = ({
@@ -54,6 +55,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   initialArtifacts,
   fromStage,
   workingDirectory,
+  hasHistory = false,
 }) => {
   const matchedWorkflow =
     selectedWorkflowChoice !== "auto"
@@ -231,6 +233,11 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
           <Text>
             <Text bold color="magenta">[Ctrl+P]</Text> <Text dimColor>Modelo</Text>
           </Text>
+          {hasHistory ? (
+            <Text>
+              <Text bold color="cyan">[Ctrl+L]</Text> <Text dimColor>Histórico</Text>
+            </Text>
+          ) : null}
           <Text>
             <Text bold color="cyan">[Esc]</Text> <Text dimColor>Sair</Text>
           </Text>

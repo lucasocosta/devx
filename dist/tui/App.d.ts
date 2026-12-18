@@ -1,12 +1,14 @@
 import React from "react";
 import type { ReasoningEffort } from "../core/schemas.js";
 import type { WorkflowEngine, WorkflowRunOptions } from "../core/workflow-engine.js";
+import { type SessionStore } from "../core/session-store.js";
 import type { WorkflowRunState } from "../core/types.js";
 import type { RuntimeModelInfo } from "../runtime/agent-runtime.js";
 import { type TuiWorkflowStagePreview, type TuiWorkflowSummary } from "./components/ComposeView.js";
 export type { TuiWorkflowStagePreview, TuiWorkflowSummary };
 export interface HarnessAppProps {
     engine: WorkflowEngine;
+    sessionStore?: SessionStore;
     runOptions: Omit<WorkflowRunOptions, "approvalHandler" | "task"> & {
         task?: string;
     };

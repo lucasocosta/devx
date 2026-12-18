@@ -1,0 +1,251 @@
+import path from "node:path";
+import { complexityLabels, decisionLabels, statusLabels } from "./labels.js";
+import { formatAiCreditsBadge, formatCompactTokens, formatUsageDetails } from "./usage.js";
+export function formatSessionDuration(ms) {
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0)
+        return "-";
+    if (ms < 1_000)
+        return `${Math.round(ms)}ms`;
+    const totalSeconds = Math.round(ms / 1_000);
+    if (totalSeconds < 60) {
+        const tenths = Math.round(ms / 100) / 10;
+        return `${String(tenths).replace(".", ",")}s`;
+    }
+    const hours = Math.floor(totalSeconds / 3_600);
+    const mins = Math.floor((totalSeconds % 3_600) / 60);
+    const secs = totalSeconds % 60;
+    if (hours > 0) {
+        return `${hours}h${String(mins).padStart(2, "0")}m`;
+    }
+    return `${mins}m${String(secs).padStart(2, "0")}s`;
+}
+export function formatSessionShortDate(iso) {
+    if (!iso)
+        return "--/-- --:--";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime()))
+        return "--/-- --:--";
+    const dd = String(d.getDate()).padStart(2, "0");
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const hh = String(d.getHours()).padStart(2, "0");
+    const min = String(d.getMinutes()).padStart(2, "0");
+    return `${dd}/${mm} ${hh}:${min}`;
+}
+export function formatSessionFullDate(iso) {
+    if (!iso)
+        return "-";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime()))
+        return iso;
+    const dd = String(d.getDate()).padStart(2, "0");
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const yyyy = d.getFullYear();
+    const hh = String(d.getHours()).padStart(2, "0");
+    const min = String(d.getMinutes()).padStart(2, "0");
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    return `${dd}/${mm}/${yyyy} ${hh}:${min}:${ss}`;
+}
+export function sessionStatusIcon(status) {
+    switch (status) {
+        case "completed":
+        case "passed":
+            return "✓";
+        case "failed":
+        case "aborted":
+            return "✗";
+        case "running":
+            return "●";
+        case "awaiting_approval":
+            return "?";
+        case "skipped":
+            return "↷";
+        default:
+            return "○";
+    }
+}
+export function truncateSingleLine(text, maxLen) {
+    const clean = text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "").replace(/\s+/g, " ").trim();
+    if (clean.length <= maxLen)
+        return clean;
+    return `${clean.slice(0, Math.max(1, maxLen - 3))}...`;
+}
+function terminalLines(lines) {
+    return lines.join("\n").replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, "");
+}
+export function formatSessionListCli(sessions, options) {
+    const lines = [`Histórico de sessões (${options.scopeLabel}):`];
+    if (sessions.length === 0) {
+        lines.push("  (nenhuma sessão registrada)");
+        return terminalLines(lines);
+    }
+    for (const s of sessions) {
+        const icon = sessionStatusIcon(s.status);
+        const statusText = statusLabels[s.status] ?? s.status;
+        const when = formatSessionShortDate(s.startedAt);
+        const stagesText = `${s.completedStages}/${s.totalStages} etapas`;
+        const dur = formatSessionDuration(s.durationMs);
+        const cost = formatAiCreditsBadge(s.usage);
+        const tags = [];
+        if (s.simulated)
+            tags.push(s.runtimeName.startsWith("mock") ? "mock" : "replay");
+        if (s.resumableFromStage)
+            tags.push(`retomável:${s.resumableFromStage}`);
+        if (s.resumedFromRunId)
+            tags.push(`de:${s.resumedFromRunId}`);
+        const tagStr = tags.length > 0 ? ` [${tags.join(" · ")}]` : "";
+        const projectStr = options.showProject ? ` · ${path.basename(s.workingDirectory)}` : "";
+        lines.push(`  ${icon} ${s.runId}  ${when}  ${s.workflowId.padEnd(15)} ${statusText.padEnd(10)} ${stagesText.padEnd(12)} ${dur.padEnd(8)} ${cost}${projectStr}${tagStr}`);
+        lines.push(`      ${truncateSingleLine(s.task, 100)}`);
+    }
+    return terminalLines(lines);
+}
+export function formatSessionDetailCli(session) {
+    const lines = [];
+    const icon = sessionStatusIcon(session.status);
+    const statusText = statusLabels[session.status] ?? session.status;
+    lines.push(`Sessão ${session.runId} — ${icon} ${statusText}`);
+    lines.push(`  Workflow:   ${session.workflowName} (${session.workflowId}) · complexidade ${complexityLabels[session.complexity]}`);
+    lines.push(`  Projeto:    ${session.workingDirectory}`);
+    lines.push(`  Runtime:    ${session.runtimeName}/${session.sandboxKind}${session.simulated ? " (simulado)" : ""}`);
+    if (session.resumedFromRunId) {
+        lines.push(`  Retomada:   a partir de ${session.resumedFromRunId}`);
+    }
+    lines.push(`  Período:    ${formatSessionFullDate(session.startedAt)} → ${formatSessionFullDate(session.finishedAt)} (${formatSessionDuration(session.durationMs)})`);
+    lines.push(`  Tarefa:     ${truncateSingleLine(session.task, 240)}`);
+    lines.push("\nMétricas de uso e gastos:");
+    lines.push(`  Total:      ${formatUsageDetails(session.usage)}`);
+    if (session.modelsUsed.length > 0) {
+        lines.push(`  Modelos:    ${session.modelsUsed.join(", ")}`);
+    }
+    const modelEntries = Object.entries(session.usageByModel);
+    if (modelEntries.length > 0) {
+        lines.push("  Por modelo:");
+        for (const [model, usage] of modelEntries) {
+            lines.push(`    - ${model}: ${formatUsageDetails(usage)}`);
+        }
+    }
+    lines.push(`\nPassos executados (${session.stageRuns.length}):`);
+    if (session.stageRuns.length === 0) {
+        lines.push("  (nenhum passo executado)");
+    }
+    else {
+        for (const st of session.stageRuns) {
+            const stIcon = sessionStatusIcon(st.status);
+            const stStatus = statusLabels[st.status] ?? st.status;
+            const dur = formatSessionDuration(st.durationMs);
+            const meta = [];
+            if (st.stageKind && st.stageKind !== "agent")
+                meta.push(st.stageKind);
+            else
+                meta.push(`agente=${st.agentId}`);
+            if (st.model)
+                meta.push(`modelo=${st.model}${st.reasoningEffort ? ` (${st.reasoningEffort})` : ""}`);
+            if (st.attempt > 1)
+                meta.push(`tentativa ${st.attempt}`);
+            if (st.usage.calls > 0)
+                meta.push(formatAiCreditsBadge(st.usage));
+            if (st.toolCounts.total > 0) {
+                meta.push(`${st.toolCounts.total} ${st.toolCounts.total === 1 ? "ferramenta" : "ferramentas"}${st.toolCounts.error > 0 ? ` (${st.toolCounts.error} erro)` : ""}`);
+            }
+            if (st.contextWindow && st.contextWindow.tokenLimit > 0) {
+                const pct = Math.round((st.contextWindow.currentTokens / st.contextWindow.tokenLimit) * 100);
+                meta.push(`ctx ${pct}%`);
+            }
+            if (st.compactions && st.compactions > 0) {
+                meta.push(`${st.compactions} compactações`);
+            }
+            const indent = st.parentStageKey ? "    " : "  ";
+            lines.push(`${indent}${stIcon} ${st.stageTitle} (${st.stageId}) · ${stStatus} · ${dur}`);
+            lines.push(`${indent}    ${meta.join(" · ")}`);
+            if (st.loadedSkills.length > 0 || st.invokedSkills.length > 0) {
+                const skills = Array.from(new Set([...st.loadedSkills.map((s) => s.id), ...st.invokedSkills]));
+                lines.push(`${indent}    skills: ${skills.join(", ")}`);
+            }
+            if (st.tools.length > 0) {
+                const previewTools = st.tools.slice(0, 8);
+                for (const tool of previewTools) {
+                    const tIcon = tool.status === "ok" ? "✓" : tool.status === "error" ? "✗" : "●";
+                    const target = tool.displayCommand ?? tool.argsSummary ?? "";
+                    const tDur = tool.durationMs !== undefined ? ` (${formatSessionDuration(tool.durationMs)})` : "";
+                    lines.push(`${indent}    ${tIcon} ${tool.toolName}${target ? `: ${truncateSingleLine(target, 70)}` : ""}${tDur}`);
+                }
+                const hidden = st.tools.length - previewTools.length + (st.omittedTools ?? 0);
+                if (hidden > 0) {
+                    lines.push(`${indent}    ... +${hidden} chamadas de ferramentas`);
+                }
+            }
+            if (st.error) {
+                lines.push(`${indent}    Erro: ${truncateSingleLine(st.error, 140)}`);
+            }
+            else if (st.outputSummary) {
+                lines.push(`${indent}    Saída: ${st.outputSummary}`);
+            }
+        }
+    }
+    if (session.decisions.length > 0) {
+        lines.push(`\nDecisões de aprovação (${session.decisions.length}):`);
+        for (const d of session.decisions) {
+            lines.push(`  - ${d.stageId}: ${decisionLabels[d.action] ?? d.action}${d.feedback ? ` (${truncateSingleLine(d.feedback, 80)})` : ""}`);
+        }
+    }
+    if (session.interventions.length > 0) {
+        lines.push(`\nIntervenções do desenvolvedor (${session.interventions.length}):`);
+        for (const iv of session.interventions) {
+            lines.push(`  - ${iv.stageId ? `[${iv.stageId}] ` : ""}${truncateSingleLine(iv.message, 120)}`);
+        }
+    }
+    const artifactEntries = Object.values(session.artifactRecords);
+    if (artifactEntries.length > 0) {
+        lines.push(`\nArtefatos (${artifactEntries.length}):`);
+        for (const a of artifactEntries) {
+            const loc = a.relativePath ?? a.path ?? "(em memória)";
+            lines.push(`  - ${a.key}: ${loc} [${a.source}]`);
+        }
+    }
+    if (session.error) {
+        lines.push(`\nErro final: ${session.error}`);
+    }
+    if (session.resumePoint) {
+        lines.push(`\nRetomada disponível: ${session.resumePoint.reason} → execute \`devx resume ${session.runId}\``);
+    }
+    return terminalLines(lines);
+}
+export function formatSessionStatsCli(stats, scopeLabel) {
+    const lines = [`Métricas de sessões (${scopeLabel}):`];
+    if (stats.totalSessions === 0) {
+        lines.push("  Nenhuma sessão encontrada para os filtros informados.");
+        if (stats.excludedSimulatedCount > 0) {
+            lines.push(`  Nota: ${stats.excludedSimulatedCount} ${stats.excludedSimulatedCount === 1 ? "sessão simulada foi ignorada" : "sessões simuladas foram ignoradas"} (--mock / --replay). Use --include-simulated para incluí-las.`);
+        }
+        return terminalLines(lines);
+    }
+    const completed = stats.byStatus.completed ?? 0;
+    const failed = stats.byStatus.failed ?? 0;
+    const aborted = stats.byStatus.aborted ?? 0;
+    const running = (stats.byStatus.running ?? 0) + (stats.byStatus.awaiting_approval ?? 0);
+    lines.push(`  Sessões:       ${stats.totalSessions} (✓ ${completed} concluídas · ✗ ${failed} falharam · ✗ ${aborted} abortadas${running > 0 ? ` · ● ${running} em andamento` : ""})`);
+    lines.push(`  Taxa de êxito:  ${String(stats.successRate).replace(".", ",")}%`);
+    lines.push(`  Tempo total:   ${formatSessionDuration(stats.totalDurationMs)} (média ${formatSessionDuration(stats.averageDurationMs)}/sessão)`);
+    lines.push(`  Atividade:     ${stats.totalSteps} etapas · ${stats.totalToolCalls} ferramentas${stats.failedToolCalls > 0 ? ` (${stats.failedToolCalls} erros)` : ""}`);
+    lines.push(`  Gastos totais: ${formatUsageDetails(stats.usage)}`);
+    if (stats.byWorkflow.length > 0) {
+        lines.push("\nPor workflow:");
+        for (const wf of stats.byWorkflow) {
+            const finished = wf.completed + wf.failed + wf.aborted;
+            const rate = finished > 0 ? Math.round((wf.completed / finished) * 100) : 0;
+            lines.push(`  - ${wf.workflowId.padEnd(16)} ${String(wf.sessions).padStart(3)} sessões · ${rate}% ok · ${formatSessionDuration(wf.durationMs).padEnd(8)} · ${formatAiCreditsBadge(wf.usage)}`);
+        }
+    }
+    if (stats.byModel.length > 0) {
+        lines.push("\nPor modelo:");
+        for (const m of stats.byModel) {
+            const totalTok = m.usage.inputTokens + m.usage.outputTokens;
+            lines.push(`  - ${m.model.padEnd(24)} ${String(m.usage.calls).padStart(4)} chamadas · ${formatAiCreditsBadge(m.usage)} · ${formatCompactTokens(totalTok)} tok`);
+        }
+    }
+    if (stats.excludedSimulatedCount > 0) {
+        lines.push(`\nNota: ${stats.excludedSimulatedCount} ${stats.excludedSimulatedCount === 1 ? "sessão simulada ignorada" : "sessões simuladas ignoradas"} (--mock / --replay). Use --include-simulated para incluí-las.`);
+    }
+    return terminalLines(lines);
+}
+//# sourceMappingURL=session-format.js.map

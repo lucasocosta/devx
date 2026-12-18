@@ -33,7 +33,7 @@ Para instalar uma versão específica, atualizar ou remover:
 
 ```bash
 # Fixar uma versão específica:
-npm install -g https://github.com/lucasocosta/devx/releases/download/v0.4.0/devx.tgz
+npm install -g https://github.com/lucasocosta/devx/releases/download/v0.5.0/devx.tgz
 
 # Atualizar para a versão mais recente:
 npm install -g https://github.com/lucasocosta/devx/releases/latest/download/devx.tgz
@@ -93,6 +93,7 @@ npm link                 # opcional: aponta o comando global `devx` para este re
   - **Canal interativo fixo** na base para enviar ajustes/orientações ao agente ao vivo durante a execução (`Enter`).
   - **Gates HITL** com leitura completa com scroll, revisão inline (`[r]`), aprovação (`[a/Enter]`), pular (`[s]`) e abortar (`[q]`).
   - **Seletor de Modelo interativo** (`[Ctrl+P]`) na tela inicial com persistência em `.devx/config.toml` e suporte a modelos por papel (`[agent_models]`).
+  - **Histórico de Sessões e Métricas (`[Ctrl+L]`, `devx history`, `devx resume`)**: salva automaticamente cada execução em `~/.devx/sessions/` com passos, ferramentas, artefatos, janela de contexto e métricas de gastos por etapa/modelo, permite reabrir sessões passadas na TUI e retomar execuções que falharam ou foram abortadas.
 - **Arquitetura Extensível**: pronta para sandboxes isolados em Kubernetes (`src/sandbox/kubernetes-sandbox.ts`) e integrações GitLab/Jira (`src/integrations/provider.ts`).
 
 ## Uso
@@ -142,10 +143,28 @@ devx run "Adicionar exportação CSV nos relatórios" --mock
 # Modo headless para CI / scripts
 devx run "Corrigir typo no README" --mock --headless --auto-approve
 
+# Histórico de sessões, métricas de gastos e retomada
+devx history                        # lista sessões do projeto atual (use --all para todos)
+devx history show <runId>           # detalha passos, ferramentas, artefatos e gastos
+devx history stats [--all]          # métricas consolidadas (créditos, tokens, modelos, sucesso)
+devx history delete <runId>         # exclui uma sessão pelo ID ou prefixo único
+devx history prune --keep 20        # limpa sessões antigas
+devx resume <runId>                 # retoma sessão que falhou/abortou a partir da etapa pendente
+
 # Gravar sessão real em cassette e reproduzir offline em ms
 devx run "Corrigir typo no README" --record .devx/cassettes/quick-fix.json
 devx run "Corrigir typo no README" --replay .devx/cassettes/quick-fix.json
 ```
+
+### Histórico e retomada
+
+`devx sessions` é um alias de `devx history`. A lista mostra as 20 sessões mais recentes do projeto. Use `--limit N`, `--status` ou `--real-only` para ajustar a lista. Tanto a lista quanto `stats` aceitam `--days N`, `--workflow ID` e `--all`. As métricas ignoram `--mock` e `--replay` por padrão. Use `--include-simulated` para incluí-los. Os subcomandos de consulta e limpeza aceitam `--json`.
+
+Na TUI interativa, abra o histórico com **Ctrl+L** antes ou depois de uma execução. Use **Tab** para alternar entre sessões e métricas, **a** para mudar o escopo e **m** para incluir simulações nas métricas. **Enter** abre a sessão, **r** retoma a etapa pendente e **Ctrl+R** retoma durante a inspeção. Para excluir, pressione **d** e confirme com **d**, **s** ou **Enter**. **Esc** cancela a confirmação ou fecha a janela.
+
+`devx resume <runId>` aceita um prefixo único e cria outra execução. Para reexecutar uma sessão concluída, informe `--from-stage <etapa>`. Se o projeto mudou de lugar, use `--cwd <diretório>`. Para substituir um artefato, use `--artifact chave=caminho`. Confira se a execução anterior parou antes de retomar uma sessão marcada como em andamento.
+
+**Atenção** — O histórico pode conter tarefas, saídas de ferramentas e artefatos sensíveis. `history prune` sem critérios remove todas as sessões do projeto. Com `--all`, a limpeza abrange todos os projetos. Use `--keep N` para preservar as N mais recentes ou `--older-than D` para excluir as anteriores a D dias. Ao combinar os critérios, basta atender a um deles para a sessão ser excluída.
 
 ### Modelo e nível de raciocínio
 

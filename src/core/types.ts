@@ -116,6 +116,7 @@ export interface UsageMetrics {
 
 export interface WorkflowRunState {
   runId: string;
+  resumedFromRunId?: string;
   task: string;
   workflowId: string;
   workflowName: string;
@@ -138,6 +139,10 @@ export type HarnessEvent =
       type: "workflow.started";
       timestamp: string;
       runId: string;
+      resumedFromRunId?: string;
+      workingDirectory?: string;
+      runtimeName?: string;
+      sandboxKind?: string;
       workflowId: string;
       workflowName: string;
       complexity: TaskComplexity;
