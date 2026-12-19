@@ -1,0 +1,363 @@
+# Referência de Schema e Exemplos do `devx`
+
+Esta referência resume o contrato validado por `src/core/schemas.ts`, `src/core/skill-registry.ts` e `src/core/workflow-store.ts` no `devx`.
+
+---
+
+## 1. Manifesto `workflow.toml`
+
+### Campos raiz
+| Campo | Tipo | Obrigatório | Observações |
+| --- | --- | --- | --- |
+| `id` | string (`kebab-case`, 1–64 caracteres, primeiro alfanumérico) | sim | Não pode usar nomes reservados (`__proto__`, `constructor`, `prototype`, nomes reservados Windows) nem IDs built-in em pacotes externos (`architecture`, `feature`, `quick-fix`, `sdd`, `verify-and-test`, `workflow-author`) |
+| `name` | string | sim | Nome legível exibido na CLI e na TUI |
+| `description` | string | sim | Resumo claro do propósito do workflow |
+| `version` | string | não (`"1.0"`) | Versão semântica recomendada (ex.: `"1.0.0"`) |
+| `default_model` | string | não | Modelo padrão sugerido para este workflow |
+| `default_reasoning_effort` | `"low" \| "medium" \| "high" \| "xhigh"` | não | Esforço de raciocínio padrão |
+| `[artifacts]` | tabela `{ dir }` | não | Base em disco se houver `[artifacts]`, saída com caminho ou `mode = "file"` na árvore. Caso contrário, o fluxo pode ficar em memória. Padrão `.devx/specs/{{run_slug}}` |
+| `[routing]` | tabela `{ complexities, keywords?, priority? }` | não | **Omitir torna o workflow manual / sub-workflow** (não entra no roteamento `auto`). `complexities`: subconjunto não-vazio de `["simple", "standard", "complex"]` |
+| `[dependencies]` | mapa `<id> = "<origem>"` | não (`{}`) | Dependências de sub-workflows (`"builtin:verify-and-test"`, `"github:org/repo//sub#v1.0.0"`, `"../outro-workflow"` em origem local). Chave deve coincidir com o `id` externo (aliases permitidos para `builtin:<id>`) |
+| `[[stages]]` | array (mín. 1) | sim | Lista ordenada de etapas |
+
+### Campos de `[[stages]]`
+- **Comuns**:
+  - `id` (`kebab-case`, único no workflow), `title`, `description?`, `kind` (`"agent"` padrão | `"script"` | `"workflow"`).
+  - `gate` (`"none"` padrão | `"approval"`), `gate_message?`.
+  - `optional` (`false` padrão), `optional_default` (`"run" | "skip"`, padrão `"skip"`, só com `optional = true`), `optional_message` (string não vazia, só com `optional = true`).
+  - `max_attempts` (inteiro 1–10, padrão `2`), `on_fail?` (ID de etapa existente), `on_reject?` (ID de etapa existente), `when_complexity?` (`("simple" | "standard" | "complex")[]`).
+  - `artifact_key?` (legado para `agent`/`script`, proibido em `workflow`).
+  - `[[stages.inputs]]`: `{ key, as?, inject = "inline" | "path", required = true | false, label? }` (`as` só em `kind = "workflow"`).
+  - `[[stages.outputs]]`: `{ key, from?, path?, mode = "capture" | "file", required = true | false, required_sections = [], description? }` (`from` só em `kind = "workflow"`; no máximo 1 saída `mode = "capture"` em `agent`/`script`).
+  - `[[stages.before]]` e `[[stages.after]]`: `{ name, command? | script?, args = [], timeout_ms?, env = [] }` (exatamente um entre `command` ou `script`; `name` único por fase).
+- **Exclusivos de `kind = "agent"`**:
+  - `agent` (obrigatório), `prompt_template` (obrigatório), `subagents = []`, `skills = []`, `optional_skills = []`, `custom_tools = []`, `mcp_servers = []`, `model?`, `reasoning_effort?`.
+- **Exclusivos de `kind = "script"`**:
+  - `command` (`string[]`) **ou** `script` (caminho relativo à pasta do workflow), `args = []`, `timeout_ms?` (máx. `3600000`), `env = []`.
+- **Exclusivos de `kind = "workflow"`**:
+  - `workflow` (obrigatório), `gates` (`"inherit"` padrão | `"skip"`).
+
+### Placeholders em `prompt_template`
+- `{{task}}` — tarefa informada pelo usuário
+- `{{workflow_name}}` — nome do workflow
+- `{{complexity}}` — `simple`, `standard` ou `complex`
+- `{{artifacts_dir}}` — diretório relativo de artefatos da execução
+- `{{artifacts.<chave>}}` — conteúdo de artefato anterior
+- `{{artifact_paths.<chave>}}` — caminho relativo em disco de artefato salvo
+- `{{feedback}}` — feedback de rejeição no gate, falha de verificação/hook ou orientação do pré-gate opcional
+- `{{interventions}}` — orientações enviadas ao vivo durante a execução
+
+O motor injeta as entradas disponíveis sem marcador explícito. Para `path` sem arquivo, injeta o conteúdo. Anexa instruções de saída para arquivos e seções ausentes no prompt, além de feedback e intervenções não interpolados. Não escreva marcadores literalmente para documentá-los em prompts, pois serão substituídos.
+
+### Contratos e execução
+
+- Em TOML, declare os campos raiz antes de abrir tabelas e os campos da etapa antes de `[[stages.inputs]]`, `[[stages.outputs]]` ou hooks. Campos desconhecidos podem ser descartados. Use IDs iguais aos nomes dos arquivos de agentes e tools (sem extensão) e ao diretório da skill. Evite `auto` como ID de workflow por causa do seletor da TUI. Não use espaço, controle ou `=` em IDs de modelos.
+- Chaves de artefatos, inclusive `as` e `from`, seguem `[A-Za-z0-9_-]+`, exceto `__proto__`. Entradas e saídas são obrigatórias por padrão. Cada entrada obrigatória precisa de conteúdo não vazio de um produtor anterior, do pai ou de `--artifact chave=caminho`. Se a produção depender de etapa opcional, saída facultativa ou `when_complexity`, use `required = false` ou garanta produção para cada complexidade do consumidor.
+- Em uma etapa, não repita chaves de saída nem destinos de entrada do filho. Sem `outputs`, use `artifact_key` para capturar a resposta ou stdout. O agente também captura pelo ID da etapa na falta de `artifact_key`. Com `outputs`, `capture` é o padrão. Para `file` o executor precisa criar o arquivo. Um agente somente leitura deve usar captura. Escreva `required_sections` como linhas completas, incluindo os sinais de título Markdown, fora de blocos de código.
+- Caminhos de artefatos são relativos ao projeto, sem `..`, links, nomes Windows reservados ou componentes terminados em ponto ou espaço. Use caminhos distintos. Em disco, a saída sem caminho usa `{{artifacts_dir}}/<chave>.md`. Nos caminhos aceitam-se `{{run_slug}}`, `{{run_id}}`, `{{workflow_id}}` e, nas saídas, `{{stage_id}}` e `{{artifacts_dir}}`. O filho usa uma subpasta isolada em `.calls/`.
+- Em pacotes instalados, declare cada filho externo em `[dependencies]` mesmo se já instalado. A chave usada em `workflow` deve apontar para o ID real do externo ou um alias de `builtin:<id>`. Caminhos locais são relativos à origem local do pacote pai e não aceitam `#ref`. Dependências de origem Git não podem usar caminhos locais. Não inclua credenciais. Evite ciclos, respeite até cinco chamadas aninhadas abaixo da raiz e 64 nós externos no grafo de instalação.
+- Só entradas declaradas são repassadas ao filho, com destino `as` ou a mesma chave. O filho controla a injeção no próprio prompt. Exporte via `from` ou mesma chave. Só vale artefato produzido pelo filho, não mera entrada repassada. Para saídas condicionais, use exportação opcional salvo garantia em todas as complexidades relevantes. Use `capture` para exportar.
+- `optional` decide antes da execução. `gate = "approval"` solicita aprovação depois do sucesso. `gates = "skip"` ignora gates internos do filho, mantendo o gate do contêiner. Com gates ignorados ou `-y`, vale `optional_default`. As opções repetíveis `--run-optional` e `--skip-optional` valem para etapas da raiz e não se combinam para o mesmo ID.
+- Reserve tentativas na etapa que falha ou é rejeitada, no destino e no percurso de volta. `on_fail` requer tentativas restantes na origem. `on_reject` atua na revisão pelo usuário. O limite global padrão é de 20 execuções, incluindo novas tentativas e a composição.
+- Em pacotes, limite o caminho relativo a 240 caracteres com `/`, sem `.` ou `..` como segmentos, caracteres de controle, dois-pontos, nomes reservados do Windows, ponto ou espaço final. Exclua `.git` aninhado e `.gitmodules`. Não distribua segredos ou dependências instaladas.
+
+### Scripts, hooks e ferramentas
+
+- Use `command` com executável e argumentos separados, sem shell implícito, ou `script` relativo à pasta do pacote. `args` acrescenta argumentos. Prefira `.mjs` para portabilidade. Também são aceitos `.js`, `.cjs`, `.ts` com Node.js 22.6+ compatível, `.py` com python no Windows ou python3 no POSIX, `.sh` com bash e `.ps1` com pwsh. Não inclua `args`, `env` ou `timeout_ms` na etapa de agente, apenas em seus hooks.
+- `timeout_ms` é inteiro positivo, padrão 60000 e máximo 3600000 para scripts de etapa e hooks, padrão 30000 e máximo 300000 para tools. `env` é uma lista de nomes no formato `[A-Za-z_][A-Za-z0-9_]*`. O processo roda no projeto com permissões do usuário. Limite a saída a 256 KiB por fluxo para evitar truncamento.
+- Leia JSON de stdin. Etapas recebem `kind = "stage"`, `task`, `artifacts`, `artifactPaths`, `outputTargets`, `feedback` e outros dados da execução. Use stdout para captura, stderr para diagnóstico e código zero para sucesso. Hooks recebem `kind = "hook"`, `phase` e `hookName`. `before` roda antes da ação. `after` recebe também a saída e os artefatos após sucesso, antes da aprovação, e pode repetir após edição. Falha de hook falha a etapa. Faça hooks idempotentes.
+- Tools recebem `kind = "tool"` e os parâmetros em `args`. Cada parâmetro precisa de `description`, nome com a mesma sintaxe das variáveis de ambiente, `type` padrão `string` e `required` padrão `false`. Só strings aceitam `enum` de valores não vazios e únicos. Só arrays aceitam `items_type` (`string`, `number`, `boolean`). Limite argumentos JSON a 64 KiB e profundidade 64. Não use `__proto__`, `constructor` ou `prototype` como parâmetro, tool ou servidor MCP. Prefixe tools com o domínio para evitar nomes nativos como `view`, `bash`, `grep`, `glob`, `skill` ou `task`.
+- Declare `custom_tools` e `mcp_servers` na etapa ou no agente principal. Não conte com os campos de subagentes para habilitá-los. Eles ampliam até a lista explícita de ferramentas do agente principal. `read_only` de tool sinaliza idempotência ao SDK e não impede escrita.
+- O pacote referencia MCP por ID. Configure `[mcp_servers.<id>]` em `~/.devx/config.toml` ou `.devx/config.toml` do projeto. Use `type = "stdio"` ou `"local"` com `command` string, `args` lista, `env` mapa de strings e `working_directory` opcional, ou `"http"`/`"sse"` com `url` HTTP(S) e `headers` mapa de strings. Campos comuns opcionais são `tools` (lista), `timeout` (inteiro de 1 a 3600000) e `defer_tools` (`"auto"` ou `"never"`). Prefira referências `${VAR}` para segredos. Mesmo em mock, validate exige as definições e doctor pode verificar variáveis e executáveis.
+
+---
+
+## 2. Recursos Privados do Pacote
+
+### Agente (`agents/<id>.toml`)
+```toml
+id = "analista-dominio"
+name = "Analista de Domínio"
+role = "analyst"
+description = "Mapeia requisitos de negócio e lacunas em modo somente leitura."
+tools = ["view", "grep", "glob"]     # omita para permitir todas as ferramentas padrão (incl. escrita/shell)
+default_skills = []                  # opcional
+custom_tools = []                    # opcional: IDs em tools/<id>.toml
+mcp_servers = []                     # opcional: IDs configurados em config.toml
+# model = "claude-sonnet-4.5"        # opcional
+# reasoning_effort = "medium"        # opcional: low | medium | high | xhigh
+# max_tool_turns = 20                # opcional
+prompt = """
+Você atua em modo somente leitura (use apenas view, grep e glob).
+Analise o repositório e produza o artefato solicitado em português do Brasil (PT-BR).
+"""
+```
+
+### Skill (`skills/<id>/SKILL.md`)
+O cabeçalho é opcional no devx. Para portabilidade, use YAML simples com nome e descrição em uma linha cada e feche nos primeiros 2048 bytes para descoberta. O parser também aceita listas com itens iniciados por `- ` e `allowed_tools` como alias. Não use escalares multilinha. `allowed-tools` é metadado, não impõe permissões no devx.
+```markdown
+---
+name: regras-do-time
+description: Checklist enxuto de arquitetura, contratos e testes adotado pelo time.
+tags: [padroes, revisao]
+allowed-tools: [view, grep, glob]
+---
+
+# Regras do Time
+
+- Liste diretrizes objetivas e verificáveis.
+```
+
+### Ferramenta de script (`tools/<id>.toml`)
+
+Este exemplo de recurso privado requer implementar `scripts/validar-openapi.mjs` no pacote antes de referenciá-lo via `custom_tools = ["validar_openapi"]`. Os dois workflows completos abaixo são independentes desses recursos privados.
+```toml
+id = "validar_openapi"
+title = "Validar OpenAPI"
+description = "Executa validação determinística do contrato OpenAPI no projeto alvo."
+script = "scripts/validar-openapi.mjs"
+args = []
+timeout_ms = 30000                       # máx. 300000
+env = []                                 # allowlist de variáveis de ambiente
+read_only = true
+
+[parameters.arquivo]
+type = "string"                          # string | number | boolean | array | object
+description = "Caminho relativo do arquivo OpenAPI."
+required = true
+```
+
+---
+
+## 3. Exemplos Prontos e Válidos
+
+### Exemplo 1 — Workflow enxuto e manual (sem `[routing]`)
+```toml
+id = "auditoria-api"
+name = "Auditoria de API"
+description = "Inspeciona contratos HTTP, valida riscos de segurança e entrega relatório acionável."
+version = "1.0.0"
+
+[artifacts]
+dir = ".devx/specs/{{run_slug}}"
+
+[[stages]]
+id = "mapear"
+title = "Mapear Endpoints"
+agent = "planner"
+skills = ["repo-analysis"]
+gate = "none"
+prompt_template = """
+Mapeie os endpoints e contratos públicos relacionados a:
+{{task}}
+"""
+
+[[stages.outputs]]
+key = "mapa"
+path = "{{artifacts_dir}}/mapa-api.md"
+mode = "capture"
+required = true
+
+[[stages]]
+id = "auditar"
+title = "Auditoria de Contratos e Segurança"
+agent = "reviewer"
+skills = ["code-review", "security-audit"]
+gate = "approval"
+gate_message = "Revise o relatório de auditoria antes de concluir."
+on_reject = "auditar"
+max_attempts = 2
+prompt_template = """
+Audite contratos, validações de entrada, autenticação e códigos de erro em modo somente leitura para:
+{{task}}
+
+Feedback anterior (se houver):
+{{feedback}}
+"""
+
+[[stages.inputs]]
+key = "mapa"
+label = "Mapa de Endpoints"
+inject = "inline"
+
+[[stages.outputs]]
+key = "relatorio"
+path = "{{artifacts_dir}}/auditoria.md"
+mode = "capture"
+required = true
+required_sections = ["## Resumo", "## Achados"]
+```
+
+### Exemplo 2 — Workflow completo com etapa opcional e sub-workflow
+```toml
+id = "entrega-estruturada"
+name = "Entrega Estruturada"
+description = "Especifica, clarifica opcionalmente, implementa, verifica com verify-and-test e revisa."
+version = "1.0.0"
+
+[dependencies]
+verify-and-test = "builtin:verify-and-test"
+
+[artifacts]
+dir = ".devx/specs/{{run_slug}}"
+
+[routing]
+complexities = ["standard", "complex"]
+keywords = ["entrega", "especificação", "funcionalidade"]
+priority = 4
+
+[[stages]]
+id = "spec"
+title = "Especificação"
+agent = "planner"
+skills = ["repo-analysis", "spec-writing"]
+gate = "approval"
+gate_message = "Aprove a especificação ou solicite ajustes."
+on_reject = "spec"
+max_attempts = 3
+prompt_template = """
+Produza a especificação funcional em PT-BR para:
+{{task}}
+
+Feedback anterior (se houver):
+{{feedback}}
+"""
+
+[[stages.outputs]]
+key = "spec"
+path = "{{artifacts_dir}}/spec.md"
+mode = "capture"
+required = true
+required_sections = ["## Objetivo", "## Requisitos", "## Critérios de Aceite"]
+
+[[stages]]
+id = "clarify"
+title = "Refinamento de Ambiguidades"
+agent = "architect"
+skills = ["repo-analysis"]
+optional = true
+optional_default = "skip"
+optional_message = "Deseja rodar uma etapa extra para resolver ambiguidades e riscos antes de implementar?"
+gate = "approval"
+gate_message = "Aprove as decisões de refinamento ou ajuste."
+on_reject = "clarify"
+max_attempts = 2
+prompt_template = """
+Identifique e resolva ambiguidades técnicas da especificação para:
+{{task}}
+
+Orientação ou feedback (se houver):
+{{feedback}}
+"""
+
+[[stages.inputs]]
+key = "spec"
+label = "Especificação"
+inject = "inline"
+
+[[stages.outputs]]
+key = "clarifications"
+path = "{{artifacts_dir}}/clarifications.md"
+mode = "capture"
+required = true
+
+[[stages]]
+id = "implement"
+title = "Implementar"
+agent = "developer"
+skills = []
+optional_skills = ["repo-analysis", "typescript-engineering"]
+gate = "none"
+max_attempts = 3
+prompt_template = """
+Implemente a especificação respeitando a stack do repositório:
+{{task}}
+
+Feedback de verificação ou revisão (se houver):
+{{feedback}}
+"""
+
+[[stages.inputs]]
+key = "spec"
+label = "Especificação"
+inject = "inline"
+
+[[stages.inputs]]
+key = "clarifications"
+label = "Refinamento Opcional"
+inject = "inline"
+required = false
+
+[[stages.outputs]]
+key = "implementation"
+path = "{{artifacts_dir}}/implementation.md"
+mode = "capture"
+required = true
+
+[[stages]]
+id = "verify"
+kind = "workflow"
+title = "Verificar"
+workflow = "verify-and-test"
+gate = "none"
+max_attempts = 3
+on_fail = "implement"
+
+[[stages.inputs]]
+key = "spec"
+inject = "path"
+
+[[stages.inputs]]
+key = "clarifications"
+as = "plan"
+inject = "inline"
+required = false
+
+[[stages.inputs]]
+key = "implementation"
+inject = "inline"
+
+[[stages.outputs]]
+key = "test_report"
+from = "test_report"
+path = "{{artifacts_dir}}/test-report.md"
+required = true
+
+[[stages]]
+id = "review"
+title = "Revisão Final"
+agent = "reviewer"
+skills = ["code-review"]
+optional_skills = ["security-audit"]
+gate = "approval"
+gate_message = "Aprove a entrega final ou solicite correções."
+on_reject = "implement"
+max_attempts = 3
+prompt_template = """
+Revise a entrega em modo somente leitura contra a especificação e o relatório de verificação:
+{{task}}
+"""
+
+[[stages.inputs]]
+key = "spec"
+inject = "inline"
+
+[[stages.inputs]]
+key = "clarifications"
+inject = "inline"
+required = false
+
+[[stages.inputs]]
+key = "implementation"
+inject = "inline"
+
+[[stages.inputs]]
+key = "test_report"
+inject = "inline"
+
+[[stages.outputs]]
+key = "review"
+path = "{{artifacts_dir}}/review.md"
+mode = "capture"
+required = true
+```

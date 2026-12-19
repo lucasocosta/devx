@@ -1147,11 +1147,13 @@ it("mantém a ordem fixa dos workflows e move apenas o destaque com Tab e Shift+
   const workflowLine = (frame: string) =>
     stripAnsi(frame).split("\n").find((line) => line.includes("Workflow:")) ?? "";
   try {
+    Object.defineProperty(app.stdout, "columns", { value: 120, configurable: true });
+    app.stdout.emit("resize");
     const initial = await waitForFrame(
       () => app.lastFrame(),
-      (f) => f.includes("O que vamos construir ou corrigir agora?"),
+      (f) => workflowLine(f).includes("workflow-author"),
     );
-    expect(workflowLine(initial)).toContain("Workflow:  auto  architecture feature quick-fix sdd verify-and-test");
+    expect(workflowLine(initial)).toContain("Workflow:  auto  architecture feature quick-fix sdd verify-and-test workflow-author");
 
     await new Promise((r) => setTimeout(r, 25));
 
@@ -1161,7 +1163,7 @@ it("mantém a ordem fixa dos workflows e move apenas o destaque com Tab e Shift+
       () => app.lastFrame(),
       (f) => stripAnsi(f).includes("Workflow selecionado: architecture"),
     );
-    expect(workflowLine(afterFirstTab)).toContain("Workflow: auto  architecture  feature quick-fix sdd verify-and-test");
+    expect(workflowLine(afterFirstTab)).toContain("Workflow: auto  architecture  feature quick-fix sdd verify-and-test workflow-author");
 
     // Novo Tab avança para feature mantendo auto e architecture na frente
     app.stdin.write("\t");
@@ -1169,7 +1171,7 @@ it("mantém a ordem fixa dos workflows e move apenas o destaque com Tab e Shift+
       () => app.lastFrame(),
       (f) => stripAnsi(f).includes("Workflow selecionado: feature"),
     );
-    expect(workflowLine(afterSecondTab)).toContain("Workflow: auto architecture  feature  quick-fix sdd verify-and-test");
+    expect(workflowLine(afterSecondTab)).toContain("Workflow: auto architecture  feature  quick-fix sdd verify-and-test workflow-author");
 
     // Shift+Tab volta para architecture mantendo a mesma ordem
     app.stdin.write("\x1b[Z");
@@ -1177,7 +1179,16 @@ it("mantém a ordem fixa dos workflows e move apenas o destaque com Tab e Shift+
       () => app.lastFrame(),
       (f) => stripAnsi(f).includes("Workflow selecionado: architecture"),
     );
-    expect(workflowLine(afterShiftTab)).toContain("Workflow: auto  architecture  feature quick-fix sdd verify-and-test");
+    expect(workflowLine(afterShiftTab)).toContain("Workflow: auto  architecture  feature quick-fix sdd verify-and-test workflow-author");
+
+    Object.defineProperties(app.stdout, { rows: { value: 24 }, columns: { value: 80 } });
+    app.stdout.emit("resize");
+    app.stdin.write("\x1b[Z");
+    await waitForFrame(app.lastFrame, f => workflowLine(f).includes(" auto "));
+    app.stdin.write("\x1b[Z");
+    const compacto = await waitForFrame(app.lastFrame, f => workflowLine(f).includes(" workflow-author "));
+    expect(workflowLine(compacto)).toContain("[Tab] trocar");
+    expect(stringWidth(workflowLine(compacto))).toBeLessThanOrEqual(80);
   } finally {
     app.unmount();
   }

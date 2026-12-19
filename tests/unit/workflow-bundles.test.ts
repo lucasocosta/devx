@@ -49,7 +49,14 @@ describe("Fase 1 (v0.4.0): Workflows em pasta auto-contida, scriptRoot e catálo
     await harness.workflowRegistry.discover();
 
     const entries = harness.workflowRegistry.listEntries();
-    expect(entries.map((e) => e.workflow.id)).toEqual(["architecture", "feature", "quick-fix", "sdd", "verify-and-test"]);
+    expect(entries.map((e) => e.workflow.id)).toEqual([
+      "architecture",
+      "feature",
+      "quick-fix",
+      "sdd",
+      "verify-and-test",
+      "workflow-author",
+    ]);
     for (const entry of entries) {
       expect(entry.isFolderBundle).toBe(true);
       expect(entry.sourceKind).toBe("builtin");

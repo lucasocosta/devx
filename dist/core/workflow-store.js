@@ -19,6 +19,7 @@ export const RESERVED_BUILTIN_WORKFLOW_IDS = new Set([
     "quick-fix",
     "sdd",
     "verify-and-test",
+    "workflow-author",
 ]);
 const FULL_COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
 const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i;

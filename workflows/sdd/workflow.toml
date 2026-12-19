@@ -108,10 +108,10 @@ required = true
 [[stages]]
 id = "implement"
 title = "Implementar"
-description = "Executa as tarefas aprovadas mantendo código modular, tipado e aderente à especificação."
+description = "Executa as tarefas aprovadas mantendo código limpo, modular e aderente à especificação e à stack do projeto."
 agent = "developer"
-skills = ["typescript-engineering"]
-optional_skills = ["repo-analysis"]
+skills = []
+optional_skills = ["repo-analysis", "typescript-engineering"]
 gate = "none"
 max_attempts = 3
 prompt_template = """
@@ -158,6 +158,11 @@ label = "Especificação (Critérios de Aceite)"
 inject = "path"
 
 [[stages.inputs]]
+key = "plan"
+label = "Plano Técnico"
+inject = "path"
+
+[[stages.inputs]]
 key = "tasks"
 label = "Lista de Tarefas"
 inject = "path"
@@ -185,8 +190,10 @@ gate_message = "Aprove a revisão final contra a especificação para concluir o
 on_reject = "implement"
 max_attempts = 3
 prompt_template = """
-Realize uma revisão criteriosa em português do Brasil (PT-BR) verificando se cada requisito e critério de aceite da especificação foi atendido corretamente:
+Realize uma revisão criteriosa em português do Brasil (PT-BR), em modo somente leitura, inspecionando diretamente o código-fonte, os testes e o relatório de verificação para confirmar se cada requisito e critério de aceite da especificação foi atendido corretamente:
 {{task}}
+
+Sinalize também se alguma verificação essencial (build, teste ou caso extremo) deixou de ser comprovada no relatório de testes.
 """
 
 [[stages.inputs]]

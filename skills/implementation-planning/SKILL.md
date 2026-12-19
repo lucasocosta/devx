@@ -11,4 +11,4 @@ Estruture todo plano **em português do Brasil (PT-BR)** para que o desenvolvedo
 - **Arquivos Impactados**: caminhos exatos de arquivos a criar ou alterar e o motivo de cada mudança.
 - **Plano Passo a Passo**: etapas ordenadas, pequenas e verificáveis.
 - **Riscos e alternativas**: casos extremos, compatibilidade retroativa e alternativas consideradas.
-- **Estratégia de Verificação**: testes rápidos e determinísticos que comprovam a corretude.
+- **Estratégia de Verificação**: defina como comprovar cada critério de aceite. Inclua testes determinísticos, build, lint e verificação prática conforme aplicáveis à entrega.

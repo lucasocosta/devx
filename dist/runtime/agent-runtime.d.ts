@@ -13,6 +13,8 @@ export interface StageRunRequest {
     /** Deterministic call path inside a sub-workflow (e.g. "test#1/verify-and-test/test#1"). */
     callPath?: string;
     prompt: string;
+    /** Seções de captura usadas para simular a estrutura da resposta sem executar um agente. */
+    captureSections?: readonly string[];
     agent: AgentDefinition;
     subagents: AgentDefinition[];
     /**

@@ -264,3 +264,8 @@ Regras importantes:
 | `architecture` | `complex` | `architecture-plan` (aprovação) → `implement` → `verify` → `security-review` (aprovação) |
 | `sdd` | `standard`, `complex` | `spec` (gate) → `plan` (gate) → `tasks` (gate) → `implement` → `test` (sub-workflow `verify-and-test`, `on_fail -> implement`) → `review` (gate), persistindo `.devx/specs/<slug>/` |
 | `verify-and-test` | *(manual / sub-workflow)* | `test` (`tester`) — executável sozinho via `-w verify-and-test` ou reutilizado como sub-workflow |
+| `workflow-author` | *(manual)* | `design` (gate) → `author` → `validate` (`on_fail -> author`) → `review` (gate) — cria, converte qualquer fluxo/harness externo ou ajusta workflows do `devx` usando a skill `devx-workflow-authoring` |
+
+Nos quatro fluxos de implementação, a skill `typescript-engineering` é opcional e só deve ser invocada para projetos TypeScript com Node.js. Em um repositório vazio, o plano técnico deve justificar a escolha de tecnologia se ela ainda estiver em aberto.
+
+O `tester` deve ler as asserções, cobrir lacunas e registrar evidências por critério, incluindo build e teste prático do entregável quando aplicáveis. Uma verificação inaplicável exige justificativa. Uma verificação essencial bloqueada, uma falha ou uma lacuna relevante exige `STATUS: FAIL`. O agente só deve emitir `STATUS: PASS` após comprovar os critérios. O `reviewer` confere o código, os testes e o relatório em modo somente leitura com `view`, `grep` e `glob`.

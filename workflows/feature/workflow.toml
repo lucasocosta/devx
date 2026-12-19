@@ -35,10 +35,10 @@ Inclua: objetivo, arquivos impactados, trade-offs arquiteturais, plano de testes
 [[stages]]
 id = "implement"
 title = "Desenvolver"
-description = "Implementa o plano aprovado com código modular e tipagem estrita."
+description = "Implementa o plano aprovado com código limpo, modular e aderente à stack do projeto."
 agent = "developer"
-skills = ["typescript-engineering"]
-optional_skills = ["repo-analysis"]
+skills = []
+optional_skills = ["repo-analysis", "typescript-engineering"]
 artifact_key = "implementation"
 gate = "none"
 max_attempts = 3

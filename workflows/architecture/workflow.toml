@@ -1,6 +1,6 @@
 id = "architecture"
 name = "Arquitetura e Alto Risco"
-description = "Fluxo profundo multiagente para refatorações, recursos críticos de segurança, migrações e trabalho de sandbox/infraestrutura."
+description = "Fluxo profundo multiagente para refatorações, recursos críticos de segurança, migrações e mudanças de infraestrutura."
 version = "1.0"
 
 [routing]
@@ -35,8 +35,8 @@ title = "Implementação Modular"
 description = "Executa o plano arquitetural com apoio de subagentes quando necessário."
 agent = "developer"
 subagents = ["tester"]
-skills = ["typescript-engineering"]
-optional_skills = ["repo-analysis", "security-audit"]
+skills = []
+optional_skills = ["repo-analysis", "typescript-engineering", "security-audit"]
 artifact_key = "implementation"
 gate = "none"
 max_attempts = 3
@@ -60,7 +60,7 @@ gate = "none"
 max_attempts = 3
 on_fail = "implement"
 prompt_template = """
-Execute uma verificação automatizada abrangente em português do Brasil para:
+Execute uma verificação automatizada abrangente e independente em português do Brasil para:
 {{task}}
 
 Plano Arquitetural:
@@ -69,7 +69,8 @@ Plano Arquitetural:
 Implementação:
 {{artifacts.implementation}}
 
-Inclua STATUS: FAIL caso alguma verificação falhe.
+Não confie apenas no resumo da implementação nem nos nomes dos testes: inspecione o código e as asserções, adicione testes para lacunas encontradas e execute os testes, o build e as verificações práticas aplicáveis.
+Informe STATUS: FAIL em caso de falha, cobertura relevante ausente ou verificação essencial bloqueada. Só informe STATUS: PASS com evidências suficientes.
 """
 
 [[stages]]

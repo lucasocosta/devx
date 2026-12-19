@@ -13,4 +13,4 @@ Redija especificações objetivas, sem ambiguidade e **em português do Brasil (
 - `## Casos Extremos`: entradas inválidas, limites, concorrência, ausência de dados e cenários de falha.
 - `## Critérios de Aceite`: lista verificável (Given/When/Then ou checklist objetivo) que os testes e a revisão usarão para validar a entrega.
 
-Evite detalhes prematuros de implementação na especificação; foque em **o quê** e **por quê**, mantendo caminhos e símbolos do repositório exatos quando citados.
+Evite detalhes prematuros de implementação na especificação; foque em **o quê** e **por quê**, mantendo caminhos e símbolos do repositório exatos quando citados. Em repositórios vazios sem stack definida pelo usuário, não presuma a stack do `devx` — registre a escolha tecnológica como decisão aberta para o plano técnico.

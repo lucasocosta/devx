@@ -1,13 +1,14 @@
 ---
 name: typescript-engineering
-description: Boas práticas de engenharia em Node.js 22+ com TypeScript estrito ESM, abstrações modulares e manipulação multiplataforma de caminhos.
+description: Boas práticas de engenharia para projetos TypeScript/Node.js (tipagem estrita, modularidade, validação de entradas e portabilidade).
 tags: [typescript, nodejs, implementation]
 ---
 
 # Skill de Engenharia TypeScript
 
-- Mire em Node.js 22+ com TypeScript estrito (`strict: true`, `noUncheckedIndexedAccess: true`) e ESM (imports relativos com extensão `.js`).
-- Use `node:path` (`path.join`, `path.resolve`) em vez de `/` ou `\` fixos para que o código funcione igualmente no Windows e no Linux.
-- Mantenha módulos coesos com injeção de dependência nas fronteiras de I/O (runtime de LLM, sandbox de arquivos, integrações externas).
-- Valide configurações externas (TOML, flags de CLI, payloads de API) com schemas Zod e retorne mensagens de erro acionáveis.
+Use esta skill quando o projeto alvo adotar TypeScript/Node.js:
+- Respeite a configuração de módulo e compilação do repositório (`strict`, ESM ou CommonJS conforme `package.json`/`tsconfig.json`), preferindo tipagem estrita (`strict: true`, `noUncheckedIndexedAccess: true`) em projetos novos.
+- Use `node:path` (`path.join`, `path.resolve`) em vez de `/` ou `\` fixos para compatibilidade entre Windows e POSIX.
+- Mantenha módulos coesos com injeção de dependência nas fronteiras de I/O (rede, sistema de arquivos, relógio, integrações externas) para facilitar testes determinísticos.
+- Valide entradas externas (argumentos de CLI, configurações e payloads de API) retornando mensagens de erro claras e acionáveis.
 - Documente e resuma as alterações sempre em português do Brasil (PT-BR).

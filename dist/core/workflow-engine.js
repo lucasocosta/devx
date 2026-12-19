@@ -1233,6 +1233,7 @@ export class WorkflowEngine {
                                 DEVX_ATTEMPT: String(attempt),
                                 ...(frameRelativeArtifactsDir ? { DEVX_ARTIFACTS_DIR: frameRelativeArtifactsDir } : {}),
                             },
+                            captureSections: stage.outputs.find((out) => out.mode === "capture")?.required_sections,
                             signal: options.signal,
                         });
                         options.signal?.throwIfAborted();
@@ -1454,6 +1455,7 @@ export class WorkflowEngine {
                             callPath: stageCallPath,
                             rootWorkflowId: rootState.workflowId,
                             prompt,
+                            captureSections: stage.outputs.find((out) => out.mode === "capture")?.required_sections,
                             agent: { ...primaryAgent, reasoning_effort: reasoningEffort },
                             subagents: loadedSubagents,
                             requiredSkills,
@@ -1879,7 +1881,12 @@ export class WorkflowEngine {
                     if (!budgetExhausted && stage.on_fail && attempt < stage.max_attempts) {
                         const targetIdx = stageIndexById.get(stage.on_fail);
                         if (targetIdx !== undefined) {
-                            feedbackByStage.set(stage.on_fail, `A etapa "${stage.id}" falhou na tentativa ${attempt}:\n${effectiveError ?? runtimeResponse.output}`);
+                            // O SDK pode resumir a falha em uma mensagem genérica. Preserve o diagnóstico do agente.
+                            const diagnostico = runtimeResponse.output.trim();
+                            const feedbackDeFalha = effectiveError && /\bSTATUS:\s*FAIL\b/i.test(diagnostico) && !effectiveError.includes(diagnostico)
+                                ? `${effectiveError}\n${diagnostico}`
+                                : effectiveError ?? runtimeResponse.output;
+                            feedbackByStage.set(stage.on_fail, `A etapa "${stage.id}" falhou na tentativa ${attempt}:\n${feedbackDeFalha}`);
                             cursor = targetIdx;
                             continue;
                         }

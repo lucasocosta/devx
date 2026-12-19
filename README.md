@@ -33,7 +33,7 @@ Para instalar uma versão específica, atualizar ou remover:
 
 ```bash
 # Fixar uma versão específica:
-npm install -g https://github.com/lucasocosta/devx/releases/download/v0.7.0/devx.tgz
+npm install -g https://github.com/lucasocosta/devx/releases/download/v0.8.0/devx.tgz
 
 # Atualizar para a versão mais recente:
 npm install -g https://github.com/lucasocosta/devx/releases/latest/download/devx.tgz
@@ -72,6 +72,7 @@ npm link                 # opcional: aponta o comando global `devx` para este re
     - `architecture` (`complex` — Arquitetura e Alto Risco: plano arquitetural + subagentes + auditoria de segurança + gates críticos)
     - `sdd` (`standard`/`complex` — **Spec-Driven Development**: `spec` → `plan` → `tasks` → `implement` → `test` via sub-workflow `verify-and-test` → `review`, com artefatos persistidos em `.devx/specs/<slug>/`)
     - `verify-and-test` (somente manual / sub-workflow reutilizável de testes e verificação)
+    - `workflow-author` (somente manual — cria workflows do zero, converte qualquer fluxo/metodologia/harness externo ou ajusta workflows existentes, com validação real)
 - **Roteamento Adaptativo**: classifica automaticamente a complexidade da tarefa (`simple` | `standard` | `complex`) e seleciona o workflow correspondente (ou aceita `--workflow <id>`). Workflows sem `[routing]` ficam disponíveis apenas por seleção explícita ou composição.
 - **Carregamento Estritamente sob Demanda (Agentes, Skills, Tools e MCP)**:
   - Cada workflow resolve agentes, skills e ferramentas na própria pasta e depois nos embutidos. Scripts são relativos ao pacote que os declara e executam no projeto alvo.
@@ -218,6 +219,35 @@ Durante a aprovação, você pode editar os arquivos salvos. Ao aprovar, o motor
 Com `optional = true`, a TUI pergunta antes de iniciar a etapa. Use **E** ou **Enter** para executar, **N** para orientar, **S** para pular ou **Q** para abortar. Pular evita carregar os recursos da etapa e executar seus hooks. A aprovação da saída, quando configurada, continua independente.
 
 Em `devx run`, `devx tui` e `devx resume`, repita `--run-optional <id>` ou `--skip-optional <id>` para decidir por etapa do workflow raiz. Com `-y`, as demais seguem `optional_default` (padrão `"skip"`). Após um aborto no pré-gate, `devx resume <runId>` volta a perguntar. Use `--from-stage <id>` para executar a etapa explicitamente. [Veja as regras de pré-carga, sub-workflows e entrada por pipe](docs/workflows-e-artefatos.md#etapas-opcionais).
+
+### Criar, converter ou ajustar workflows (`workflow-author` e skill portátil)
+
+O `devx` inclui o workflow manual **`workflow-author`** e a skill portátil **[`devx-workflow-authoring`](skills/devx-workflow-authoring/SKILL.md)** para:
+- **Criar workflows do zero** (gerando `workflow.toml` e eventuais `agents/`, `skills/`, `tools/` e `scripts/` privados);
+- **Converter qualquer fluxo, metodologia ou harness externo** (playbooks, prompts, pipelines em Markdown/YAML ou frameworks de engenharia) para pacotes idiomáticos do `devx`;
+- **Ajustar e evoluir workflows existentes** preservando contratos de artefatos e validando schema, referências e execução simulada.
+
+```bash
+# Dentro do devx (manual: não interfere no roteamento automático)
+devx run "Converter nosso fluxo Spec Kit em ./spec-kit para um workflow em ./meu-sdd" -w workflow-author
+devx run "Criar um workflow de auditoria de APIs em ./auditoria-api" -w workflow-author
+devx run "Adicionar uma etapa opcional de revisão de segurança em ./meu-workflow" -w workflow-author
+```
+
+**Usar a mesma skill em outros assistentes de IA (Codex, Claude Code, GitHub Copilot, Cursor, Antigravity):**
+A pasta [`skills/devx-workflow-authoring/`](skills/devx-workflow-authoring/SKILL.md) segue o padrão `SKILL.md` + `references/` + `scripts/` e é autocontida. Para instalá-la fora do `devx`:
+
+```bash
+# Opção 1: via CLI de Agent Skills (global para seus assistentes)
+npx skills add lucasocosta/devx --skill devx-workflow-authoring -g
+
+# Opção 2: cópia direta a partir do repositório ou pacote instalado
+mkdir -p ~/.agents/skills
+cp -r skills/devx-workflow-authoring ~/.agents/skills/
+# ou no projeto (GitHub Copilot / VS Code):
+mkdir -p .github/skills
+cp -r skills/devx-workflow-authoring .github/skills/
+```
 
 ## Testes Automatizados (4 Camadas)
 

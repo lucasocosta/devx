@@ -3,7 +3,7 @@ import { selectAutomaticWorkflow } from "../../core/workflow-registry.js";
 import { complexityLabels } from "../../core/labels.js";
 import React from "react";
 import { Box, Text } from "ink";
-export const ComposeView = ({ taskDraft, workflowChoices, selectedWorkflowChoice, selectedModel, reasoningEffort, modelStatusNote, agentModelOverrides = {}, availableWorkflows, detectedComplexity, loadedCount = 0, availableAgentsCount, availableSkillsCount, initialArtifacts, fromStage, workingDirectory, hasHistory = false, }) => {
+export const ComposeView = ({ taskDraft, workflowChoices, columns, selectedWorkflowChoice, selectedModel, reasoningEffort, modelStatusNote, agentModelOverrides = {}, availableWorkflows, detectedComplexity, loadedCount = 0, availableAgentsCount, availableSkillsCount, initialArtifacts, fromStage, workingDirectory, hasHistory = false, }) => {
     const matchedWorkflow = selectedWorkflowChoice !== "auto"
         ? availableWorkflows.find((w) => w.id === selectedWorkflowChoice)
         : selectAutomaticWorkflow(availableWorkflows.map((w) => ({
@@ -12,9 +12,25 @@ export const ComposeView = ({ taskDraft, workflowChoices, selectedWorkflowChoice
                 ? { complexities: w.complexities, keywords: w.keywords, priority: w.priority }
                 : undefined,
         })), taskDraft, detectedComplexity).selected;
+    // Reserve bordas, margens, rótulo, destaque e atalho. Os IDs são ASCII.
+    const largura = columns ? columns - 8 - "Workflow: ".length - "  [Tab] trocar".length - 2 : Infinity;
+    let inicio = 0;
+    const selecionado = workflowChoices.indexOf(selectedWorkflowChoice);
+    let fim = workflowChoices.length;
+    let tamanho = workflowChoices.join(" ").length;
+    while (fim > selecionado + 1 && tamanho > largura) {
+        if (fim === workflowChoices.length)
+            tamanho += 2; // Reticências e espaço.
+        tamanho -= workflowChoices[--fim].length + 1;
+    }
+    while (inicio < selecionado && tamanho > largura) {
+        if (inicio === 0)
+            tamanho += 2;
+        tamanho -= workflowChoices[inicio++].length + 1;
+    }
     const gateCount = matchedWorkflow?.stages?.filter((s) => s.gate === "approval").length ?? 0;
     const optionalCount = matchedWorkflow?.stages?.filter((s) => s.optional).length ?? 0;
-    return (_jsxs(Box, { flexDirection: "column", marginTop: 1, children: [_jsxs(Box, { flexDirection: "column", borderStyle: "round", borderColor: "cyan", paddingX: 2, paddingY: 0, children: [_jsx(Text, { bold: true, color: "cyan", children: "O que vamos construir ou corrigir agora?" }), _jsxs(Box, { marginY: 1, children: [_jsx(Box, { flexShrink: 0, children: _jsx(Text, { bold: true, color: "cyan", children: "❯ " }) }), _jsxs(Text, { bold: !!taskDraft, dimColor: !taskDraft, wrap: "truncate-start", children: [taskDraft ? taskDraft.replace(/\s+/g, " ") : "Descreva a tarefa em linguagem natural...", _jsx(Text, { color: "cyan", children: "\u258C" })] })] }), _jsxs(Box, { justifyContent: "space-between", gap: 2, children: [_jsxs(Text, { wrap: "truncate-end", children: ["Workflow:", " ", workflowChoices.map((id, idx) => (_jsxs(React.Fragment, { children: [idx > 0 ? _jsx(Text, { children: " " }) : null, id === selectedWorkflowChoice ? (_jsx(Text, { bold: true, color: "black", backgroundColor: "cyan", children: ` ${id} ` })) : (_jsx(Text, { dimColor: true, children: id }))] }, id)))] }), _jsx(Box, { flexShrink: 0, children: _jsx(Text, { dimColor: true, children: "[Tab] trocar" }) })] }), _jsxs(Box, { justifyContent: "space-between", gap: 2, children: [_jsxs(Text, { wrap: "truncate-end", children: ["Modelo: ", _jsxs(Text, { bold: true, color: selectedModel ? "magenta" : "white", children: [selectedModel ?? "auto (padrão do agente/Copilot)", reasoningEffort ? ` (${reasoningEffort})` : ""] }), modelStatusNote ? _jsxs(Text, { color: "green", children: [" \u00B7 ", modelStatusNote] }) : null] }), _jsx(Box, { flexShrink: 0, children: _jsx(Text, { dimColor: true, children: "[Ctrl+P] escolher modelo" }) })] })] }), _jsxs(Box, { flexDirection: "column", borderStyle: "round", borderColor: "gray", paddingX: 2, paddingY: 0, marginTop: 1, children: [matchedWorkflow ? (_jsxs(_Fragment, { children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, children: [_jsxs(Text, { wrap: "truncate-end", children: [_jsx(Text, { bold: true, color: "white", children: selectedWorkflowChoice === "auto"
+    return (_jsxs(Box, { flexDirection: "column", marginTop: 1, children: [_jsxs(Box, { flexDirection: "column", borderStyle: "round", borderColor: "cyan", paddingX: 2, paddingY: 0, children: [_jsx(Text, { bold: true, color: "cyan", children: "O que vamos construir ou corrigir agora?" }), _jsxs(Box, { marginY: 1, children: [_jsx(Box, { flexShrink: 0, children: _jsx(Text, { bold: true, color: "cyan", children: "❯ " }) }), _jsxs(Text, { bold: !!taskDraft, dimColor: !taskDraft, wrap: "truncate-start", children: [taskDraft ? taskDraft.replace(/\s+/g, " ") : "Descreva a tarefa em linguagem natural...", _jsx(Text, { color: "cyan", children: "\u258C" })] })] }), _jsxs(Box, { justifyContent: "space-between", gap: 2, children: [_jsxs(Text, { wrap: "truncate-end", children: ["Workflow:", " ", inicio > 0 ? _jsx(Text, { dimColor: true, children: "\u2026 " }) : null, workflowChoices.slice(inicio, fim).map((id, idx) => (_jsxs(React.Fragment, { children: [idx > 0 ? _jsx(Text, { children: " " }) : null, id === selectedWorkflowChoice ? (_jsx(Text, { bold: true, color: "black", backgroundColor: "cyan", children: ` ${id} ` })) : (_jsx(Text, { dimColor: true, children: id }))] }, id))), fim < workflowChoices.length ? _jsx(Text, { dimColor: true, children: " \u2026" }) : null] }), _jsx(Box, { flexShrink: 0, children: _jsx(Text, { dimColor: true, children: "[Tab] trocar" }) })] }), _jsxs(Box, { justifyContent: "space-between", gap: 2, children: [_jsxs(Text, { wrap: "truncate-end", children: ["Modelo: ", _jsxs(Text, { bold: true, color: selectedModel ? "magenta" : "white", children: [selectedModel ?? "auto (padrão do agente/Copilot)", reasoningEffort ? ` (${reasoningEffort})` : ""] }), modelStatusNote ? _jsxs(Text, { color: "green", children: [" \u00B7 ", modelStatusNote] }) : null] }), _jsx(Box, { flexShrink: 0, children: _jsx(Text, { dimColor: true, children: "[Ctrl+P] escolher modelo" }) })] })] }), _jsxs(Box, { flexDirection: "column", borderStyle: "round", borderColor: "gray", paddingX: 2, paddingY: 0, marginTop: 1, children: [matchedWorkflow ? (_jsxs(_Fragment, { children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, children: [_jsxs(Text, { wrap: "truncate-end", children: [_jsx(Text, { bold: true, color: "white", children: selectedWorkflowChoice === "auto"
                                                     ? detectedComplexity
                                                         ? "Rota detectada:"
                                                         : "Roteamento adaptativo:"

@@ -67,17 +67,16 @@ describe("On-demand (lazy) loading of agents and skills", () => {
     expect(agentRegistry.getLoadedIds()).not.toContain("architect");
     expect(agentRegistry.getDiskReadCount()).toBe(3);
 
-    // quick-fix requires typescript-engineering, automated-testing, code-review.
-    // Optional skill repo-analysis was NOT invoked, and implementation-planning / security-audit were never needed!
+    // Sem invocações opcionais, apenas as duas skills obrigatórias de quick-fix são lidas.
     expect(skillRegistry.getLoadedIds()).toEqual([
       "automated-testing",
       "code-review",
-      "typescript-engineering",
     ]);
+    expect(skillRegistry.getLoadedIds()).not.toContain("typescript-engineering");
     expect(skillRegistry.getLoadedIds()).not.toContain("repo-analysis");
     expect(skillRegistry.getLoadedIds()).not.toContain("implementation-planning");
     expect(skillRegistry.getLoadedIds()).not.toContain("security-audit");
-    expect(skillRegistry.getDiskBodyReadCount()).toBe(3);
+    expect(skillRegistry.getDiskBodyReadCount()).toBe(2);
   });
 
   it("loads optional skills on demand via Copilot SDK SkillProvider ONLY when invoked, and blocks out-of-scope skills", async () => {
@@ -171,4 +170,77 @@ it("compartilha leituras simultâneas da mesma skill por etapa", async () => {
     expect(registry.getLoadEvents().filter((e) => e.stageId === stageId)).toHaveLength(1);
   }
   expect(registry.getDiskBodyReadCount()).toBe(1);
+});
+
+describe("Agnosticismo de stack e rigor de verificação nos ativos embutidos", () => {
+  it("nenhum workflow embutido exige typescript-engineering como skill obrigatória", async () => {
+    const dirs = resolveDefaultDirectories(REPO_ROOT);
+    const workflowRegistry = new WorkflowRegistry(dirs.workflowDirs);
+    await workflowRegistry.discover();
+
+    for (const wf of workflowRegistry.list()) {
+      for (const stage of wf.stages) {
+        expect(stage.skills ?? []).not.toContain("typescript-engineering");
+      }
+    }
+
+    for (const id of ["sdd", "feature", "architecture", "quick-fix"]) {
+      const wf = workflowRegistry.get(id);
+      const implementStage = wf?.stages.find((s) => s.id === "implement");
+      expect(implementStage?.optional_skills ?? []).toContain("typescript-engineering");
+    }
+  });
+
+  it("skills embutidas não vazam detalhes internos do repositório devx", async () => {
+    const dirs = resolveDefaultDirectories(REPO_ROOT);
+    const skillRegistry = new SkillRegistry(dirs.skillDirs);
+    await skillRegistry.discover();
+
+    const forbidden = [
+      "MockAgentRuntime",
+      "RecordReplayRuntime",
+      "DEVX_LIVE_TESTS",
+      "ink-testing-library",
+      "TOML",
+      "sandbox",
+    ];
+    for (const skillId of [
+      "automated-testing", "code-review", "repo-analysis", "security-audit",
+      "spec-writing", "implementation-planning", "typescript-engineering",
+    ]) {
+      const skill = await skillRegistry.loadSkill(skillId, {
+        stageId: "audit",
+        trigger: "stage-required",
+      });
+      for (const token of forbidden) {
+        expect(skill.rawContent, skillId).not.toContain(token);
+      }
+    }
+  });
+
+  it("tester e verify-and-test exigem verificação independente além de resumo e nomes de testes", async () => {
+    const dirs = resolveDefaultDirectories(REPO_ROOT);
+    const agentRegistry = new AgentRegistry(dirs.agentDirs);
+    const workflowRegistry = new WorkflowRegistry(dirs.workflowDirs);
+    await Promise.all([agentRegistry.discover(), workflowRegistry.discover()]);
+
+    const tester = await agentRegistry.loadAgent("tester", {
+      stageId: "test",
+      trigger: "stage-required",
+    });
+    const reviewer = await agentRegistry.loadAgent("reviewer", {
+      stageId: "review",
+      trigger: "stage-required",
+    });
+    expect(reviewer.tools).toEqual(["view", "grep", "glob"]);
+    expect(reviewer.prompt).toContain("sem acesso a shell");
+
+    const verifyWf = workflowRegistry.get("verify-and-test");
+    const testStage = verifyWf?.stages.find((s) => s.id === "test");
+    for (const prompt of [tester.prompt, testStage?.prompt_template]) {
+      for (const termo of ["asserções", "build", "smoke test", "STATUS: PASS", "STATUS: FAIL", "bloqueada"]) {
+        expect(prompt).toContain(termo);
+      }
+    }
+  });
 });

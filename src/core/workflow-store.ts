@@ -36,6 +36,7 @@ export const RESERVED_BUILTIN_WORKFLOW_IDS = new Set([
   "quick-fix",
   "sdd",
   "verify-and-test",
+  "workflow-author",
 ]);
 
 export type ParsedWorkflowSource =

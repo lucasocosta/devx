@@ -24,6 +24,8 @@ export interface ScriptExecutionRequest {
   allowEnv?: string[];
   /** Additional safe key/value environment variables (e.g. DEVX_*). */
   extraEnv?: Record<string, string>;
+  /** Seções de captura usadas pelo executor simulado para preservar o contrato em --mock. */
+  captureSections?: readonly string[];
   signal?: AbortSignal;
 }
 
@@ -389,11 +391,16 @@ export class MockScriptExecutor implements ScriptExecutor {
       (request.script ? this.handlers[request.script] : undefined) ??
       (request.command ? this.handlers[request.command.join(" ")] : undefined);
 
+    const defaultStdout = [
+      `[mock-script] ${request.label ?? request.script ?? request.command?.join(" ") ?? "ok"}`,
+      ...(request.captureSections ?? []).map((titulo) => `${titulo}\nConteúdo simulado.`),
+    ].join("\n");
+
     const partial = handler
       ? typeof handler === "function"
         ? await handler(request)
         : handler
-      : { exitCode: 0, stdout: `[mock-script] ${request.label ?? request.script ?? request.command?.join(" ") ?? "ok"}`, stderr: "" };
+      : { exitCode: 0, stdout: defaultStdout, stderr: "" };
 
     const exitCode = partial.exitCode === undefined ? 0 : partial.exitCode;
     const stdout = partial.stdout ?? "";

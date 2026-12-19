@@ -178,9 +178,9 @@ const MOCK_STAGE_RUNS = {
         status: "running",
         startedAtMs: Date.now() - 30_000,
         durationMs: 30_000,
-        requiredSkills: ["typescript-engineering"],
-        optionalSkills: ["repo-analysis"],
-        loadedSkills: [{ id: "typescript-engineering", trigger: "stage-required", fromCache: false }],
+        requiredSkills: [],
+        optionalSkills: ["repo-analysis", "typescript-engineering"],
+        loadedSkills: [{ id: "typescript-engineering", trigger: "runtime-on-demand", fromCache: false }],
         invokedSkills: ["typescript-engineering"],
         subagents: [],
         tools: [

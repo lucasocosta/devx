@@ -589,7 +589,7 @@ it("mantém feature em memória e retoma sdd com relatório pré-carregado ou te
   await writeFile(path.join(workingDirectory, "report.md"), "Relatório prévio");
   const initialArtifacts = {
     spec: { content: "## Objetivo\n## Requisitos\n## Critérios de Aceite" },
-    plan: { content: "Plano" }, tasks: { content: "Tarefas" },
+    plan: { content: "Plano com validação de limites" }, tasks: { content: "Tarefas" },
     implementation: { content: "Implementação" }, test_report: "report.md",
   };
   for (const fromStage of [undefined, "test"]) {
@@ -597,6 +597,7 @@ it("mantém feature em memória e retoma sdd com relatório pré-carregado ou te
     const resumed = await engine.run({ ...options, workflowId: "sdd", fromStage, initialArtifacts });
     expect(resumed.status).toBe("completed");
     expect(runtime.calls.map(c => c.stageId)).toEqual(fromStage ? ["test", "review"] : ["review"]);
+    if (fromStage) expect(runtime.calls[0]?.prompt).toContain("Plano com validação de limites");
     expect(runtime.calls.at(-1)?.prompt).toContain(fromStage ? "Relatório novo" : "Relatório prévio");
   }
 });

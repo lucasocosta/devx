@@ -24,6 +24,7 @@ export interface TuiWorkflowSummary {
 export interface ComposeViewProps {
   taskDraft: string;
   workflowChoices: string[];
+  columns?: number;
   selectedWorkflowChoice: string;
   selectedModel?: string;
   reasoningEffort?: string;
@@ -43,6 +44,7 @@ export interface ComposeViewProps {
 export const ComposeView: React.FC<ComposeViewProps> = ({
   taskDraft,
   workflowChoices,
+  columns,
   selectedWorkflowChoice,
   selectedModel,
   reasoningEffort,
@@ -73,6 +75,21 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
           detectedComplexity,
         ).selected;
 
+  // Reserve bordas, margens, rótulo, destaque e atalho. Os IDs são ASCII.
+  const largura = columns ? columns - 8 - "Workflow: ".length - "  [Tab] trocar".length - 2 : Infinity;
+  let inicio = 0;
+  const selecionado = workflowChoices.indexOf(selectedWorkflowChoice);
+  let fim = workflowChoices.length;
+  let tamanho = workflowChoices.join(" ").length;
+  while (fim > selecionado + 1 && tamanho > largura) {
+    if (fim === workflowChoices.length) tamanho += 2; // Reticências e espaço.
+    tamanho -= workflowChoices[--fim]!.length + 1;
+  }
+  while (inicio < selecionado && tamanho > largura) {
+    if (inicio === 0) tamanho += 2;
+    tamanho -= workflowChoices[inicio++]!.length + 1;
+  }
+
   const gateCount =
     matchedWorkflow?.stages?.filter((s) => s.gate === "approval").length ?? 0;
   const optionalCount =
@@ -101,7 +118,8 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         <Box justifyContent="space-between" gap={2}>
           <Text wrap="truncate-end">
             Workflow:{" "}
-            {workflowChoices.map((id, idx) => (
+            {inicio > 0 ? <Text dimColor>… </Text> : null}
+            {workflowChoices.slice(inicio, fim).map((id, idx) => (
               <React.Fragment key={id}>
                 {idx > 0 ? <Text> </Text> : null}
                 {id === selectedWorkflowChoice ? (
@@ -111,6 +129,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                 )}
               </React.Fragment>
             ))}
+            {fim < workflowChoices.length ? <Text dimColor> …</Text> : null}
           </Text>
           <Box flexShrink={0}><Text dimColor>[Tab] trocar</Text></Box>
         </Box>

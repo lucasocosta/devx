@@ -13,8 +13,8 @@ id = "implement"
 title = "Aplicar Correção"
 description = "Localiza o código alvo e aplica uma correção mínima e segura."
 agent = "developer"
-skills = ["typescript-engineering"]
-optional_skills = ["repo-analysis"]
+skills = []
+optional_skills = ["repo-analysis", "typescript-engineering"]
 artifact_key = "implementation"
 gate = "none"
 max_attempts = 2
@@ -39,19 +39,19 @@ gate = "none"
 max_attempts = 2
 on_fail = "implement"
 prompt_template = """
-Verifique a correção rápida para:
+Verifique a correção rápida de forma independente para:
 {{task}}
 
 Resumo da implementação:
 {{artifacts.implementation}}
 
-Execute os testes relevantes e informe STATUS: PASS ou STATUS: FAIL com detalhes em português do Brasil (PT-BR).
+Inspecione a alteração e as asserções dos testes, execute as verificações da stack (testes/build/lint relevantes e checagem prática quando aplicável) e informe STATUS: PASS ou STATUS: FAIL com detalhes em português do Brasil (PT-BR).
 """
 
 [[stages]]
 id = "review"
 title = "Revisão Final"
-description = "Revisão rápida do diff antes de entregar ao desenvolvedor."
+description = "Revisão rápida das alterações antes de entregar ao desenvolvedor."
 agent = "reviewer"
 skills = ["code-review"]
 artifact_key = "review"
@@ -59,7 +59,8 @@ gate = "approval"
 gate_message = "Aprove as alterações da correção rápida ou solicite ajustes."
 on_reject = "implement"
 prompt_template = """
-Revise a correção rápida e o relatório de testes (responda em português do Brasil):
+Revise a correção rápida e o relatório de testes (responda em português do Brasil).
+Tarefa original: {{task}}
 
 Implementação:
 {{artifacts.implementation}}

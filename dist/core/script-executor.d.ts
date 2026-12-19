@@ -20,6 +20,8 @@ export interface ScriptExecutionRequest {
     allowEnv?: string[];
     /** Additional safe key/value environment variables (e.g. DEVX_*). */
     extraEnv?: Record<string, string>;
+    /** Seções de captura usadas pelo executor simulado para preservar o contrato em --mock. */
+    captureSections?: readonly string[];
     signal?: AbortSignal;
 }
 export interface ScriptExecutionResult {

@@ -64,7 +64,7 @@ Desde a **`v0.4.0`**, o `devx` separa claramente o **catálogo global da máquin
 
 | Escopo | Caminho | O que guarda |
 | --- | --- | --- |
-| **Built-ins do `devx`** | `<pacote>/workflows/<id>/`, `agents/`, `skills/`, `tools/` | 5 workflows padrão (`quick-fix`, `feature`, `architecture`, `sdd`, `verify-and-test`) e agentes/skills base |
+| **Built-ins do `devx`** | `<pacote>/workflows/<id>/`, `agents/`, `skills/`, `tools/` | 6 workflows padrão (`quick-fix`, `feature`, `architecture`, `sdd`, `verify-and-test`, `workflow-author`) e agentes/skills base |
 | **Store global** | `~/.devx/store/<id>@<hash>/` + `~/.devx/workflows.lock.toml` | Workflows auto-contidos instalados via `devx workflow add` e suas dependências versionadas |
 | **Config global** | `~/.devx/config.toml` | Modelo padrão, `reasoning_effort` e servidores MCP globais |
 | **Histórico global** | `~/.devx/sessions/` | Histórico de sessões (`index.json` + `<runId>.json`) com passos, artefatos e métricas de gastos |

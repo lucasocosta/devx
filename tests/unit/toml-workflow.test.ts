@@ -28,7 +28,14 @@ describe("TOML workflow parsing & validation", () => {
     ]);
 
     const workflows = workflowRegistry.list();
-    expect(workflows.map((w) => w.id)).toEqual(["architecture", "feature", "quick-fix", "sdd", "verify-and-test"]);
+    expect(workflows.map((w) => w.id)).toEqual([
+      "architecture",
+      "feature",
+      "quick-fix",
+      "sdd",
+      "verify-and-test",
+      "workflow-author",
+    ]);
 
     for (const wf of workflows) {
       const check = await workflowRegistry.validateReferences(wf, agentRegistry, skillRegistry);

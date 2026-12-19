@@ -1,15 +1,15 @@
 ---
 name: security-audit
-description: Revisão de segurança focada em menor privilégio de ferramentas, fronteiras de permissão, higiene de segredos e isolamento de sandbox.
-tags: [security, audit, sandbox]
+description: Revisão de segurança focada em validação de entradas, prevenção de injeção/path traversal, higiene de segredos e menor privilégio.
+tags: [security, audit]
 allowed-tools: [view, grep, glob]
 ---
 
 # Skill de Auditoria de Segurança
 
 Inspecione as alterações avaliando:
-- Menor privilégio no acesso a ferramentas por agente e gates explícitos de aprovação humana antes de ações arriscadas.
-- Path traversal ou construção insegura de comandos de shell (especialmente entre Windows e POSIX).
-- Vazamento de segredos em logs, cassettes ou eventos de telemetria.
-- Prontidão para isolamento em container/Kubernetes sandbox sem depender de premissas do filesystem do host.
-- Relate achados e recomendações sempre em português do Brasil (PT-BR).
+- Validação e sanitização de entradas externas (argumentos de CLI, parâmetros HTTP, payloads de API, variáveis de ambiente e arquivos).
+- Riscos de path traversal, SSRF ou construção insegura de URLs, queries SQL e comandos de shell (inclusive entre Windows e POSIX).
+- Exposição de segredos, tokens ou credenciais em logs, mensagens de erro, arquivos temporários ou saídas de telemetria.
+- Princípio do menor privilégio em permissões de arquivos, ferramentas, rede e ações destrutivas, além de timeouts e limites contra abuso de recursos.
+- Relate achados e recomendações sempre em português do Brasil (PT-BR), com caminhos de arquivo e mitigação sugerida.

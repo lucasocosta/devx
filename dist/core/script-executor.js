@@ -327,11 +327,15 @@ export class MockScriptExecutor {
         const handler = (request.label ? this.handlers[request.label] : undefined) ??
             (request.script ? this.handlers[request.script] : undefined) ??
             (request.command ? this.handlers[request.command.join(" ")] : undefined);
+        const defaultStdout = [
+            `[mock-script] ${request.label ?? request.script ?? request.command?.join(" ") ?? "ok"}`,
+            ...(request.captureSections ?? []).map((titulo) => `${titulo}\nConteúdo simulado.`),
+        ].join("\n");
         const partial = handler
             ? typeof handler === "function"
                 ? await handler(request)
                 : handler
-            : { exitCode: 0, stdout: `[mock-script] ${request.label ?? request.script ?? request.command?.join(" ") ?? "ok"}`, stderr: "" };
+            : { exitCode: 0, stdout: defaultStdout, stderr: "" };
         const exitCode = partial.exitCode === undefined ? 0 : partial.exitCode;
         const stdout = partial.stdout ?? "";
         const stderr = partial.stderr ?? "";

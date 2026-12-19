@@ -1963,6 +1963,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             <ComposeView
               taskDraft={taskDraft}
               workflowChoices={workflowChoices}
+              columns={termColumns}
               selectedWorkflowChoice={selectedWorkflowChoice}
               selectedModel={selectedModel}
               reasoningEffort={selectedEffort}

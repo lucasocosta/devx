@@ -18,6 +18,7 @@ export interface TuiWorkflowSummary {
 export interface ComposeViewProps {
     taskDraft: string;
     workflowChoices: string[];
+    columns?: number;
     selectedWorkflowChoice: string;
     selectedModel?: string;
     reasoningEffort?: string;

@@ -31,11 +31,12 @@ describe("WorkflowEngine full orchestration flows", () => {
         },
         "test#1/verify-and-test/test#1": {
           status: "failed",
-          error: "Expected empty CSV to include header row",
-          output: "STATUS: FAIL - empty CSV edge case failed",
+          error: "O agente informou falha na etapa",
+          output: "STATUS: FAIL - CSV vazio sem cabeçalho",
         },
         "implement#2": (req) => {
-          sawTestFailureInImplement = req.prompt.includes("Expected empty CSV");
+          sawTestFailureInImplement =
+            req.prompt.includes("O agente informou falha na etapa") && req.prompt.includes("CSV vazio sem cabeçalho");
           return {
             output: "Fixed empty CSV header handling.",
           };
