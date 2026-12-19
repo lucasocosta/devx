@@ -1,0 +1,13 @@
+---
+name: sdd-review
+description: Checklist de requisitos, análise de consistência e convergência.
+allowed-tools: [view, grep, glob]
+---
+
+# Revisão SDD
+Somente leitura; nunca edite código nem artefatos aprovados.
+Checklist personalizado testa a QUALIDADE DOS REQUISITOS (completude, clareza, consistência, mensuração e cobertura), não funcionamento do código. Tema a partir do pedido, padrão profundidade normal e público revisor. Até 40 itens CHK001 etc.; pelo menos 80% com FR/SC/seção ou marcador de lacuna/premissa/conflito. Gere todos desmarcados. [x] significa avaliação explícita do revisor, nunca implementação concluída. Em rejeição com avaliação individual, regenere mantendo IDs e itens, alterando marcadores só dos itens explicitamente aprovados. Para dispensa informada por item, preserve marcador e acrescente linha WAIVER: CHK001 | justificativa fornecida pelo revisor. Aprovação genérica não dispensa pendências. Não invente decisões de revisão.
+
+Análise: compare spec, decisões efetivas no plano, tarefas e governança. Detecte duplicação, ambiguidade, subespecificação, conflitos, cobertura FR/SC e cenários, tarefas sem requisito, citações ausentes/inválidas de Entity.field e restrições contraditórias com o modelo canônico. Até 50 achados estáveis com gravidade, localização, evidência e ação; resuma excedentes. MUST constitucional é CRITICAL, campos sem cobertura ou contraditórios HIGH; deriva terminológica MEDIUM e redação LOW. Não conte métricas de negócio pós-lançamento como trabalho implementável. Relate métricas, mapa requisito→tarefa e campo→tarefa. CRITICAL/HIGH não resolvidos produzem STATUS: FAIL; correção documental exige interromper e iniciar execução com documentos corrigidos, nunca enfraquecer a constituição.
+
+Convergência: inspecione o estado atual do código delimitado por spec/plano/tarefas, sem depender de diff ou de marcas de conclusão. Verifique todo T-ID, inclusive remediações anteriores registradas na implementação; alegação não é evidência. Classifique missing/partial/contradicts/unrequested, com source-ref, local, gravidade e ação. Violações constitucionais primeiro. Exclua KPIs pós-lançamento. Sem lacunas, não crie tarefas vazias. Com lacunas, proponha SOMENTE delta de tarefas novas, com IDs após o maior T-ID já visto (tarefas, implementação e feedback), sem reordenar/reutilizar/reescrever anteriores; cada item cita requisito/decisão, arquivo e tipo de lacuna. Delta fica nesta captura, preservando tasks.md byte a byte. Feche STATUS: FAIL e inclua o delta no diagnóstico para nova implementação. Sem lacunas e com testes comprovados, feche STATUS: PASS.

@@ -1,0 +1,236 @@
+id = "superpowers-devx"
+name = "Superpowers: desenvolvimento com evidências"
+description = "Desenho aprovado, plano verificável, TDD, revisão independente e entrega preservada."
+version = "1.0.0"
+
+[artifacts]
+dir = ".devx/specs/{{run_slug}}"
+
+[dependencies]
+verify-and-test = "builtin:verify-and-test"
+
+[[stages]]
+id = "desenhar"
+title = "Entender e desenhar"
+agent = "architect"
+skills = ["repo-analysis", "descobrir-e-planejar"]
+max_attempts = 2
+gate = "approval"
+on_reject = "desenhar"
+gate_message = "Leia o desenho; se houver perguntas ou correções, REJEITE com respostas para regenerar antes de aprovar. Aprovar não transmite texto."
+prompt_template = """
+Tarefa: {{task}}
+Inspecione o projeto sem modificá-lo. Produza desenho com decisões e perguntas explícitas. Use DECISOES: ABERTAS ou DECISOES: FECHADAS. Não implemente.
+Feedback de devolução (respostas/correções fornecidas pelo humano):
+{{feedback}}
+"""
+
+[[stages.outputs]]
+key = "spec"
+mode = "capture"
+path = "{{artifacts_dir}}/spec.md"
+required_sections = ["## Intenção", "## Abordagens", "## Restrições", "## Critérios de aceite", "## Decisões"]
+
+[[stages]]
+id = "revisar-desenho"
+title = "Conferir se o desenho permite construir"
+agent = "reviewer"
+skills = ["descobrir-e-planejar"]
+max_attempts = 2
+optional = true
+optional_default = "skip"
+optional_message = "Executar uma revisão independente de lacunas do desenho? Custa uma chamada adicional. Rejeite com correções se houver lacunas bloqueantes."
+gate = "approval"
+on_reject = "desenhar"
+gate_message = "Há lacunas que mudam o desenho? Rejeite com respostas e correções; somente aprove se o desenho puder orientar o plano."
+prompt_template = """
+Tarefa: {{task}}
+Leia o desenho como construtor sem acesso à conversa. Liste somente perguntas importantes ainda não respondidas, ordenadas por impacto. Ignore decisões razoavelmente delegadas. Se não houver, diga isso.
+Feedback de devolução (respostas/correções fornecidas pelo humano):
+{{feedback}}
+"""
+
+[[stages.inputs]]
+key = "spec"
+inject = "path"
+required = true
+
+[[stages.outputs]]
+key = "design_review"
+mode = "capture"
+path = "{{artifacts_dir}}/design_review.md"
+required_sections = ["## Lacunas"]
+
+[[stages]]
+id = "planejar"
+title = "Planejar entregas testáveis"
+agent = "planner"
+skills = ["implementation-planning", "descobrir-e-planejar"]
+max_attempts = 2
+gate = "approval"
+on_reject = "planejar"
+gate_message = "Revise o plano e confirme a execução sequencial proposta; rejeite com correções para regenerar."
+prompt_template = """
+Tarefa: {{task}}
+Crie plano operacional conciso, com tarefas, interfaces, comandos/Expected e foco da revisão. Leia o desenho por caminho. Considere a revisão opcional se presente; não copie seu texto nem reempacote artefatos. Método escolhido: execução sequencial nativa, com uma revisão de código ao final.
+Feedback de devolução (respostas/correções fornecidas pelo humano):
+{{feedback}}
+"""
+
+[[stages.inputs]]
+key = "spec"
+inject = "path"
+required = true
+
+[[stages.inputs]]
+key = "design_review"
+inject = "path"
+required = false
+
+[[stages.outputs]]
+key = "plan"
+mode = "capture"
+path = "{{artifacts_dir}}/plan.md"
+required_sections = ["## Objetivo", "## Restrições globais", "## Tarefas", "## Foco da revisão"]
+
+[[stages.before]]
+name = "conferir-contrato"
+script = "scripts/conferir-contrato.mjs"
+args = ["design"]
+
+[[stages]]
+id = "implementar"
+title = "Implementar por TDD e registrar evidências"
+agent = "developer"
+skills = ["executar-com-evidencias"]
+max_attempts = 2
+prompt_template = """
+Tarefa: {{task}}
+Leia plano e desenho. Implemente todas as tarefas com TDD e registro recuperável, sem novos agentes. Use {{artifacts_dir}}/progresso.md para o progresso desta execução. Produza resumo completo com BASE/HEAD, arquivos, verificações reais, decisões e pendências. Em retorno de revisão corrija apenas bloqueantes fundamentados; preserve progresso concluído.
+Feedback de devolução (respostas/correções fornecidas pelo humano):
+{{feedback}}
+"""
+
+[[stages.inputs]]
+key = "spec"
+inject = "path"
+required = true
+
+[[stages.inputs]]
+key = "plan"
+inject = "inline"
+required = true
+
+[[stages.outputs]]
+key = "implementation"
+mode = "capture"
+path = "{{artifacts_dir}}/implementation.md"
+required_sections = ["## Alterações", "## Evidências", "## Decisões", "## Pendências"]
+
+[[stages]]
+id = "verificar"
+title = "Verificar implementação independentemente"
+kind = "workflow"
+workflow = "verify-and-test"
+max_attempts = 2
+on_fail = "implementar"
+
+[[stages.inputs]]
+key = "spec"
+inject = "path"
+[[stages.inputs]]
+key = "plan"
+inject = "path"
+[[stages.inputs]]
+key = "implementation"
+inject = "inline"
+
+[[stages.outputs]]
+key = "test_report"
+from = "test_report"
+mode = "capture"
+path = "{{artifacts_dir}}/test_report.md"
+
+[[stages]]
+id = "revisar"
+title = "Revisar impacto e aderência"
+agent = "reviewer"
+skills = ["code-review", "revisar-e-entregar"]
+max_attempts = 2
+gate = "approval"
+on_reject = "implementar"
+gate_message = "Se houver bloqueantes, REJEITE com os achados e a orientação de correção; isso reexecutará implementação, verificação e revisão. Aprovação genérica não elimina bloqueantes."
+prompt_template = """
+Tarefa: {{task}}
+Revise de forma independente o código real e as evidências, lendo os caminhos. Emita STATUS: PASS ou STATUS: FAIL. Para rejeição, o feedback deve carregar achados e orientações para implementar; não presuma review publicado. Não modifique arquivos.
+Feedback de devolução (respostas/correções fornecidas pelo humano):
+{{feedback}}
+"""
+
+[[stages.inputs]]
+key = "spec"
+inject = "path"
+required = true
+
+[[stages.inputs]]
+key = "plan"
+inject = "path"
+required = true
+
+[[stages.inputs]]
+key = "implementation"
+inject = "inline"
+required = true
+
+[[stages.inputs]]
+key = "test_report"
+inject = "path"
+required = true
+
+[[stages.outputs]]
+key = "review"
+mode = "capture"
+path = "{{artifacts_dir}}/review.md"
+required_sections = ["## Achados", "## Fora do julgamento", "## Veredito"]
+
+[[stages]]
+id = "entregar"
+title = "Preparar entrega preservando a branch"
+agent = "planner"
+skills = ["revisar-e-entregar"]
+max_attempts = 2
+gate = "approval"
+on_reject = "entregar"
+gate_message = "Revise a entrega; rejeite com ajustes do relatório. Aprovar encerra o workflow e preserva a branch."
+prompt_template = """
+Tarefa: {{task}}
+Produza o relatório de entrega e opções de integração para operação posterior. Não execute integração ou limpeza. Copie todas as decisões e pendências do resumo de implementação e revisão, com consequências. Somente declare conclusão com relatórios PASS.
+Feedback de devolução (respostas/correções fornecidas pelo humano):
+{{feedback}}
+"""
+
+[[stages.inputs]]
+key = "implementation"
+inject = "inline"
+required = true
+
+[[stages.inputs]]
+key = "test_report"
+inject = "path"
+required = true
+
+[[stages.inputs]]
+key = "review"
+inject = "path"
+required = true
+
+[[stages.outputs]]
+key = "delivery"
+mode = "capture"
+path = "{{artifacts_dir}}/delivery.md"
+required_sections = ["## Entrega", "## Evidências", "## Decisões e pendências", "## Integração"]
+
+[[stages.before]]
+name = "conferir-contrato"
+script = "scripts/conferir-contrato.mjs"
+args = ["delivery"]

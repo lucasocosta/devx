@@ -1,0 +1,40 @@
+---
+name: executar-com-evidencias
+description: Executa plano com TDD, registro recuperável e diagnóstico por causa raiz.
+---
+
+# Execução com evidências
+Execute as tarefas sequencialmente no cwd original; não delegue por tarefa.
+Leia desenho e plano, confira conflitos entre interfaces e registre decisões.
+O desenho é autoridade; correções menores do plano exigem decisão documentada,
+razão e custo se errada. Mudança de escopo bloqueia implementação até nova aprovação.
+
+Antes de editar, verifique branch, HEAD, status e baseline da suíte no projeto alvo.
+Use isolamento já escolhido antes da execução. Não crie worktree esperando mudar
+o cwd do motor. Em main/master sem autorização explícita, crie branch no mesmo cwd.
+Não misture alterações preexistentes; não faça commits, push, merge ou limpeza sem
+a autorização aplicável ao projeto. Registre BASE e HEAD reais e arquivos alterados.
+
+Para comportamento novo: teste mínimo de comportamento real, observe falha pelo
+motivo esperado, implemente o mínimo, observe sucesso e só então refatore mantendo
+a suíte verde. Erro de infraestrutura não é RED. Não apague trabalho preexistente.
+Não declare TDD se não observou a falha; registre exceções autorizadas.
+
+Mantenha registro por tarefa em progresso.md no diretório de artefatos informado no prompt, identificado pelo
+plano e execução: concluídas, intervalos BASE/HEAD, comandos, saídas/códigos,
+decisões com custo e pendências menores. Leia esse registro antes de repetir tarefas
+após interrupção. Não marque tarefa concluída sem seu contrato de verificação.
+Esse arquivo é operacional; o artefato capturado implementation consolida o estado
+necessário à revisão. Preserve registros; não confunda rascunho com publicação.
+
+Em falhas: reproduza, leia mensagens e alterações recentes, trace a origem através
+das interfaces, compare com caso funcional, formule uma hipótese por vez, teste
+minimamente e corrija causa com regressão RED→GREEN. Após três tentativas sem
+progresso, peça decisão sobre arquitetura; não siga aplicando remendos.
+
+Na devolução por gate, trate feedback como portador dos achados explicitamente
+fornecidos pelo humano; review pode não estar publicado ou ainda conter uma versão anterior.
+Confira criticidade pelo impacto real, não só pela literalidade da especificação.
+Corrija bloqueantes com regressões; registre justificativas técnicas e pendências
+menores. Execute suíte completa, build/lint/tipos aplicáveis e compare resultados
+esperados. Relate inclusive falhas preexistentes; não alegue sucesso sem evidências.

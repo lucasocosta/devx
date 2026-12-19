@@ -1,0 +1,278 @@
+id = "entrega-adaptativa"
+name = "Entrega Adaptativa"
+description = "Entrega uma story por execução com planejamento proporcional, testes independentes e decisões explícitas; adaptação do BMAD-METHOD v7."
+version = "1.0.0"
+
+[dependencies]
+verify-and-test = "builtin:verify-and-test"
+
+[artifacts]
+dir = ".devx/specs/{{run_slug}}"
+
+[[stages]]
+id = "descobrir"
+title = "Clarificar intenção e escopo"
+agent = "planner"
+skills = ["repo-analysis", "entrega-planejamento"]
+max_attempts = 3
+optional = true
+optional_default = "skip"
+optional_message = "Clarificar intenção e escopo: executar somente se esta análise agregar decisões necessárias ao trabalho?"
+gate = "approval"
+gate_message = "Revise clarificar intenção e escopo; para responder perguntas ou mudar decisões, rejeite com as respostas e depois aprove a versão regenerada. Aprovação genérica não resolve pendências."
+on_reject = "descobrir"
+prompt_template = """
+Tarefa: {{task}}
+Investigue o contexto disponível e produza um único brief: problema, público, resultado mensurável, requisitos e exclusões. Se já há PRD ou ticket, preserve IDs, referências e decisões; não invente respostas de produto. Distinga fatos, hipóteses e questões que só uma pessoa resolve. Dimensione story, epic, iniciativa ou programa pelo resultado, não pelo tamanho da equipe. Não crie tickets nem implemente.
+Feedback desta tentativa (rejeição/falha/orientação): {{feedback}}
+Não presuma que a saída rejeitada esteja em artifacts: ela só será publicada após aprovação. Use o feedback para regenerar.
+"""
+
+[[stages.outputs]]
+key = "brief"
+mode = "capture"
+path = "{{artifacts_dir}}/brief.md"
+required_sections = ["## Intenção", "## Escopo", "## Evidências", "## Questões"]
+
+[[stages]]
+id = "ux"
+title = "Desenhar experiência quando necessária"
+agent = "architect"
+skills = ["entrega-planejamento"]
+max_attempts = 3
+optional = true
+optional_default = "skip"
+optional_message = "Desenhar experiência quando necessária: executar somente se esta análise agregar decisões necessárias ao trabalho?"
+gate = "approval"
+gate_message = "Revise desenhar experiência quando necessária; para responder perguntas ou mudar decisões, rejeite com as respostas e depois aprove a versão regenerada. Aprovação genérica não resolve pendências."
+on_reject = "ux"
+prompt_template = """
+Tarefa: {{task}}
+Consolide jornada, telas/estados, erros, acessibilidade, comportamento observável e critérios de UX em seções de uma única resposta. Consulte o código existente; preserve padrões adotados. Registre decisões humanas ausentes como questões. Este artefato é um contrato textual de experiência, sem gerar mockups ou alterar arquivos.
+Feedback desta tentativa (rejeição/falha/orientação): {{feedback}}
+Não presuma que a saída rejeitada esteja em artifacts: ela só será publicada após aprovação. Use o feedback para regenerar.
+"""
+
+[[stages.inputs]]
+key = "brief"
+required = false
+inject = "path"
+
+[[stages.outputs]]
+key = "ux"
+mode = "capture"
+path = "{{artifacts_dir}}/ux.md"
+required_sections = ["## Jornada", "## Estados e Acessibilidade", "## Contrato de Experiência", "## Questões"]
+
+[[stages]]
+id = "arquitetura"
+title = "Definir contratos compartilhados"
+agent = "architect"
+skills = ["repo-analysis", "entrega-planejamento"]
+max_attempts = 3
+optional = true
+optional_default = "skip"
+optional_message = "Definir contratos compartilhados: executar somente se esta análise agregar decisões necessárias ao trabalho?"
+gate = "approval"
+gate_message = "Revise definir contratos compartilhados; para responder perguntas ou mudar decisões, rejeite com as respostas e depois aprove a versão regenerada. Aprovação genérica não resolve pendências."
+on_reject = "arquitetura"
+prompt_template = """
+Tarefa: {{task}}
+Leia o código e contratos relevantes antes de propor decisões. Registre o que já existe, alternativas, justificativa, contratos de dados/API, invariantes, migração e riscos. UX vem antes de arquitetura quando disponível. Evite abstrações especulativas e não escolha silenciosamente entre fontes contraditórias. Capture um único documento.
+Feedback desta tentativa (rejeição/falha/orientação): {{feedback}}
+Não presuma que a saída rejeitada esteja em artifacts: ela só será publicada após aprovação. Use o feedback para regenerar.
+"""
+
+[[stages.inputs]]
+key = "brief"
+required = false
+inject = "path"
+
+[[stages.inputs]]
+key = "ux"
+required = false
+inject = "path"
+
+[[stages.outputs]]
+key = "architecture"
+mode = "capture"
+path = "{{artifacts_dir}}/architecture.md"
+required_sections = ["## Contexto", "## Decisões", "## Contratos e Invariantes", "## Riscos e Questões"]
+
+[[stages]]
+id = "planejar"
+title = "Preparar story e plano executável"
+agent = "planner"
+skills = ["repo-analysis", "entrega-planejamento"]
+max_attempts = 3
+gate = "approval"
+gate_message = "Revise preparar story e plano executável; para responder perguntas ou mudar decisões, rejeite com as respostas e depois aprove a versão regenerada. Aprovação genérica não resolve pendências."
+on_reject = "planejar"
+prompt_template = """
+Tarefa: {{task}}
+Investigue o repositório e a tarefa antes de perguntar. Produza spec e plano consolidados para UMA story selecionada, usando a skill. Se a solicitação contiver várias entregas independentes, apresente a decomposição e peça a seleção em Questões; nunca implemente todo o backlog por inferência. Incorpore decisões opcionais relevantes com sua procedência. O plano deve bastar ao implementador: contexto, requisitos, restrições, tarefas por caminho e verificações concretas. Preserve IDs fornecidos e critérios legados. Registre perguntas pendentes, sem decidir pelo humano. Em ## Prontidão, escreva PRONTO: SIM e PENDENCIAS: 0 apenas quando não houver questões ou conflitos bloqueantes; caso contrário PRONTO: NAO e PENDENCIAS: <quantidade>. Não declare arquivos criados: a resposta será capturada pelo motor.
+Feedback desta tentativa (rejeição/falha/orientação): {{feedback}}
+Não presuma que a saída rejeitada esteja em artifacts: ela só será publicada após aprovação. Use o feedback para regenerar.
+"""
+
+[[stages.inputs]]
+key = "brief"
+required = false
+inject = "path"
+
+[[stages.inputs]]
+key = "ux"
+required = false
+inject = "path"
+
+[[stages.inputs]]
+key = "architecture"
+required = false
+inject = "path"
+
+[[stages.outputs]]
+key = "plan"
+mode = "capture"
+path = "{{artifacts_dir}}/plan.md"
+required_sections = ["## Intenção", "## Requisitos e Aceite", "## Limites e Invariantes", "## Mapa do Código", "## Tarefas", "## Verificação", "## Decisões", "## Questões", "## Prontidão"]
+
+[[stages]]
+id = "implementar"
+title = "Implementar a story aprovada"
+agent = "developer"
+skills = ["entrega-construcao"]
+max_attempts = 3
+on_fail = "planejar"
+prompt_template = """
+Tarefa: {{task}}
+Leia o plano publicado e os caminhos de contexto que ele cita. Implemente somente a story selecionada na stack existente; intenção aprovada e IDs permanecem imutáveis. Execute tarefas em ordem, com testes proporcionais e sem reescrever o plano. Registre baseline com identificador completo do VCS antes das mudanças (ou NO_VCS), arquivos tocados, tarefas concluídas/pendentes, testes e códigos de saída, desvios e evidências em notas de implementação. Em repetição, use feedback para corrigir a causa preservando trabalho válido e mudanças alheias. Se a intenção for ambígua, falhe explicitamente para replanejar. Preserve cwd; não crie worktree esperando mudar o diretório das próximas etapas. Não faça commit, push, publicação remota ou alterações de status de tickets automaticamente.
+Feedback desta tentativa (rejeição/falha/orientação): {{feedback}}
+Não presuma que a saída rejeitada esteja em artifacts: ela só será publicada após aprovação. Use o feedback para regenerar.
+"""
+
+[[stages.inputs]]
+key = "plan"
+required = true
+inject = "path"
+
+[[stages.outputs]]
+key = "implementation"
+mode = "capture"
+path = "{{artifacts_dir}}/implementation.md"
+required_sections = ["## Baseline", "## Alterações", "## Progresso", "## Verificação", "## Desvios"]
+
+[[stages.before]]
+name = "plano-pronto"
+script = "scripts/checar-contrato.mjs"
+args = ["plan"]
+
+[[stages]]
+id = "verificar"
+title = "Verificar comportamento e testes"
+kind = "workflow"
+workflow = "verify-and-test"
+max_attempts = 3
+on_fail = "implementar"
+
+[[stages.inputs]]
+key = "plan"
+as = "spec"
+inject = "path"
+
+[[stages.inputs]]
+key = "implementation"
+inject = "inline"
+
+[[stages.outputs]]
+key = "test_report"
+from = "test_report"
+mode = "capture"
+path = "{{artifacts_dir}}/test-report.md"
+
+[[stages]]
+id = "revisar"
+title = "Revisar diff e aceitar entrega"
+agent = "reviewer"
+skills = ["code-review", "entrega-revisao"]
+max_attempts = 3
+gate = "approval"
+gate_message = "Revise revisar diff e aceitar entrega; para responder perguntas ou mudar decisões, rejeite com as respostas e depois aprove a versão regenerada. Aprovação genérica não resolve pendências."
+on_reject = "implementar"
+on_fail = "implementar"
+prompt_template = """
+Tarefa: {{task}}
+Examine diff real desde a baseline, incluindo arquivos novos, e código/testes relevantes. Aplique as lentes da skill diretamente, sem delegação obrigatória. Registre cada achado e sua evidência/refutação antes de agrupar por causa. Classifique high/medium/low/false/maybe-false e roteie intent_gap, bad_plan, patch ou defer; somente pendências alheias preexistentes podem ser propostas para defer. Falhas relevantes da entrega impedem PASS. Nunca informe aprovação limpa se não foi possível ler o diff ou executar verificação essencial. Capture triagem e resultado da story como built, não done. Se requisitos mudaram, peça uma nova execução com plano revisto. Termine com STATUS: PASS somente com critérios e evidências satisfeitos, senão STATUS: FAIL. A aprovação humana não dispensa falhas.
+Feedback desta tentativa (rejeição/falha/orientação): {{feedback}}
+Não presuma que a saída rejeitada esteja em artifacts: ela só será publicada após aprovação. Use o feedback para regenerar.
+"""
+
+[[stages.inputs]]
+key = "plan"
+required = true
+inject = "path"
+
+[[stages.inputs]]
+key = "implementation"
+required = true
+inject = "path"
+
+[[stages.inputs]]
+key = "test_report"
+required = true
+inject = "inline"
+
+[[stages.outputs]]
+key = "review"
+mode = "capture"
+path = "{{artifacts_dir}}/review.md"
+required_sections = ["## Evidências", "## Triagem", "## Aceite", "## Próximas Ações"]
+
+[[stages.after]]
+name = "revisao-comprovada"
+script = "scripts/checar-contrato.mjs"
+args = ["review"]
+
+[[stages]]
+id = "retrospectiva"
+title = "Reconciliar evidências e aprendizados"
+agent = "reviewer"
+skills = ["entrega-revisao"]
+max_attempts = 3
+optional = true
+optional_default = "skip"
+optional_message = "Reconciliar evidências e aprendizados: executar somente se esta análise agregar decisões necessárias ao trabalho?"
+gate = "approval"
+gate_message = "Revise reconciliar evidências e aprendizados; para responder perguntas ou mudar decisões, rejeite com as respostas e depois aprove a versão regenerada. Aprovação genérica não resolve pendências."
+on_reject = "retrospectiva"
+prompt_template = """
+Tarefa: {{task}}
+Inspecione evidências da entrega e, apenas se um epic foi explicitamente indicado, de todas as stories desse epic e seu histórico completo. Sem essa evidência, registre retrospectiva limitada à story e NÃO conclua aceite do epic. Compare requisitos/INV/OKR e Done when; tarefas do epic inacabadas forçam rejected; ausência de dados não equivale a conclusão. Proponha ações com dono, decisões/ADRs e reconciliações, sem alterar código, tickets ou governança. Registre accepted, accepted-with-open-items ou rejected e motivo, verificações de comportamento, ações anteriores comprovadas e lacunas. Aprovação do relatório não modifica esse veredito nem fecha tickets.
+Feedback desta tentativa (rejeição/falha/orientação): {{feedback}}
+Não presuma que a saída rejeitada esteja em artifacts: ela só será publicada após aprovação. Use o feedback para regenerar.
+"""
+
+[[stages.inputs]]
+key = "plan"
+required = true
+inject = "path"
+
+[[stages.inputs]]
+key = "implementation"
+required = true
+inject = "path"
+
+[[stages.inputs]]
+key = "test_report"
+required = true
+inject = "path"
+
+[[stages.inputs]]
+key = "review"
+required = true
+inject = "path"
+
+[[stages.outputs]]
+key = "retrospective"
+mode = "capture"
+path = "{{artifacts_dir}}/retrospective.md"
+required_sections = ["## Perímetro e Evidências", "## Achados", "## Ações e Decisões", "## Veredito", "## Questões"]

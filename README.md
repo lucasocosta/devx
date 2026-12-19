@@ -33,7 +33,7 @@ Para instalar uma versão específica, atualizar ou remover:
 
 ```bash
 # Fixar uma versão específica:
-npm install -g https://github.com/lucasocosta/devx/releases/download/v0.8.0/devx.tgz
+npm install -g https://github.com/lucasocosta/devx/releases/download/v0.8.1/devx.tgz
 
 # Atualizar para a versão mais recente:
 npm install -g https://github.com/lucasocosta/devx/releases/latest/download/devx.tgz
@@ -247,6 +247,15 @@ cp -r skills/devx-workflow-authoring ~/.agents/skills/
 # ou no projeto (GitHub Copilot / VS Code):
 mkdir -p .github/skills
 cp -r skills/devx-workflow-authoring .github/skills/
+```
+
+**Exemplos prontos de workflows instaláveis ([`examples/`](examples/README.md)):**
+Você pode inspecionar ou instalar diretamente os pacotes completos de exemplo de **Superpowers**, **BMAD v7** e **Spec Kit**:
+
+```bash
+devx workflow add github:lucasocosta/devx//examples/superpowers
+devx workflow add github:lucasocosta/devx//examples/bmad
+devx workflow add github:lucasocosta/devx//examples/spec-kit
 ```
 
 ## Testes Automatizados (4 Camadas)

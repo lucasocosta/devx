@@ -274,4 +274,57 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
     );
     expect(skillRegistry.getLoadedIds()).toContain("devx-workflow-authoring");
   });
+
+  it("instala, valida e executa em mock os pacotes de exemplo em examples/", async () => {
+    const homeDir = await makeTempDir("devx-examples-home-");
+    const workingDirectory = await makeTempDir("devx-examples-work-");
+    const store = new WorkflowStore({ homeDir });
+
+    const expectedExamples = [
+      { dir: "superpowers", id: "superpowers-devx", optionals: ["revisar-desenho"] },
+      { dir: "bmad", id: "entrega-adaptativa", optionals: ["descobrir", "ux", "arquitetura", "retrospectiva"] },
+      { dir: "spec-kit", id: "spec-kit-devx", optionals: ["constitution", "clarify", "checklist", "analysis"] },
+    ];
+
+    for (const ex of expectedExamples) {
+      const pkgDir = path.join(REPO_ROOT, "examples", ex.dir);
+      const installed = await store.add(pkgDir);
+      expect(installed.id).toBe(ex.id);
+    }
+
+    const { workflowRegistry, agentRegistry, skillRegistry, toolRegistry, mcpRegistry, engine } =
+      createHarness({ workingDirectory, homeDir, mock: true, runtime: new MockAgentRuntime() });
+    await workflowRegistry.discover();
+
+    for (const ex of expectedExamples) {
+      const entry = workflowRegistry.getEntry(ex.id);
+      expect(entry?.sourceKind).toBe("installed");
+      const check = await workflowRegistry.validateReferences(
+        entry!.workflow,
+        agentRegistry,
+        skillRegistry,
+        toolRegistry,
+        { validateToolDefinitions: true, validateMcpDefinitions: true, mcpRegistry },
+      );
+      expect(check.errors).toEqual([]);
+      expect(check.valid).toBe(true);
+
+      const defaultRun = await engine.run({
+        workingDirectory,
+        task: `Validar exemplo ${ex.dir}`,
+        workflowId: ex.id,
+        autoApprove: true,
+      });
+      expect(defaultRun.status).toBe("completed");
+
+      const fullRun = await engine.run({
+        workingDirectory,
+        task: `Validar exemplo ${ex.dir} com opcionais`,
+        workflowId: ex.id,
+        autoApprove: true,
+        includeOptionalStages: ex.optionals,
+      });
+      expect(fullRun.status).toBe("completed");
+    }
+  });
 });
