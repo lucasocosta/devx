@@ -1,5 +1,7 @@
 export type TaskComplexity = "simple" | "standard" | "complex";
 export type GateMode = "none" | "approval";
+export type GateKind = "approval" | "optional_stage";
+export type OptionalStageDefault = "run" | "skip";
 export type GateAction = "approve" | "revise" | "skip" | "abort";
 export interface GateDecision {
     action: GateAction;
@@ -24,6 +26,9 @@ export interface EventScopeMeta {
     parentStageKey?: string;
 }
 export interface HumanApprovalRequest extends EventScopeMeta {
+    kind?: GateKind;
+    stageKind?: StageExecutionKind;
+    optionalDefault?: OptionalStageDefault;
     workflowId: string;
     stageId: string;
     stageTitle: string;
@@ -126,6 +131,8 @@ export type HarnessEvent = {
         agent: string;
         gate: GateMode;
         kind?: StageExecutionKind;
+        optional?: boolean;
+        optionalDefault?: OptionalStageDefault;
     }>;
 } | ({
     type: "stage.started";
@@ -236,6 +243,7 @@ export type HarnessEvent = {
     type: "gate.resolved";
     timestamp: string;
     stageId: string;
+    kind?: GateKind;
     decision: GateDecision;
 } & EventScopeMeta) | {
     type: "human.intervention";

@@ -2,11 +2,13 @@ import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from "
 import { Box, Text } from "ink";
 import wrapAnsi from "wrap-ansi";
 import { eraseLast, useTerminalSize, useModalInput, type ModalInput } from "../input.js";
+import type { ModalMouseHandler } from "./AgentModal.js";
 import type { GateDecision, HumanApprovalRequest } from "../../core/types.js";
 
 export interface ApprovalPromptProps {
   request: HumanApprovalRequest;
   modalInput?: ModalInput;
+  modalMouse?: React.MutableRefObject<ModalMouseHandler | null>;
   onResolve: (decision: GateDecision) => void;
   maxPreviewLines?: number;
   initialFeedbackMode?: boolean;
@@ -16,11 +18,15 @@ export interface ApprovalPromptProps {
 export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
   request,
   modalInput,
+  modalMouse,
   onResolve,
   maxPreviewLines = 14,
   initialFeedbackMode = false,
   initialFeedbackText = "",
 }) => {
+  const isOptionalStage = request.kind === "optional_stage";
+  const isOptionalStageRef = useRef(isOptionalStage);
+  isOptionalStageRef.current = isOptionalStage;
   const [feedbackMode, setFeedbackMode] = useState(initialFeedbackMode);
   const [feedbackText, setFeedbackText] = useState(initialFeedbackText);
   const [scrollOffset, setScrollOffset] = useState(0);
@@ -29,9 +35,10 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
   const width = Math.max(1, (columns || 80) - 8);
   const allLines = useMemo(() => {
     const paths = request.producedArtifacts?.map((a) => a.relativePath ?? a.path ?? a.key) ?? [];
-    const preview = [...paths.map((file) => `Salvo em: ${file}`), request.output || "(saída vazia)"].join("\n");
+    const fallback = request.kind === "optional_stage" ? "(sem detalhes adicionais)" : "(saída vazia)";
+    const preview = [...paths.map((file) => `Salvo em: ${file}`), request.output || fallback].join("\n");
     return wrapAnsi(preview.replaceAll("\t", "    "), width, { hard: true, trim: false }).split("\n");
-  }, [request.output, request.producedArtifacts, width]);
+  }, [request.kind, request.output, request.producedArtifacts, width]);
   const maxScroll = Math.max(0, allLines.length - maxPreviewLines);
 
   useLayoutEffect(() => { setScrollOffset((offset) => Math.min(offset, maxScroll)); }, [maxScroll]);
@@ -51,7 +58,7 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
     setFeedbackText(initialFeedbackText);
     feedbackModeRef.current = initialFeedbackMode;
     feedbackTextRef.current = initialFeedbackText;
-  }, [request.stageId, request.attempt, initialFeedbackMode, initialFeedbackText]);
+  }, [request.kind, request.workflowId, request.callPath, request.stageId, request.attempt, initialFeedbackMode, initialFeedbackText]);
 
   const handleInput = useCallback(
     (
@@ -101,10 +108,17 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
           feedbackTextRef.current = "";
           setFeedbackMode(false);
           setFeedbackText("");
-          onResolveRef.current({
-            action: "revise",
-            feedback: trimmed || "Por favor, revise esta etapa.",
-          });
+          if (isOptionalStageRef.current) {
+            onResolveRef.current({
+              action: "approve",
+              ...(trimmed ? { feedback: trimmed } : {}),
+            });
+          } else {
+            onResolveRef.current({
+              action: "revise",
+              feedback: trimmed || "Por favor, revise esta etapa.",
+            });
+          }
           return;
         }
         if (key.backspace || key.delete) {
@@ -121,6 +135,19 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
 
       if (key.ctrl || key.meta) return;
       const lower = input.toLowerCase();
+      if (isOptionalStageRef.current) {
+        if (key.return || lower === "e" || lower === "a") {
+          onResolveRef.current({ action: "approve" });
+        } else if (lower === "n" || lower === "r") {
+          feedbackModeRef.current = true;
+          setFeedbackMode(true);
+        } else if (lower === "s") {
+          onResolveRef.current({ action: "skip" });
+        } else if (lower === "q") {
+          onResolveRef.current({ action: "abort", feedback: "Abortado pelo usuário na etapa opcional" });
+        }
+        return;
+      }
       if (key.return || lower === "a") {
         onResolveRef.current({ action: "approve" });
       } else if (lower === "r") {
@@ -136,6 +163,16 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
   );
 
   useModalInput(handleInput, modalInput);
+  useLayoutEffect(() => {
+    if (!modalMouse) return;
+    modalMouse.current = ({ kind }) => {
+      if (kind === "wheel_down" || kind === "wheel_up") {
+        const delta = kind === "wheel_down" ? 3 : -3;
+        setScrollOffset((prev) => Math.max(0, Math.min(maxScrollRef.current, prev + delta)));
+      }
+    };
+    return () => { modalMouse.current = null; };
+  }, [modalMouse]);
 
   const clampedScroll = Math.min(scrollOffset, maxScroll);
   const visibleLines = allLines.slice(clampedScroll, clampedScroll + maxPreviewLines);
@@ -147,15 +184,17 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
       <Box
         flexDirection="column"
         borderStyle="round"
-        borderColor="yellow"
+        borderColor={isOptionalStage ? "cyan" : "yellow"}
         paddingX={2}
         paddingY={0}
       >
         <Box justifyContent="space-between" gap={2}>
-          <Text bold color="yellow" wrap="truncate">
-            APROVAÇÃO · {request.stageTitle} (tentativa {request.attempt})
+          <Text bold color={isOptionalStage ? "cyan" : "yellow"} wrap="truncate">
+            {isOptionalStage
+              ? `ETAPA OPCIONAL · ${request.stageTitle}`
+              : `APROVAÇÃO · ${request.stageTitle} (tentativa ${request.attempt})`}
           </Text>
-          <Box flexShrink={0}><Text color="yellow">
+          <Box flexShrink={0}><Text color={isOptionalStage ? "cyan" : "yellow"}>
             linhas {startLine}-{endLine} / {allLines.length} ▲▼
           </Text></Box>
         </Box>
@@ -181,9 +220,23 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
 
         {feedbackMode ? (
           <>
-            <Text color="cyan" wrap="truncate">▸ Feedback de revisão · {request.stageTitle}</Text>
+            <Text color="cyan" wrap="truncate">
+              {isOptionalStage
+                ? `▸ Orientação para executar · ${request.stageTitle}`
+                : `▸ Feedback de revisão · ${request.stageTitle}`}
+            </Text>
             <Text wrap="truncate-start">❯ {feedbackText.replace(/[\r\n]/g, " ")}▌</Text>
-            <Text>Enter envia · Esc cancela</Text>
+            <Text>{isOptionalStage ? "Enter executa · Esc cancela" : "Enter envia · Esc cancela"}</Text>
+          </>
+        ) : isOptionalStage ? (
+          <>
+            <Text>
+              <Text bold color="black" backgroundColor="cyan"> [e/Enter] Executar </Text>
+              <Text color="yellow"> [n] Com orientação </Text>
+              <Text>[s] Pular </Text>
+              <Text color="red">[q] Abortar</Text>
+            </Text>
+            <Text dimColor>[↑/↓ / PgUp / PgDn] ler detalhes da etapa</Text>
           </>
         ) : (
           <>

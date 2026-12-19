@@ -62,6 +62,8 @@ export interface ParsedCliArgs {
   statusFilter?: WorkflowRunState["status"];
   initialArtifacts?: Record<string, string>;
   fromStage?: string;
+  includeOptionalStages?: string[];
+  skipOptionalStages?: string[];
   recordPath?: string;
   replayPath?: string;
 }
@@ -114,7 +116,7 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
       break;
     }
     if (token.startsWith("-")) {
-      if (flags.has(token) && token !== "-a" && token !== "--artifact") {
+      if (flags.has(token) && !["-a", "--artifact", "--run-optional", "--skip-optional"].includes(token)) {
         throw new Error(`Opção duplicada: ${token}.`);
       }
       flags.add(token);
@@ -191,6 +193,16 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
     } else if (token === "--from-stage") {
       result.fromStage = valueFor();
       if (!/^[a-z0-9-]+$/.test(result.fromStage)) throw new Error("ID inválido para --from-stage.");
+    } else if (token === "--run-optional") {
+      const stageId = valueFor();
+      if (!/^[a-z0-9-]+$/.test(stageId)) throw new Error("ID inválido para --run-optional.");
+      result.includeOptionalStages ??= [];
+      if (!result.includeOptionalStages.includes(stageId)) result.includeOptionalStages.push(stageId);
+    } else if (token === "--skip-optional") {
+      const stageId = valueFor();
+      if (!/^[a-z0-9-]+$/.test(stageId)) throw new Error("ID inválido para --skip-optional.");
+      result.skipOptionalStages ??= [];
+      if (!result.skipOptionalStages.includes(stageId)) result.skipOptionalStages.push(stageId);
     } else if (token === "--record") {
       result.recordPath = valueFor();
     } else if (token === "--replay") {
@@ -207,6 +219,15 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
   }
   if (result.recordPath && result.replayPath) throw new Error("Use apenas --record ou --replay.");
   if (result.mock && result.replayPath) throw new Error("Use apenas --mock ou --replay.");
+  if (result.includeOptionalStages && result.skipOptionalStages) {
+    const overlap = result.includeOptionalStages.find((id) => result.skipOptionalStages!.includes(id));
+    if (overlap) {
+      throw new Error(`Etapa opcional "${overlap}" não pode estar em --run-optional e --skip-optional ao mesmo tempo.`);
+    }
+  }
+  if (result.fromStage && result.skipOptionalStages?.includes(result.fromStage)) {
+    throw new Error(`Conflito: --from-stage "${result.fromStage}" não pode ser combinado com --skip-optional "${result.fromStage}".`);
+  }
 
   const [command, action = "list"] = positionals;
   const history = command === "history" || command === "sessions";
@@ -233,7 +254,7 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
   } else {
     for (const flag of ["--workflow", "-w", "--complexity", "-c", "--model", "-m", "--effort", "-e",
       "--mock", "--headless", "--auto-approve", "-y", "--artifact", "-a", "--from-stage",
-      "--record", "--replay"]) allowed.add(flag);
+      "--run-optional", "--skip-optional", "--record", "--replay"]) allowed.add(flag);
   }
   for (const flag of flags) {
     if (!allowed.has(flag)) {
@@ -282,6 +303,7 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
     return result;
   }
 
+  if (first === "tui" && positionals.length === 1) return result;
   if (first === "run") {
     result.command = "run";
     result.task = positionals.slice(1).join(" ").trim();
@@ -297,7 +319,7 @@ function printHelp(): void {
   console.log(`devx - Orquestrador CLI/TUI para desenvolvimento assistido por IA (Copilot SDK 2.0 + TOML)
 
 Uso:
-  devx [opções]                        Abre a TUI interativa (Ink + React)
+  devx [tui] [opções]                  Abre a TUI interativa (Ink + React)
   devx run "<tarefa>" [opções]         Executa uma tarefa na TUI (ou --headless)
   devx "<tarefa>" [opções]             Atalho para \`devx run "<tarefa>"\`
   devx models [--mock]                 Lista modelos disponíveis na conta Copilot e config atual
@@ -332,6 +354,9 @@ Opções:
   -f, --force                          Sobrescreve origem ao instalar workflow com o mesmo ID
   -a, --artifact <chave>=<caminho>     Pré-carrega artefato existente (repetível; ex: -a spec=spec.md)
       --from-stage <etapa>             Inicia o workflow diretamente a partir desta etapa
+      --run-optional <etapa>           Executa etapa opcional da raiz sem pré-gate (repetível)
+      --skip-optional <etapa>          Pula etapa opcional da raiz (repetível)
+                                       Em run, tui e resume. -y usa optional_default (padrão: skip).
       --all                            No histórico/métricas, inclui todos os projetos
   -n, --limit <n>                      Limita a quantidade de sessões listadas (padrão: 20)
       --days <n>                       Filtra sessões dos últimos N dias
@@ -362,6 +387,22 @@ function createApprovalPrompt() {
   return {
     close: () => rl?.close(),
     async ask(request: HumanApprovalRequest): Promise<GateDecision> {
+      if (request.kind === "optional_stage") {
+        console.log(`\n=== Etapa opcional: ${request.stageTitle} ===`);
+        console.log(request.summary);
+        if (request.output) console.log(request.output);
+        const answer = (await read("[e] Executar / [n] Executar com orientação / [s] Pular / [q] Abortar: "))?.toLowerCase();
+        if (answer === "e" || answer === "executar" || answer === "run" || answer === "a") {
+          return { action: "approve" };
+        }
+        if (answer === "n" || answer === "nota" || answer === "r") {
+          const feedback = await read("Orientação para a etapa: ");
+          if (feedback) return { action: "approve", feedback };
+          return { action: "abort", feedback: "Execução encerrada na etapa opcional." };
+        }
+        if (answer === "s" || answer === "pular" || answer === "skip") return { action: "skip" };
+        return { action: "abort", feedback: "Execução encerrada na etapa opcional." };
+      }
       console.log(`\n=== Aprovação: ${request.stageTitle} ===`);
       console.log(request.summary);
       console.log(request.output);
@@ -609,6 +650,7 @@ export async function runCli(argv: string[]): Promise<number> {
   let effectiveWorkflowId = parsed.workflowId;
   let effectiveComplexity = parsed.complexity;
   let effectiveFromStage = parsed.fromStage;
+  let automaticResume = false;
   let effectiveInitialArtifacts: Record<string, InitialArtifactInput> | undefined = parsed.initialArtifacts;
   let resumedFromRunId: string | undefined;
   let resumeBanner: string | undefined;
@@ -641,6 +683,7 @@ export async function runCli(argv: string[]): Promise<number> {
     effectiveWorkflowId = parsed.workflowId ?? plan.workflowId;
     effectiveComplexity = parsed.complexity ?? plan.complexityOverride;
     effectiveFromStage = plan.fromStage;
+    automaticResume = plan.automaticResume;
     effectiveInitialArtifacts = {
       ...plan.initialArtifacts,
       ...(parsed.initialArtifacts ?? {}),
@@ -914,6 +957,8 @@ export async function runCli(argv: string[]): Promise<number> {
         ...modelOptions,
         initialArtifacts: effectiveInitialArtifacts,
         fromStage: effectiveFromStage,
+        includeOptionalStages: parsed.includeOptionalStages,
+        skipOptionalStages: parsed.skipOptionalStages,
         autoApprove: parsed.autoApprove,
       },
       runtimeName: harness.runtime.name,
@@ -929,6 +974,7 @@ export async function runCli(argv: string[]): Promise<number> {
           id: s.id,
           title: s.title,
           gate: s.gate,
+          ...(s.optional ? { optional: true } : {}),
         })),
       })),
       availableAgentsCount: harness.agentRegistry.listAvailableIds().length,
@@ -1031,7 +1077,10 @@ export async function runCli(argv: string[]): Promise<number> {
       ...modelOptions,
       initialArtifacts: effectiveInitialArtifacts,
       fromStage: effectiveFromStage,
+      includeOptionalStages: parsed.includeOptionalStages,
+      skipOptionalStages: parsed.skipOptionalStages,
       resumedFromRunId,
+      automaticResume,
       autoApprove: parsed.autoApprove,
       approvalHandler: parsed.autoApprove ? undefined : approval.ask,
     }).finally(() => {
@@ -1053,7 +1102,10 @@ export async function runCli(argv: string[]): Promise<number> {
       ...modelOptions,
       initialArtifacts: effectiveInitialArtifacts,
       fromStage: effectiveFromStage,
+      includeOptionalStages: parsed.includeOptionalStages,
+      skipOptionalStages: parsed.skipOptionalStages,
       resumedFromRunId,
+      automaticResume,
       autoApprove: parsed.autoApprove,
     },
     runtimeName: harness.runtime.name,

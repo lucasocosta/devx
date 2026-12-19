@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { ArtifactRecord, ContextWindowUsage, GateAction, GateMode, HarnessEvent, ProducedArtifactRef, StageExecutionKind, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, WorkflowRunState } from "./types.js";
+import type { ArtifactRecord, ContextWindowUsage, GateAction, GateKind, GateMode, OptionalStageDefault, HarnessEvent, ProducedArtifactRef, StageExecutionKind, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, WorkflowRunState } from "./types.js";
 export declare const SESSION_RECORD_VERSION = 1;
 export declare const SessionIdSchema: z.ZodString;
 export interface SessionStageSummary {
@@ -8,6 +8,8 @@ export interface SessionStageSummary {
     agent: string;
     gate: GateMode;
     kind?: StageExecutionKind;
+    optional?: boolean;
+    optionalDefault?: OptionalStageDefault;
     status: StageStatus;
     model?: string;
     reasoningEffort?: string;
@@ -142,6 +144,7 @@ export interface SessionRecord {
     decisions: Array<{
         timestamp: string;
         stageId: string;
+        kind?: GateKind;
         callPath?: string;
         action: GateAction;
         feedback?: string;
@@ -231,6 +234,7 @@ export interface PruneSessionsOptions {
 }
 export interface ResumePlan {
     sourceRunId: string;
+    automaticResume: boolean;
     workingDirectory: string;
     task: string;
     workflowId: string;

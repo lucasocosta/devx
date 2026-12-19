@@ -233,6 +233,26 @@ export class WorkflowEngine {
         };
         const stageIndexById = new Map();
         workflow.stages.forEach((s, idx) => stageIndexById.set(s.id, idx));
+        const includeOptionalSet = new Set(options.includeOptionalStages ?? []);
+        const skipOptionalSet = new Set(options.skipOptionalStages ?? []);
+        for (const id of includeOptionalSet) {
+            if (skipOptionalSet.has(id)) {
+                throw new Error(`Etapa opcional "${id}" informada simultaneamente em --run-optional e --skip-optional.`);
+            }
+        }
+        for (const id of new Set([...includeOptionalSet, ...skipOptionalSet])) {
+            const st = workflow.stages.find((s) => s.id === id);
+            if (!st) {
+                const available = workflow.stages.filter((s) => s.optional).map((s) => s.id).join(", ") || "(nenhuma)";
+                throw new Error(`Etapa opcional desconhecida "${id}" no workflow "${workflow.id}". Etapas opcionais: ${available}`);
+            }
+            if (!st.optional) {
+                throw new Error(`A etapa "${id}" do workflow "${workflow.id}" não é opcional.`);
+            }
+            if (skipOptionalSet.has(id) && options.fromStage === id && !options.automaticResume) {
+                throw new Error(`Conflito: --from-stage "${id}" não pode ser combinado com --skip-optional "${id}".`);
+            }
+        }
         let startCursor = 0;
         if (options.fromStage !== undefined) {
             const targetIdx = stageIndexById.get(options.fromStage);
@@ -278,6 +298,7 @@ export class WorkflowEngine {
             return false;
         };
         const sandboxCtx = await this.sandbox.prepare(options.workingDirectory);
+        let preparing = true;
         const shared = {
             runId,
             runSlug: slugifyTask(options.task, runId),
@@ -391,6 +412,7 @@ export class WorkflowEngine {
                     agent: s.kind === "script" ? "script" : s.kind === "workflow" ? (s.workflow ?? "workflow") : (s.agent ?? "agent"),
                     gate: s.gate,
                     kind: s.kind,
+                    ...(s.optional ? { optional: true, optionalDefault: s.optional_default ?? "skip" } : {}),
                 })),
             });
             for (const item of preloadedEvents) {
@@ -404,6 +426,7 @@ export class WorkflowEngine {
                     content: state.artifacts[item.key],
                 });
             }
+            preparing = false;
             const rootResult = await this.executeWorkflowFrame(shared, {
                 workflow,
                 workflowEntry,
@@ -424,7 +447,7 @@ export class WorkflowEngine {
             state.currentStageId = undefined;
             state.finishedAt = new Date().toISOString();
             try {
-                if (shared.runtimeStarted || workflowTreeHasAgents(workflowEntry, workflow)) {
+                if (shared.runtimeStarted || (preparing && workflowTreeHasAgents(workflowEntry, workflow))) {
                     await this.runtime.stop?.();
                 }
             }
@@ -555,6 +578,7 @@ export class WorkflowEngine {
                     skipSatisfiedStages &&
                     frame.preloadedCount > 0 &&
                     options.fromStage !== stage.id &&
+                    !options.includeOptionalStages?.includes(stage.id) &&
                     !autoSkippedStages.has(stage.id) &&
                     !feedbackByStage.has(stage.id) &&
                     (stageAttempts.get(stage.id) ?? 0) === 0) {
@@ -629,6 +653,150 @@ export class WorkflowEngine {
                     });
                     cursor += 1;
                     continue;
+                }
+                if (stage.optional &&
+                    (stageAttempts.get(stage.id) ?? 0) === 0) {
+                    const preGateScope = isRoot
+                        ? {}
+                        : {
+                            callPath: `${frame.callPathPrefix}/${stage.id}#0`,
+                            rootStageId: frame.rootStageId,
+                            parentStageKey: frame.parentStageKey,
+                        };
+                    const optionalDefault = stage.optional_default ?? "skip";
+                    let optionalAction = "run";
+                    let skipReason = "Etapa opcional pulada pelo usuário.";
+                    let abortFeedback;
+                    if (isRoot && options.fromStage === stage.id && !options.automaticResume) {
+                        optionalAction = "run";
+                    }
+                    else if (isRoot && options.includeOptionalStages?.includes(stage.id)) {
+                        optionalAction = "run";
+                    }
+                    else if (isRoot && options.skipOptionalStages?.includes(stage.id)) {
+                        optionalAction = "skip";
+                        skipReason = "Etapa opcional pulada via --skip-optional.";
+                    }
+                    else if (skipInternalGates || options.autoApprove) {
+                        if (optionalDefault === "skip") {
+                            optionalAction = "skip";
+                            skipReason = "Etapa opcional pulada pelo padrão (optional_default = skip).";
+                        }
+                        else {
+                            optionalAction = "run";
+                        }
+                    }
+                    else {
+                        stageStatuses[stage.id] = "awaiting_approval";
+                        rootState.status = "awaiting_approval";
+                        const previewLines = [];
+                        if (stage.description)
+                            previewLines.push(stage.description);
+                        const targetDesc = stage.kind === "script"
+                            ? `Script: ${stage.script ?? stage.command?.join(" ") ?? "script"}`
+                            : stage.kind === "workflow"
+                                ? `Sub-workflow: ${stage.workflow}`
+                                : `Agente: ${stage.agent}`;
+                        previewLines.push(targetDesc);
+                        if (stage.skills.length > 0) {
+                            previewLines.push(`Skills: ${stage.skills.join(", ")}`);
+                        }
+                        if (stage.custom_tools.length > 0) {
+                            previewLines.push(`Tools: ${stage.custom_tools.join(", ")}`);
+                        }
+                        if (stage.mcp_servers.length > 0) {
+                            previewLines.push(`MCP: ${stage.mcp_servers.join(", ")}`);
+                        }
+                        if (stage.outputs.length > 0) {
+                            previewLines.push(`Artefatos previstos: ${stage.outputs.map((o) => o.key).join(", ")}`);
+                        }
+                        else if (stage.artifact_key) {
+                            previewLines.push(`Artefato previsto: ${stage.artifact_key}`);
+                        }
+                        previewLines.push(`Padrão automático (-y / CI): ${optionalDefault === "run" ? "executar" : "pular"}`);
+                        const optionalRequest = {
+                            kind: "optional_stage",
+                            stageKind: stage.kind,
+                            optionalDefault,
+                            workflowId: workflow.id,
+                            stageId: stage.id,
+                            stageTitle: displayTitle,
+                            agentId: stageAgentLabel,
+                            attempt: 0,
+                            ...preGateScope,
+                            summary: stage.optional_message ??
+                                `Etapa opcional "${displayTitle}". Deseja executá-la agora?`,
+                            output: previewLines.join("\n"),
+                            loadedSkills: [],
+                        };
+                        this.emit({
+                            type: "gate.requested",
+                            timestamp: new Date().toISOString(),
+                            ...preGateScope,
+                            request: optionalRequest,
+                        });
+                        const decision = await waitForApproval(approvalHandler, optionalRequest, options.signal);
+                        this.emit({
+                            type: "gate.resolved",
+                            timestamp: new Date().toISOString(),
+                            ...preGateScope,
+                            stageId: stage.id,
+                            kind: "optional_stage",
+                            decision,
+                        });
+                        rootState.status = "running";
+                        stageStatuses[stage.id] = "pending";
+                        if (decision.action === "abort") {
+                            optionalAction = "abort";
+                            abortFeedback = decision.feedback;
+                        }
+                        else if (decision.action === "skip") {
+                            optionalAction = "skip";
+                            skipReason = decision.feedback?.trim()
+                                ? `Etapa opcional pulada pelo usuário (${decision.feedback.trim()}).`
+                                : "Etapa opcional pulada pelo usuário.";
+                        }
+                        else {
+                            optionalAction = "run";
+                            if (decision.feedback?.trim()) {
+                                feedbackByStage.set(stage.id, [feedbackByStage.get(stage.id), decision.feedback.trim()].filter(Boolean).join("\n\n"));
+                            }
+                        }
+                    }
+                    if (optionalAction === "abort") {
+                        stageStatuses[stage.id] = "pending";
+                        frameStatus = "aborted";
+                        lastStageError = abortFeedback ?? "Execução abortada na etapa opcional.";
+                        break;
+                    }
+                    if (optionalAction === "skip") {
+                        feedbackByStage.delete(stage.id);
+                        stageStatuses[stage.id] = "skipped";
+                        const skippedResult = {
+                            stageId: stage.id,
+                            stageKind: stage.kind,
+                            agentId: stageAgentLabel,
+                            ...(stage.kind === "workflow" ? { childWorkflowId: stage.workflow } : {}),
+                            ...preGateScope,
+                            status: "skipped",
+                            gateAction: "skip",
+                            output: skipReason,
+                            attempt: 0,
+                            loadedAgents: [],
+                            loadedSkills: [],
+                            invokedSkills: [],
+                            durationMs: 0,
+                        };
+                        stageResults.push(skippedResult);
+                        this.emit({
+                            type: "stage.completed",
+                            timestamp: new Date().toISOString(),
+                            ...preGateScope,
+                            result: skippedResult,
+                        });
+                        cursor += 1;
+                        continue;
+                    }
                 }
                 if (shared.totalStepsExecuted >= shared.maxTotalSteps) {
                     frameStatus = "failed";
@@ -1086,8 +1254,8 @@ export class WorkflowEngine {
                     options.signal?.throwIfAborted();
                     const ensureRuntime = async () => {
                         if (!shared.runtimeStarted) {
+                            shared.runtimeStarted = true; // stop also cleans up a partially started runtime.
                             await this.runtime.start?.();
-                            shared.runtimeStarted = true;
                         }
                         options.signal?.throwIfAborted();
                     };

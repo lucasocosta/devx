@@ -4,6 +4,7 @@ export interface TuiWorkflowStagePreview {
     id: string;
     title: string;
     gate: GateMode;
+    optional?: boolean;
 }
 export interface TuiWorkflowSummary {
     id: string;

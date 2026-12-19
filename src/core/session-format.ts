@@ -1,5 +1,5 @@
 import path from "node:path";
-import { complexityLabels, decisionLabels, statusLabels } from "./labels.js";
+import { complexityLabels, decisionLabels, optionalDecisionLabels, statusLabels } from "./labels.js";
 import type { SessionRecord, SessionStats, SessionSummary } from "./session-store.js";
 import { formatAiCreditsBadge, formatCompactTokens, formatUsageDetails } from "./usage.js";
 
@@ -200,8 +200,12 @@ export function formatSessionDetailCli(session: SessionRecord): string {
   if (session.decisions.length > 0) {
     lines.push(`\nDecisões de aprovação (${session.decisions.length}):`);
     for (const d of session.decisions) {
+      const isOptional = d.kind === "optional_stage";
+      const label = isOptional
+        ? (optionalDecisionLabels[d.action] ?? d.action)
+        : (decisionLabels[d.action] ?? d.action);
       lines.push(
-        `  - ${d.stageId}: ${decisionLabels[d.action] ?? d.action}${d.feedback ? ` (${truncateSingleLine(d.feedback, 80)})` : ""}`,
+        `  - ${d.callPath ?? d.stageId}${isOptional ? " [opcional]" : ""}: ${label}${d.feedback ? ` (${truncateSingleLine(d.feedback, 80)})` : ""}`,
       );
     }
   }

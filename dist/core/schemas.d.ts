@@ -312,6 +312,12 @@ export declare const WorkflowStageSchema: z.ZodObject<{
         approval: "approval";
     }>>;
     gate_message: z.ZodOptional<z.ZodString>;
+    optional: z.ZodDefault<z.ZodBoolean>;
+    optional_default: z.ZodOptional<z.ZodEnum<{
+        skip: "skip";
+        run: "run";
+    }>>;
+    optional_message: z.ZodOptional<z.ZodString>;
     max_attempts: z.ZodDefault<z.ZodNumber>;
     on_fail: z.ZodOptional<z.ZodString>;
     on_reject: z.ZodOptional<z.ZodString>;
@@ -329,6 +335,72 @@ export declare const WorkflowStageSchema: z.ZodObject<{
     }>>;
 }, z.core.$strip>;
 export type WorkflowStageDefinition = z.infer<typeof WorkflowStageSchema>;
+/** Legacy captures use artifact_key (or the agent stage ID) only without outputs. */
+export declare function artifactProducers(stages: WorkflowStageDefinition[], key: string): {
+    id: string;
+    kind: "script" | "agent" | "workflow";
+    title: string;
+    gates: "inherit" | "skip";
+    subagents: string[];
+    skills: string[];
+    optional_skills: string[];
+    custom_tools: string[];
+    mcp_servers: string[];
+    args: string[];
+    env: string[];
+    inputs: {
+        key: string;
+        inject: "path" | "inline";
+        required: boolean;
+        as?: string | undefined;
+        label?: string | undefined;
+    }[];
+    outputs: {
+        key: string;
+        mode: "file" | "capture";
+        required: boolean;
+        required_sections: string[];
+        from?: string | undefined;
+        path?: string | undefined;
+        description?: string | undefined;
+    }[];
+    before: {
+        name: string;
+        args: string[];
+        env: string[];
+        command?: string[] | undefined;
+        script?: string | undefined;
+        timeout_ms?: number | undefined;
+    }[];
+    after: {
+        name: string;
+        args: string[];
+        env: string[];
+        command?: string[] | undefined;
+        script?: string | undefined;
+        timeout_ms?: number | undefined;
+    }[];
+    gate: "none" | "approval";
+    optional: boolean;
+    max_attempts: number;
+    description?: string | undefined;
+    workflow?: string | undefined;
+    agent?: string | undefined;
+    prompt_template?: string | undefined;
+    command?: string[] | undefined;
+    script?: string | undefined;
+    timeout_ms?: number | undefined;
+    artifact_key?: string | undefined;
+    gate_message?: string | undefined;
+    optional_default?: "skip" | "run" | undefined;
+    optional_message?: string | undefined;
+    on_fail?: string | undefined;
+    on_reject?: string | undefined;
+    when_complexity?: ("simple" | "standard" | "complex")[] | undefined;
+    model?: string | undefined;
+    reasoning_effort?: "low" | "medium" | "high" | "xhigh" | undefined;
+}[];
+export declare function missingProducerComplexity(producers: WorkflowStageDefinition[], key: string, consumer: WorkflowStageDefinition): "simple" | "standard" | "complex" | undefined;
 export declare const WorkflowDefinitionSchema: z.ZodObject<{
     id: z.ZodString;
     name: z.ZodString;
@@ -424,6 +496,12 @@ export declare const WorkflowDefinitionSchema: z.ZodObject<{
             approval: "approval";
         }>>;
         gate_message: z.ZodOptional<z.ZodString>;
+        optional: z.ZodDefault<z.ZodBoolean>;
+        optional_default: z.ZodOptional<z.ZodEnum<{
+            skip: "skip";
+            run: "run";
+        }>>;
+        optional_message: z.ZodOptional<z.ZodString>;
         max_attempts: z.ZodDefault<z.ZodNumber>;
         on_fail: z.ZodOptional<z.ZodString>;
         on_reject: z.ZodOptional<z.ZodString>;

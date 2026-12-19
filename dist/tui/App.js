@@ -1,6 +1,6 @@
 import { jsxs as _jsxs, jsx as _jsx, Fragment as _Fragment } from "react/jsx-runtime";
 import path from "node:path";
-import { statusLabels, decisionLabels } from "../core/labels.js";
+import { statusLabels, decisionLabels, optionalDecisionLabels } from "../core/labels.js";
 import { accumulateUsage, createEmptyUsageMetrics, formatAiCreditsBadge } from "../core/usage.js";
 import { useCallback, useEffect, useMemo, useLayoutEffect, useRef, useState } from "react";
 import stringWidth from "string-width";
@@ -337,9 +337,9 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const tracking = useRef(mouseEnabled);
     tracking.current = mouseEnabled;
     const handleMouseEvent = useCallback((ev) => {
-        if (!tracking.current || pendingGateRef.current || modelPickerOpenRef.current)
+        if (!tracking.current || modelPickerOpenRef.current)
             return;
-        if (historyOpenRef.current || inspectedAgentRef.current) {
+        if (pendingGateRef.current || historyOpenRef.current || inspectedAgentRef.current) {
             modalMouse.current?.(ev);
             return;
         }
@@ -506,6 +506,9 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             complexityOverride: extra?.complexityOverride ?? runOptions.complexityOverride,
             initialArtifacts: extra?.initialArtifacts ?? (firstRun ? runOptions.initialArtifacts : undefined),
             fromStage: extra?.fromStage ?? (firstRun ? runOptions.fromStage : undefined),
+            automaticResume: extra?.automaticResume ?? (firstRun && runOptions.automaticResume),
+            includeOptionalStages: firstRun && !extra?.resumedFromRunId ? runOptions.includeOptionalStages : undefined,
+            skipOptionalStages: firstRun && !extra?.resumedFromRunId ? runOptions.skipOptionalStages : undefined,
             resumedFromRunId: extra?.resumedFromRunId ?? (firstRun ? runOptions.resumedFromRunId : undefined),
             task: trimmed,
             workflowId: explicitWorkflowId,
@@ -692,6 +695,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             return;
         startWorkflowRunRef.current(plan.task, plan.workflowId, {
             fromStage: plan.fromStage,
+            automaticResume: plan.automaticResume,
             initialArtifacts: plan.initialArtifacts,
             complexityOverride: plan.complexityOverride,
             resumedFromRunId: plan.resumedFromRunId,
@@ -1334,14 +1338,16 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                     const rootId = event.rootStageId ?? event.request.rootStageId ?? event.request.stageId;
                     setStatus("awaiting_approval");
                     setStages((prev) => prev.map((s) => s.id === rootId ? { ...s, status: "awaiting_approval" } : s));
-                    const stageKey = event.callPath ?? event.request.callPath ?? latestStageKeyByIdRef.current[event.request.stageId];
-                    if (stageKey) {
-                        setStageRuns((prev) => {
-                            const current = prev[stageKey];
-                            if (!current)
-                                return prev;
-                            return { ...prev, [stageKey]: { ...current, status: "awaiting_approval" } };
-                        });
+                    if (event.request.kind !== "optional_stage") {
+                        const stageKey = event.callPath ?? event.request.callPath ?? latestStageKeyByIdRef.current[event.request.stageId];
+                        if (stageKey) {
+                            setStageRuns((prev) => {
+                                const current = prev[stageKey];
+                                if (!current)
+                                    return prev;
+                                return { ...prev, [stageKey]: { ...current, status: "awaiting_approval" } };
+                            });
+                        }
                     }
                     break;
                 }
@@ -1349,13 +1355,27 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                     gateResolverRef.current = null;
                     setPendingGate(null);
                     setStatus("running");
-                    if (event.parentStageKey && event.rootStageId) {
-                        setStages((prev) => prev.map((s) => s.id === event.rootStageId && s.status === "awaiting_approval"
-                            ? { ...s, status: "running" }
-                            : s));
+                    const isOptional = event.kind === "optional_stage";
+                    const rootId = event.rootStageId ?? event.stageId;
+                    setStages((prev) => prev.map((s) => s.id === rootId && s.status === "awaiting_approval"
+                        ? { ...s, status: isOptional && !event.parentStageKey ? "pending" : "running" }
+                        : s));
+                    if (!isOptional) {
+                        const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
+                        if (stageKey) {
+                            setStageRuns((prev) => {
+                                const current = prev[stageKey];
+                                if (current?.status !== "awaiting_approval")
+                                    return prev;
+                                return { ...prev, [stageKey]: { ...current, status: "running" } };
+                            });
+                        }
                     }
                     const stageTitle = (event.callPath ? undefined : stageTitlesRef.current[event.stageId]) ?? event.stageId;
-                    pushTimelineEvent("decision", "aprovação", `${stageTitle}: ${decisionLabels[event.decision.action]}${event.decision.feedback ? ` (${event.decision.feedback})` : ""}`);
+                    const actionLabel = isOptional
+                        ? optionalDecisionLabels[event.decision.action]
+                        : decisionLabels[event.decision.action];
+                    pushTimelineEvent("decision", isOptional ? "opcional" : "aprovação", `${stageTitle}: ${actionLabel}${event.decision.feedback ? ` (${event.decision.feedback})` : ""}`);
                     break;
                 }
                 case "human.intervention":
@@ -1574,7 +1594,9 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             ...(bounded && mouseEnabled ? { height: frameHeight(termRows), overflow: "hidden" } : {}),
         };
     if (pendingGate) {
-        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["Sob demanda: ", pendingGate.loadedSkills.join(", ")] }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ApprovalPrompt, { modalInput: modalInput, maxPreviewLines: gateRows, request: pendingGate, onResolve: handleResolveGate }) })] }));
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: pendingGate.kind === "optional_stage"
+                        ? "Etapa opcional (custo zero se pulada — nenhum agente/skill carregado)"
+                        : `Sob demanda: ${pendingGate.loadedSkills.join(", ")}` }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ApprovalPrompt, { modalMouse: modalMouse, modalInput: modalInput, maxPreviewLines: gateRows, request: pendingGate, onResolve: handleResolveGate }) })] }));
     }
     const inspectedStageRun = inspectedAgent ? stageRuns[inspectedAgent.stageKey] : undefined;
     const activeHistoryResumePoint = viewingHistorySession

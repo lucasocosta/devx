@@ -26,6 +26,8 @@ export interface ParsedCliArgs {
     statusFilter?: WorkflowRunState["status"];
     initialArtifacts?: Record<string, string>;
     fromStage?: string;
+    includeOptionalStages?: string[];
+    skipOptionalStages?: string[];
     recordPath?: string;
     replayPath?: string;
 }

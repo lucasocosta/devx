@@ -204,6 +204,9 @@ export const WorkflowStageSchema = z
     after: z.array(StageHookSchema).default([]),
     gate: GateModeSchema,
     gate_message: z.string().optional(),
+    optional: z.boolean({ error: "optional deve ser true ou false." }).default(false),
+    optional_default: z.enum(["run", "skip"], { error: 'optional_default deve ser "run" ou "skip".' }).optional(),
+    optional_message: z.string({ error: "optional_message deve ser texto." }).trim().min(1, "optional_message não pode ficar vazio.").optional(),
     max_attempts: z.number().int().min(1).max(10).default(2),
     on_fail: z.string().min(1).optional(),
     on_reject: z.string().min(1).optional(),
@@ -223,6 +226,13 @@ export const WorkflowStageSchema = z
                 });
             }
             names.add(name);
+        });
+    }
+    if (!stage.optional && (stage.optional_default !== undefined || stage.optional_message !== undefined)) {
+        ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: [stage.optional_default !== undefined ? "optional_default" : "optional_message"],
+            message: `Os campos "optional_default" e "optional_message" só são aceitos quando optional = true (etapa "${stage.id}").`,
         });
     }
     if (stage.kind === "workflow") {
@@ -358,6 +368,18 @@ export const WorkflowStageSchema = z
         }
     }
 });
+/** Legacy captures use artifact_key (or the agent stage ID) only without outputs. */
+export function artifactProducers(stages, key) {
+    return stages.filter((stage) => stage.outputs.length
+        ? stage.outputs.some((output) => output.key === key)
+        : (stage.artifact_key ?? (stage.kind === "agent" ? stage.id : undefined)) === key);
+}
+export function missingProducerComplexity(producers, key, consumer) {
+    const complexities = consumer.when_complexity?.length ? consumer.when_complexity : ComplexitySchema.options;
+    return complexities.find((complexity) => !producers.some((stage) => !stage.optional &&
+        (!stage.when_complexity?.length || stage.when_complexity.includes(complexity)) &&
+        (!stage.outputs.length || stage.outputs.some((output) => output.key === key && output.required))));
+}
 export const WorkflowDefinitionSchema = z
     .object({
     id: WorkflowIdSchema,
@@ -409,6 +431,21 @@ export const WorkflowDefinitionSchema = z
     }
     for (let i = 0; i < workflow.stages.length; i++) {
         const stage = workflow.stages[i];
+        for (let j = 0; j < stage.inputs.length; j++) {
+            const inp = stage.inputs[j];
+            if (!inp.required)
+                continue;
+            const producers = artifactProducers(workflow.stages.slice(0, i), inp.key);
+            const optional = producers.find((producer) => producer.optional);
+            const missing = missingProducerComplexity(producers, inp.key, stage);
+            if (optional && missing) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    path: ["stages", i, "inputs", j, "required"],
+                    message: `A entrada obrigatória "${inp.key}" da etapa "${stage.id}" depende da etapa opcional "${optional.id}" e não é garantida para a complexidade "${missing}". Defina required = false na entrada ou garanta a produção do artefato.`,
+                });
+            }
+        }
         if (stage.on_fail && !stageIds.has(stage.on_fail)) {
             ctx.addIssue({
                 code: z.ZodIssueCode.custom,

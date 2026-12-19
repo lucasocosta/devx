@@ -33,7 +33,7 @@ Para instalar uma versão específica, atualizar ou remover:
 
 ```bash
 # Fixar uma versão específica:
-npm install -g https://github.com/lucasocosta/devx/releases/download/v0.5.1/devx.tgz
+npm install -g https://github.com/lucasocosta/devx/releases/download/v0.6.0/devx.tgz
 
 # Atualizar para a versão mais recente:
 npm install -g https://github.com/lucasocosta/devx/releases/latest/download/devx.tgz
@@ -91,7 +91,7 @@ npm link                 # opcional: aponta o comando global `devx` para este re
   - **Suporte a cliques e rolagem de mouse SGR** (com `[Ctrl+T]` para pausar/reativar captura de mouse e restauração garantida ao sair).
   - Stepper horizontal em 1 linha com spinner e tempo por etapa, drawer expansível de detalhes (`[Ctrl+D]`), streaming ao vivo, abas `[Tab]` (`Atividade` / `Artefatos`) com scroll real (`↑/↓`, `PgUp/PgDn`).
   - **Canal interativo fixo** na base para enviar ajustes/orientações ao agente ao vivo durante a execução (`Enter`).
-  - **Gates HITL** com leitura completa com scroll, revisão inline (`[r]`), aprovação (`[a/Enter]`), pular (`[s]`) e abortar (`[q]`).
+  - **Gates HITL e Etapas Opcionais**: aprovação pós-etapa com leitura completa com scroll, revisão inline (`[r]`), aprovação (`[a/Enter]`), pular (`[s]`) e abortar (`[q]`), além de **pré-gate para etapas opcionais (`optional = true`)** que permite decidir antes de carregar recursos (`[e/Enter]` executar, `[n]` com orientação, `[s]` pular com custo zero, `--run-optional` / `--skip-optional` em CI).
   - **Seletor de Modelo interativo** (`[Ctrl+P]`) na tela inicial com persistência em `.devx/config.toml` e suporte a modelos por papel (`[agent_models]`).
   - **Histórico de Sessões e Métricas (`[Ctrl+L]`, `devx history`, `devx resume`)**: salva automaticamente cada execução em `~/.devx/sessions/` com passos, ferramentas, artefatos, janela de contexto e métricas de gastos por etapa/modelo, permite reabrir sessões passadas na TUI e retomar execuções que falharam ou foram abortadas.
 - **Arquitetura Extensível**: pronta para sandboxes isolados em Kubernetes (`src/sandbox/kubernetes-sandbox.ts`) e integrações GitLab/Jira (`src/integrations/provider.ts`).
@@ -204,6 +204,12 @@ Use uma chave por arquivo dentro do diretório de trabalho. Os arquivos devem te
 Sem `--from-stage`, o motor pula na primeira passagem as etapas de agente sem hooks cujas saídas obrigatórias já foram fornecidas. Uma etapa com apenas saídas opcionais continua sendo executada. A etapa indicada em `--from-stage` é executada mesmo se já houver um artefato. Na TUI interativa, essas opções valem apenas para a primeira tarefa.
 
 Durante a aprovação, você pode editar os arquivos salvos. Ao aprovar, o motor relê e valida as alterações antes de continuar. Se a pasta da tarefa já existir, o SDD acrescenta o ID da execução ao nome da nova pasta.
+
+### Etapas opcionais
+
+Com `optional = true`, a TUI pergunta antes de iniciar a etapa. Use **E** ou **Enter** para executar, **N** para orientar, **S** para pular ou **Q** para abortar. Pular evita carregar os recursos da etapa e executar seus hooks. A aprovação da saída, quando configurada, continua independente.
+
+Em `devx run`, `devx tui` e `devx resume`, repita `--run-optional <id>` ou `--skip-optional <id>` para decidir por etapa do workflow raiz. Com `-y`, as demais seguem `optional_default` (padrão `"skip"`). Após um aborto no pré-gate, `devx resume <runId>` volta a perguntar. Use `--from-stage <id>` para executar a etapa explicitamente. [Veja as regras de pré-carga, sub-workflows e entrada por pipe](docs/workflows-e-artefatos.md#etapas-opcionais).
 
 ## Testes Automatizados (4 Camadas)
 

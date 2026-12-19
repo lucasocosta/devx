@@ -15,6 +15,12 @@ export declare const decisionLabels: {
     revise: string;
     abort: string;
 };
+export declare const optionalDecisionLabels: {
+    approve: string;
+    skip: string;
+    revise: string;
+    abort: string;
+};
 export declare const complexityLabels: {
     simple: string;
     standard: string;

@@ -5,12 +5,14 @@ import path from "node:path";
 import { z } from "zod";
 import { readArtifactFileIfExists } from "./artifacts.js";
 import { withFileLock } from "./file-lock.js";
-import { decisionLabels, statusLabels } from "./labels.js";
+import { decisionLabels, optionalDecisionLabels, statusLabels } from "./labels.js";
 import type {
   ArtifactRecord,
   ContextWindowUsage,
   GateAction,
+  GateKind,
   GateMode,
+  OptionalStageDefault,
   HarnessEvent,
   ProducedArtifactRef,
   StageExecutionKind,
@@ -42,6 +44,8 @@ export interface SessionStageSummary {
   agent: string;
   gate: GateMode;
   kind?: StageExecutionKind;
+  optional?: boolean;
+  optionalDefault?: OptionalStageDefault;
   status: StageStatus;
   model?: string;
   reasoningEffort?: string;
@@ -168,6 +172,7 @@ export interface SessionRecord {
   decisions: Array<{
     timestamp: string;
     stageId: string;
+    kind?: GateKind;
     callPath?: string;
     action: GateAction;
     feedback?: string;
@@ -249,7 +254,10 @@ const summarySchema = sessionMetadata.extend({
 });
 
 const recordSchema = sessionMetadata.extend({
-  stages: z.array(z.object({ id: z.string(), title: z.string(), status: z.string() })),
+  stages: z.array(z.object({
+    id: z.string(), title: z.string(), status: z.string(),
+    optional: z.boolean().optional(), optionalDefault: z.enum(["run", "skip"]).optional(),
+  })),
   stageRuns: z.array(z.object({
     key: z.string(), stageId: z.string(), stageTitle: z.string(), usage: usageSchema,
     tools: z.array(z.object({ toolName: z.string() })), toolCounts: z.object({ total: z.number(), error: z.number() }),
@@ -262,7 +270,11 @@ const recordSchema = sessionMetadata.extend({
   loadedAgents: z.array(z.string()),
   artifacts: z.record(z.string(), z.string()),
   artifactRecords: z.record(z.string(), z.object({ content: z.string(), path: z.string().optional(), relativePath: z.string().optional() })),
-  decisions: z.array(z.object({ stageId: z.string() })),
+  decisions: z.array(z.object({
+    stageId: z.string(), timestamp: z.string(), callPath: z.string().optional(),
+    kind: z.enum(["approval", "optional_stage"]).optional(),
+    action: z.enum(["approve", "revise", "skip", "abort"]), feedback: z.string().optional(),
+  })),
   interventions: z.array(z.object({ message: z.string() })),
 });
 
@@ -326,6 +338,7 @@ export interface PruneSessionsOptions {
 
 export interface ResumePlan {
   sourceRunId: string;
+  automaticResume: boolean;
   workingDirectory: string;
   task: string;
   workflowId: string;
@@ -552,6 +565,7 @@ export async function buildResumePlan(
 
   return {
     sourceRunId: session.runId,
+    automaticResume: !options.fromStage,
     workingDirectory: cwd,
     task: session.task,
     workflowId: session.workflowId,
@@ -711,6 +725,7 @@ export class SessionRecorder {
           agent: s.agent,
           gate: s.gate,
           kind: s.kind,
+          ...(s.optional ? { optional: true, optionalDefault: s.optionalDefault } : {}),
           status: "pending",
         })),
         stageRuns: [],
@@ -977,12 +992,14 @@ export class SessionRecorder {
         const rootId = event.rootStageId ?? event.request.rootStageId ?? event.request.stageId;
         const rootSummary = rec.stages.find((s) => s.id === rootId);
         if (rootSummary) rootSummary.status = "awaiting_approval";
-        const stageKey =
-          event.callPath ??
-          event.request.callPath ??
-          this.latestStageKeyById.get(event.request.stageId);
-        const current = stageKey ? this.stageRunByKey.get(stageKey) : undefined;
-        if (current) current.status = "awaiting_approval";
+        if (event.request.kind !== "optional_stage") {
+          const stageKey =
+            event.callPath ??
+            event.request.callPath ??
+            this.latestStageKeyById.get(event.request.stageId);
+          const current = stageKey ? this.stageRunByKey.get(stageKey) : undefined;
+          if (current) current.status = "awaiting_approval";
+        }
         this.scheduleCheckpoint();
         break;
       }
@@ -990,23 +1007,32 @@ export class SessionRecorder {
       case "gate.resolved": {
         rec.status = "running";
         const rootSummary = rec.stages.find((s) => s.id === (event.rootStageId ?? event.stageId));
-        if (rootSummary?.status === "awaiting_approval") rootSummary.status = "running";
-        const stageKey = event.callPath ?? this.latestStageKeyById.get(event.stageId);
-        const current = stageKey ? this.stageRunByKey.get(stageKey) : undefined;
-        if (current?.status === "awaiting_approval") current.status = "running";
+        if (rootSummary?.status === "awaiting_approval") {
+          rootSummary.status = event.kind === "optional_stage" && !event.parentStageKey ? "pending" : "running";
+        }
+        if (event.kind !== "optional_stage") {
+          const stageKey = event.callPath ?? this.latestStageKeyById.get(event.stageId);
+          const current = stageKey ? this.stageRunByKey.get(stageKey) : undefined;
+          if (current?.status === "awaiting_approval") current.status = "running";
+        }
         rec.decisions.push({
           timestamp: event.timestamp,
           stageId: event.stageId,
+          ...(event.kind ? { kind: event.kind } : {}),
           ...(event.callPath ? { callPath: event.callPath } : {}),
           action: event.decision.action,
           ...(event.decision.feedback ? { feedback: truncateText(event.decision.feedback, MAX_TOOL_SUMMARY_CHARS) } : {}),
         });
         const stageTitle =
           (event.callPath ? undefined : this.stageTitles.get(event.stageId)) ?? event.stageId;
+        const isOptional = event.kind === "optional_stage";
+        const actionLabel = isOptional
+          ? optionalDecisionLabels[event.decision.action]
+          : decisionLabels[event.decision.action];
         this.pushTimelineEvent(
           "decision",
-          "aprovação",
-          `${stageTitle}: ${decisionLabels[event.decision.action]}${
+          isOptional ? "opcional" : "aprovação",
+          `${stageTitle}: ${actionLabel}${
             event.decision.feedback ? ` (${event.decision.feedback})` : ""
           }`,
           event.timestamp,

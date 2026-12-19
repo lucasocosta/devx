@@ -8,6 +8,10 @@ export const decisionLabels = {
   approve: "aprovar", skip: "pular", revise: "revisar", abort: "abortar",
 };
 
+export const optionalDecisionLabels = {
+  approve: "executar", skip: "pular", revise: "executar", abort: "abortar",
+};
+
 export const complexityLabels = { simple: "simples", standard: "padrão", complex: "complexa" };
 
 const triggerLabels = new Map([

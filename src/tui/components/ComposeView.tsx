@@ -8,6 +8,7 @@ export interface TuiWorkflowStagePreview {
   id: string;
   title: string;
   gate: GateMode;
+  optional?: boolean;
 }
 
 export interface TuiWorkflowSummary {
@@ -74,6 +75,8 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
 
   const gateCount =
     matchedWorkflow?.stages?.filter((s) => s.gate === "approval").length ?? 0;
+  const optionalCount =
+    matchedWorkflow?.stages?.filter((s) => s.optional).length ?? 0;
 
   return (
     <Box flexDirection="column" marginTop={1}>
@@ -157,6 +160,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
               <Text dimColor wrap="truncate-end">
                 {matchedWorkflow.stageCount} etapas
                 {matchedWorkflow.stages ? ` · ${gateCount} aprovações` : ""}
+                {optionalCount > 0 ? ` · ${optionalCount} ${optionalCount === 1 ? "opcional" : "opcionais"}` : ""}
               </Text>
             </Box>
 
@@ -166,10 +170,16 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                   {matchedWorkflow.stages.map((st, idx) => (
                     <React.Fragment key={st.id}>
                       <Text>
-                        <Text color={st.gate === "approval" ? "yellow" : "white"}>
+                        <Text color={st.optional ? "cyan" : st.gate === "approval" ? "yellow" : "white"}>
                           {idx + 1}. {st.title}
                         </Text>
-                        {st.gate === "approval" ? <Text dimColor> [aprovação]</Text> : null}
+                        {st.optional && st.gate === "approval" ? (
+                          <Text dimColor> [opcional · aprovação]</Text>
+                        ) : st.optional ? (
+                          <Text dimColor> [opcional]</Text>
+                        ) : st.gate === "approval" ? (
+                          <Text dimColor> [aprovação]</Text>
+                        ) : null}
                       </Text>
                       {idx < matchedWorkflow.stages!.length - 1 ? (
                         <Text dimColor> → </Text>

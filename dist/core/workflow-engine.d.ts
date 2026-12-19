@@ -46,6 +46,16 @@ export interface WorkflowRunOptions {
      * Optional stage ID to start execution from, skipping earlier stages.
      */
     fromStage?: string;
+    /** A resume cursor inferred from history is not an explicit instruction to run an optional stage. */
+    automaticResume?: boolean;
+    /**
+     * Optional stage IDs to run automatically without prompting at the optional pre-gate.
+     */
+    includeOptionalStages?: string[];
+    /**
+     * Optional stage IDs to skip automatically without prompting at the optional pre-gate.
+     */
+    skipOptionalStages?: string[];
     /**
      * When true (default), stages with required outputs all satisfied by
      * `initialArtifacts` are skipped automatically on their first pass.

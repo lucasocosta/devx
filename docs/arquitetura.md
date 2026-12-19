@@ -38,6 +38,7 @@ No `devx`, **cada etapa de agente (`kind = "agent"`) cria uma nova sessão isola
 - **Prompts, modelo e esforço independentes**: cada agente define seu prompt de sistema em `agents/<id>.toml`, podendo ter modelo (`[agent_models]`) e `reasoning_effort` (`[agent_efforts]`) próprios.
 - **Carregamento estritamente sob demanda (lazy loading)**:
   - Na descoberta, o catálogo verifica os bytes dos pacotes instalados pelo SHA-256 do lockfile. A interpretação dos agentes, skills e ferramentas continua sob demanda.
+  - O pré-gate de uma etapa opcional ocorre antes do carregamento de recursos e dos hooks. O histórico registra decisões humanas com `kind = "optional_stage"`. Pular emite `stage.completed` com tentativa zero, sem criar uma tentativa de execução.
   - A etapa carrega agentes e skills obrigatórias antes de `before`. As definições de ferramentas e MCP são carregadas após o sucesso de `before`. O comando `devx validate` verifica também os recursos referenciados e os caminhos de scripts, sem executá-los.
   - O `CopilotSdkRuntime` também inicia de forma preguiçosa (*lazy start*): um workflow composto apenas por etapas `kind = "script"` (ou cujo `before` falhe antes do agente) **não inicializa o SDK do Copilot**.
 

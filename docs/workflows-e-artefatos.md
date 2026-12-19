@@ -63,12 +63,39 @@ Analise a tarefa e produza o plano em PT-BR:
 | `outputs` | array (`[[stages.outputs]]`) | `[]` | Artefatos de saída produzidos e validados pela etapa (em `kind = "workflow"`, suporta `from` para mapear uma chave exportada pelo filho) |
 | `before` | array (`[[stages.before]]`) | `[]` | Hooks executados **antes** da etapa (pré-requisitos) |
 | `after` | array (`[[stages.after]]`) | `[]` | Hooks executados **após** a etapa (validações determinísticas) |
-| `gate` | `"none" \| "approval"` | `"none"` | Pausa para aprovação humana (HITL) |
+| `gate` | `"none" \| "approval"` | `"none"` | Pausa para aprovação humana (HITL) após a etapa |
 | `gate_message` | string | — | Mensagem exibida no gate de aprovação |
+| `optional` | boolean | `false` | Abre um pré-gate antes da etapa perguntando se deve executar (com orientação opcional), pular (custo zero) ou abortar |
+| `optional_default` | `"run" \| "skip"` | `"skip"` | Decisão automática quando `optional = true` em `-y`/`--auto-approve` ou sub-workflow com `gates = "skip"` |
+| `optional_message` | string | — | Pergunta exibida no pré-gate da etapa opcional (requer `optional = true`) |
 | `max_attempts` | inteiro (1–10) | `2` | Máximo de tentativas da etapa. O salto `on_fail` só ocorre se ainda houver tentativas |
 | `on_fail` | string (`stageId`) | — | Etapa de destino caso a etapa falhe (ex.: `test` → `implement`) |
 | `on_reject` | string (`stageId`) | — | Etapa de destino caso o humano rejeite no gate |
 | `when_complexity` | array | todas | Só executa a etapa nas complexidades listadas |
+
+### Etapas opcionais
+
+```toml
+[[stages]]
+id = "auditoria"
+title = "Auditoria"
+agent = "reviewer"
+optional = true
+optional_default = "skip"
+optional_message = "Quer revisar a alteração agora?"
+prompt_template = "Revise {{task}}. Orientação: {{feedback}}"
+artifact_key = "relatorio"
+gate = "approval"
+```
+
+O pré-gate vale para agentes, scripts e sub-workflows. A TUI aceita **E** ou **Enter** para executar, **N** para orientar, **S** para pular e **Q** para abortar. Em `--headless`, envie uma resposta por linha. Para orientar, envie `n` e o texto na linha seguinte. EOF, resposta inválida, linha vazia ou orientação em branco abortam a execução. A aprovação da saída ocorre separadamente.
+
+- `when_complexity` continua valendo mesmo com execução explícita. O motor também pula etapas satisfeitas pela pré-carga quando aplicável. `--run-optional` e `--from-stage` ignoram a pré-carga para a etapa indicada.
+- `devx run`, `devx tui` e `devx resume` aceitam `--run-optional <id>` e `--skip-optional <id>` repetidas para etapas da raiz. O mesmo ID não pode ser executado e pulado. Na TUI interativa as flags valem para a primeira tarefa.
+- Após abortar no pré-gate, a retomada automática volta à decisão pendente. Um `--from-stage` explícito executa a etapa indicada sem pré-gate.
+- `-y` e `gates = "skip"` nos filhos usam `optional_default` (padrão `"skip"`). Com `gates = "inherit"`, os filhos seguem a política da execução. Na API, um pré-gate interativo exige `approvalHandler`.
+- Um salto por `on_fail` ou `on_reject` mantém o pré-gate se a etapa ainda não executou. A orientação se soma ao feedback do salto. O agente recebe o texto em `{{feedback}}` ou ao final do prompt, o script no campo `feedback` do JSON de entrada e o sub-workflow o repassa às etapas internas. Tentativas posteriores da mesma etapa dispensam o pré-gate.
+- Use `required = false` para consumir ou exportar um artefato que depende de uma etapa opcional. Uma saída obrigatória de sub-workflow precisa de produção garantida em cada complexidade da chamada, inclusive quando usa `from` para renomear a chave.
 
 ### Campos exclusivos de `kind = "agent"`
 | Campo | Tipo | Descrição |

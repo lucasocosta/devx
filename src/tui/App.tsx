@@ -1,5 +1,5 @@
 import path from "node:path";
-import { statusLabels, decisionLabels } from "../core/labels.js";
+import { statusLabels, decisionLabels, optionalDecisionLabels } from "../core/labels.js";
 import { accumulateUsage, createEmptyUsageMetrics, formatAiCreditsBadge } from "../core/usage.js";
 import React, { useCallback, useEffect, useMemo, useLayoutEffect, useRef, useState } from "react";
 import stringWidth from "string-width";
@@ -486,8 +486,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   tracking.current = mouseEnabled;
   const handleMouseEvent = useCallback(
     (ev: MouseEvent) => {
-      if (!tracking.current || pendingGateRef.current || modelPickerOpenRef.current) return;
-      if (historyOpenRef.current || inspectedAgentRef.current) {
+      if (!tracking.current || modelPickerOpenRef.current) return;
+      if (pendingGateRef.current || historyOpenRef.current || inspectedAgentRef.current) {
         modalMouse.current?.(ev);
         return;
       }
@@ -620,6 +620,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       explicitWorkflowId?: string,
       extra?: {
         fromStage?: string;
+        automaticResume?: boolean;
         initialArtifacts?: WorkflowRunOptions["initialArtifacts"];
         complexityOverride?: TaskComplexity;
         resumedFromRunId?: string;
@@ -679,6 +680,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           complexityOverride: extra?.complexityOverride ?? runOptions.complexityOverride,
           initialArtifacts: extra?.initialArtifacts ?? (firstRun ? runOptions.initialArtifacts : undefined),
           fromStage: extra?.fromStage ?? (firstRun ? runOptions.fromStage : undefined),
+          automaticResume: extra?.automaticResume ?? (firstRun && runOptions.automaticResume),
+          includeOptionalStages: firstRun && !extra?.resumedFromRunId ? runOptions.includeOptionalStages : undefined,
+          skipOptionalStages: firstRun && !extra?.resumedFromRunId ? runOptions.skipOptionalStages : undefined,
           resumedFromRunId: extra?.resumedFromRunId ?? (firstRun ? runOptions.resumedFromRunId : undefined),
           task: trimmed,
           workflowId: explicitWorkflowId,
@@ -875,6 +879,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       if (modeRef.current === "running") return;
       startWorkflowRunRef.current(plan.task, plan.workflowId, {
         fromStage: plan.fromStage,
+        automaticResume: plan.automaticResume,
         initialArtifacts: plan.initialArtifacts,
         complexityOverride: plan.complexityOverride,
         resumedFromRunId: plan.resumedFromRunId,
@@ -1547,13 +1552,15 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
               s.id === rootId ? { ...s, status: "awaiting_approval" } : s,
             ),
           );
-          const stageKey = event.callPath ?? event.request.callPath ?? latestStageKeyByIdRef.current[event.request.stageId];
-          if (stageKey) {
-            setStageRuns((prev) => {
-              const current = prev[stageKey];
-              if (!current) return prev;
-              return { ...prev, [stageKey]: { ...current, status: "awaiting_approval" } };
-            });
+          if (event.request.kind !== "optional_stage") {
+            const stageKey = event.callPath ?? event.request.callPath ?? latestStageKeyByIdRef.current[event.request.stageId];
+            if (stageKey) {
+              setStageRuns((prev) => {
+                const current = prev[stageKey];
+                if (!current) return prev;
+                return { ...prev, [stageKey]: { ...current, status: "awaiting_approval" } };
+              });
+            }
           }
           break;
         }
@@ -1562,21 +1569,32 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           gateResolverRef.current = null;
           setPendingGate(null);
           setStatus("running");
-          if (event.parentStageKey && event.rootStageId) {
-            setStages((prev) =>
-              prev.map((s) =>
-                s.id === event.rootStageId && s.status === "awaiting_approval"
-                  ? { ...s, status: "running" }
-                  : s,
-              ),
-            );
+          const isOptional = event.kind === "optional_stage";
+          const rootId = event.rootStageId ?? event.stageId;
+          setStages((prev) => prev.map((s) =>
+            s.id === rootId && s.status === "awaiting_approval"
+              ? { ...s, status: isOptional && !event.parentStageKey ? "pending" : "running" }
+              : s,
+          ));
+          if (!isOptional) {
+            const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
+            if (stageKey) {
+              setStageRuns((prev) => {
+                const current = prev[stageKey];
+                if (current?.status !== "awaiting_approval") return prev;
+                return { ...prev, [stageKey]: { ...current, status: "running" } };
+              });
+            }
           }
           const stageTitle =
             (event.callPath ? undefined : stageTitlesRef.current[event.stageId]) ?? event.stageId;
+          const actionLabel = isOptional
+            ? optionalDecisionLabels[event.decision.action]
+            : decisionLabels[event.decision.action];
           pushTimelineEvent(
             "decision",
-            "aprovação",
-            `${stageTitle}: ${decisionLabels[event.decision.action]}${
+            isOptional ? "opcional" : "aprovação",
+            `${stageTitle}: ${actionLabel}${
               event.decision.feedback ? ` (${event.decision.feedback})` : ""
             }`,
           );
@@ -1842,7 +1860,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           </Box>
         </Box>
         <Text dimColor wrap="truncate-end">
-          Sob demanda: {pendingGate.loadedSkills.join(", ")}
+          {pendingGate.kind === "optional_stage"
+            ? "Etapa opcional (custo zero se pulada — nenhum agente/skill carregado)"
+            : `Sob demanda: ${pendingGate.loadedSkills.join(", ")}`}
         </Text>
         <Box
           flexDirection="column"
@@ -1851,6 +1871,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           overflow="hidden"
         >
           <ApprovalPrompt
+            modalMouse={modalMouse}
             modalInput={modalInput}
             maxPreviewLines={gateRows}
             request={pendingGate}

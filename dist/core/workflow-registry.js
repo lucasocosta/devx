@@ -1,6 +1,6 @@
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
-import { WorkflowDefinitionSchema } from "./schemas.js";
+import { artifactProducers, missingProducerComplexity, WorkflowDefinitionSchema } from "./schemas.js";
 import { resolveScriptInvocation } from "./script-executor.js";
 import { parseTomlFile } from "./toml.js";
 import { AgentRegistry } from "./agent-registry.js";
@@ -507,18 +507,15 @@ export class WorkflowRegistry {
                     continue;
                 }
                 // Validate that every exported output maps from an artifact produced by the child workflow.
-                const childProducedKeys = new Set();
-                for (const childStage of childEntry.workflow.stages) {
-                    if (!childStage.outputs.length && (childStage.kind === "agent" || childStage.artifact_key)) {
-                        childProducedKeys.add(childStage.artifact_key ?? childStage.id);
-                    }
-                    for (const out of childStage.outputs)
-                        childProducedKeys.add(out.key);
-                }
                 for (const out of stage.outputs) {
                     const sourceKey = out.from ?? out.key;
-                    if (!childProducedKeys.has(sourceKey)) {
+                    const producers = artifactProducers(childEntry.workflow.stages, sourceKey);
+                    const missing = missingProducerComplexity(producers, sourceKey, stage);
+                    if (!producers.length) {
                         errors.push(`${prefix}A etapa "${stage.id}" exporta "${out.key}" a partir de "${sourceKey}", mas o sub-workflow "${childId}" não produz esse artefato.`);
+                    }
+                    else if (out.required && missing) {
+                        errors.push(`${prefix}A etapa "${stage.id}" exige a saída "${out.key}", mas o sub-workflow "${childId}" não garante "${sourceKey}" na complexidade "${missing}" (etapa opcional, condicional ou saída opcional). Defina required = false ou garanta a produção do artefato.`);
                     }
                 }
                 // The same node can be valid on a short branch and exceed the depth limit on another.
