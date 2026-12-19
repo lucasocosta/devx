@@ -121,6 +121,14 @@ export interface UsageMetrics {
   calls: number;
 }
 
+export interface ProjectContextSourceRef {
+  relativePath: string;
+  chars: number;
+  originalChars: number;
+  truncated: boolean;
+  origin: "auto" | "configured";
+}
+
 export interface WorkflowRunState {
   runId: string;
   resumedFromRunId?: string;
@@ -135,6 +143,7 @@ export interface WorkflowRunState {
   artifacts: Record<string, string>;
   artifactRecords?: Record<string, ArtifactRecord>;
   artifactsDir?: string;
+  projectContextSources?: ProjectContextSourceRef[];
   loadHistory: LoadedResourceEvent[];
   usage?: UsageMetrics;
   startedAt: string;
@@ -154,6 +163,7 @@ export type HarnessEvent =
       workflowName: string;
       complexity: TaskComplexity;
       task: string;
+      projectContextSources?: ProjectContextSourceRef[];
       stages: Array<{
         id: string;
         title: string;

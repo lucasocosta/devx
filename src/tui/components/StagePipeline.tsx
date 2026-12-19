@@ -2,7 +2,13 @@ import React from "react";
 import wrapAnsi from "wrap-ansi";
 import { Box, Text, useStdout } from "ink";
 import { formatUsageDetails } from "../../core/usage.js";
-import type { GateMode, StageExecutionKind, StageStatus, UsageMetrics } from "../../core/types.js";
+import type {
+  GateMode,
+  ProjectContextSourceRef,
+  StageExecutionKind,
+  StageStatus,
+  UsageMetrics,
+} from "../../core/types.js";
 
 export interface StageSummaryItem {
   id: string;
@@ -22,6 +28,7 @@ export interface StagePipelineProps {
   stages: StageSummaryItem[];
   loadedAgents: string[];
   loadedSkills: string[];
+  projectContextSources?: ProjectContextSourceRef[];
   totalAgentsCount?: number;
   totalSkillsCount?: number;
   spinnerFrame?: string;
@@ -79,6 +86,7 @@ export const StagePipeline: React.FC<StagePipelineProps> = ({
   stages,
   loadedAgents,
   loadedSkills,
+  projectContextSources = [],
   totalAgentsCount,
   totalSkillsCount,
   spinnerFrame = "⠋",
@@ -165,9 +173,17 @@ export const StagePipeline: React.FC<StagePipelineProps> = ({
       <Box justifyContent="space-between" gap={2} width="100%">
         <Box flexShrink={1}>
           <Text dimColor wrap="truncate-end">
+            {projectContextSources.length > 0 ? (
+              <Text color="cyan">{projectContextSources.length} ctx · </Text>
+            ) : null}
             Sob demanda: <Text color="green">{agentRatio} agentes</Text> (
             {summarizeList(loadedAgents, 2)}) ·{" "}
             <Text color="yellow">{skillRatio} skills</Text> ({summarizeList(loadedSkills, 2)})
+            {projectContextSources.length > 0 ? (
+              <>
+                {" · "}{summarizeList(projectContextSources.map((s) => s.relativePath), 2)}
+              </>
+            ) : null}
           </Text>
         </Box>
         <Box flexShrink={0}>

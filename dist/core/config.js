@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { access, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { normalizeContextPath, readWorkspaceText } from "./workspace-text.js";
 import { z } from "zod";
-import { parseTomlFile } from "./toml.js";
+import { parseTomlString } from "./toml.js";
 import { ModelIdSchema, AgentIdSchema, McpServerIdSchema, McpServerDefinitionSchema, ReasoningEffortSchema, } from "./schemas.js";
 const McpServersRecordSchema = z
     .unknown()
@@ -11,12 +12,18 @@ const McpServersRecordSchema = z
     typeof value !== "object" ||
     !["__proto__", "constructor", "prototype"].some((k) => Object.hasOwn(value, k)), "ID de servidor MCP reservado.")
     .pipe(z.record(McpServerIdSchema, McpServerDefinitionSchema));
+export const ProjectContextConfigSchema = z.strictObject({
+    enabled: z.boolean().optional(),
+    max_chars: z.number().int().min(500).max(200_000).optional(),
+    files: z.array(z.string().refine(value => !!normalizeContextPath(value), "Caminho de contexto inválido.")).max(20).optional(),
+});
 export const DevxConfigSchema = z.strictObject({
     default_reasoning_effort: ReasoningEffortSchema.optional(),
     agent_efforts: z.record(AgentIdSchema, ReasoningEffortSchema).default({}),
     default_model: ModelIdSchema.optional(),
     agent_models: z.record(AgentIdSchema, ModelIdSchema).default({}),
     mcp_servers: McpServersRecordSchema.default({}),
+    project_context: ProjectContextConfigSchema.optional(),
 });
 export function resolveUserConfigPath(homeDir = os.homedir()) {
     return path.join(path.resolve(homeDir), ".devx", "config.toml");
@@ -24,15 +31,17 @@ export function resolveUserConfigPath(homeDir = os.homedir()) {
 export function resolveProjectConfigPath(workingDirectory) {
     return path.join(path.resolve(workingDirectory), ".devx", "config.toml");
 }
-async function fileExists(filePath) {
+async function readConfig(filePath) {
     try {
-        await access(filePath);
-        return true;
+        const dir = path.dirname(filePath);
+        const root = path.basename(dir) === ".devx" ? path.dirname(dir) : dir;
+        const { text } = await readWorkspaceText(root, path.relative(root, filePath).split(path.sep).join("/"), 1024 * 1024);
+        return parseTomlString(text, DevxConfigSchema, filePath);
     }
     catch (error) {
-        if (error.code !== "ENOENT")
-            throw error;
-        return false;
+        if (error.code === "ENOENT")
+            return;
+        throw error;
     }
 }
 /**
@@ -50,10 +59,9 @@ export async function loadDevxConfig(workingDirectory, homeDir = os.homedir()) {
     };
     const uniquePaths = Array.from(new Set([userConfigPath, projectConfigPath]));
     for (const cfgPath of uniquePaths) {
-        if (!(await fileExists(cfgPath))) {
+        const parsed = await readConfig(cfgPath);
+        if (!parsed)
             continue;
-        }
-        const parsed = await parseTomlFile(cfgPath, DevxConfigSchema);
         loadedFrom.push(cfgPath);
         for (const id of Object.keys(parsed.mcp_servers))
             mcpServerSources[id] = cfgPath;
@@ -70,6 +78,14 @@ export async function loadDevxConfig(workingDirectory, homeDir = os.homedir()) {
                 ...merged.mcp_servers,
                 ...parsed.mcp_servers,
             },
+            ...(parsed.project_context || merged.project_context
+                ? {
+                    project_context: {
+                        ...merged.project_context,
+                        ...parsed.project_context,
+                    },
+                }
+                : {}),
         };
     }
     return {
@@ -173,6 +189,20 @@ export function serializeDevxConfigToml(config) {
             lines.push("");
         lines.push(...serializeMcpServerToml(serverId, server));
     }
+    if (config.project_context) {
+        if (lines.length > 1)
+            lines.push("");
+        lines.push("[project_context]");
+        if (config.project_context.enabled !== undefined) {
+            lines.push(`enabled = ${config.project_context.enabled}`);
+        }
+        if (config.project_context.max_chars !== undefined) {
+            lines.push(`max_chars = ${config.project_context.max_chars}`);
+        }
+        if (config.project_context.files !== undefined) {
+            lines.push(`files = ${formatTomlStringArray(config.project_context.files)}`);
+        }
+    }
     return `${lines.join("\n")}\n`;
 }
 const pendingWrites = new Map();
@@ -193,10 +223,7 @@ export async function saveDevxConfig(workingDirectory, patch, targetPath) {
     }
 }
 async function updateConfig(filePath, patch) {
-    let current = { agent_models: {}, agent_efforts: {}, mcp_servers: {} };
-    if (await fileExists(filePath)) {
-        current = await parseTomlFile(filePath, DevxConfigSchema);
-    }
+    const current = await readConfig(filePath) ?? { agent_models: {}, agent_efforts: {}, mcp_servers: {} };
     const nextDefaultModel = patch.default_model === undefined
         ? current.default_model
         : patch.default_model === null || !patch.default_model.trim()
@@ -242,6 +269,7 @@ async function updateConfig(filePath, patch) {
         ...(nextDefaultModel ? { default_model: nextDefaultModel } : {}),
         agent_models: nextAgentModels,
         mcp_servers: nextMcpServers,
+        ...(current.project_context ? { project_context: current.project_context } : {}),
     });
     await mkdir(path.dirname(filePath), { recursive: true });
     const temporary = `${filePath}.${randomUUID()}.tmp`;

@@ -1,4 +1,4 @@
-import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
+import { jsx as _jsx, jsxs as _jsxs, Fragment as _Fragment } from "react/jsx-runtime";
 import React from "react";
 import wrapAnsi from "wrap-ansi";
 import { Box, Text, useStdout } from "ink";
@@ -43,7 +43,7 @@ export function pipelineDetails(count, limit, columns, usage) {
     const stageCount = Math.min(count, Math.max(0, contextRows - 2));
     return { usageLines, contextRows, stageCount, height: stageCount + Math.min(2, contextRows) + usageLines.length };
 }
-export const StagePipeline = ({ stages, loadedAgents, loadedSkills, totalAgentsCount, totalSkillsCount, spinnerFrame = "⠋", nowMs, showDetails = false, usage, detailRows = stages.length + 4, }) => {
+export const StagePipeline = ({ stages, loadedAgents, loadedSkills, projectContextSources = [], totalAgentsCount, totalSkillsCount, spinnerFrame = "⠋", nowMs, showDetails = false, usage, detailRows = stages.length + 4, }) => {
     const { stdout } = useStdout();
     const { usageLines, contextRows, stageCount } = pipelineDetails(stages.length, detailRows, stdout.columns || 80, showDetails ? usage : undefined);
     const agentRatio = typeof totalAgentsCount === "number" && totalAgentsCount > 0
@@ -69,7 +69,7 @@ export const StagePipeline = ({ stages, loadedAgents, loadedSkills, totalAgentsC
                                                     : active
                                                         ? "white"
                                                         : "gray", children: stage.title }), typeof elapsedMs === "number" && stage.status !== "pending" ? (_jsx(Text, { dimColor: true, children: ` (${formatCompactElapsed(elapsedMs)})` })) : null] }), idx < stages.length - 1 ? _jsx(Text, { dimColor: true, children: " \u2192 " }) : null] }, stage.id));
-                })) }), _jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["Sob demanda: ", _jsxs(Text, { color: "green", children: [agentRatio, " agentes"] }), " (", summarizeList(loadedAgents, 2), ") \u00B7", " ", _jsxs(Text, { color: "yellow", children: [skillRatio, " skills"] }), " (", summarizeList(loadedSkills, 2), ")"] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { dimColor: true, children: ["[Ctrl+D] ", showDetails ? "ocultar" : "detalhes"] }) })] }), showDetails ? (_jsxs(Box, { flexDirection: "column", paddingLeft: 1, children: [stages.slice(0, stageCount).map((stage) => {
+                })) }), _jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: [projectContextSources.length > 0 ? (_jsxs(Text, { color: "cyan", children: [projectContextSources.length, " ctx \u00B7 "] })) : null, "Sob demanda: ", _jsxs(Text, { color: "green", children: [agentRatio, " agentes"] }), " (", summarizeList(loadedAgents, 2), ") \u00B7", " ", _jsxs(Text, { color: "yellow", children: [skillRatio, " skills"] }), " (", summarizeList(loadedSkills, 2), ")", projectContextSources.length > 0 ? (_jsxs(_Fragment, { children: [" · ", summarizeList(projectContextSources.map((s) => s.relativePath), 2)] })) : null] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { dimColor: true, children: ["[Ctrl+D] ", showDetails ? "ocultar" : "detalhes"] }) })] }), showDetails ? (_jsxs(Box, { flexDirection: "column", paddingLeft: 1, children: [stages.slice(0, stageCount).map((stage) => {
                         const badge = stageBadge(stage.status, spinnerFrame);
                         return (_jsxs(Text, { wrap: "truncate-end", children: [_jsx(Text, { color: badge.color, children: badge.icon }), " ", _jsx(Text, { bold: stage.status === "running" || stage.status === "awaiting_approval", children: stage.title }), " ", _jsxs(Text, { dimColor: true, children: ["(", stage.kind === "script"
                                             ? "script"

@@ -1,6 +1,7 @@
 import type { SkillProvider } from "@microsoft/copilot-sdk";
 import type { AgentDefinition, LoadedSkill, McpServerDefinition, ReasoningEffort, ToolDefinition } from "../core/schemas.js";
 import type { ScriptExecutor } from "../core/script-executor.js";
+import type { LoadedProjectContext } from "../core/project-context.js";
 import type { HarnessEvent } from "../core/types.js";
 import type { SandboxContext } from "../sandbox/sandbox.js";
 export interface StageRunRequest {
@@ -33,6 +34,7 @@ export interface StageRunRequest {
      */
     customToolScriptRoots?: Record<string, string>;
     mcpServers?: Record<string, McpServerDefinition>;
+    projectContext?: LoadedProjectContext;
     scriptExecutor?: ScriptExecutor;
     sandbox: SandboxContext;
     model?: string;

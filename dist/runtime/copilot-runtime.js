@@ -238,6 +238,7 @@ export function buildCopilotSessionOptions(request, options = {}) {
                 mcpEntries.length > 0
                     ? `Servidores MCP configurados nesta etapa: ${mcpEntries.map(([id]) => id).join(", ")}.`
                     : "",
+                request.projectContext?.promptBlock ? `\n${request.projectContext.promptBlock}` : "",
             ]
                 .filter(Boolean)
                 .join("\n"),

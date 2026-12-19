@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -214,8 +214,13 @@ describe("CLI history and resume commands", () => {
       await rm(projectDir, { recursive: true, force: true });
       expect(await runCli(["resume", "fail9999", "--mock", "-y"])).toBe(1);
       expect(errSpy).toHaveBeenCalledWith(expect.stringContaining("--cwd"));
+      await mkdir(path.join(otherProjectDir, ".devx"));
+      await writeFile(path.join(otherProjectDir, ".devx/config.toml"), '[project_context]\nfiles=["new.md"]');
+      await writeFile(path.join(otherProjectDir, "new.md"), "Novas instruções");
+      logs.length = 0;
       expect(await runCli(["resume", "fail9999", "--mock", "-y", "--cwd", otherProjectDir])).toBe(0);
       expect(await store.list({ workingDirectory: otherProjectDir })).toHaveLength(1);
+      expect(logs.join("\n")).toContain("[contexto] new.md");
     } finally {
       logSpy.mockRestore();
       errSpy.mockRestore();

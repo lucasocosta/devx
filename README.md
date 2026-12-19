@@ -33,7 +33,7 @@ Para instalar uma versão específica, atualizar ou remover:
 
 ```bash
 # Fixar uma versão específica:
-npm install -g https://github.com/lucasocosta/devx/releases/download/v0.6.0/devx.tgz
+npm install -g https://github.com/lucasocosta/devx/releases/download/v0.7.0/devx.tgz
 
 # Atualizar para a versão mais recente:
 npm install -g https://github.com/lucasocosta/devx/releases/latest/download/devx.tgz
@@ -94,6 +94,8 @@ npm link                 # opcional: aponta o comando global `devx` para este re
   - **Gates HITL e Etapas Opcionais**: aprovação pós-etapa com leitura completa com scroll, revisão inline (`[r]`), aprovação (`[a/Enter]`), pular (`[s]`) e abortar (`[q]`), além de **pré-gate para etapas opcionais (`optional = true`)** que permite decidir antes de carregar recursos (`[e/Enter]` executar, `[n]` com orientação, `[s]` pular com custo zero, `--run-optional` / `--skip-optional` em CI).
   - **Seletor de Modelo interativo** (`[Ctrl+P]`) na tela inicial com persistência em `.devx/config.toml` e suporte a modelos por papel (`[agent_models]`).
   - **Histórico de Sessões e Métricas (`[Ctrl+L]`, `devx history`, `devx resume`)**: salva automaticamente cada execução em `~/.devx/sessions/` com passos, ferramentas, artefatos, janela de contexto e métricas de gastos por etapa/modelo, permite reabrir sessões passadas na TUI e retomar execuções que falharam ou foram abortadas.
+  - **Contexto automático do projeto**. Em workflows com agentes, o devx lê `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md` e `.devx/instructions.md` uma vez por execução. [Configure o limite e os arquivos extras](docs/mcp-e-configuracao.md#contexto-automático-do-projeto-project_context) ou use `--no-project-context` em `run`, `tui` e `resume`.
+  - **Diagnóstico com `devx doctor`**. Verifique configuração, autenticação, histórico, workflows, contexto, variáveis MCP e executáveis antes de executar uma tarefa.
 - **Arquitetura Extensível**: pronta para sandboxes isolados em Kubernetes (`src/sandbox/kubernetes-sandbox.ts`) e integrações GitLab/Jira (`src/integrations/provider.ts`).
 
 ## Uso
@@ -123,6 +125,12 @@ devx workflow remove meu-fluxo
 
 # Validar workflows, sub-workflows, scripts e recursos referenciados sem executá-los
 devx validate
+
+# Diagnóstico preflight (Node, Git, config, contexto do projeto, MCP, scripts e auth Copilot)
+devx doctor
+devx doctor --mock --json  # sem consulta ao Copilot
+devx doctor -w feature --check-network --json  # HEAD para URLs MCP, sem seguir redirecionamentos
+devx run "Revisar testes" --no-project-context
 
 # Listar workflows (embutidos e instalados), agentes, skills, ferramentas e servidores MCP descobertos
 devx list

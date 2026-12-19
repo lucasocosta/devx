@@ -49,6 +49,8 @@ import { BlockedScriptExecutor, LocalScriptExecutor, MockScriptExecutor, type Sc
 import type { ExecutionSandbox, SandboxContext } from "../sandbox/sandbox.js";
 import { LocalSandbox } from "../sandbox/local-sandbox.js";
 import type { IntegrationProvider } from "../integrations/provider.js";
+import { loadDevxConfig, type ProjectContextConfig } from "./config.js";
+import { discoverProjectContext, type LoadedProjectContext } from "./project-context.js";
 import type { SessionRecorder, SessionStore } from "./session-store.js";
 
 // Check freshness without deleting pre-existing workspace files or rejected drafts.
@@ -63,6 +65,7 @@ async function fileVersion(file: string): Promise<string | undefined> {
 }
 
 export interface WorkflowEngineDependencies {
+  homeDir?: string;
   workflowRegistry: WorkflowRegistry;
   agentRegistry: AgentRegistry;
   skillRegistry: SkillRegistry;
@@ -124,6 +127,15 @@ export interface WorkflowRunOptions {
    * Set false to skip persisting this run to the session history store.
    */
   recordHistory?: boolean;
+  /**
+   * Optional configuration for automatic project context discovery (`AGENTS.md`,
+   * `.devx/instructions.md`, `.github/copilot-instructions.md`, etc.).
+   */
+  projectContext?: ProjectContextConfig;
+  /**
+   * Set true to disable automatic project context discovery for this run.
+   */
+  disableProjectContext?: boolean;
 }
 
 export function renderPromptTemplate(
@@ -227,6 +239,7 @@ export function renderPromptTemplate(
 }
 
 export class WorkflowEngine {
+  private readonly homeDir?: string;
   private readonly workflowRegistry: WorkflowRegistry;
   private readonly agentRegistry: AgentRegistry;
   private readonly skillRegistry: SkillRegistry;
@@ -243,6 +256,7 @@ export class WorkflowEngine {
   private activeRecorder?: SessionRecorder;
 
   constructor(deps: WorkflowEngineDependencies) {
+    this.homeDir = deps.homeDir;
     this.workflowRegistry = deps.workflowRegistry;
     this.agentRegistry = deps.agentRegistry;
     this.skillRegistry = deps.skillRegistry;
@@ -563,6 +577,23 @@ export class WorkflowEngine {
         state.artifactsDir = shared.artifactsDir;
       }
 
+      if (!options.disableProjectContext && workflowTreeHasAgents(workflowEntry, workflow)) {
+        const loadedContext = await discoverProjectContext(
+          sandboxCtx.workingDirectory,
+          options.projectContext ?? (await loadDevxConfig(options.workingDirectory, this.homeDir)).config.project_context,
+        );
+        if (loadedContext.sources.length > 0) {
+          shared.projectContext = loadedContext;
+          state.projectContextSources = loadedContext.sources.map((s) => ({
+            relativePath: s.relativePath,
+            chars: s.chars,
+            originalChars: s.originalChars,
+            truncated: s.truncated,
+            origin: s.origin,
+          }));
+        }
+      }
+
       this.emit({
         type: "workflow.started",
         timestamp: startedAt,
@@ -575,6 +606,7 @@ export class WorkflowEngine {
         workflowName: workflow.name,
         complexity: selection.complexity,
         task: enrichedTask,
+        ...(state.projectContextSources ? { projectContextSources: state.projectContextSources } : {}),
         stages: workflow.stages.map((s) => ({
           id: s.id,
           title: s.title,
@@ -1727,6 +1759,7 @@ export class WorkflowEngine {
               customTools: loadedCustomTools.length > 0 ? loadedCustomTools : undefined,
               customToolScriptRoots: Object.keys(customToolScriptRoots).length > 0 ? customToolScriptRoots : undefined,
               mcpServers: Object.keys(loadedMcpServers).length > 0 ? loadedMcpServers : undefined,
+              projectContext: shared.projectContext,
               scriptExecutor: this.scriptExecutor,
               sandbox: sandboxCtx,
               model: effectiveModel,
@@ -2289,6 +2322,7 @@ interface SharedRunContext {
   rootState: WorkflowRunState;
   artifactsDir?: string;
   relativeArtifactsDir?: string;
+  projectContext?: LoadedProjectContext;
   runtimeStarted: boolean;
   catalog?: RuntimeModelInfo[];
   maxTotalSteps: number;

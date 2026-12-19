@@ -127,10 +127,19 @@ A TUI roda em tela cheia (*alternate screen buffer*) e restaura o terminal autom
 | `devx workflow list`, `devx workflow update [id]`, `devx workflow remove <id>` | Gerencia workflows instalados e dependências no lockfile global |
 | `devx list` | Lista workflows built-in e instalados, agentes/skills base e servidores MCP |
 | `devx validate` | Valida workflows, referências e definições de ferramentas e MCP usadas pelos agentes principais e etapas |
+| `devx doctor [-w <id>] [--check-network] [--mock] [--json]` | Diagnóstico preflight de ambiente, config, contexto do projeto, variáveis MCP, scripts e autenticação Copilot |
 | `devx models` | Lista modelos disponíveis e configuração ativa de modelo/effort |
 | `devx history [list \| show \| stats \| delete \| prune]` | Consulta histórico de sessões e métricas de gastos (`~/.devx/sessions/`, filtrado pelo projeto ou `--all`) |
 | `devx resume <runId>` | Retoma a primeira etapa pendente ou reexecuta a etapa indicada por `--from-stage` |
 
+
+### Contexto automático e diagnóstico
+
+O `WorkflowEngine` examina a árvore de workflows e resolve as instruções uma vez no diretório de trabalho do sandbox quando há agentes. A opção `projectContext` da API aceita a configuração já resolvida. Na ausência dela, o motor lê `[project_context]` global e local. Use `disableProjectContext` na API ou `--no-project-context` em `run`, `tui` e `resume` para pular a leitura. A retomada considera o diretório efetivo, inclusive após mudança com `--cwd`.
+
+O runtime inclui o bloco em `systemMessage`. O campo `projectContextSources` no evento inicial e no histórico guarda caminhos relativos, origem, contagens e indicação de truncamento. O conteúdo dos arquivos fica fora desse campo.
+
+O `doctor` percorre as dependências instaladas, valida agentes e subagentes e verifica scripts, hooks e ferramentas sem executá-los. Assim como na execução, os servidores MCP e ferramentas vêm da etapa e do agente principal. Use `--mock` para pular a consulta ao Copilot. A sondagem HTTP dos servidores MCP depende de `--check-network`.
 
 ### Persistência e retomada de sessões
 

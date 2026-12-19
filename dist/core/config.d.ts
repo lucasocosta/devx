@@ -1,5 +1,11 @@
 import { z } from "zod";
 import { type McpServerDefinition, type ReasoningEffort } from "./schemas.js";
+export declare const ProjectContextConfigSchema: z.ZodObject<{
+    enabled: z.ZodOptional<z.ZodBoolean>;
+    max_chars: z.ZodOptional<z.ZodNumber>;
+    files: z.ZodOptional<z.ZodArray<z.ZodString>>;
+}, z.core.$strict>;
+export type ProjectContextConfig = z.infer<typeof ProjectContextConfigSchema>;
 export declare const DevxConfigSchema: z.ZodObject<{
     default_reasoning_effort: z.ZodOptional<z.ZodEnum<{
         low: "low";
@@ -44,6 +50,11 @@ export declare const DevxConfigSchema: z.ZodObject<{
         env: z.ZodDefault<z.ZodPipe<z.ZodUnknown, z.ZodRecord<z.ZodString, z.ZodString>>>;
         working_directory: z.ZodOptional<z.ZodString>;
     }, z.core.$strict>]>>>>;
+    project_context: z.ZodOptional<z.ZodObject<{
+        enabled: z.ZodOptional<z.ZodBoolean>;
+        max_chars: z.ZodOptional<z.ZodNumber>;
+        files: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    }, z.core.$strict>>;
 }, z.core.$strict>;
 export type DevxConfig = z.infer<typeof DevxConfigSchema>;
 export interface LoadedDevxConfig {

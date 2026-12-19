@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { ArtifactRecord, ContextWindowUsage, GateAction, GateKind, GateMode, OptionalStageDefault, HarnessEvent, ProducedArtifactRef, StageExecutionKind, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, WorkflowRunState } from "./types.js";
+import type { ArtifactRecord, ContextWindowUsage, GateAction, GateKind, GateMode, OptionalStageDefault, HarnessEvent, ProducedArtifactRef, ProjectContextSourceRef, StageExecutionKind, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, WorkflowRunState } from "./types.js";
 export declare const SESSION_RECORD_VERSION = 1;
 export declare const SessionIdSchema: z.ZodString;
 export interface SessionStageSummary {
@@ -134,6 +134,7 @@ export interface SessionRecord {
     artifacts: Record<string, string>;
     artifactRecords: Record<string, ArtifactRecord>;
     artifactsDir?: string;
+    projectContextSources?: ProjectContextSourceRef[];
     loadedAgents: string[];
     loadedSkills: string[];
     interventions: Array<{
@@ -307,6 +308,8 @@ export declare class SessionStore {
     private atomicWriteJson;
     private readJsonFile;
     private cachedIndex;
+    /** Read-only preflight. Unlike list(), never silently repair a damaged index. */
+    inspectIndex(workingDirectory: string): Promise<number>;
     private readIndexUnsafe;
     private rebuildIndexFromDiskUnsafe;
     createRecorder(meta: {

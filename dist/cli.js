@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { stdin as inputStream, stdout as outputStream } from "node:process";
-import { createHarness, formatUsageDetails, AgentIdSchema, ArtifactKeySchema, ModelIdSchema, ReasoningEffortSchema, loadDevxConfig, saveDevxConfig, WorkflowStore, SessionStore, buildResumePlan, formatSessionListCli, formatSessionDetailCli, formatSessionStatsCli, WorkflowIdSchema, FALLBACK_COPILOT_MODELS, RecordReplayRuntime, CopilotSdkRuntime, MockAgentRuntime, } from "./index.js";
+import { createHarness, formatUsageDetails, AgentIdSchema, ArtifactKeySchema, ModelIdSchema, ReasoningEffortSchema, loadDevxConfig, saveDevxConfig, WorkflowStore, SessionStore, buildResumePlan, formatSessionListCli, formatSessionDetailCli, formatSessionStatsCli, runDoctor, formatDoctorReportCli, WorkflowIdSchema, FALLBACK_COPILOT_MODELS, RecordReplayRuntime, CopilotSdkRuntime, MockAgentRuntime, } from "./index.js";
 import { statusLabels, complexityLabels, triggerLabel } from "./core/labels.js";
 import { runHarnessTui } from "./tui/run-tui.js";
 const VALID_STATUS_FILTERS = new Set([
@@ -167,6 +167,12 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
             if (!result.skipOptionalStages.includes(stageId))
                 result.skipOptionalStages.push(stageId);
         }
+        else if (token === "--no-project-context") {
+            result.noProjectContext = true;
+        }
+        else if (token === "--check-network") {
+            result.checkNetwork = true;
+        }
         else if (token === "--record") {
             result.recordPath = valueFor();
         }
@@ -224,6 +230,16 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
     else if (command === "models") {
         allowed.add("--mock");
     }
+    else if (command === "doctor") {
+        if (result.workflowId && !WorkflowIdSchema.safeParse(result.workflowId).success)
+            throw new Error("ID de workflow inválido.");
+        if (flags.has("-w") && flags.has("--workflow"))
+            throw new Error("Opção duplicada: --workflow.");
+        if (positionals.length > 1)
+            throw new Error("Uso: devx doctor [--workflow <id>] [--check-network] [--mock] [--json]");
+        for (const flag of ["--workflow", "-w", "--check-network", "--mock", "--json"])
+            allowed.add(flag);
+    }
     else if (command === "list" || command === "validate" || command === "help") {
         if (positionals.length > 1)
             throw new Error(`Uso: devx ${command}`);
@@ -231,7 +247,7 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
     else {
         for (const flag of ["--workflow", "-w", "--complexity", "-c", "--model", "-m", "--effort", "-e",
             "--mock", "--headless", "--auto-approve", "-y", "--artifact", "-a", "--from-stage",
-            "--run-optional", "--skip-optional", "--record", "--replay"])
+            "--run-optional", "--skip-optional", "--no-project-context", "--record", "--replay"])
             allowed.add(flag);
     }
     for (const flag of flags) {
@@ -244,7 +260,7 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
         return result;
     }
     const first = positionals[0];
-    if (first === "list" || first === "validate" || first === "help") {
+    if (first === "list" || first === "validate" || first === "doctor" || first === "help") {
         result.command = first;
         return result;
     }
@@ -312,6 +328,7 @@ Uso:
   devx resume <runId> [opções]         Retoma a etapa pendente ou reexecuta com --from-stage
   devx list [--cwd <dir>]              Lista workflows, agentes, skills, ferramentas e servidores MCP
   devx validate [--cwd <dir>]          Valida workflows TOML e referências cruzadas
+  devx doctor [-w <id>] [--mock] [--json] [--check-network]  Diagnóstico de ambiente, contexto, MCP e scripts
 
 Opções:
   -w, --workflow <id>                  Workflow TOML explícito (padrão: roteamento adaptativo)
@@ -328,6 +345,8 @@ Opções:
       --run-optional <etapa>           Executa etapa opcional da raiz sem pré-gate (repetível)
       --skip-optional <etapa>          Pula etapa opcional da raiz (repetível)
                                        Em run, tui e resume. -y usa optional_default (padrão: skip).
+      --no-project-context             Desativa o contexto automático em run, tui e resume
+      --check-network                  No \`devx doctor\`, testa conectividade HTTP dos MCPs remotos
       --all                            No histórico/métricas, inclui todos os projetos
   -n, --limit <n>                      Limita a quantidade de sessões listadas (padrão: 20)
       --days <n>                       Filtra sessões dos últimos N dias
@@ -335,7 +354,7 @@ Opções:
       --real-only                      Oculta execuções simuladas (--mock / --replay) na listagem
       --include-simulated              Inclui execuções simuladas nas métricas de gastos
       --keep <n> / --older-than <dias> Critérios de limpeza em \`devx history prune\`
-      --json                           Saída estruturada em JSON (comandos de histórico)
+      --json                           Saída estruturada em JSON (histórico e doctor)
       --record <cassette.json>         Grava eventos do Copilot SDK para replay offline
       --replay <cassette.json>         Reproduz uma gravação local
   -h, --help                           Exibe esta ajuda
@@ -603,6 +622,37 @@ export async function runCli(argv) {
         }
         console.error("Uso: devx history <list | show <runId> | stats | delete <runId> | prune | resume <runId>>");
         return 1;
+    }
+    // Handle preflight diagnostics BEFORE loading project config so broken config.toml is diagnosed cleanly.
+    if (parsed.command === "doctor") {
+        const doctorRuntime = parsed.mock
+            ? new MockAgentRuntime({ defaultDelayMs: 0 })
+            : new CopilotSdkRuntime();
+        const doctorHarness = createHarness({
+            workingDirectory: parsed.cwd,
+            runtime: doctorRuntime,
+        });
+        const report = await runDoctor({
+            workingDirectory: parsed.cwd,
+            workflowId: parsed.workflowId,
+            workflowRegistry: doctorHarness.workflowRegistry,
+            workflowStore: doctorHarness.workflowStore,
+            agentRegistry: doctorHarness.agentRegistry,
+            skillRegistry: doctorHarness.skillRegistry,
+            toolRegistry: doctorHarness.toolRegistry,
+            mcpRegistry: doctorHarness.mcpRegistry,
+            sessionStore: doctorHarness.sessionStore,
+            runtime: doctorHarness.runtime,
+            mock: parsed.mock,
+            checkNetwork: parsed.checkNetwork,
+        });
+        if (parsed.json) {
+            console.log(JSON.stringify(report, null, 2));
+        }
+        else {
+            console.log(formatDoctorReportCli(report));
+        }
+        return report.ok ? 0 : 1;
     }
     let effectiveCwd = parsed.cwd;
     let effectiveTask = parsed.task;
@@ -882,6 +932,8 @@ export async function runCli(argv) {
                 fromStage: effectiveFromStage,
                 includeOptionalStages: parsed.includeOptionalStages,
                 skipOptionalStages: parsed.skipOptionalStages,
+                projectContext: devxConfig.project_context ?? {},
+                disableProjectContext: parsed.noProjectContext,
                 autoApprove: parsed.autoApprove,
             },
             runtimeName: harness.runtime.name,
@@ -915,8 +967,8 @@ export async function runCli(argv) {
                     }
                 },
             onSaveDefaultModel: async (modelId, effort) => {
-                await saveDevxConfig(parsed.cwd, { default_model: modelId, default_reasoning_effort: effort ?? null });
-                const { config } = await loadDevxConfig(parsed.cwd);
+                await saveDevxConfig(effectiveCwd, { default_model: modelId, default_reasoning_effort: effort ?? null });
+                const { config } = await loadDevxConfig(effectiveCwd);
                 return { defaultModel: config.default_model, defaultReasoningEffort: config.default_reasoning_effort };
             },
             interactiveLoop: true,
@@ -937,6 +989,9 @@ export async function runCli(argv) {
             switch (event.type) {
                 case "workflow.started":
                     console.log(`[workflow] ${event.workflowName} (${event.workflowId}) | complexidade=${complexityLabels[event.complexity]}`);
+                    if (event.projectContextSources && event.projectContextSources.length > 0) {
+                        console.log(`[contexto] ${event.projectContextSources.map((s) => `${s.relativePath} (${s.chars} chars${s.truncated ? ", truncado" : ""})`).join(", ")}`);
+                    }
                     break;
                 case "stage.started": {
                     if (event.stageKind === "script") {
@@ -991,6 +1046,8 @@ export async function runCli(argv) {
             fromStage: effectiveFromStage,
             includeOptionalStages: parsed.includeOptionalStages,
             skipOptionalStages: parsed.skipOptionalStages,
+            projectContext: devxConfig.project_context ?? {},
+            disableProjectContext: parsed.noProjectContext,
             resumedFromRunId,
             automaticResume,
             autoApprove: parsed.autoApprove,
@@ -1014,6 +1071,8 @@ export async function runCli(argv) {
             fromStage: effectiveFromStage,
             includeOptionalStages: parsed.includeOptionalStages,
             skipOptionalStages: parsed.skipOptionalStages,
+            projectContext: devxConfig.project_context ?? {},
+            disableProjectContext: parsed.noProjectContext,
             resumedFromRunId,
             automaticResume,
             autoApprove: parsed.autoApprove,

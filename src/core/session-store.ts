@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { readArtifactFileIfExists } from "./artifacts.js";
+import { normalizeContextPath } from "./workspace-text.js";
 import { withFileLock } from "./file-lock.js";
 import { decisionLabels, optionalDecisionLabels, statusLabels } from "./labels.js";
 import type {
@@ -15,6 +16,7 @@ import type {
   OptionalStageDefault,
   HarnessEvent,
   ProducedArtifactRef,
+  ProjectContextSourceRef,
   StageExecutionKind,
   StageStatus,
   TaskComplexity,
@@ -166,6 +168,7 @@ export interface SessionRecord {
   artifacts: Record<string, string>;
   artifactRecords: Record<string, ArtifactRecord>;
   artifactsDir?: string;
+  projectContextSources?: ProjectContextSourceRef[];
   loadedAgents: string[];
   loadedSkills: string[];
   interventions: Array<{ timestamp: string; stageId?: string; message: string }>;
@@ -268,6 +271,13 @@ const recordSchema = sessionMetadata.extend({
   timeline: z.array(z.object({ kind: z.enum(["stage", "event"]) })),
   loadedSkills: z.array(z.string()),
   loadedAgents: z.array(z.string()),
+  projectContextSources: z.array(z.strictObject({
+    relativePath: z.string().refine(value => normalizeContextPath(value) === value),
+    chars: z.number().int().nonnegative(),
+    originalChars: z.number().int().nonnegative(),
+    truncated: z.boolean(),
+    origin: z.enum(["auto", "configured"]),
+  })).optional(),
   artifacts: z.record(z.string(), z.string()),
   artifactRecords: z.record(z.string(), z.object({ content: z.string(), path: z.string().optional(), relativePath: z.string().optional() })),
   decisions: z.array(z.object({
@@ -732,12 +742,21 @@ export class SessionRecorder {
         timeline: [],
         artifacts: Object.create(null),
         artifactRecords: Object.create(null),
+        ...(event.projectContextSources && event.projectContextSources.length > 0
+          ? { projectContextSources: event.projectContextSources }
+          : {}),
         loadedAgents: [],
         loadedSkills: [],
         interventions: [],
         decisions: [],
       };
       this.scheduleCheckpoint();
+      if (event.projectContextSources && event.projectContextSources.length > 0) {
+        const names = event.projectContextSources
+          .map((s) => `${s.relativePath}${s.truncated ? " (truncado)" : ""}`)
+          .join(", ");
+        this.pushTimelineEvent("info", "contexto", names, event.timestamp, "projeto");
+      }
       return;
     }
 
@@ -1317,6 +1336,23 @@ export class SessionStore {
     } catch {
       // Missing, unreadable or malformed cache. Individual records are authoritative.
     }
+  }
+
+  /** Read-only preflight. Unlike list(), never silently repair a damaged index. */
+  async inspectIndex(workingDirectory: string): Promise<number> {
+    await this.writeQueue.catch(() => {});
+    try {
+      if (!(await lstat(this.sessionsDir)).isDirectory()) throw new Error("Diretório de sessões inválido.");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+      throw error;
+    }
+    const entries = await readdir(this.sessionsDir);
+    if (!entries.some(name => name.endsWith(".json") || name === ".index-dirty")) return 0;
+    const index = await this.cachedIndex();
+    if (!index) throw new Error("Índice de sessões ausente, inválido ou desatualizado.");
+    const target = normalizeWorkingDirectory(workingDirectory);
+    return index.filter(item => normalizeWorkingDirectory(item.workingDirectory) === target).length;
   }
 
   private async readIndexUnsafe(): Promise<SessionSummary[]> {

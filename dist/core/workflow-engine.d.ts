@@ -9,8 +9,10 @@ import type { AgentRuntime } from "../runtime/agent-runtime.js";
 import { type ScriptExecutor } from "./script-executor.js";
 import type { ExecutionSandbox } from "../sandbox/sandbox.js";
 import type { IntegrationProvider } from "../integrations/provider.js";
+import { type ProjectContextConfig } from "./config.js";
 import type { SessionStore } from "./session-store.js";
 export interface WorkflowEngineDependencies {
+    homeDir?: string;
     workflowRegistry: WorkflowRegistry;
     agentRegistry: AgentRegistry;
     skillRegistry: SkillRegistry;
@@ -73,6 +75,15 @@ export interface WorkflowRunOptions {
      * Set false to skip persisting this run to the session history store.
      */
     recordHistory?: boolean;
+    /**
+     * Optional configuration for automatic project context discovery (`AGENTS.md`,
+     * `.devx/instructions.md`, `.github/copilot-instructions.md`, etc.).
+     */
+    projectContext?: ProjectContextConfig;
+    /**
+     * Set true to disable automatic project context discovery for this run.
+     */
+    disableProjectContext?: boolean;
 }
 export declare function renderPromptTemplate(template: string, context: {
     task: string;
@@ -90,6 +101,7 @@ export declare function renderPromptTemplate(template: string, context: {
     interventions: string[];
 }): string;
 export declare class WorkflowEngine {
+    private readonly homeDir?;
     private readonly workflowRegistry;
     private readonly agentRegistry;
     private readonly skillRegistry;

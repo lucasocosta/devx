@@ -53,6 +53,9 @@ describe("TUI Session History modal, inspection, metrics, and resume", () => {
     const pastSession: SessionRecord = {
       version: 1,
       runId: "run-hist0001",
+      projectContextSources: [{
+        relativePath: "AGENTS.md", chars: 50, originalChars: 50, truncated: false, origin: "auto",
+      }],
       workingDirectory: projectDir,
       task: "Refatorar camada de autenticação",
       workflowId: "feature",
@@ -221,6 +224,7 @@ describe("TUI Session History modal, inspection, metrics, and resume", () => {
         (f) => f.includes("Histórico (run-hist0001)") && f.includes("Analisar e Planejar"),
       );
       expect(inspectedFrame).toContain("0,180 AI credits");
+      expect(inspectedFrame).toContain("1 ctx ·");
       expect(inspectedFrame).toContain("Refatorar camada de autenticação");
 
       // Open AgentModal via Ctrl+O on the historical stage

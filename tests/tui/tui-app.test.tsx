@@ -1252,3 +1252,31 @@ prompt_template = "Fim"
     } finally { finish(); app.unmount(); }
   } finally { await rm(workingDirectory, { recursive: true, force: true }); }
 });
+
+it("mantém a contagem e o clique nos detalhes a 80×24 e limpa o contexto entre execuções", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "devx-ctx-tui-"));
+  const file = path.join(dir, "AGENTS.md");
+  await writeFile(file, "Convenções");
+  const { engine } = createHarness({ workingDirectory: dir, mock: true });
+  const app = render(<HarnessApp engine={engine} runtimeName="mock" sandboxKind="local" interactiveLoop fullScreen
+    runOptions={{ workingDirectory: dir, task: "primeiro", workflowId: "quick-fix", autoApprove: true }} />);
+  try {
+    Object.defineProperties(app.stdout, { rows: { value: 24 }, columns: { value: 80 } });
+    app.stdout.emit("resize");
+    const frame = await waitForFrame(app.lastFrame, f => f.includes("CONCLUÍDO") && f.includes("1 ctx ·"));
+    checkViewport(frame, 80, 24);
+    const lines = frame.split("\n");
+    const row = lines.findIndex(line => line.includes("[Ctrl+D] detalhes"));
+    expect(lines[row]).toContain("1 ctx ·");
+    const col = stringWidth(lines[row]!.split("[Ctrl+D]")[0]!) + 1;
+    app.stdin.write(`\x1b[<0;${col};${row + 1}M`);
+    checkViewport(await waitForFrame(app.lastFrame, f => f.includes("[Ctrl+D] ocultar")), 80, 24);
+    await rm(file);
+    app.stdin.write("corrigir bug simples");
+    app.stdin.write("\r");
+    await waitForFrame(app.lastFrame, f => f.includes("CONCLUÍDO") && !f.includes("1 ctx ·"), 5000);
+  } finally {
+    app.unmount();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

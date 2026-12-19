@@ -44,6 +44,26 @@ devx models effort reset [agente]    # remove override local de effort
 ### Variáveis de ambiente da CLI
 - `DEVX_STAGE_TIMEOUT_MS`: tempo limite (em milissegundos) de espera por etapa no Copilot SDK (padrão: `600000` = 10 minutos).
 
+### Contexto Automático do Projeto (`[project_context]`)
+Por padrão, o `devx` descobre **uma única vez por execução** (em workflows com agentes LLM) os arquivos `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md` e `.devx/instructions.md`, nessa ordem de precedência crescente, com teto seguro de `16000` caracteres (preservando os arquivos mais específicos primeiro e bloqueando symlinks/caminhos externos). Você pode ajustar ou desativar em `config.toml`:
+
+```toml
+[project_context]
+enabled = true
+max_chars = 16000
+files = ["docs/convencoes.md"]   # arquivos extras relativos ao repositório (maior precedência)
+```
+
+A configuração local substitui apenas os campos presentes. A lista `files` local substitui a global e aceita até 20 caminhos relativos. Use `files = []` para limpar os extras. O último arquivo tem prioridade, inclusive se repetir um caminho padrão. O limite `max_chars` aceita de 500 a 200000 unidades UTF-16 e inclui títulos, separadores e avisos de truncamento. Os arquivos precisam ser texto UTF-8 de até 512 KiB cada. Links simbólicos, hardlinks, nomes reservados e caminhos com `..` são bloqueados. A leitura de `config.toml` também rejeita links e limita o arquivo a 1 MiB.
+
+Revise as instruções antes de executar agentes em um projeto desconhecido. Para desativar a inclusão em `run`, `tui` ou `resume`, use `--no-project-context`.
+
+### Diagnóstico
+
+Execute `devx doctor [--workflow <id>] [--mock] [--check-network] [--json]`. Sem filtro, o diagnóstico inclui todos os servidores configurados. Com filtro, considera os servidores usados pelo workflow e suas dependências. O código de saída é 1 se houver erros e 0 se houver apenas avisos ou todas as verificações passarem.
+
+A opção `--mock` pula a consulta ao Copilot. Somente `--check-network` envia uma requisição `HEAD` à URL MCP expandida, inclusive aos parâmetros da URL. Use essa opção apenas em projetos confiáveis. O teste omite os cabeçalhos configurados e não segue redirecionamentos. Respostas 3xx, 4xx e 5xx geram avisos de servidor alcançável, inclusive 401 e 405. Falhas de conexão e tempo esgotado geram erros. A sondagem não confirma autenticação nem funcionamento do protocolo MCP.
+
 ---
 
 ## 2. Configurando Servidores MCP

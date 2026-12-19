@@ -19,6 +19,8 @@ export * from "./core/usage.js";
 export * from "./core/schemas.js";
 export * from "./core/toml.js";
 export * from "./core/config.js";
+export * from "./core/project-context.js";
+export * from "./core/doctor.js";
 export * from "./core/skill-registry.js";
 export * from "./core/tool-registry.js";
 export * from "./core/mcp-registry.js";
@@ -68,6 +70,7 @@ export function createHarness(options) {
         (options.mock ? new MockAgentRuntime({ defaultDelayMs: 40 }) : new CopilotSdkRuntime());
     const sandbox = options.sandbox ?? new LocalSandbox();
     const engine = new WorkflowEngine({
+        homeDir: options.homeDir,
         workflowRegistry,
         agentRegistry,
         skillRegistry,

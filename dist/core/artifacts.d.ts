@@ -16,6 +16,7 @@ export declare function slugifyTask(task: string, fallback: string): string;
  */
 export declare function formatRelativeArtifactPath(targetPath: string, workingDirectory: string): string;
 export declare function interpolateArtifactTemplate(template: string, context: ArtifactPathContext): string;
+export declare function isReservedWorkspacePath(value: string): boolean;
 /**
  * Resolves a workflow/stage artifact path template strictly inside `workingDirectory`.
  */

@@ -1,5 +1,5 @@
 import React from "react";
-import type { GateMode, StageExecutionKind, StageStatus, UsageMetrics } from "../../core/types.js";
+import type { GateMode, ProjectContextSourceRef, StageExecutionKind, StageStatus, UsageMetrics } from "../../core/types.js";
 export interface StageSummaryItem {
     id: string;
     kind?: StageExecutionKind;
@@ -17,6 +17,7 @@ export interface StagePipelineProps {
     stages: StageSummaryItem[];
     loadedAgents: string[];
     loadedSkills: string[];
+    projectContextSources?: ProjectContextSourceRef[];
     totalAgentsCount?: number;
     totalSkillsCount?: number;
     spinnerFrame?: string;

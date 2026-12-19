@@ -8,6 +8,8 @@ import { ArtifactKeySchema } from "./schemas.js";
 import { MAX_WORKFLOW_DEPTH } from "./workflow-registry.js";
 import { BlockedScriptExecutor, LocalScriptExecutor, MockScriptExecutor } from "./script-executor.js";
 import { LocalSandbox } from "../sandbox/local-sandbox.js";
+import { loadDevxConfig } from "./config.js";
+import { discoverProjectContext } from "./project-context.js";
 // Check freshness without deleting pre-existing workspace files or rejected drafts.
 async function fileVersion(file) {
     try {
@@ -95,6 +97,7 @@ export function renderPromptTemplate(template, context) {
     return rendered.trim();
 }
 export class WorkflowEngine {
+    homeDir;
     workflowRegistry;
     agentRegistry;
     skillRegistry;
@@ -110,6 +113,7 @@ export class WorkflowEngine {
     activeStageId;
     activeRecorder;
     constructor(deps) {
+        this.homeDir = deps.homeDir;
         this.workflowRegistry = deps.workflowRegistry;
         this.agentRegistry = deps.agentRegistry;
         this.skillRegistry = deps.skillRegistry;
@@ -394,6 +398,19 @@ export class WorkflowEngine {
                 shared.relativeArtifactsDir = resolvedDir.relativePath;
                 state.artifactsDir = shared.artifactsDir;
             }
+            if (!options.disableProjectContext && workflowTreeHasAgents(workflowEntry, workflow)) {
+                const loadedContext = await discoverProjectContext(sandboxCtx.workingDirectory, options.projectContext ?? (await loadDevxConfig(options.workingDirectory, this.homeDir)).config.project_context);
+                if (loadedContext.sources.length > 0) {
+                    shared.projectContext = loadedContext;
+                    state.projectContextSources = loadedContext.sources.map((s) => ({
+                        relativePath: s.relativePath,
+                        chars: s.chars,
+                        originalChars: s.originalChars,
+                        truncated: s.truncated,
+                        origin: s.origin,
+                    }));
+                }
+            }
             this.emit({
                 type: "workflow.started",
                 timestamp: startedAt,
@@ -406,6 +423,7 @@ export class WorkflowEngine {
                 workflowName: workflow.name,
                 complexity: selection.complexity,
                 task: enrichedTask,
+                ...(state.projectContextSources ? { projectContextSources: state.projectContextSources } : {}),
                 stages: workflow.stages.map((s) => ({
                     id: s.id,
                     title: s.title,
@@ -1444,6 +1462,7 @@ export class WorkflowEngine {
                             customTools: loadedCustomTools.length > 0 ? loadedCustomTools : undefined,
                             customToolScriptRoots: Object.keys(customToolScriptRoots).length > 0 ? customToolScriptRoots : undefined,
                             mcpServers: Object.keys(loadedMcpServers).length > 0 ? loadedMcpServers : undefined,
+                            projectContext: shared.projectContext,
                             scriptExecutor: this.scriptExecutor,
                             sandbox: sandboxCtx,
                             model: effectiveModel,

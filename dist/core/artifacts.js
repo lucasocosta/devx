@@ -77,7 +77,7 @@ export function interpolateArtifactTemplate(template, context) {
         }
     });
 }
-function isReservedWorkspacePath(value) {
+export function isReservedWorkspacePath(value) {
     return path.win32.isAbsolute(value) || /[:\x00]/.test(value) ||
         value.split(/[\\/]/).some((part) => part === ".." || (/[. ]$/.test(part) && part !== ".") ||
             /^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i.test(part));

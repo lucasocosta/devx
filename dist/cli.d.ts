@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { type ReasoningEffort, type TaskComplexity, type WorkflowRunState } from "./index.js";
 export interface ParsedCliArgs {
-    command: "tui" | "run" | "list" | "validate" | "models" | "workflow" | "history" | "resume" | "help";
+    command: "tui" | "run" | "list" | "validate" | "doctor" | "models" | "workflow" | "history" | "resume" | "help";
     subArgs?: string[];
     task?: string;
     resumeTarget?: string;
@@ -28,6 +28,8 @@ export interface ParsedCliArgs {
     fromStage?: string;
     includeOptionalStages?: string[];
     skipOptionalStages?: string[];
+    noProjectContext?: boolean;
+    checkNetwork?: boolean;
     recordPath?: string;
     replayPath?: string;
 }

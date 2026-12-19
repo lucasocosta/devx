@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   LocalScriptExecutor,
+  runDoctor,
   buildCopilotSessionOptions,
   serializeWorkflowsLockToml,
   MockAgentRuntime,
@@ -521,6 +522,10 @@ custom_tools = ["read_marker"]`);
     expect(state.status).toBe("completed");
     expect(state.artifacts.result?.trim()).toBe(expected);
   }
+  const doctor = await runDoctor({ ...harness, workingDirectory: homeDir, workflowId: "a", mock: true });
+  expect(doctor.checks.find(item => item.id === "scripts.executables")).toMatchObject({
+    status: "ok", message: expect.stringContaining("2 script(s)"),
+  });
   expect(harness.workflowRegistry.get("d")).toBeUndefined();
   const log = vi.spyOn(console, "log").mockImplementation(() => {});
   const error = vi.spyOn(console, "error").mockImplementation(() => {});

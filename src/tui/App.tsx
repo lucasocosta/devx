@@ -17,6 +17,7 @@ import type {
   GateMode,
   HarnessEvent,
   HumanApprovalRequest,
+  ProjectContextSourceRef,
   TaskComplexity,
   UsageMetrics,
   WorkflowRunState,
@@ -152,6 +153,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [stages, setStages] = useState<StageSummaryItem[]>([]);
   const [loadedAgents, setLoadedAgents] = useState<string[]>([]);
   const [loadedSkills, setLoadedSkills] = useState<string[]>([]);
+  const [projectContextSources, setProjectContextSources] = useState<ProjectContextSourceRef[]>([]);
   const [recordedRuns, setStageRuns] = useState<Record<string, StageRunRecord>>({});
   const [timeline, setTimeline] = useState<FeedTimelineItem[]>([]);
   const [expandedStages, setExpandedStages] = useState<ReadonlySet<string>>(() => new Set());
@@ -653,6 +655,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       setWorkflowName("Selecionando workflow...");
       setErrorMessage(null);
       setStages([]);
+      setLoadedAgents([]);
+      setLoadedSkills([]);
+      setProjectContextSources([]);
       setStageRuns({});
       setTimeline([]);
       setExpandedStages(new Set());
@@ -1211,6 +1216,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           setWorkflowName(event.workflowName);
           setComplexity(event.complexity);
           setStatus("running");
+          setProjectContextSources(event.projectContextSources ?? []);
           stageTitlesRef.current = Object.fromEntries(event.stages.map((s) => [s.id, s.title]));
           stageGatesRef.current = Object.fromEntries(event.stages.map((s) => [s.id, s.gate]));
           setStages(
@@ -1219,6 +1225,12 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
               status: "pending",
             })),
           );
+          if (event.projectContextSources && event.projectContextSources.length > 0) {
+            const names = event.projectContextSources
+              .map((s) => `${s.relativePath}${s.truncated ? " (truncado)" : ""}`)
+              .join(", ");
+            pushTimelineEvent("info", "contexto", names, "projeto");
+          }
           break;
 
         case "stage.started": {
@@ -1999,6 +2011,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             stages={stages}
             loadedAgents={viewingHistorySession?.loadedAgents ?? loadedAgents}
             loadedSkills={viewingHistorySession?.loadedSkills ?? loadedSkills}
+            projectContextSources={viewingHistorySession ? viewingHistorySession.projectContextSources ?? [] : projectContextSources}
             totalAgentsCount={availableAgentsCount}
             totalSkillsCount={availableSkillsCount}
             spinnerFrame={SPINNER_FRAMES[spinnerIdx]}

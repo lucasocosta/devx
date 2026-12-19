@@ -123,6 +123,12 @@ export function formatSessionDetailCli(session: SessionRecord): string {
     `  Período:    ${formatSessionFullDate(session.startedAt)} → ${formatSessionFullDate(session.finishedAt)} (${formatSessionDuration(session.durationMs)})`,
   );
   lines.push(`  Tarefa:     ${truncateSingleLine(session.task, 240)}`);
+  if (session.projectContextSources && session.projectContextSources.length > 0) {
+    const ctxText = session.projectContextSources
+      .map((s) => `${s.relativePath} (${s.chars} chars${s.truncated ? ", truncado" : ""})`)
+      .join(", ");
+    lines.push(`  Contexto:   ${ctxText}`);
+  }
 
   lines.push("\nMétricas de uso e gastos:");
   lines.push(`  Total:      ${formatUsageDetails(session.usage)}`);
