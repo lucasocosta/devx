@@ -23,7 +23,7 @@ import {
   loadDevxConfig,
   resolveInfiniteSessionsConfig,
   resolveSandboxConfig,
-  saveDevxConfig,
+  saveUserDevxConfig,
   permissionCategoryLabel,
   permissionDecisionLabel,
   WorkflowStore,
@@ -456,11 +456,11 @@ Uso:
   devx run "<tarefa>" [opções]         Executa uma tarefa na TUI (ou --headless)
   devx "<tarefa>" [opções]             Atalho para \`devx run "<tarefa>"\`
   devx models [--mock]                 Lista modelos disponíveis na conta Copilot e config atual
-  devx models set <modelo>             Salva o modelo padrão em .devx/config.toml
-  devx models set <agente>=<modelo>    Define modelo específico por agente (ex: planner=claude-opus-4.5)
-  devx models effort [agente=]<nível>  Salva o nível de raciocínio ou remove com auto
-  devx models effort reset [agente]    Remove o nível local
-  devx models reset [agente]           Remove o modelo local e herda a configuração global
+  devx models set <modelo>             Salva o modelo padrão global em ~/.devx/config.toml
+  devx models set <agente>=<modelo>    Define modelo global por agente (ex: planner=claude-opus-4.5)
+  devx models effort [agente=]<nível>  Salva o nível de raciocínio global ou remove com auto
+  devx models effort reset [agente]    Remove o nível de raciocínio global
+  devx models reset [agente]           Remove o modelo global configurado
   devx workflow add <origem> [--force] Instala workflow globalmente em ~/.devx/ (Git ou pasta local)
   devx workflow list                   Lista workflows instalados e dependências com versão e origem
   devx workflow update [id]            Atualiza um workflow instalado (ou todos) e suas dependências
@@ -518,6 +518,10 @@ Opções:
       --record <cassette.json>         Grava eventos do Copilot SDK para replay offline
       --replay <cassette.json>         Reproduz uma gravação local
   -h, --help                           Exibe esta ajuda
+
+Na TUI, Ctrl+P abre o seletor de modelo e esforço. Enter salva o padrão global.
+Ctrl+Y ou /piloto [on|off] alterna o Piloto automático só nesta sessão.
+Confirmações obrigatórias são mantidas. Ctrl+Y fica inativo na autenticação de shell.
 `);
 }
 
@@ -858,14 +862,15 @@ export function createApprovalPrompt() {
         for (const detail of request.details ?? []) {
           console.log(`  ${detail}`);
         }
-        const promptText = request.managedApprovalRequired
+        const onceOnly = request.managedApprovalRequired || request.noSession;
+        const promptText = onceOnly
           ? "[a] Aprovar uma vez / [n] Negar / [q] Abortar: "
           : `[a] Aprovar uma vez / [s] Sempre nesta sessão (${request.sessionRuleLabel}) / [n] Negar / [q] Abortar: `;
         while (true) {
           const answer = (await read(promptText))?.toLowerCase();
           if (answer === undefined) return { action: "abort" };
           if (answer === "a" || answer === "aprovar" || answer === "approve") return { action: "approve_once" };
-          if (!request.managedApprovalRequired && (answer === "s" || answer === "sempre" || answer === "session")) {
+          if (!onceOnly && (answer === "s" || answer === "sempre" || answer === "session")) {
             return { action: "approve_session" };
           }
           if (answer === "n" || answer === "negar" || answer === "deny") return { action: "deny" };
@@ -1533,10 +1538,10 @@ export async function runCli(argv: string[]): Promise<number> {
         return 1;
       }
       const effort = parsedLevel.data ?? null;
-      const saved = await saveDevxConfig(parsed.cwd, agent
+      const saved = await saveUserDevxConfig(agent
         ? { agent_efforts: { [agent]: effort } }
         : { default_reasoning_effort: effort });
-      console.log(`✓ Effort ${agent ?? "padrão"}: ${effort ?? "padrão local removido"} em ${saved.filePath}`);
+      console.log(`✓ Esforço ${agent ?? "padrão"}: ${effort ?? "padrão global removido"} em ${saved.filePath}`);
       return 0;
     }
 
@@ -1554,11 +1559,11 @@ export async function runCli(argv: string[]): Promise<number> {
           console.error("Formato inválido. Exemplo: devx models set planner=claude-opus-4.5");
           return 1;
         }
-        const saved = await saveDevxConfig(parsed.cwd, {
+        const saved = await saveUserDevxConfig({
           agent_models: { [agentId.trim()]: modelId.trim() === "auto" ? null : modelId.trim() },
         });
         console.log(
-          `✓ Modelo do agente "${agentId.trim()}" salvo como "${modelId.trim()}" em ${saved.filePath}`,
+          `✓ Modelo global do agente "${agentId.trim()}" salvo como "${modelId.trim()}" em ${saved.filePath}`,
         );
         return 0;
       }
@@ -1566,13 +1571,13 @@ export async function runCli(argv: string[]): Promise<number> {
         console.error("ID de modelo inválido.");
         return 1;
       }
-      const saved = await saveDevxConfig(parsed.cwd, {
+      const saved = await saveUserDevxConfig({
         default_model: arg === "auto" ? null : arg.trim(),
       });
       console.log(
         arg === "auto"
-          ? `✓ Modelo padrão local removido de ${saved.filePath}`
-          : `✓ Modelo padrão salvo como "${arg.trim()}" em ${saved.filePath}`,
+          ? `✓ Modelo padrão global removido de ${saved.filePath}`
+          : `✓ Modelo padrão global salvo como "${arg.trim()}" em ${saved.filePath}`,
       );
       return 0;
     }
@@ -1584,14 +1589,14 @@ export async function runCli(argv: string[]): Promise<number> {
         return 1;
       }
       if (targetAgent) {
-        const saved = await saveDevxConfig(parsed.cwd, {
+        const saved = await saveUserDevxConfig({
           agent_models: { [targetAgent]: null },
         });
-        console.log(`✓ Modelo específico do agente "${targetAgent}" removido em ${saved.filePath}`);
+        console.log(`✓ Modelo global do agente "${targetAgent}" removido em ${saved.filePath}`);
         return 0;
       }
-      const saved = await saveDevxConfig(parsed.cwd, { default_model: null });
-      console.log(`✓ Modelo padrão local removido de ${saved.filePath}`);
+      const saved = await saveUserDevxConfig({ default_model: null });
+      console.log(`✓ Modelo padrão global removido de ${saved.filePath}`);
       return 0;
     }
 
@@ -1630,13 +1635,13 @@ export async function runCli(argv: string[]): Promise<number> {
     console.log(
       `\nModelo padrão atual: ${devxConfig.default_model ?? "auto (padrão do agente / Copilot)"}`,
     );
-    console.log(`Effort padrão atual: ${devxConfig.default_reasoning_effort ?? "auto"}`);
+    console.log(`Esforço padrão atual: ${devxConfig.default_reasoning_effort ?? "auto"}`);
     for (const [agent, effort] of Object.entries(devxConfig.agent_efforts)) {
-      console.log(`  - Effort de ${agent}: ${effort}`);
+      console.log(`  - Esforço de ${agent}: ${effort}`);
     }
     const agentEntries = Object.entries(devxConfig.agent_models);
     if (agentEntries.length > 0) {
-      console.log("Modelos por agente (.devx/config.toml):");
+      console.log("Modelos por agente (~/.devx/config.toml):");
       for (const [agentId, modelId] of agentEntries) {
         console.log(`  - ${agentId}: ${modelId}`);
       }
@@ -1814,8 +1819,7 @@ export async function runCli(argv: string[]): Promise<number> {
             }
           },
       onSaveDefaultModel: async (modelId, effort) => {
-        await saveDevxConfig(effectiveCwd, { default_model: modelId, default_reasoning_effort: effort ?? null });
-        const { config } = await loadDevxConfig(effectiveCwd);
+        const { config } = await saveUserDevxConfig({ default_model: modelId, default_reasoning_effort: effort ?? null });
         return { defaultModel: config.default_model, defaultReasoningEffort: config.default_reasoning_effort };
       },
       interactiveLoop: true,

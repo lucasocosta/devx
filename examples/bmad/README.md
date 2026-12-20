@@ -18,7 +18,30 @@ Rota ampla, com todas as análises opcionais:
 devx run "Entregue a story selecionada" -w entrega-adaptativa --run-optional descobrir --run-optional ux --run-optional arquitetura --run-optional retrospectiva
 ```
 
-O workflow é manual. Para atualização de origem local já instalada, use `devx workflow update entrega-adaptativa`. Não edite o store ou lockfile. Escolha branch/worktree e cwd ANTES da execução; scripts do pacote rodam no projeto alvo. Não é necessário instalar BMAD, Python, uv, renderizadores ou conectores externos.
+O workflow é manual. Para atualização de origem local já instalada, use `devx workflow update entrega-adaptativa`. Não edite o store ou lockfile. Não é necessário instalar BMAD, Python, uv, renderizadores ou conectores externos.
+
+## Permissões e custo
+
+O primeiro pedido de autorização de script ocorre em `capturar-baseline`. Os hooks de `scripts/checar-contrato.mjs` conferem prontidão do plano, testes e veredito de triagem. O coletor `scripts/coletar-diff.mjs` registra a base e gera evidência após os testes. Scripts e hooks são resolvidos no pacote e executados no diretório de trabalho do projeto. O mock padrão simula essas ações.
+
+Na execução real, revise o código antes de confirmar em `--permissions ask` (padrão). Para automatizar após auditoria, configure `mode = "rules"` em `[permissions]` de `~/.devx/config.toml` com `allow_scripts` restrito ou `trusted_workflows` para IDs integralmente confiáveis. Revise as regras após atualizar o pacote. A política local é ignorada. Escrita e shell exigem autorização própria. Com `-y` ou sem TTY, ações sem autorização prévia são recusadas. Gates obrigatórios continuam exigindo decisão humana.
+
+Defina o orçamento conforme o projeto com `--max-credits` e `--max-calls` ou `[budget]` em `config.toml`. Cada flag substitui o limite correspondente. O teto de passos do motor continua independente.
+
+## Execução em worktree Git
+
+Na raiz limpa do repositório com HEAD válido, confira `.gitignore` e execute
+
+```sh
+devx doctor --worktree -w entrega-adaptativa
+devx run "Descreva a mudança" -w entrega-adaptativa --worktree
+```
+
+Deixe a branch e os commits sob controle do devx. O motor registra checkpoints por etapa raiz. Nos gates, compare o diff da etapa com o acumulado. Revisar com reversão restaura apenas a etapa corrente ou todo o bloco `parallel`. Reverter a revisão preserva a implementação anterior e pode manter a memória de `reuse_session`. Em falha, a worktree fica disponível para `devx resume <runId>`. Confira arquivos e testes ao retomar.
+
+**Antes de aplicar**, use `devx worktree list` e `devx worktree diff <runId>`. O filtro do coletor protege apenas o relatório. Os checkpoints usam `git add -A` e `apply` aplica o patch integral, inclusive arquivos rastreados e novos não ignorados como `.devx/specs/`. Evite segredos. Os arquivos novos já incluídos em checkpoints aparecem no patch do coletor. Os ainda não rastreados aparecem por nome. Se a baseline estiver inválida ou o Git mudar de disponibilidade, confira a origem e restaure a base correta antes de continuar.
+
+Na conclusão, escolha `keep` (padrão com `-y`), `apply` ou `discard`. Se mantiver a worktree, use depois `devx worktree apply <runId>` para aplicar ou `devx worktree discard <runId>` para descartar. Sem `--worktree`, o coletor continua ativo e `--track-changes` oferece rastreamento experimental do SDK.
 
 ## Perímetro e origem
 
@@ -40,7 +63,7 @@ Fora de escopo: instaladores, módulos core-tools/toolsmith/founder/creative e e
 
 ## Contratos, decisões e custo (v2.0.0)
 
-São onze etapas na raiz: `descobrir` (opc., `ask_user`), `ux` (opc., `ask_user`), `arquitetura` (opc., `ask_user`), `capturar-baseline` (`script`), `planejar` (`ask_user`), `implementar` (`reuse_session`), `verificar` (`verify-and-test`), `coletar-diff` (`script` pós-testes), `lentes-revisao` (`kind = "parallel"` com `lente-cega` isolada apenas no diff + `lente-cobertura` com plano/diff/testes), `revisar` (triagem por causa via `[stages.on]`: `pass`, `patch`, `bad_plan`, `intent_gap`, `defer` com `gate_allow_skip = false`) e `retrospectiva` (opc.).
+São onze etapas na raiz: `descobrir` (opc., `ask_user`), `ux` (opc., `ask_user`), `arquitetura` (opc., `ask_user`), `capturar-baseline` (`script`), `planejar` (`ask_user`), `implementar` (`reuse_session`), `verificar` (`verify-and-test`), `coletar-diff` (`script` pós-testes), `lentes-revisao` (`kind = "parallel"` com `lente-cega` com apenas o diff como entrada + `lente-cobertura` com plano/diff/testes), `revisar` (triagem por causa via `[stages.on]`: `pass`, `patch`, `bad_plan`, `intent_gap`, `defer` com `gate_allow_skip = false`) e `retrospectiva` (opc.).
 
 Dúvidas de produto/UX/arquitetura/plano são respondidas via `ask_user` na própria sessão (disponíveis em `{{user_inputs}}`). A baseline do repositório é gravada fora do loop de implementação e o diff real pós-testes é gerado por `scripts/coletar-diff.mjs` para as duas lentes paralelas somente leitura. A triagem publica achados e roteia de verdade por causa: `patch` retorna ao implementador (que tenta retomar sua sessão), `bad_plan` volta ao planejamento, e `intent_gap`/`defer` abrem gate humano obrigatório (`gate_allow_skip = false`). O hook `scripts/checar-contrato.mjs` bloqueia implementação sem `PRONTO: SIM` / `PENDENCIAS: 0` e confere o veredito de triagem.
 
@@ -50,7 +73,7 @@ O retorno por veredito preserva a triagem e invalida as saídas desde o destino.
 
 O padrão custa 10 passos e o percurso amplo custa 14. A conta inclui o contêiner de testes e seu filho, o paralelo e suas duas lentes. Uma volta por `patch` custa 8 passos e por `bad_plan` custa 9. Para reservar uma correção, execute até duas opcionais para patch ou uma para replanejamento. A rota com todas as opcionais exige 22 ou 23 passos se houver retorno. Use a API com `maxTotalSteps` suficiente nesse caso ou separe a retrospectiva e análises dispensáveis. Novas falhas também consomem passos. O pacote limita a triagem a duas tentativas.
 
-A lente cega recebe apenas o diff como artefato, sem pedido ou plano no corpo do prompt. O contexto de projeto e o sistema de arquivos continuam compartilhados. O isolamento de leitura depende também das instruções do papel.
+As lentes paralelas não recebem anexos nem respostas anteriores. A lente cega recebe apenas o diff como artefato, sem pedido ou plano no corpo do prompt. O contexto de projeto e o sistema de arquivos continuam compartilhados. O isolamento de leitura depende também das instruções do papel.
 
 ### Evidência e limites
 

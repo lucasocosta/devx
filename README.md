@@ -33,7 +33,7 @@ Para instalar uma versão específica, atualizar ou remover:
 
 ```bash
 # Fixar uma versão específica:
-npm install -g https://github.com/lucasocosta/devx/releases/download/v0.13.1/devx.tgz
+npm install -g https://github.com/lucasocosta/devx/releases/download/v0.14.0/devx.tgz
 
 # Atualizar para a versão mais recente:
 npm install -g https://github.com/lucasocosta/devx/releases/latest/download/devx.tgz
@@ -95,7 +95,8 @@ npm link                 # opcional: aponta o comando global `devx` para este re
   - **Controle de Orçamento e Turnos**: teto agregado por execução via `[budget]` (`max_ai_credits` / `max_calls`) em `workflow.toml`, `config.toml` ou flags `--max-credits` / `--max-calls` (precedência CLI > config > workflow), limite de turnos de ferramentas por etapa/agente (`max_tool_turns`), progresso em custom script tools e configuração opcional de compactação (`[context]`).
   - **Anexos Nativos (`--attach` e `/attach`)**: anexe arquivos, diretórios, trechos de linhas (`src/app.ts:10-42`) e imagens (`png`/`jpeg`/`webp`/`gif` validadas por magic bytes) diretamente nas etapas `agent` via CLI (`run`, `tui`, `resume`) ou na tela inicial da TUI (`/attach`), com badge `📎` no cabeçalho e apenas metadados enxutos no histórico (sem base64).
   - **Gates HITL, Roteamento por Veredito (`[stages.on]`) e Perguntas/Formulários Interativos (`ask_user`)**: aprovação pós-etapa com leitura completa com scroll, revisão inline (`[r]`), aprovação (`[a/Enter]`), pular (`[s]`, bloqueável via `gate_allow_skip = false`) e abortar (`[q]`); roteamento condicional simples por veredito de domínio (`[stages.on]` com `next`, `gate`, `fail`, `complete` ou `<stage-id>`); perguntas interativas (`ask_user = true`) e formulários estruturados tipados (`ask_user_mode = "elicitation"`) na mesma sessão do agente com persistência no histórico e `{{user_inputs}}`; além de **pré-gate para etapas opcionais (`optional = true`)** (`[e/Enter]` executar, `[n]` com orientação, `[s]` pular com custo zero, `--run-optional` / `--skip-optional` em CI).
-  - **Seletor de Modelo interativo** (`[Ctrl+P]`) na tela inicial com persistência em `.devx/config.toml` e suporte a modelos por papel (`[agent_models]`).
+  - **Seletor de Modelo interativo** (`[Ctrl+P]`) na tela inicial com persistência global em `~/.devx/config.toml` e suporte a modelos por papel (`[agent_models]`).
+  - **Piloto automático de permissões na TUI (`[Ctrl+Y]`, `/piloto` ou `[p]` no prompt de permissão)**: liga e desliga a aprovação automática de permissões na sessão atual da TUI sem alterar `~/.devx/config.toml` e mantendo sempre protegidos gates de aprovação, `ask_user`/`elicitation`, `ShellAuthPrompt`, blocos `parallel` (`readOnlyStrict`) e finalização de `--worktree`.
   - **Histórico de Sessões e Métricas (`[Ctrl+L]`, `devx history`, `devx resume`)**: salva automaticamente cada execução em `~/.devx/sessions/` com passos, ferramentas, artefatos, janela de contexto e métricas de gastos por etapa/modelo, permite reabrir sessões passadas na TUI e retomar execuções que falharam ou foram abortadas.
   - **Contexto automático do projeto**. Em workflows com agentes, o devx lê `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md` e `.devx/instructions.md` uma vez por execução. [Configure o limite e os arquivos extras](docs/mcp-e-configuracao.md#contexto-automático-do-projeto-project_context) ou use `--no-project-context` em `run`, `tui` e `resume`.
   - **Diagnóstico com `devx doctor`**. Verifique configuração, autenticação, histórico, workflows, contexto, variáveis MCP e executáveis antes de executar uma tarefa.
@@ -106,7 +107,7 @@ npm link                 # opcional: aponta o comando global `devx` para este re
 > Se estiver rodando localmente sem instalação global, substitua `devx` por `npm run dev --`.
 
 ```bash
-# Abrir a TUI interativa (Tab troca workflow, Ctrl+P troca modelo)
+# Abrir a TUI interativa (Tab troca workflow, Ctrl+P troca modelo, Ctrl+Y alterna piloto automático)
 devx
 
 # Listar modelos disponíveis na conta Copilot e configuração ativa
@@ -178,7 +179,7 @@ devx run "Corrigir typo no README" --record .devx/cassettes/quick-fix.json
 devx run "Corrigir typo no README" --replay .devx/cassettes/quick-fix.json
 ```
 
-A política de permissões é configurada em `~/.devx/config.toml`. O projeto não pode alterar essa política em seu próprio arquivo. Em CI, `-y` aprova os gates do workflow e recusa pedidos de permissão sem regra. Reserve `--allow-all` para projetos confiáveis. Veja [permissões e sandbox](docs/mcp-e-configuracao.md#permissões-confiança-e-sandbox-permissions).
+A política de permissões é configurada em `~/.devx/config.toml`. O projeto não pode alterar essa política em seu próprio arquivo. Na TUI, você pode ligar/desligar o **Piloto automático** com **Ctrl+Y** (exceto durante a autenticação de shell), `/piloto` (`/piloto on`, `/piloto off`, `/autopilot`) ou ativá-lo com `[p]` em pedidos elegíveis. Ele libera apenas permissões nesta sessão e **nunca** pula gates de aprovação, `ask_user`/`elicitation`, `ShellAuthPrompt`, `readOnlyStrict` em `parallel` ou a finalização de `--worktree`. Em CI, `-y` aprova os gates do workflow e recusa pedidos de permissão sem regra. Reserve `--allow-all` para projetos confiáveis. Veja [permissões e sandbox](docs/mcp-e-configuracao.md#permissões-confiança-e-sandbox-permissions).
 
 ### Worktree isolada, checkpoints e reversão (`--worktree`)
 
@@ -215,11 +216,11 @@ Na TUI interativa, abra o histórico com **Ctrl+L** antes ou depois de uma execu
 
 ### Modelo e nível de raciocínio
 
-Abra o seletor com **Ctrl+P**. Use **↑/↓** para escolher o modelo e **←/→** para alternar entre `auto` e os níveis disponíveis. **Enter** salva as duas escolhas em `.devx/config.toml`, **Espaço** aplica apenas à próxima execução e **Esc** cancela. Modelos sem suporte mostram `n/a`. Consulte `devx models` para ver os níveis e o padrão informado pelo SDK.
+Abra o seletor com **Ctrl+P**. Use **↑/↓** para escolher o modelo e **←/→** para alternar entre `auto` e os níveis disponíveis. **Enter** salva as duas escolhas globalmente em `~/.devx/config.toml`, **Espaço** aplica apenas à próxima execução e **Esc** cancela. Modelos sem suporte mostram `n/a`. Consulte `devx models` para ver os níveis e o padrão informado pelo SDK.
 
-Use `devx run "Revisar os testes" --model gpt-6-luna --effort high` ou a forma curta `-e high`. Os níveis são `low`, `medium`, `high` e `xhigh`. A opção `--effort auto` deixa a decisão com o SDK nesta execução. Para remover uma configuração local e voltar a herdar o padrão de `~/.devx/config.toml`, use `devx models effort auto` ou `devx models effort reset [agente]`.
+Use `devx run "Revisar os testes" --model gpt-6-luna --effort high` ou a forma curta `-e high`. Os níveis são `low`, `medium`, `high` e `xhigh`. A opção `--effort auto` deixa a decisão com o SDK nesta execução. Preferências persistidas de modelo e esforço (`default_model`, `default_reasoning_effort`, `[agent_models]`, `[agent_efforts]`) são **100% globais em `~/.devx/config.toml`** (chaves locais legadas em `.devx/config.toml` são ignoradas sem erro e sinalizadas pelo `devx doctor`). Para remover uma configuração global, use `devx models effort auto` ou `devx models effort reset [agente]`.
 
-Exemplo de configuração do projeto
+Exemplo de configuração global (`~/.devx/config.toml`)
 
 ```toml
 default_reasoning_effort = "medium"

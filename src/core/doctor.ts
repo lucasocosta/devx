@@ -379,13 +379,27 @@ export async function runDoctor(deps: RunDoctorDependencies): Promise<DoctorRepo
     loadedConfig = cfg.config;
     const sourcesText =
       cfg.loadedFrom.length > 0 ? cfg.loadedFrom.join(", ") : "nenhum config.toml encontrado (usando padrões)";
+    const ignoredLocal = cfg.ignoredLocalModelKeys ?? [];
     checks.push({
       category: "config",
       id: "config.toml",
       label: "Configuração (config.toml)",
-      status: "ok",
-      message: `Válida · modelo padrão: ${safeModelLabel(cfg.config.default_model ?? "auto")} · effort: ${cfg.config.default_reasoning_effort ?? "auto"}`,
-      details: [`Origens: ${sourcesText}`],
+      status: ignoredLocal.length > 0 ? "warn" : "ok",
+      message:
+        ignoredLocal.length > 0
+          ? `Válida, mas chaves locais de modelo/esforço foram ignoradas (${ignoredLocal.join(", ")}) · modelo padrão global: ${safeModelLabel(cfg.config.default_model ?? "auto")} · esforço: ${cfg.config.default_reasoning_effort ?? "auto"}`
+          : `Válida · modelo padrão: ${safeModelLabel(cfg.config.default_model ?? "auto")} · esforço: ${cfg.config.default_reasoning_effort ?? "auto"}`,
+      details: [
+        `Origens: ${sourcesText}`,
+        ...(ignoredLocal.length > 0
+          ? [`Ignoradas em .devx/config.toml: ${ignoredLocal.join(", ")} (preferências de modelo e esforço são exclusivas de ~/.devx/config.toml)`]
+          : []),
+      ],
+      ...(ignoredLocal.length > 0
+        ? {
+            hint: "Configure modelo e esforço globalmente em ~/.devx/config.toml (use `devx models set`, `devx models effort` ou `[Ctrl+P]` na TUI) e remova essas chaves de .devx/config.toml.",
+          }
+        : {}),
     });
   } catch {
     checks.push({

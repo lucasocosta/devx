@@ -15,6 +15,7 @@ export interface HeaderProps {
     budget?: RunBudget;
     attachmentsCount?: number;
     worktreeBranch?: string;
+    autopilotEnabled?: boolean;
 }
 export declare function formatDuration(seconds: number): string;
 export declare const Header: React.FC<HeaderProps>;

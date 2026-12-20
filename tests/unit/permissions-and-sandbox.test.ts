@@ -492,4 +492,165 @@ describe("Pacote 2: CopilotSdkRuntime (readOnlyStrict, shell auth e sandbox)", (
       sandbox: { enabled: true, addCurrentWorkingDirectory: true, sandboxMcpServers: false },
     });
   });
+
+  it("Piloto automático dinâmico (isAutopilotEnabled) aprova/bloqueia em tempo real, respeita managedApprovalRequired e volta para rules/ask ao desligar", async () => {
+    const cwd = "/tmp/devx-autopilot-unit";
+    const memory = new PermissionSessionMemory();
+    const ctx = {
+      workflowId: "feature",
+      stageId: "implement",
+      stageTitle: "Implementar",
+      agentId: "developer",
+      attempt: 1,
+    };
+
+    let autopilotOn = true;
+    // Sessão iniciada com approve-all + allow_write: ao desligar deve voltar para "rules"
+    const policyWithRules = resolvePermissionPolicy(
+      { mode: "approve-all", allow_write: ["src/**"] },
+      cwd,
+    );
+
+    const writeAllowed = await evaluatePermissionRequest({
+      policy: policyWithRules,
+      memory,
+      descriptor: {
+        category: "shell",
+        source: "sdk",
+        target: "npm test",
+        matchCandidates: ["npm test"],
+        summary: "Executar shell: npm test",
+        sessionRuleKey: "sdk:shell:npm test",
+        sessionRuleLabel: "este comando shell",
+      },
+      context: ctx,
+      interactive: false,
+      isAutopilotEnabled: () => autopilotOn,
+    });
+    expect(writeAllowed.approved).toBe(true);
+    expect(writeAllowed.decision).toBe("approved_by_rule");
+    expect(writeAllowed.record.reason).toBe("piloto automático");
+
+    // managedApprovalRequired continua exigindo confirmação mesmo com Piloto automático ON
+    const managed = await evaluatePermissionRequest({
+      policy: policyWithRules,
+      memory,
+      descriptor: {
+        category: "shell",
+        source: "sdk",
+        target: "rm -rf /tmp/x",
+        matchCandidates: ["rm -rf /tmp/x"],
+        summary: "Comando crítico",
+        sessionRuleKey: "sdk:shell:rm",
+        sessionRuleLabel: "rm",
+        managedApprovalRequired: true,
+      },
+      context: ctx,
+      interactive: false,
+      isAutopilotEnabled: () => autopilotOn,
+    });
+    expect(managed.approved).toBe(false);
+    expect(managed.decision).toBe("denied_non_interactive");
+
+    // Desligando Piloto automático: volta para "rules" (src/app.ts aprovado por regra, shell negado sem prompt)
+    autopilotOn = false;
+    const srcWrite = await evaluatePermissionRequest({
+      policy: policyWithRules,
+      memory,
+      descriptor: {
+        category: "write",
+        source: "sdk",
+        target: "src/app.ts",
+        matchCandidates: ["src/app.ts"],
+        summary: 'Escrever em "src/app.ts"',
+        sessionRuleKey: "sdk:write:src",
+        sessionRuleLabel: 'escrita em "src"',
+      },
+      context: ctx,
+      interactive: false,
+      isAutopilotEnabled: () => autopilotOn,
+    });
+    expect(srcWrite.approved).toBe(true);
+    expect(srcWrite.record.reason).toBe("regra allow_write");
+
+    const shellAfterOff = await evaluatePermissionRequest({
+      policy: policyWithRules,
+      memory,
+      descriptor: {
+        category: "shell",
+        source: "sdk",
+        target: "npm test",
+        matchCandidates: ["npm test"],
+        summary: "Executar shell: npm test",
+        sessionRuleKey: "sdk:shell:npm test",
+        sessionRuleLabel: "este comando shell",
+      },
+      context: ctx,
+      interactive: false,
+      isAutopilotEnabled: () => autopilotOn,
+    });
+    expect(shellAfterOff.approved).toBe(false);
+    expect(shellAfterOff.decision).toBe("denied_non_interactive");
+
+    // Sessão iniciada com approve-all SEM regras: ao desligar deve voltar para "ask"
+    const policyWithoutRules = resolvePermissionPolicy({ mode: "approve-all" }, cwd);
+    const prompted = vi.fn(async () => ({ action: "approve_once" as const }));
+    const askAfterOff = await evaluatePermissionRequest({
+      policy: policyWithoutRules,
+      memory,
+      descriptor: {
+        category: "write",
+        source: "sdk",
+        target: "src/app.ts",
+        matchCandidates: ["src/app.ts"],
+        summary: 'Escrever em "src/app.ts"',
+        sessionRuleKey: "sdk:write:src",
+        sessionRuleLabel: 'escrita em "src"',
+      },
+      context: ctx,
+      interactive: true,
+      handler: prompted,
+      isAutopilotEnabled: () => false,
+    });
+    expect(prompted).toHaveBeenCalledOnce();
+    expect(askAfterOff.approved).toBe(true);
+  });
+});
+
+it("restaura allow_read vazio ao desligar o piloto até no fallback de um branch paralelo", async () => {
+  let active = true;
+  const opts = buildCopilotSessionOptions(makeStageRequest({
+    readOnlyStrict: true,
+    permissionPolicy: { mode: "approve-all", allow_read: [] },
+    isAutopilotEnabled: () => active,
+  }));
+  const read = () => opts.permissions!.onRequest!({ kind: "read", path: "arquivo" } as PermissionRequest, { sessionId: "s" });
+  expect(await read()).toMatchObject({ kind: "approved" });
+  active = false;
+  expect(await read()).toMatchObject({ kind: "denied-no-approval-rule-and-could-not-request-from-user" });
+});
+
+it("distingue aprovação avulsa da obrigatória na ativação e filtra segredos na auditoria", async () => {
+  const prompts: unknown[] = [];
+  const records: unknown[] = [];
+  const handle = createSdkPermissionHandler({
+    policy: resolvePermissionPolicy({ mode: "ask" }, process.cwd()),
+    memory: new PermissionSessionMemory(),
+    context: { workflowId: "feature", agentId: "developer", stageId: "a", stageTitle: "A", attempt: 1 },
+    interactive: true,
+    handler: request => {
+      prompts.push(request);
+      return { action: "approve_autopilot" };
+    },
+    onDecisionRecorded: record => records.push(record),
+  });
+  const command = { kind: "shell", fullCommandText: "deploy --token=segredo123", canOfferSessionApproval: false } as PermissionRequest;
+  expect(await handle(command, { sessionId: "s" })).toEqual({ kind: "approved" });
+  expect(prompts[0]).toMatchObject({ noSession: true });
+  expect(prompts[0]).not.toHaveProperty("managedApprovalRequired");
+  expect(await handle({ ...command, managedApprovalRequired: true }, { sessionId: "s" }))
+    .toEqual({ kind: "denied-interactively-by-user" });
+  expect(prompts[1]).toMatchObject({ managedApprovalRequired: true });
+  expect(records[0]).toMatchObject({ reason: "piloto automático" });
+  expect(JSON.stringify([prompts, records])).not.toContain("segredo123");
 });

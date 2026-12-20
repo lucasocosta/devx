@@ -3,6 +3,7 @@ import { formatAttachmentBadge } from "../../core/attachments.js";
 import { complexityLabels } from "../../core/labels.js";
 import { formatAiCreditsBadgeWithBudget } from "../../core/usage.js";
 import React from "react";
+import { useTerminalSize } from "../input.js";
 import { Box, Text } from "ink";
 import type { RunBudget, TaskComplexity, UsageMetrics } from "../../core/types.js";
 
@@ -21,6 +22,7 @@ export interface HeaderProps {
   budget?: RunBudget;
   attachmentsCount?: number;
   worktreeBranch?: string;
+  autopilotEnabled?: boolean;
 }
 
 export function formatDuration(seconds: number): string {
@@ -62,16 +64,21 @@ export const Header: React.FC<HeaderProps> = ({
   budget,
   attachmentsCount = 0,
   worktreeBranch,
+  autopilotEnabled = false,
 }) => {
   const badge = statusDisplay(status);
   const showTimer = typeof elapsedSeconds === "number" && status !== "idle";
-  const creditsLabel = usage ? formatAiCreditsBadgeWithBudget(usage, budget) : undefined;
+  const credits = usage ? formatAiCreditsBadgeWithBudget(usage, budget) : undefined;
+  const { columns } = useTerminalSize();
+  const creditsLabel = credits && credits.length > (columns || 80) - 47
+    ? credits.replace(" AI credits", " cr.").replace(" chamadas", " cham.")
+    : credits;
   const attachmentBadge = formatAttachmentBadge(attachmentsCount);
 
   return (
     <Box flexDirection="column" flexShrink={0} width="100%">
-      <Box justifyContent="space-between" gap={2} width="100%">
-        <Box flexShrink={1}>
+      <Box justifyContent="space-between" gap={2} width="100%" paddingRight={creditsLabel ? 1 : 0}>
+        <Box flexShrink={100} minWidth={8}>
           <Text wrap="truncate-end">
             <Text bold color="cyan">
               ◆ devx
@@ -108,27 +115,34 @@ export const Header: React.FC<HeaderProps> = ({
             )}
           </Text>
         </Box>
-        <Box flexShrink={0} gap={2}>
-          {attachmentBadge ? (
-            <Text color="cyan" bold>
-              {attachmentBadge}
-            </Text>
-          ) : null}
+        <Box flexShrink={1} gap={1}>
           {creditsLabel ? (
-            <Text color="yellow" bold>
+            <Text color="yellow" bold wrap="truncate-end">
               ⚡ {creditsLabel}
             </Text>
           ) : null}
-          <Text bold color={badge.color}>
-            {badge.icon} {badge.label}
-            {showTimer ? ` · ${formatDuration(elapsedSeconds)}` : ""}
-          </Text>
+          <Box flexShrink={0}>
+            <Text bold color={badge.color}>
+              {badge.icon} {badge.label}
+              {showTimer ? ` · ${formatDuration(elapsedSeconds)}` : ""}
+            </Text>
+          </Box>
         </Box>
       </Box>
-      <Box width="100%">
+      <Box width="100%" justifyContent="space-between" gap={1}>
         <Text dimColor wrap="truncate-end">
           Tarefa: {task.replace(/\s+/g, " ")}
         </Text>
+        {attachmentBadge ? (
+          <Box flexShrink={0}>
+            <Text color="cyan" bold>{attachmentBadge}</Text>
+          </Box>
+        ) : null}
+        {autopilotEnabled ? (
+          <Box flexShrink={0}>
+            <Text color="black" backgroundColor="yellow" bold>{" Piloto automático "}</Text>
+          </Box>
+        ) : null}
       </Box>
     </Box>
   );

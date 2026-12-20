@@ -4,6 +4,29 @@ Conversão independente em PT-BR do núcleo SDD de GitHub Spec Kit (MIT), commit
 
 Instale com `devx workflow add /caminho/examples/spec-kit` e execute no projeto alvo com `devx run "Descreva a funcionalidade" -w spec-kit-devx`. Após editar a origem instalada: `devx workflow update spec-kit-devx`. A única dependência é `builtin:verify-and-test`; não há acesso Git remoto na instalação dessa dependência.
 
+## Permissões e custo
+
+O primeiro pedido de autorização de script ocorre em `capturar-baseline`. Os hooks de `scripts/guard.mjs` conferem plano, checklist, análise, testes e veredito de convergência. O coletor `scripts/coletar-diff.mjs` registra a base e gera evidência após os testes. Scripts e hooks são resolvidos no pacote e executados no diretório de trabalho do projeto. O mock padrão simula essas ações.
+
+Na execução real, revise o código antes de confirmar em `--permissions ask` (padrão). Para automatizar após auditoria, configure `mode = "rules"` em `[permissions]` de `~/.devx/config.toml` com `allow_scripts` restrito ou `trusted_workflows` para IDs integralmente confiáveis. Revise as regras após atualizar o pacote. A política local é ignorada. Escrita e shell exigem autorização própria. Com `-y` ou sem TTY, ações sem autorização prévia são recusadas. Gates obrigatórios continuam exigindo decisão humana.
+
+Defina o orçamento conforme o projeto com `--max-credits` e `--max-calls` ou `[budget]` em `config.toml`. Cada flag substitui o limite correspondente. O teto de passos do motor continua independente.
+
+## Execução em worktree Git
+
+Na raiz limpa do repositório com HEAD válido, confira `.gitignore` e execute
+
+```sh
+devx doctor --worktree -w spec-kit-devx
+devx run "Descreva a mudança" -w spec-kit-devx --worktree
+```
+
+Deixe a branch e os commits sob controle do devx. O motor registra checkpoints por etapa raiz. Nos gates, compare o diff da etapa com o acumulado. Revisar com reversão restaura apenas a etapa corrente ou todo o bloco `parallel`. Reverter a revisão preserva a implementação anterior e pode manter a memória de `reuse_session`. Em falha, a worktree fica disponível para `devx resume <runId>`. Confira arquivos e testes ao retomar.
+
+**Antes de aplicar**, use `devx worktree list` e `devx worktree diff <runId>`. O filtro do coletor protege apenas o relatório. Os checkpoints usam `git add -A` e `apply` aplica o patch integral, inclusive arquivos rastreados e novos não ignorados como `.devx/specs/`. Evite segredos. Os arquivos novos já incluídos em checkpoints aparecem no patch do coletor. Os ainda não rastreados aparecem por nome. Se a baseline estiver inválida ou o Git mudar de disponibilidade, confira a origem e restaure a base correta antes de continuar.
+
+Na conclusão, escolha `keep` (padrão com `-y`), `apply` ou `discard`. Se mantiver a worktree, use depois `devx worktree apply <runId>` para aplicar ou `devx worktree discard <runId>` para descartar. Sem `--worktree`, o coletor continua ativo e `--track-changes` oferece rastreamento experimental do SDK.
+
 ## Perímetro e inventário
 
 Fonte inventariada: 1100 arquivos fora de .git (410 tests, 308 src, 149 docs, 60 extensions, 49 .github, 27 presets, 18 scripts, 15 templates, 8 workflows e demais documentos/recursos). A listagem completa e evidências de validação ficam fora deste pacote.
@@ -30,7 +53,7 @@ Excluídos: fluxos independentes bugfix e assess e suas extensões; extensões c
 ## Operação e decisões humanas
 
 Todos os artefatos usam `.devx/specs/<execução>/`; documentos somente leitura são capturados pelo motor, sem saídas file fictícias. O plano reúne desenho e requisitos efetivos, evitando cópias inline de toda a especificação. Entradas opcionais são required=false. Sem routing automático, stack fixa, MCP ou credenciais.
-Selecione projeto/worktree ANTES de iniciar: cwd permanece fixo durante toda a execução; script é resolvido no pacote e lê artefatos no projeto. Não há escrita no store ou no perfil pelo próprio pacote. A proposta de constituição é capturada por execução; adoção permanente exige ação do mantenedor.
+Não há escrita no store ou no perfil pelo próprio pacote. A proposta de constituição é capturada por execução; adoção permanente exige ação do mantenedor.
 Responda às perguntas na própria sessão. No gate, edite o candidato antes de aprovar ou rejeite com orientações. O plano sempre passa por aprovação, inclusive antes de retornar à spec por `revisar`. Rejeite um bloqueio com decisões para regenerar o plano. Somente `VERDICT: pass` no plano e na análise executada libera a implementação.
 
 O checklist opcional exige itens CHK001 a CHK040 únicos e avaliados ou uma dispensa individual `WAIVER: CHK001 | motivo` por item pendente. O hook confere formato e referências. A autoria da decisão depende da revisão humana. O pacote não lê todos os checklists externos de uma árvore .specify.

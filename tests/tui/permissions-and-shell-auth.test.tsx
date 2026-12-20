@@ -2,9 +2,12 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import React from "react";
+import { Box } from "ink";
+import { Header } from "../../src/tui/components/Header.js";
+import { createEmptyUsageMetrics } from "../../src/core/usage.js";
 import stringWidth from "string-width";
 import { render } from "ink-testing-library";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createHarness,
   LocalScriptExecutor,
@@ -258,4 +261,508 @@ prompt_template = "Deploy {{task}}"
       app.unmount();
     }
   });
+});
+
+describe("Piloto automático na TUI (80x24)", () => {
+  it("alterna Piloto automático com Ctrl+Y e /piloto na tela inicial exibindo badge limpo em 80x24", async () => {
+    const sessionStore = new SessionStore({ homeDir: tmpHome });
+    const runtime: AgentRuntime = {
+      name: "fake-real",
+      executeStage: async () => ({ status: "passed", output: "ok", invokedSkills: [] }),
+    };
+    const { engine } = createHarness({
+      workingDirectory: tmpDir,
+      homeDir: tmpHome,
+      sessionStore,
+      runtime,
+    });
+
+    const app = render(
+      <HarnessApp
+        engine={engine}
+        sessionStore={sessionStore}
+        runOptions={{
+          workingDirectory: tmpDir,
+          permissions: { mode: "ask" },
+        }}
+        runtimeName={runtime.name}
+        sandboxKind="local"
+        fullScreen={true}
+        interactiveLoop={true}
+      />,
+    );
+    Object.defineProperties(app.stdout, {
+      rows: { value: 24, configurable: true },
+      columns: { value: 80, configurable: true },
+    });
+    app.stdout.emit("resize");
+
+    try {
+      const initial = await waitForFrame(app.lastFrame, (f) => f.includes("[Ctrl+Y]"));
+      checkViewport(initial, 80, 24);
+      expect(initial).not.toContain("Piloto automático");
+
+      // Ctrl+Y (\x19) ativa Piloto automático
+      app.stdin.write("\x19");
+      const onFrame = await waitForFrame(app.lastFrame, (f) => f.includes("Piloto automático"));
+      checkViewport(onFrame, 80, 24);
+
+      // /piloto off desativa sem iniciar workflow
+      app.stdin.write("/piloto off");
+      await waitForFrame(app.lastFrame, (f) => f.includes("/piloto off"));
+      app.stdin.write("\r");
+      const offFrame = await waitForFrame(
+        app.lastFrame,
+        (f) => f.includes("Piloto:off") && !f.includes("/piloto off"),
+      );
+      checkViewport(offFrame, 80, 24);
+      expect(offFrame).not.toContain("Piloto:on");
+
+      // /autopilot on reativa
+      app.stdin.write("/autopilot on");
+      await waitForFrame(app.lastFrame, (f) => f.includes("/autopilot on"));
+      app.stdin.write("\r");
+      const onAgain = await waitForFrame(app.lastFrame, (f) => f.includes("Piloto:on"));
+      checkViewport(onAgain, 80, 24);
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it("ativa Piloto automático via [p] no PermissionPrompt, drena fila pendente e mantém gates, ask_user e ShellAuthPrompt protegidos", async () => {
+    await writeFile(
+      path.join(tmpDir, ".devx", "workflows", "autopilot-guards.toml"),
+      `
+id = "autopilot-guards"
+name = "Fluxo Piloto Automático"
+description = "Valida drenagem de permissões e proteção de gates/ask_user/ShellAuth"
+
+[[stages]]
+id = "stage1"
+title = "Etapa com Permissões e Gate"
+agent = "developer"
+gate = "approval"
+gate_allow_skip = false
+ask_user = true
+prompt_template = "Executar {{task}}"
+
+[[stages]]
+id = "stage2"
+title = "Etapa Final"
+agent = "developer"
+gate = "none"
+prompt_template = "Finalizar {{task}}"
+`,
+      "utf8",
+    );
+
+    const permResults: string[] = [];
+    let askAnswer = "";
+    let shellAuthResult: unknown;
+    let releaseStage2: (() => void) | undefined;
+    const stage2Entered = new Promise<void>((resolve) => {
+      releaseStage2 = resolve;
+    });
+    let stage2Hold: (() => void) | undefined;
+
+    const runtime: AgentRuntime = {
+      name: "fake-real",
+      executeStage: async (req) => {
+        if (req.stageId === "stage1") {
+          // Dispara 2 pedidos de permissão concorrentes: o primeiro abre PermissionPrompt e o segundo entra na fila
+          const [r1, r2] = await Promise.all([
+            req.permissionHandler!(
+              { kind: "shell", fullCommandText: "npm run build" } as never,
+              { sessionId: "s1" } as never,
+            ),
+            req.permissionHandler!(
+              { kind: "write", fileName: "src/index.ts" } as never,
+              { sessionId: "s1" } as never,
+            ),
+          ]);
+          permResults.push(r1.kind, r2.kind);
+
+          // Mesmo com Piloto automático ON, ask_user DEVE perguntar ao humano!
+          const uRes = await req.onUserInputRequest!({
+            question: "Confirmar ambiente?",
+            choices: ["staging", "prod"],
+            allowFreeform: false,
+          });
+          askAnswer = uRes.answer;
+
+          // Mesmo com Piloto automático ON, ShellAuthPrompt DEVE abrir mascarado (e Ctrl+Y não vaza senha)!
+          shellAuthResult = await req.onShellAuthenticationRequest!({
+            requestId: "req-ap-auth",
+            program: "sudo",
+            prompt: "Senha sudo:",
+            inputKind: "secret",
+            command: "sudo deploy",
+            cwd: tmpDir,
+          });
+
+          return { status: "passed", output: "STATUS: PASS\nStage 1 concluída", invokedSkills: [] };
+        }
+
+        // stage2: pausa para permitir /piloto off no meio da execução e testar que volta a pedir confirmação!
+        releaseStage2?.();
+        await new Promise<void>((resolve) => {
+          stage2Hold = resolve;
+        });
+        const r3 = await req.permissionHandler!(
+          { kind: "shell", fullCommandText: "npm test" } as never,
+          { sessionId: "s2" } as never,
+        );
+        permResults.push(r3.kind);
+        return { status: "passed", output: "STATUS: PASS\nStage 2 concluída", invokedSkills: [] };
+      },
+    };
+
+    const sessionStore = new SessionStore({ homeDir: tmpHome });
+    const { engine } = createHarness({
+      workingDirectory: tmpDir,
+      workflowDirs: [path.join(tmpDir, ".devx", "workflows")],
+      homeDir: tmpHome,
+      sessionStore,
+      runtime,
+    });
+    const interveneSpy = { count: 0 };
+    const origIntervene = engine.intervene.bind(engine);
+    engine.intervene = async (msg: string) => {
+      interveneSpy.count++;
+      return origIntervene(msg);
+    };
+
+    let completed: WorkflowRunState | undefined;
+    const app = render(
+      <HarnessApp
+        engine={engine}
+        sessionStore={sessionStore}
+        runOptions={{
+          task: "Testar piloto automático",
+          workingDirectory: tmpDir,
+          workflowId: "autopilot-guards",
+          permissions: { mode: "ask" },
+        }}
+        runtimeName={runtime.name}
+        sandboxKind="local"
+        fullScreen={true}
+        onComplete={(state) => {
+          completed = state;
+        }}
+      />,
+    );
+    Object.defineProperties(app.stdout, {
+      rows: { value: 24, configurable: true },
+      columns: { value: 80, configurable: true },
+    });
+    app.stdout.emit("resize");
+
+    try {
+      // 1. PermissionPrompt exibe opção [p] Piloto automático em 80x24
+      const permFrame = await waitForFrame(
+        app.lastFrame,
+        (f) => f.includes("PERMISSÃO") && f.includes("[p] Piloto automático"),
+      );
+      checkViewport(permFrame, 80, 24);
+
+      // Pressiona 'p' para ativar Piloto automático e drenar os 2 pedidos imediatamente!
+      app.stdin.write("p");
+
+      // 2. ask_user DEVE aparecer mesmo com Piloto automático ON
+      const askFrame = await waitForFrame(
+        app.lastFrame,
+        (f) => f.includes("Confirmar ambiente?"),
+      );
+      checkViewport(askFrame, 80, 24);
+      app.stdin.write("\x19");
+      await waitForFrame(app.lastFrame, f => f.includes("Piloto:off") && f.includes("Confirmar ambiente?"));
+      app.stdin.write("\x19");
+      await waitForFrame(app.lastFrame, f => f.includes("Piloto:on") && f.includes("Confirmar ambiente?"));
+      app.stdin.write("\r"); // escolhe "staging"
+
+      // 3. ShellAuthPrompt DEVE aparecer mascarado mesmo com Piloto automático ON
+      const authFrame = await waitForFrame(
+        app.lastFrame,
+        (f) => f.includes("AUTENTICAÇÃO DE SHELL (sudo)"),
+      );
+      checkViewport(authFrame, 80, 24);
+      // Ctrl+Y dentro do ShellAuthPrompt NÃO vaza caractere nem desliga/auto-aprova
+      app.stdin.write("\x19");
+      app.stdin.write("minhasenha");
+      await waitForFrame(app.lastFrame, (f) => f.includes("••••••••••"));
+      expect(app.lastFrame()).not.toContain("minhasenha");
+      app.stdin.write("\r");
+
+      // 4. Gate obrigatório (gate = "approval", gate_allow_skip = false) DEVE parar para aprovação humana!
+      const gateFrame = await waitForFrame(
+        app.lastFrame,
+        (f) => f.includes("APROVAÇÃO") && f.includes("Stage 1 concluída"),
+      );
+      checkViewport(gateFrame, 80, 24);
+      app.stdin.write("a");
+
+      // 5. Na stage2, desliga Piloto automático via /piloto off no composer (sem chamar engine.intervene!)
+      await stage2Entered;
+      for (const [command, state] of [
+        ["/piloto", "off"], ["/piloto on", "on"], ["/autopilot off", "off"],
+        ["/autopilot", "on"], ["/piloto off", "off"], ["/autopilot on", "on"],
+      ]) {
+        await waitForFrame(app.lastFrame, f => f.includes("[Ctrl+Y] Piloto:"));
+        app.stdin.write(command);
+        await waitForFrame(app.lastFrame, f => f.includes(command));
+        app.stdin.write("\r");
+        checkViewport(await waitForFrame(app.lastFrame, f => f.includes(`[Ctrl+Y] Piloto:${state}`) && !f.includes(command)), 80, 24);
+      }
+      app.stdin.write("/piloto off");
+      await waitForFrame(app.lastFrame, (f) => f.includes("/piloto off"));
+      app.stdin.write("\r");
+      await waitForFrame(app.lastFrame, (f) => f.includes("Piloto automático desativado") && f.includes("Piloto:off"));
+      expect(interveneSpy.count).toBe(0);
+
+      // Libera stage2 -> próxima permissão DEVE voltar a abrir PermissionPrompt!
+      stage2Hold?.();
+      await waitForFrame(
+        app.lastFrame,
+        (f) => f.includes("PERMISSÃO") && f.includes("npm test"),
+      );
+      app.stdin.write("a");
+
+      await waitForFrame(app.lastFrame, () => completed !== undefined);
+      expect(completed?.status).toBe("completed");
+      expect(permResults).toEqual(["approved", "approved", "approved"]);
+      expect(askAnswer).toBe("staging");
+      expect(shellAuthResult).toEqual({ action: "accept", value: "minhasenha" });
+
+      const saved = await sessionStore.get(completed!.runId);
+      expect(saved?.permissionDecisions?.some((d) => d.reason === "piloto automático")).toBe(true);
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it("inicia Piloto automático ON com approve-all, desligar com Ctrl+Y volta a pedir confirmação, Ctrl+Y no PermissionPrompt aprova e parallel continua readOnlyStrict", async () => {
+    await writeFile(
+      path.join(tmpDir, ".devx", "workflows", "autopilot-allow-all.toml"),
+      `
+id = "autopilot-allow-all"
+name = "Allow-all Toggle e Parallel"
+description = "Testa desligar Piloto automático após approve-all e readOnlyStrict em parallel"
+
+[[stages]]
+id = "par"
+title = "Análise Paralela"
+kind = "parallel"
+gate = "none"
+
+[[stages.branches]]
+id = "b1"
+title = "Branch 1"
+agent = "reviewer"
+prompt_template = "Analisar {{task}}"
+[[stages.branches.outputs]]
+key = "out_b1"
+mode = "capture"
+
+[[stages.branches]]
+id = "b2"
+title = "Branch 2"
+agent = "reviewer"
+prompt_template = "Verificar {{task}}"
+[[stages.branches.outputs]]
+key = "out_b2"
+mode = "capture"
+
+[[stages]]
+id = "act"
+title = "Ação"
+agent = "developer"
+gate = "none"
+prompt_template = "Executar {{task}}"
+`,
+      "utf8",
+    );
+
+    let parallelReadOnlyStrict: boolean | undefined;
+    let releaseAct: (() => void) | undefined;
+    let failAct: ((err: Error) => void) | undefined;
+    const actEntered = new Promise<void>((resolve, reject) => {
+      releaseAct = resolve;
+      failAct = reject;
+    });
+    let actHold: (() => void) | undefined;
+    let actPermKind = "";
+
+    const runtime: AgentRuntime = {
+      name: "fake-real",
+      executeStage: async (req) => {
+        if (req.stageId === "par" || req.readOnlyStrict) {
+          parallelReadOnlyStrict = req.readOnlyStrict;
+          return { status: "passed", output: "STATUS: PASS\nAnálise concluída", invokedSkills: [] };
+        }
+        releaseAct?.();
+        await new Promise<void>((resolve) => {
+          actHold = resolve;
+        });
+        const res = await req.permissionHandler!(
+          { kind: "shell", fullCommandText: "echo ok" } as never,
+          { sessionId: "s-act" } as never,
+        );
+        actPermKind = res.kind;
+        return { status: "passed", output: "STATUS: PASS\nAção concluída", invokedSkills: [] };
+      },
+    };
+
+    const sessionStore = new SessionStore({ homeDir: tmpHome });
+    const { engine } = createHarness({
+      workingDirectory: tmpDir,
+      workflowDirs: [path.join(tmpDir, ".devx", "workflows")],
+      homeDir: tmpHome,
+      sessionStore,
+      runtime,
+    });
+
+    let completed: WorkflowRunState | undefined;
+    const app = render(
+      <HarnessApp
+        engine={engine}
+        sessionStore={sessionStore}
+        runOptions={{
+          task: "Validar approve-all toggle",
+          workingDirectory: tmpDir,
+          workflowId: "autopilot-allow-all",
+          permissions: { mode: "approve-all" },
+        }}
+        runtimeName={runtime.name}
+        sandboxKind="local"
+        fullScreen={true}
+        onComplete={(state) => {
+          completed = state;
+        }}
+        onError={(err) => {
+          failAct?.(err);
+        }}
+      />,
+    );
+    Object.defineProperties(app.stdout, {
+      rows: { value: 24, configurable: true },
+      columns: { value: 80, configurable: true },
+    });
+    app.stdout.emit("resize");
+
+    try {
+      await actEntered;
+      // Começou com approve-all -> badge Piloto automático já está ON
+      const onFrame = await waitForFrame(app.lastFrame, (f) => f.includes("Piloto automático"));
+      checkViewport(onFrame, 80, 24);
+
+      // Desliga com Ctrl+Y -> deve voltar a pedir confirmação!
+      app.stdin.write("\x19");
+      await waitForFrame(app.lastFrame, (f) => f.includes("Piloto automático desativado") && f.includes("Piloto:off"));
+
+      actHold?.();
+      // PermissionPrompt abre para "echo ok"
+      const permFrame = await waitForFrame(
+        app.lastFrame,
+        (f) => f.includes("PERMISSÃO") && f.includes("echo ok"),
+      );
+      checkViewport(permFrame, 80, 24);
+
+      // Ctrl+Y dentro do PermissionPrompt liga Piloto automático e aprova imediatamente!
+      app.stdin.write("\x19");
+
+      await waitForFrame(app.lastFrame, () => completed !== undefined);
+      expect(completed?.status).toBe("completed");
+      expect(parallelReadOnlyStrict).toBe(true);
+      expect(actPermKind).toBe("approved");
+    } finally {
+      app.unmount();
+    }
+  });
+});
+
+it("drena só permissões elegíveis, preserva a ordem das obrigatórias e remove pedidos cancelados", async () => {
+  const { engine } = createHarness({ workingDirectory: tmpDir, homeDir: tmpHome, mock: true });
+  const cancelled = new AbortController();
+  const drained = new AbortController();
+  const active = new AbortController();
+  const results = new Map<string, string>();
+  // Exercita diretamente a fila da TUI, pois o motor também serializa os prompts.
+  vi.spyOn(engine, "run").mockImplementation(async options => {
+    const ask = async (id: string, managed = false, signal?: AbortSignal) => {
+      const answer = await options.permissionHandler!({
+        id, workflowId: "teste", stageId: "s", stageTitle: "Etapa", agentId: "developer",
+        attempt: 1, category: "shell", source: "sdk", summary: id, target: id,
+        sessionRuleKey: id, sessionRuleLabel: id, managedApprovalRequired: managed, noSession: true,
+        details: id === "avulsa" ? ["argumento ".repeat(64) + "FIM DO COMANDO"] : undefined,
+      }, signal);
+      results.set(id, answer.action);
+    };
+    await Promise.all([
+      ask("avulsa", false, drained.signal), ask("obrigatória 1", true, active.signal),
+      ask("cancelada", false, cancelled.signal), ask("automática"), ask("obrigatória 2", true),
+      ask("obrigatória 3", true),
+    ]);
+    return { status: "completed" } as WorkflowRunState;
+  });
+  const app = render(<HarnessApp engine={engine} runtimeName="mock" sandboxKind="local"
+    interactiveLoop fullScreen runOptions={{ workingDirectory: tmpDir, task: "fila" }} />);
+  Object.defineProperties(app.stdout, { rows: { value: 24 }, columns: { value: 80 } });
+  app.stdout.emit("resize");
+  const wait = (text: string) => waitForFrame(app.lastFrame, f => f.includes(text));
+  try {
+    const first = await wait("avulsa");
+    expect(first).toContain("[a/p/n/q]");
+    expect(first).not.toContain("[s] Sempre");
+    expect(first).toContain("[PgUp/PgDn]");
+    checkViewport(first, 80, 24);
+    app.stdin.write("\x1b[6~");
+    checkViewport(await wait("FIM DO COMANDO"), 80, 24);
+    cancelled.abort();
+    app.stdin.write("p");
+    const protectedFrame = await wait("obrigatória 1");
+    checkViewport(protectedFrame, 80, 24);
+    expect(protectedFrame).toContain("Piloto:on");
+    expect(protectedFrame).toContain("[a/n/q]");
+    expect(protectedFrame).not.toContain("[p] Piloto");
+    drained.abort();
+    app.stdin.write("p");
+    app.stdin.write("\x19");
+    await wait("Piloto:off");
+    app.stdin.write("\x19");
+    expect(await wait("Piloto:on")).toContain("obrigatória 1");
+    active.abort();
+    await wait("obrigatória 2");
+    app.stdin.write("a");
+    await wait("obrigatória 3");
+    app.stdin.write("n");
+    const done = await wait("Execução encerrada");
+    checkViewport(done, 80, 24);
+    expect(done).toContain("[Ctrl+Y] Piloto:on");
+    expect(Object.fromEntries(results)).toEqual({
+      avulsa: "approve_autopilot", automática: "approve_autopilot", cancelada: "abort",
+      "obrigatória 1": "abort", "obrigatória 2": "approve_once", "obrigatória 3": "deny",
+    });
+  } finally {
+    app.unmount();
+  }
+});
+
+it("mantém o cabeçalho em duas linhas com piloto, orçamento, anexos e aprovação em 80 colunas", async () => {
+  const app = render(<Box width={80}><Header workflowName="Desenvolvimento de software"
+    workflowId="feature" runtimeName="copilot" sandboxKind="local" task={"tarefa ".repeat(30)}
+    status="awaiting_approval" attachmentsCount={4} autopilotEnabled elapsedSeconds={123}
+    usage={{ ...createEmptyUsageMetrics(), calls: 234, aiCredits: 12.345, aiCreditsStatus: "complete" }}
+    budget={{ maxCalls: 1000, maxAiCredits: 100 }} /></Box>);
+  try {
+    Object.defineProperties(app.stdout, { rows: { value: 24 }, columns: { value: 80 } });
+    app.stdout.emit("resize");
+    const frame = await waitForFrame(app.lastFrame, f => f.includes("234/1000"));
+    expect(frame.split("\n")).toHaveLength(2);
+    for (const line of frame.split("\n")) expect(stringWidth(line)).toBeLessThanOrEqual(80);
+    for (const label of ["AGUARDANDO APROVAÇÃO", "02:03", "4 anexos", "Piloto automático"]) {
+      expect(frame).toContain(label);
+    }
+  } finally {
+    app.unmount();
+  }
 });

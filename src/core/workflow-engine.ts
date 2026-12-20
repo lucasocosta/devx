@@ -182,6 +182,8 @@ export interface WorkflowRunOptions {
   /** Anexos nativos (arquivo, diretório, seleção de linhas ou imagem) enviados às etapas agent. */
   attachments?: RunAttachment[];
   permissions?: PermissionPolicyConfig;
+  /** Callback dinâmico (ex.: toggle "Piloto automático" da TUI) para ativar/desativar aprovação automática de permissões em runtime. */
+  isAutopilotEnabled?: () => boolean;
   sandboxConfig?: RuntimeSandboxConfig;
   autoApprove?: boolean;
   maxTotalSteps?: number;
@@ -1786,6 +1788,7 @@ export class WorkflowEngine {
             },
             interactive: shared.interactivePermissions,
             handler: options.permissionHandler,
+            isAutopilotEnabled: options.isAutopilotEnabled,
             signal: options.signal,
             onPromptRequested: (request) => {
               this.emit({
@@ -2833,6 +2836,7 @@ export class WorkflowEngine {
                     prompt: branchPrompt,
                     captureSections: branchOut.required_sections,
                     readOnlyStrict: true,
+                    isAutopilotEnabled: options.isAutopilotEnabled,
                     permissionPolicy: options.permissions,
                     sandboxConfig: shared.sandboxConfig,
                     ...(branchMaxToolTurns !== undefined ? { maxToolTurns: branchMaxToolTurns } : {}),
@@ -3527,6 +3531,7 @@ export class WorkflowEngine {
               },
               interactive: shared.interactivePermissions,
               handler: options.permissionHandler,
+              isAutopilotEnabled: options.isAutopilotEnabled,
               signal: stageSignal,
               redact: secrets.redact,
               onPromptRequested: (request) => {

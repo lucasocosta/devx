@@ -23,12 +23,22 @@ import { ElicitationPrompt } from "./components/ElicitationPrompt.js";
 import { PermissionPrompt } from "./components/PermissionPrompt.js";
 import { ShellAuthPrompt } from "./components/ShellAuthPrompt.js";
 import { MAX_ATTACHMENTS_PER_RUN, checkAttachmentLimits, resolveRunAttachment, toAttachmentMetadata, } from "../core/attachments.js";
-import { permissionCategoryLabel, permissionDecisionLabel } from "../core/permissions.js";
+import { permissionCategoryLabel, permissionDecisionLabel, resolveFallbackPermissionMode, resolvePermissionPolicy, } from "../core/permissions.js";
 import { ComposeView, computeComposeStageViewport, resolveComposeMatchedWorkflow, } from "./components/ComposeView.js";
 import { InteractiveComposer } from "./components/InteractiveComposer.js";
 import { ModelPicker } from "./components/ModelPicker.js";
 import { SessionHistoryModal } from "./components/SessionHistoryModal.js";
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+export function parseAutopilotCommand(raw) {
+    const normalized = raw.trim().toLowerCase().replace(/\s+/g, " ");
+    if (normalized === "/piloto" || normalized === "/autopilot")
+        return "toggle";
+    if (normalized === "/piloto on" || normalized === "/autopilot on")
+        return "on";
+    if (normalized === "/piloto off" || normalized === "/autopilot off")
+        return "off";
+    return null;
+}
 function summarizeMessageText(content) {
     const cleaned = content
         .split("\n")
@@ -115,6 +125,12 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const [pendingElicitation, setPendingElicitation] = useState(null);
     const [pendingPermission, setPendingPermission] = useState(null);
     const [pendingShellAuth, setPendingShellAuth] = useState(null);
+    const [autopilotEnabled, setAutopilotEnabled] = useState(() => runOptions.permissions?.mode === "approve-all");
+    const [autopilotNote, setAutopilotNote] = useState(null);
+    const fallbackPolicyMode = useMemo(() => {
+        const resolved = resolvePermissionPolicy(runOptions.permissions, runOptions.workingDirectory);
+        return resolveFallbackPermissionMode(resolved);
+    }, [runOptions.permissions, runOptions.workingDirectory]);
     const [attachments, setAttachments] = useState(() => [...(runOptions.attachments ?? [])]);
     const [attachmentNote, setAttachmentNote] = useState(null);
     const [composerInput, setComposerInput] = useState("");
@@ -245,6 +261,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     pendingPermissionRef.current = pendingPermission;
     const pendingShellAuthRef = useRef(pendingShellAuth);
     pendingShellAuthRef.current = pendingShellAuth;
+    const autopilotEnabledRef = useRef(autopilotEnabled);
     const modelPickerOpenRef = useRef(modelPickerOpen);
     modelPickerOpenRef.current = modelPickerOpen;
     const historyOpenRef = useRef(historyOpen);
@@ -321,6 +338,52 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         const id = `ev-${++entryCounterRef.current}`;
         setTimeline((prev) => [...prev.slice(-199), { kind: "event", id, entryKind, label, detail, meta }]);
     }, []);
+    const drainPendingPermissionsForAutopilot = useCallback(() => {
+        const remaining = [];
+        const toApprove = [];
+        const active = activePermissionEntryRef.current;
+        if (active && !active.request.managedApprovalRequired) {
+            activePermissionEntryRef.current = null;
+            toApprove.push(active);
+        }
+        while (permissionQueueRef.current.length > 0) {
+            const item = permissionQueueRef.current.shift();
+            if (item.request.managedApprovalRequired) {
+                remaining.push(item);
+            }
+            else {
+                toApprove.push(item);
+            }
+        }
+        permissionQueueRef.current = remaining;
+        if (!activePermissionEntryRef.current) {
+            const nextActive = permissionQueueRef.current.shift() ?? null;
+            activePermissionEntryRef.current = nextActive;
+            setPendingPermission(nextActive?.request ?? null);
+        }
+        for (const entry of toApprove) {
+            entry.cleanup?.();
+            entry.resolve({ action: "approve_autopilot" });
+        }
+    }, []);
+    const setAutopilotState = useCallback((next) => {
+        const changed = autopilotEnabledRef.current !== next;
+        autopilotEnabledRef.current = next;
+        setAutopilotEnabled(next);
+        const message = next
+            ? "Piloto automático ativado — confirmações obrigatórias mantidas."
+            : `Piloto automático desativado — voltando à política ${fallbackPolicyMode}.`;
+        if (modeRef.current === "compose")
+            setAutopilotNote(message);
+        if (changed && modeRef.current !== "compose") {
+            pushTimelineEvent("info", "piloto", message, next ? "ON" : "OFF");
+        }
+        if (next) {
+            drainPendingPermissionsForAutopilot();
+        }
+    }, [drainPendingPermissionsForAutopilot, fallbackPolicyMode, pushTimelineEvent]);
+    const setAutopilotStateRef = useRef(setAutopilotState);
+    setAutopilotStateRef.current = setAutopilotState;
     const toggleStageExpanded = useCallback((stageKey) => {
         setExpandedStages((prev) => {
             const next = new Set(prev);
@@ -532,6 +595,9 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         if (!trimmed)
             return;
         const controller = new AbortController();
+        const runSignal = runOptions.signal
+            ? AbortSignal.any([runOptions.signal, controller.signal])
+            : controller.signal;
         const firstRun = !runController.current;
         runController.current = controller;
         if (viewingHistorySessionRef.current) {
@@ -546,6 +612,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         setActiveAgent(undefined);
         setOverride(undefined);
         setModelStatusNote(null);
+        setAutopilotNote(null);
         const startedNow = Date.now();
         setActiveTask(trimmed);
         setMode("running");
@@ -596,18 +663,17 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             resumedFromRunId: extra?.resumedFromRunId ?? (firstRun ? runOptions.resumedFromRunId : undefined),
             task: trimmed,
             workflowId: explicitWorkflowId,
-            signal: runOptions.signal
-                ? AbortSignal.any([runOptions.signal, controller.signal])
-                : controller.signal,
+            signal: runSignal,
             defaultModel: override === null ? undefined : defaultModel,
             modelOverride: override ?? undefined,
             defaultReasoningEffort: defaultEffort,
             reasoningEffortOverride: effortOverride,
+            isAutopilotEnabled: () => autopilotEnabledRef.current,
             attachments: attachmentsRef.current.length ? attachmentsRef.current : undefined,
             worktreeFinalizeHandler: runOptions.autoApprove
                 ? undefined
                 : async (request, signal) => {
-                    if (controller.signal.aborted || signal?.aborted)
+                    if (runSignal.aborted || signal?.aborted)
                         return { action: "keep" };
                     return new Promise((resolve) => {
                         worktreeFinalizeResolverRef.current = resolve;
@@ -628,7 +694,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             userInputHandler: runOptions.autoApprove
                 ? undefined
                 : async (request, signal) => {
-                    if (controller.signal.aborted || signal?.aborted) {
+                    if (runSignal.aborted || signal?.aborted) {
                         return { answer: "", wasFreeform: true, cancelled: true };
                     }
                     return new Promise((resolve) => {
@@ -648,8 +714,8 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                             resolve({ answer: "", wasFreeform: true, cancelled: true });
                         };
                         const combined = signal
-                            ? AbortSignal.any([controller.signal, signal])
-                            : controller.signal;
+                            ? AbortSignal.any([runSignal, signal])
+                            : runSignal;
                         combined.addEventListener("abort", onAbort, { once: true });
                         entry.cleanup = () => combined.removeEventListener("abort", onAbort);
                         if (!activeUserInputEntryRef.current) {
@@ -664,7 +730,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             elicitationHandler: runOptions.autoApprove
                 ? undefined
                 : async (request, signal) => {
-                    if (controller.signal.aborted || signal?.aborted) {
+                    if (runSignal.aborted || signal?.aborted) {
                         return { action: "cancel" };
                     }
                     return new Promise((resolve) => {
@@ -684,8 +750,8 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                             resolve({ action: "cancel" });
                         };
                         const combined = signal
-                            ? AbortSignal.any([controller.signal, signal])
-                            : controller.signal;
+                            ? AbortSignal.any([runSignal, signal])
+                            : runSignal;
                         combined.addEventListener("abort", onAbort, { once: true });
                         entry.cleanup = () => combined.removeEventListener("abort", onAbort);
                         if (!activeElicitationEntryRef.current) {
@@ -700,8 +766,11 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             permissionHandler: runOptions.autoApprove
                 ? undefined
                 : async (request, signal) => {
-                    if (controller.signal.aborted || signal?.aborted) {
+                    if (runSignal.aborted || signal?.aborted) {
                         return { action: "abort" };
+                    }
+                    if (autopilotEnabledRef.current && !request.managedApprovalRequired) {
+                        return { action: "approve_autopilot" };
                     }
                     return new Promise((resolve) => {
                         const entry = { request, resolve };
@@ -720,8 +789,8 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                             resolve({ action: "abort" });
                         };
                         const combined = signal
-                            ? AbortSignal.any([controller.signal, signal])
-                            : controller.signal;
+                            ? AbortSignal.any([runSignal, signal])
+                            : runSignal;
                         combined.addEventListener("abort", onAbort, { once: true });
                         entry.cleanup = () => combined.removeEventListener("abort", onAbort);
                         if (!activePermissionEntryRef.current) {
@@ -736,7 +805,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             shellAuthHandler: runOptions.autoApprove
                 ? undefined
                 : async (request, signal) => {
-                    if (controller.signal.aborted || signal?.aborted) {
+                    if (runSignal.aborted || signal?.aborted) {
                         return { action: "cancel" };
                     }
                     return new Promise((resolve) => {
@@ -756,8 +825,8 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                             resolve({ action: "cancel" });
                         };
                         const combined = signal
-                            ? AbortSignal.any([controller.signal, signal])
-                            : controller.signal;
+                            ? AbortSignal.any([runSignal, signal])
+                            : runSignal;
                         combined.addEventListener("abort", onAbort, { once: true });
                         entry.cleanup = () => combined.removeEventListener("abort", onAbort);
                         if (!activeShellAuthEntryRef.current) {
@@ -994,7 +1063,17 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             runController.current?.abort();
             return;
         }
-        if (pendingShellAuthRef.current || pendingPermissionRef.current || pendingElicitationRef.current) {
+        // Segurança: ShellAuthPrompt captura todas as teclas para nunca vazar entrada no campo de senha.
+        if (pendingShellAuthRef.current) {
+            modalInput.current?.(input, key);
+            return;
+        }
+        // Atalho global Ctrl+Y alterna o Piloto automático em qualquer tela (incluindo PermissionPrompt).
+        if (key.ctrl && input.toLowerCase() === "y") {
+            setAutopilotStateRef.current(!autopilotEnabledRef.current);
+            return;
+        }
+        if (pendingPermissionRef.current || pendingElicitationRef.current) {
             modalInput.current?.(input, key);
             return;
         }
@@ -1056,6 +1135,13 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                     return;
                 if (loadingAttachment.current) {
                     setAttachmentNote({ text: "Aguarde a leitura do anexo e pressione Enter novamente." });
+                    return;
+                }
+                const autopilotCmd = parseAutopilotCommand(draft);
+                if (autopilotCmd) {
+                    taskDraftRef.current = "";
+                    setTaskDraft("");
+                    setAutopilotStateRef.current(autopilotCmd === "toggle" ? !autopilotEnabledRef.current : autopilotCmd === "on");
                     return;
                 }
                 if (draft === "/detach" || draft === "/detach all" || draft === "/attach clear") {
@@ -1288,6 +1374,11 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                 if (nextTask) {
                     composerInputRef.current = "";
                     setComposerInput("");
+                    const autopilotCmd = parseAutopilotCommand(nextTask);
+                    if (autopilotCmd) {
+                        setAutopilotStateRef.current(autopilotCmd === "toggle" ? !autopilotEnabledRef.current : autopilotCmd === "on");
+                        return;
+                    }
                     const selected = workflowChoicesRef.current[workflowChoiceIdxRef.current];
                     attachmentsRef.current = [];
                     setAttachments([]);
@@ -1330,6 +1421,13 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         if (key.return) {
             const msg = composerInputRef.current.trim();
             if (msg) {
+                const autopilotCmd = parseAutopilotCommand(msg);
+                if (autopilotCmd) {
+                    composerInputRef.current = "";
+                    setComposerInput("");
+                    setAutopilotStateRef.current(autopilotCmd === "toggle" ? !autopilotEnabledRef.current : autopilotCmd === "on");
+                    return;
+                }
                 setLastSentNote({ text: msg });
                 void engine.intervene(msg).catch((error) => {
                     setErrorMessage(error instanceof Error ? error.message : String(error));
@@ -1850,7 +1948,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                     break;
                 }
                 case "permission.resolved": {
-                    pushTimelineEvent("decision", "permissão", `${permissionCategoryLabel(event.record.category)}: ${event.record.target} → ${permissionDecisionLabel(event.record.decision)}`);
+                    pushTimelineEvent("decision", "permissão", `${event.record.reason === "piloto automático" ? "Piloto automático · " : ""}${permissionCategoryLabel(event.record.category)}: ${event.record.target} → ${permissionDecisionLabel(event.record.decision)}`);
                     break;
                 }
                 case "runtime.warning": {
@@ -2011,7 +2109,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     };
     const handleResolvePermission = (response) => {
         const active = activePermissionEntryRef.current;
-        if (!active || active.request.id !== pendingPermission?.id)
+        if (!active || active.request !== pendingPermission)
             return;
         activePermissionEntryRef.current = null;
         active?.cleanup?.();
@@ -2052,7 +2150,8 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                     setDefaultModel(result.defaultModel);
                     setDefaultEffort(result.defaultReasoningEffort);
                 }
-                setModelStatusNote("salvo em .devx/config.toml");
+                if (modeRef.current === "compose")
+                    setModelStatusNote("salvo em ~/.devx/config.toml");
             })
                 .catch(() => {
                 if (version === saveVersion.current)
@@ -2111,22 +2210,26 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: "Autentica\u00E7\u00E3o de shell solicitada pelo comando (resposta enviada apenas ao processo)" }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ShellAuthPrompt, { modalInput: modalInput, request: pendingShellAuth, onResolve: handleResolveShellAuth }, pendingShellAuth.id) })] }));
     }
     if (pendingPermission) {
-        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: "Confirma\u00E7\u00E3o de permiss\u00E3o (pol\u00EDtica de seguran\u00E7a do devx)" }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(PermissionPrompt, { modalInput: modalInput, request: pendingPermission, onResolve: handleResolvePermission }) })] }));
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: pendingPermission.managedApprovalRequired ? "Confirmação humana obrigatória" : "Confirmação de permissão" }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(PermissionPrompt, { modalInput: modalInput, request: pendingPermission, onResolve: handleResolvePermission, onEnableAutopilot: () => {
+                            if (activePermissionEntryRef.current?.request === pendingPermission) {
+                                setAutopilotStateRef.current(true);
+                            }
+                        } }) })] }));
     }
     if (pendingElicitation) {
-        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: "Formul\u00E1rio estruturado do agente (preencha para continuar na mesma sess\u00E3o)" }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ElicitationPrompt, { modalInput: modalInput, request: pendingElicitation, onResolve: handleResolveElicitation }) })] }));
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: "Formul\u00E1rio estruturado do agente (preencha para continuar na mesma sess\u00E3o)" }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ElicitationPrompt, { modalInput: modalInput, request: pendingElicitation, onResolve: handleResolveElicitation }) })] }));
     }
     if (pendingUserInput) {
-        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: "Pergunta interativa do agente (responda para continuar na mesma sess\u00E3o)" }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(UserInputPrompt, { modalInput: modalInput, request: pendingUserInput, onResolve: handleResolveUserInput }) })] }));
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: "Pergunta interativa do agente (responda para continuar na mesma sess\u00E3o)" }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(UserInputPrompt, { modalInput: modalInput, request: pendingUserInput, onResolve: handleResolveUserInput }) })] }));
     }
     if (pendingGate) {
-        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: pendingGate.kind === "optional_stage"
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: pendingGate.kind === "optional_stage"
                         ? "Etapa opcional (custo zero se pulada — nenhum agente/skill carregado)"
                         : `Sob demanda: ${pendingGate.loadedSkills.join(", ")}` }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ApprovalPrompt, { modalMouse: modalMouse, modalInput: modalInput, maxPreviewLines: Math.max(1, gateRows - (pendingGate.diffSummary || pendingGate.changePreview ? 1 : 0) - (pendingGate.verdict ? 1 : 0)), request: pendingGate, onResolve: handleResolveGate }) })] }));
     }
     if (pendingWorktreeFinalize) {
         const wtRows = Math.max(1, (termRows || 24) - (pendingWorktreeFinalize.lastApplyError ? 13 : 10));
-        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { bold: true, color: "green", wrap: "truncate-end", children: [workflowName, " \u00B7 worktree:", sanitizeTerminalDiffText(pendingWorktreeFinalize.branch)] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(WorktreeFinalizePrompt, { modalInput: modalInput, maxPreviewLines: Math.max(1, wtRows), request: pendingWorktreeFinalize, onResolve: (decision) => {
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { bold: true, color: "green", wrap: "truncate-end", children: [workflowName, " \u00B7 worktree:", sanitizeTerminalDiffText(pendingWorktreeFinalize.branch)] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(WorktreeFinalizePrompt, { modalInput: modalInput, maxPreviewLines: Math.max(1, wtRows), request: pendingWorktreeFinalize, onResolve: (decision) => {
                             const resolver = worktreeFinalizeResolverRef.current;
                             worktreeFinalizeResolverRef.current = null;
                             setPendingWorktreeFinalize(null);
@@ -2139,16 +2242,16 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         : undefined;
     const displayedRuntimeName = viewingHistorySession ? viewingHistorySession.runtimeName : runtimeName;
     const displayedSandboxKind = viewingHistorySession ? viewingHistorySession.sandboxKind : worktreeBranch ? "git-worktree" : sandboxKind;
-    return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsx(Header, { workflowName: workflowName, workflowId: mode === "compose" ? selectedWorkflowChoice : workflowId, complexity: mode === "compose" ? adaptivePreview?.complexity : complexity, runtimeName: displayedRuntimeName, modelName: displayedModel, reasoningEffort: mode === "compose" ? selectedEffort : activeEffort, sandboxKind: displayedSandboxKind, status: status, task: activeTask || taskDraft || "(aguardando tarefa do desenvolvedor)", elapsedSeconds: mode === "compose" ? undefined : elapsedSeconds, usage: sessionUsage, budget: sessionBudget, attachmentsCount: viewingHistorySession ? (viewingHistorySession.attachments?.length ?? 0) : attachments.length, worktreeBranch: viewingHistorySession ? viewingHistorySession.worktree?.branch : worktreeBranch }), historyOpen && sessionStore ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(SessionHistoryModal, { sessionStore: sessionStore, workingDirectory: runOptions.workingDirectory, modalInput: modalInput, modalMouse: modalMouse, firstListRow: isFullScreen ? 7 : 8, maxContentLines: termRows ? frameHeight(termRows) - (isFullScreen ? 2 : 4) : 18, onOpenSession: openHistoricalSession, onResumeSession: resumeHistoricalSession, onClose: () => {
+    return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsx(Header, { workflowName: workflowName, workflowId: mode === "compose" ? selectedWorkflowChoice : workflowId, complexity: mode === "compose" ? adaptivePreview?.complexity : complexity, runtimeName: displayedRuntimeName, modelName: displayedModel, reasoningEffort: mode === "compose" ? selectedEffort : activeEffort, sandboxKind: displayedSandboxKind, status: status, task: activeTask || taskDraft || "(aguardando tarefa do desenvolvedor)", elapsedSeconds: mode === "compose" ? undefined : elapsedSeconds, usage: sessionUsage, budget: sessionBudget, attachmentsCount: viewingHistorySession ? (viewingHistorySession.attachments?.length ?? 0) : attachments.length, worktreeBranch: viewingHistorySession ? viewingHistorySession.worktree?.branch : worktreeBranch, autopilotEnabled: autopilotEnabled }), historyOpen && sessionStore ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(SessionHistoryModal, { sessionStore: sessionStore, workingDirectory: runOptions.workingDirectory, modalInput: modalInput, modalMouse: modalMouse, firstListRow: isFullScreen ? 7 : 8, maxContentLines: termRows ? frameHeight(termRows) - (isFullScreen ? 2 : 4) : 18, onOpenSession: openHistoricalSession, onResumeSession: resumeHistoricalSession, onClose: () => {
                         historyOpenRef.current = false;
                         setHistoryOpen(false);
                     } }) })) : mode === "compose" ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: modelPickerOpen ? (_jsx(ModelPicker, { models: modelsCatalog, modalInput: modalInput, currentEffort: selectedEffort, currentModel: selectedModel, loading: loadingModels, onSelect: handleSelectModel, onCancel: () => {
                         modelPickerOpenRef.current = false;
                         setModelPickerOpen(false);
-                    } })) : (_jsx(ComposeView, { taskDraft: taskDraft, workflowChoices: workflowChoices, columns: termColumns, rows: termRows, isFullScreen: isFullScreen, stageScrollOffset: composeStageViewport.scrollOffset, selectedWorkflowChoice: selectedWorkflowChoice, selectedModel: selectedModel, reasoningEffort: selectedEffort, modelStatusNote: modelStatusNote, agentModelOverrides: runOptions.agentModelOverrides, availableWorkflows: availableWorkflows, detectedComplexity: adaptivePreview?.complexity, loadedCount: loadedAgents.length + loadedSkills.length, availableAgentsCount: availableAgentsCount, availableSkillsCount: availableSkillsCount, initialArtifacts: runController.current ? undefined : runOptions.initialArtifacts, attachments: attachments.map(toAttachmentMetadata), attachmentNote: attachmentNote, fromStage: runController.current ? undefined : runOptions.fromStage, workingDirectory: runOptions.workingDirectory, hasHistory: Boolean(sessionStore) })) })) : inspectedAgent && inspectedStageRun ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(AgentModal, { stageRun: inspectedStageRun, initialTab: inspectedAgent.tab, initialToolCallId: inspectedAgent.toolCallId, workingDirectory: displayedDirectory, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, maxContentLines: agentModalRows, modalInput: modalInput, modalMouse: modalMouse, topRow: isFullScreen ? 4 : 5, onClose: () => {
+                    } })) : (_jsx(ComposeView, { taskDraft: taskDraft, workflowChoices: workflowChoices, columns: termColumns, rows: termRows, isFullScreen: isFullScreen, stageScrollOffset: composeStageViewport.scrollOffset, selectedWorkflowChoice: selectedWorkflowChoice, selectedModel: selectedModel, reasoningEffort: selectedEffort, modelStatusNote: modelStatusNote, agentModelOverrides: runOptions.agentModelOverrides, availableWorkflows: availableWorkflows, detectedComplexity: adaptivePreview?.complexity, loadedCount: loadedAgents.length + loadedSkills.length, availableAgentsCount: availableAgentsCount, availableSkillsCount: availableSkillsCount, initialArtifacts: runController.current ? undefined : runOptions.initialArtifacts, attachments: attachments.map(toAttachmentMetadata), attachmentNote: attachmentNote, fromStage: runController.current ? undefined : runOptions.fromStage, workingDirectory: runOptions.workingDirectory, hasHistory: Boolean(sessionStore), autopilotEnabled: autopilotEnabled, autopilotNote: autopilotNote })) })) : inspectedAgent && inspectedStageRun ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(AgentModal, { stageRun: inspectedStageRun, initialTab: inspectedAgent.tab, initialToolCallId: inspectedAgent.toolCallId, workingDirectory: displayedDirectory, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, maxContentLines: agentModalRows, modalInput: modalInput, modalMouse: modalMouse, topRow: isFullScreen ? 4 : 5, onClose: () => {
                         inspectedAgentRef.current = null;
                         setInspectedAgent(null);
-                    } }) })) : (_jsxs(_Fragment, { children: [_jsx(StagePipeline, { detailRows: detailRows, stages: stages, loadedAgents: viewingHistorySession?.loadedAgents ?? loadedAgents, loadedSkills: viewingHistorySession?.loadedSkills ?? loadedSkills, projectContextSources: viewingHistorySession ? viewingHistorySession.projectContextSources ?? [] : projectContextSources, totalAgentsCount: availableAgentsCount, totalSkillsCount: availableSkillsCount, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, showDetails: showDetails, usage: sessionUsage, budget: sessionBudget }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ActivityFeed, { streamRows: bounded ? layout.streamRows : undefined, maxVisible: visibleRows, rows: feedRows, selectedRowId: selectedRowId, streamingText: streamingText, activeAgent: activeAgent, spinnerFrame: SPINNER_FRAMES[spinnerIdx], artifacts: artifacts, activeTab: activeTab, scrollOffset: scrollOffset }) }), errorMessage ? (_jsx(Box, { borderStyle: "round", borderColor: "red", paddingX: 1, marginTop: 1, width: "100%", children: _jsxs(Text, { color: "red", wrap: "truncate-end", children: ["Erro: ", errorMessage.replace(/\s+/g, " ")] }) })) : null, _jsx(InteractiveComposer, { mode: mode, value: composerInput, interactiveLoop: interactiveLoop, lastSentNote: lastSentNote, hasArtifacts: artifacts.length > 0, activeTab: activeTab, showDetails: showDetails, mouseEnabled: mouseEnabled, hasHistory: Boolean(sessionStore), historySession: viewingHistorySession
+                    } }) })) : (_jsxs(_Fragment, { children: [_jsx(StagePipeline, { detailRows: detailRows, stages: stages, loadedAgents: viewingHistorySession?.loadedAgents ?? loadedAgents, loadedSkills: viewingHistorySession?.loadedSkills ?? loadedSkills, projectContextSources: viewingHistorySession ? viewingHistorySession.projectContextSources ?? [] : projectContextSources, totalAgentsCount: availableAgentsCount, totalSkillsCount: availableSkillsCount, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, showDetails: showDetails, usage: sessionUsage, budget: sessionBudget }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ActivityFeed, { streamRows: bounded ? layout.streamRows : undefined, maxVisible: visibleRows, rows: feedRows, selectedRowId: selectedRowId, streamingText: streamingText, activeAgent: activeAgent, spinnerFrame: SPINNER_FRAMES[spinnerIdx], artifacts: artifacts, activeTab: activeTab, scrollOffset: scrollOffset }) }), errorMessage ? (_jsx(Box, { borderStyle: "round", borderColor: "red", paddingX: 1, marginTop: 1, width: "100%", children: _jsxs(Text, { color: "red", wrap: "truncate-end", children: ["Erro: ", errorMessage.replace(/\s+/g, " ")] }) })) : null, _jsx(InteractiveComposer, { mode: mode, value: composerInput, interactiveLoop: interactiveLoop, lastSentNote: lastSentNote, hasArtifacts: artifacts.length > 0, activeTab: activeTab, showDetails: showDetails, mouseEnabled: mouseEnabled, autopilotEnabled: autopilotEnabled, hasHistory: Boolean(sessionStore), historySession: viewingHistorySession
                             ? {
                                 runId: viewingHistorySession.runId,
                                 resumableFromStage: activeHistoryResumePoint?.fromStage,

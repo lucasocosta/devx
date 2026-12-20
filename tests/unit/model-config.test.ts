@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -10,49 +10,109 @@ import {
   createHarness,
   loadDevxConfig,
   saveDevxConfig,
+  saveUserDevxConfig,
   type StageRunRequest,
 } from "../../src/index.js";
 
 describe("Model discovery, config persistence, and precedence", () => {
-  it("merges global and project .devx/config.toml and supports saving/resetting default and per-agent models", async () => {
+  it("carrega modelo e esforço exclusivamente de ~/.devx/config.toml, ignora chaves locais legadas sem erro e preserva [sandbox]/[permissions]/[budget]/[context]/[mcp_servers]", async () => {
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "devx-cfg-"));
     const homeDir = path.join(tmpRoot, "home");
     const projectDir = path.join(tmpRoot, "project");
 
     try {
-      // Save global user config
-      await saveDevxConfig(
-        homeDir,
-        {
-          default_model: "claude-sonnet-4.5",
-          agent_models: { planner: "claude-opus-4.5", tester: "gpt-5-mini" },
-        },
+      await mkdir(path.join(homeDir, ".devx"), { recursive: true });
+      await writeFile(
         path.join(homeDir, ".devx", "config.toml"),
+        `
+[permissions]
+mode = "rules"
+allow_write = ["src/**"]
+
+[sandbox]
+worktree_finalize = "apply"
+track_file_changes = true
+
+[budget]
+max_calls = 15
+
+[context]
+infinite_sessions = true
+
+[mcp_servers.docs]
+type = "http"
+url = "https://mcp.example.test/docs"
+`,
+        "utf8",
       );
 
-      // Save project override for developer only
+      // Salva modelo/esforço no config global via saveUserDevxConfig
+      const saved = await saveUserDevxConfig(
+        {
+          default_model: "claude-sonnet-4.5",
+          default_reasoning_effort: "high",
+          agent_models: { planner: "claude-opus-4.5", tester: "gpt-5-mini" },
+          agent_efforts: { planner: "xhigh" },
+        },
+        homeDir,
+      );
+      expect(saved.filePath).toBe(path.join(homeDir, ".devx", "config.toml"));
+
+      // Confirma preservação integral de [sandbox], [permissions], [budget], [context] e [mcp_servers]
+      const rawGlobal = await readFile(saved.filePath, "utf8");
+      expect(rawGlobal).toContain("# Configuração do devx (gerada automaticamente)");
+      expect(rawGlobal).toContain("[sandbox]");
+      expect(rawGlobal).toContain('worktree_finalize = "apply"');
+      expect(rawGlobal).toContain("track_file_changes = true");
+      expect(rawGlobal).toContain("[permissions]");
+      expect(rawGlobal).toContain("[budget]");
+      expect(rawGlobal).toContain("[context]");
+      expect(rawGlobal).toContain("[mcp_servers.docs]");
+
+      // Projeto legado com chaves locais de modelo/esforço NÃO quebra parse, mas é ignorado em favor do global
       await saveDevxConfig(projectDir, {
-        agent_models: { developer: "gpt-5.4" },
+        default_model: "gpt-5.4",
+        default_reasoning_effort: "low",
+        agent_models: { developer: "gpt-5.4", planner: "gpt-5-mini" },
+        agent_efforts: { planner: "low" },
       });
 
       const merged = await loadDevxConfig(projectDir, homeDir);
       expect(merged.config.default_model).toBe("claude-sonnet-4.5");
+      expect(merged.config.default_reasoning_effort).toBe("high");
       expect(merged.config.agent_models).toEqual({
         planner: "claude-opus-4.5",
         tester: "gpt-5-mini",
-        developer: "gpt-5.4",
       });
+      expect(merged.config.agent_efforts).toEqual({ planner: "xhigh" });
+      expect(merged.config.sandbox).toEqual({
+        worktree_finalize: "apply",
+        track_file_changes: true,
+      });
+      expect(merged.config.permissions?.mode).toBe("rules");
+      expect(merged.config.budget?.max_calls).toBe(15);
+      expect(merged.config.context?.infinite_sessions).toBe(true);
+      expect(merged.config.mcp_servers.docs).toBeDefined();
+      expect(merged.ignoredLocalModelKeys).toEqual([
+        "default_model",
+        "default_reasoning_effort",
+        "agent_models",
+        "agent_efforts",
+      ]);
 
-      // Override default_model in project config, then reset it
-      await saveDevxConfig(projectDir, { default_model: "gpt-5.4" });
-      const overridden = await loadDevxConfig(projectDir, homeDir);
-      expect(overridden.config.default_model).toBe("gpt-5.4");
-
-      await saveDevxConfig(projectDir, { default_model: null, agent_models: { developer: null } });
+      // Reset no global remove corretamente mantendo demais seções
+      await saveUserDevxConfig(
+        { default_model: null, agent_models: { tester: null }, default_reasoning_effort: null },
+        homeDir,
+      );
       const afterReset = await loadDevxConfig(projectDir, homeDir);
-      // Falls back to global default_model and removes project developer override
-      expect(afterReset.config.default_model).toBe("claude-sonnet-4.5");
-      expect(afterReset.config.agent_models.developer).toBeUndefined();
+      expect(afterReset.config.default_model).toBeUndefined();
+      expect(afterReset.config.default_reasoning_effort).toBeUndefined();
+      expect(afterReset.config.agent_models).toEqual({ planner: "claude-opus-4.5" });
+      expect(afterReset.config.sandbox).toEqual({
+        worktree_finalize: "apply",
+        track_file_changes: true,
+      });
     } finally {
       await rm(tmpRoot, { recursive: true, force: true });
     }
@@ -291,20 +351,95 @@ it("omite níveis incompatíveis com o modelo efetivo de cada agente", async () 
   expect(list).toHaveBeenCalledOnce();
 });
 
-it("combina esforços globais e locais e restaura a herança ao remover um valor", async () => {
+it("ignora esforços locais e persiste/remove esforços exclusivamente no config global", async () => {
   const dir = await mkdtemp(path.join(process.cwd(), ".teste-config-"));
   const project = path.join(dir, "projeto");
   try {
-    await saveDevxConfig(dir, { default_reasoning_effort: "low", agent_efforts: { planner: "high", tester: "low" } });
+    await saveUserDevxConfig({ default_reasoning_effort: "low", agent_efforts: { planner: "high", tester: "low" } }, dir);
     await saveDevxConfig(project, { default_reasoning_effort: "medium", agent_efforts: { planner: "xhigh" } });
-    expect((await loadDevxConfig(project, dir)).config).toMatchObject({
-      default_reasoning_effort: "medium", agent_efforts: { planner: "xhigh", tester: "low" },
-    });
-    await saveDevxConfig(project, { default_reasoning_effort: null, agent_efforts: { planner: null } });
-    expect((await loadDevxConfig(project, dir)).config).toMatchObject({
+    const loaded = await loadDevxConfig(project, dir);
+    expect(loaded.config).toMatchObject({
       default_reasoning_effort: "low", agent_efforts: { planner: "high", tester: "low" },
     });
+    expect(loaded.ignoredLocalModelKeys).toEqual(["default_reasoning_effort", "agent_efforts"]);
+    await saveUserDevxConfig({ default_reasoning_effort: null, agent_efforts: { planner: null } }, dir);
+    expect((await loadDevxConfig(project, dir)).config).toMatchObject({
+      agent_efforts: { tester: "low" },
+    });
+    expect((await loadDevxConfig(project, dir)).config.default_reasoning_effort).toBeUndefined();
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("lê a HOME uma única vez e ignora até preferências locais obsoletas sem perder o restante", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "devx-global-"));
+  const project = path.join(home, "repo");
+  try {
+    await mkdir(path.join(home, ".devx"));
+    await writeFile(path.join(home, ".devx/config.toml"), `
+[sandbox]
+worktree_finalize = "discard"
+track_file_changes = false
+[project_context]
+enabled = false
+files = ["notas.md"]
+[permissions]
+allow_read = []
+sandbox_mcp_servers = false
+[context]
+infinite_sessions = false
+[budget]
+max_calls = 8
+[mcp_servers.api]
+type = "http"
+url = "https://example.org/"
+[mcp_servers.api.headers]
+Authorization = "Bearer \${TOKEN}"
+`);
+    const saved = await saveUserDevxConfig({
+      default_model: "modelo",
+      agent_models: { planner: "outro" },
+      default_reasoning_effort: "high",
+      agent_efforts: { tester: "medium" },
+    }, home);
+    const global = await loadDevxConfig(home, home);
+    expect(global.loadedFrom).toEqual([saved.filePath]);
+    expect(global.ignoredLocalModelKeys).toBeUndefined();
+    expect(global.config).toEqual(saved.config);
+    expect(global.config.sandbox).toEqual({ worktree_finalize: "discard", track_file_changes: false });
+    expect(global.config.mcp_servers.api).toMatchObject({ headers: { Authorization: "Bearer ${TOKEN}" } });
+    await mkdir(path.join(project, ".devx"), { recursive: true });
+    await writeFile(path.join(project, ".devx/config.toml"), `
+default_model = ""
+default_reasoning_effort = "antigo"
+[agent_models]
+[agent_efforts]
+tester = "obsoleto"
+[project_context]
+enabled = true
+[budget]
+max_calls = 3
+[context]
+infinite_sessions = true
+[sandbox]
+worktree_finalize = "apply"
+track_file_changes = true
+[mcp_servers.local]
+type = "stdio"
+command = "node"
+`);
+    const local = await loadDevxConfig(project, home);
+    expect(local.ignoredLocalModelKeys).toEqual(["default_model", "default_reasoning_effort", "agent_models", "agent_efforts"]);
+    expect(local.config).toMatchObject({
+      ...global.config,
+      project_context: { enabled: true, files: ["notas.md"] },
+      budget: { max_calls: 3 },
+      context: { infinite_sessions: true },
+      sandbox: { worktree_finalize: "discard", track_file_changes: true },
+      mcp_servers: { ...global.config.mcp_servers, local: { command: "node" } },
+    });
+  } finally {
+    await rm(home, { recursive: true, force: true });
   }
 });

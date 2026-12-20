@@ -35,6 +35,7 @@ required_sections = ["## Intenção", "## Abordagens", "## Restrições", "## Cr
 
 [[stages]]
 id = "revisar-desenho"
+isolated = true
 title = "Conferir se o desenho permite construir"
 agent = "reviewer"
 skills = ["descobrir-e-planejar"]

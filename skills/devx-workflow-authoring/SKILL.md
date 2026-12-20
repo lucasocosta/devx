@@ -43,6 +43,13 @@ No `devx`, **um workflow é uma pasta auto-contida e distribuível** (instalada 
 
 ---
 
+### Onde declarar cada decisão
+
+- **Manifesto** (`workflow.toml`). Separe os 20 passos do motor do orçamento agregado `[budget]`, verificado entre chamadas. Use `max_ai_credits` positivo e/ou `max_calls` inteiro positivo quando houver uma meta explícita. Em etapas `agent` e em cada branch de `parallel`, `max_tool_turns` (1–200) prevalece sobre o agente. Omita no contêiner `parallel`, em `script` e em `workflow`.
+- **Configuração** (`config.toml`). A compactação `[context]` com `infinite_sessions` pertence à configuração. Para cada limite de orçamento prevalece a flag `--max-credits` ou `--max-calls`, depois a configuração e por fim o manifesto raiz. Documente o custo previsto antes de sugerir limites.
+- **Confiança**. Revise scripts, hooks, `custom_tools` e MCP antes de autorizá-los. A execução real usa `--permissions ask` por padrão. Em `rules`, use `allow_scripts`, `allow_mcp` ou `trusted_workflows` em `[permissions]` de `~/.devx/config.toml` após auditoria. O devx ignora essa seção no projeto. Escrita e shell têm regras próprias. Reserve `approve-all` ou `--allow-all` para confiança total. A autenticação de shell tem entrada mascarada separada.
+- **Execução**. Documente `--sandbox off|auto|required` do SDK e a opção independente `--worktree` do Git. Para fontes adicionais, considere `--attach`. Para revisão sem conversa prévia, avalie `isolated = true`. Consulte a referência antes de definir formulários, reuso e reversão.
+
 ## 2. Identifique o Modo de Trabalho
 
 Antes de escrever qualquer arquivo, classifique o pedido em um dos 3 modos:
@@ -118,6 +125,8 @@ node "caminho/da/skill/scripts/validar.mjs" "caminho/do/devx/dist/cli.js" "./ent
 ```
 
 O primeiro argumento do auxiliar é o arquivo JavaScript da CLI, não o atalho `.cmd`. Para instalação global pelo npm procure `devx/dist/cli.js` dentro da pasta indicada por `npm root -g`. O auxiliar cria diretórios temporários exclusivos, define `HOME` e `USERPROFILE` apenas nos processos filhos e remove a árvore em `finally`. Executa, em ordem, `devx workflow add` com caminho absoluto, `devx validate`, `devx doctor -w ID --mock` e `devx run "Teste simulado" -w ID --mock --headless -y`. Para as etapas opcionais fornecidas, repete com `--run-optional` e `--skip-optional`. Se a rota simulada abrir gate obrigatório (`gate = "approval"` com `gate_allow_skip = false`), `-y` falha propositalmente: passe `--stdin "a\na\n..."` no auxiliar para rodar sem `-y` enviando as aprovações pelo `stdin`. Inclua também respostas aos pré-gates opcionais no percurso sem flags. Confirme o ID instalado e as etapas realmente percorridas. Examine também avisos do doctor.
+
+O auxiliar não concede confiança aos scripts. O `doctor --mock` verifica caminhos e executáveis. O mock padrão não exercita autorização real e `--stdin` responde aos gates, sem habilitar formulários ou autenticação de shell. Teste esses recursos separadamente em terminal interativo. Para validar `--worktree`, use outro projeto temporário com Git, um commit inicial e a árvore limpa.
 
 ### Exceções e evidências
 

@@ -133,6 +133,7 @@ export interface LoadedDevxConfig {
   projectConfigPath: string;
   loadedFrom: string[];
   mcpServerSources: Record<string, string>;
+  ignoredLocalModelKeys?: string[];
 }
 
 export function resolveUserConfigPath(homeDir = os.homedir()): string {
@@ -143,12 +144,24 @@ export function resolveProjectConfigPath(workingDirectory: string): string {
   return path.join(path.resolve(workingDirectory), ".devx", "config.toml");
 }
 
-async function readConfig(filePath: string): Promise<DevxConfig | undefined> {
+const modelKeys = ["default_model", "default_reasoning_effort", "agent_models", "agent_efforts"] as const;
+
+async function readConfig(filePath: string, ignoredLocalModelKeys?: string[]): Promise<DevxConfig | undefined> {
   try {
     const dir = path.dirname(filePath);
     const root = path.basename(dir) === ".devx" ? path.dirname(dir) : dir;
     const { text } = await readWorkspaceText(root, path.relative(root, filePath).split(path.sep).join("/"), 1024 * 1024);
-    return parseTomlString(text, DevxConfigSchema, filePath);
+    if (!ignoredLocalModelKeys) return parseTomlString(text, DevxConfigSchema, filePath);
+    // Preferências legadas podem usar valores que o esquema atual já não aceita.
+    const projectSchema = z.preprocess(raw => {
+      const project = { ...raw as Record<string, unknown> };
+      for (const key of modelKeys) {
+        if (Object.hasOwn(project, key)) ignoredLocalModelKeys.push(key);
+        delete project[key];
+      }
+      return project;
+    }, DevxConfigSchema);
+    return parseTomlString(text, projectSchema, filePath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
     throw error;
@@ -166,6 +179,7 @@ export async function loadDevxConfig(
   const projectConfigPath = resolveProjectConfigPath(workingDirectory);
   const loadedFrom: string[] = [];
   const mcpServerSources: Record<string, string> = {};
+  const ignoredLocalModelKeys: string[] = [];
 
   let merged: DevxConfig = {
     agent_models: {},
@@ -176,7 +190,8 @@ export async function loadDevxConfig(
   const uniquePaths = Array.from(new Set([userConfigPath, projectConfigPath]));
 
   for (const cfgPath of uniquePaths) {
-    const parsed = await readConfig(cfgPath);
+    const isUserConfig = cfgPath === userConfigPath;
+    const parsed = await readConfig(cfgPath, isUserConfig ? undefined : ignoredLocalModelKeys);
     if (!parsed) continue;
     loadedFrom.push(cfgPath);
     for (const id of Object.keys(parsed.mcp_servers)) mcpServerSources[id] = cfgPath;
@@ -184,10 +199,7 @@ export async function loadDevxConfig(
       default_reasoning_effort: parsed.default_reasoning_effort ?? merged.default_reasoning_effort,
       agent_efforts: { ...merged.agent_efforts, ...parsed.agent_efforts },
       default_model: parsed.default_model ?? merged.default_model,
-      agent_models: {
-        ...merged.agent_models,
-        ...parsed.agent_models,
-      },
+      agent_models: { ...merged.agent_models, ...parsed.agent_models },
       // Replace each MCP server definition wholesale by ID so project overrides never mix global headers/env with local URL/command.
       mcp_servers: {
         ...merged.mcp_servers,
@@ -218,19 +230,18 @@ export async function loadDevxConfig(
           }
         : {}),
       // Only the user's file may grant trust or change sandbox policy.
-      permissions: cfgPath === userConfigPath ? parsed.permissions : merged.permissions,
+      permissions: isUserConfig ? parsed.permissions : merged.permissions,
       // Only ~/.devx/config.toml may define worktree_finalize (project config cannot force apply/discard).
       ...(parsed.sandbox || merged.sandbox
         ? {
-            sandbox:
-              cfgPath === userConfigPath
-                ? { ...merged.sandbox, ...parsed.sandbox }
-                : {
-                    ...merged.sandbox,
-                    ...(parsed.sandbox?.track_file_changes !== undefined
-                      ? { track_file_changes: parsed.sandbox.track_file_changes }
-                      : {}),
-                  },
+            sandbox: isUserConfig
+              ? { ...merged.sandbox, ...parsed.sandbox }
+              : {
+                  ...merged.sandbox,
+                  ...(parsed.sandbox?.track_file_changes !== undefined
+                    ? { track_file_changes: parsed.sandbox.track_file_changes }
+                    : {}),
+                },
           }
         : {}),
     };
@@ -242,6 +253,7 @@ export async function loadDevxConfig(
     projectConfigPath,
     loadedFrom,
     mcpServerSources,
+    ...(ignoredLocalModelKeys.length > 0 ? { ignoredLocalModelKeys } : {}),
   };
 }
 
@@ -309,7 +321,7 @@ function serializeMcpServerToml(id: string, server: McpServerDefinition): string
 export function serializeDevxConfigToml(config: DevxConfig): string {
   config = DevxConfigSchema.parse(config);
   const lines: string[] = [
-    "# Configuração local do devx (gerada automaticamente)",
+    "# Configuração do devx (gerada automaticamente)",
   ];
 
   if (config.default_model) {
@@ -418,6 +430,17 @@ export function serializeDevxConfigToml(config: DevxConfig): string {
     }
   }
 
+  if (config.sandbox) {
+    if (lines.length > 1) lines.push("");
+    lines.push("[sandbox]");
+    if (config.sandbox.worktree_finalize !== undefined) {
+      lines.push(`worktree_finalize = "${config.sandbox.worktree_finalize}"`);
+    }
+    if (config.sandbox.track_file_changes !== undefined) {
+      lines.push(`track_file_changes = ${config.sandbox.track_file_changes}`);
+    }
+  }
+
   return `${lines.join("\n")}\n`;
 }
 
@@ -439,6 +462,16 @@ export interface SaveDevxConfigPatch {
 }
 
 const pendingWrites = new Map<string, Promise<unknown>>();
+
+/**
+ * Updates `~/.devx/config.toml` (global user config) cleanly.
+ */
+export async function saveUserDevxConfig(
+  patch: SaveDevxConfigPatch,
+  homeDir = os.homedir(),
+): Promise<{ filePath: string; config: DevxConfig }> {
+  return saveDevxConfig(homeDir, patch, resolveUserConfigPath(homeDir));
+}
 
 /**
  * Updates `<workingDirectory>/.devx/config.toml` (or `targetPath` when specified) cleanly.
@@ -512,6 +545,7 @@ async function updateConfig(filePath: string, patch: SaveDevxConfigPatch) {
     ...(current.budget ? { budget: current.budget } : {}),
     ...(current.context ? { context: current.context } : {}),
     ...(current.permissions ? { permissions: current.permissions } : {}),
+    ...(current.sandbox ? { sandbox: current.sandbox } : {}),
   });
 
   await mkdir(path.dirname(filePath), { recursive: true });

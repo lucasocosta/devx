@@ -75,6 +75,8 @@ export interface ComposeViewProps {
     fromStage?: string;
     workingDirectory?: string;
     hasHistory?: boolean;
+    autopilotEnabled?: boolean;
+    autopilotNote?: string | null;
 }
 export declare function resolveComposeMatchedWorkflow(availableWorkflows: TuiWorkflowSummary[], selectedWorkflowChoice: string, taskDraft: string, detectedComplexity?: TaskComplexity): TuiWorkflowSummary | undefined;
 export declare const ComposeView: React.FC<ComposeViewProps>;

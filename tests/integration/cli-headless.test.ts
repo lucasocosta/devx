@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,11 +7,24 @@ import { parseCliArgs, runCli } from "../../src/cli.js";
 import { loadDevxConfig } from "../../src/index.js";
 
 let project: string;
+let isolatedHome: string;
+let origHome: string | undefined;
+let origUserProfile: string | undefined;
 beforeEach(async () => {
   project = await mkdtemp(path.join(os.tmpdir(), "devx-cli-project-"));
+  isolatedHome = await mkdtemp(path.join(os.tmpdir(), "devx-cli-home-"));
+  origHome = process.env.HOME;
+  origUserProfile = process.env.USERPROFILE;
+  process.env.HOME = isolatedHome;
+  process.env.USERPROFILE = isolatedHome;
 });
 afterEach(async () => {
+  if (origHome === undefined) delete process.env.HOME;
+  else process.env.HOME = origHome;
+  if (origUserProfile === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = origUserProfile;
   await rm(project, { recursive: true, force: true });
+  await rm(isolatedHome, { recursive: true, force: true });
 });
 
 describe("CLI argument parsing and headless execution", () => {
@@ -87,14 +100,17 @@ describe("CLI argument parsing and headless execution", () => {
     }
   });
 
-  it("lists and configures models via `devx models` subcommands", async () => {
+  it("lists and configures models globally via `devx models` subcommands without creating project .devx/config.toml", async () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), "devx-cli-models-"));
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     try {
       expect(await runCli(["models", "set", "claude-sonnet-4.5", "--cwd", tmpDir])).toBe(0);
       expect(await runCli(["models", "set", "planner=claude-opus-4.5", "--cwd", tmpDir])).toBe(0);
 
-      const loaded = await loadDevxConfig(tmpDir, tmpDir);
+      // Nunca deve criar .devx/config.toml no projeto
+      await expect(access(path.join(tmpDir, ".devx", "config.toml"))).rejects.toThrow();
+
+      const loaded = await loadDevxConfig(tmpDir, isolatedHome);
       expect(loaded.config.default_model).toBe("claude-sonnet-4.5");
       expect(loaded.config.agent_models).toEqual({ planner: "claude-opus-4.5" });
 
@@ -103,7 +119,7 @@ describe("CLI argument parsing and headless execution", () => {
       expect(logSpy).toHaveBeenCalledWith(expect.stringContaining("planner: claude-opus-4.5"));
 
       expect(await runCli(["models", "reset", "--cwd", tmpDir])).toBe(0);
-      const afterReset = await loadDevxConfig(tmpDir, tmpDir);
+      const afterReset = await loadDevxConfig(tmpDir, isolatedHome);
       expect(afterReset.config.default_model).toBeUndefined();
       expect(afterReset.config.agent_models).toEqual({ planner: "claude-opus-4.5" });
     } finally {
@@ -160,17 +176,18 @@ it("salva, lista, sobrescreve e remove o nível de raciocínio sem alterar o mod
     expect(await run("models", "effort", "developer=high")).toBe(0);
     expect(await run("models", "effort", "developer=invalido")).toBe(1);
     expect(await run("models")).toBe(0);
-    for (const msg of ["raciocínio: low, medium, high, xhigh", "Effort padrão atual: medium", "Effort de developer: high"]) {
+    for (const msg of ["raciocínio: low, medium, high, xhigh", "Esforço padrão atual: medium", "Esforço de developer: high"]) {
       expect(log).toHaveBeenCalledWith(expect.stringContaining(msg));
     }
     expect(await run("run", "teste", "-w", "quick-fix", "--headless", "-y", "-e", "xhigh")).toBe(0);
     expect(log).toHaveBeenCalledWith(expect.stringContaining("modelo=gpt-5.4, effort=xhigh"));
     expect(await run("models", "effort", "reset", "developer")).toBe(0);
     expect(await run("models", "effort", "auto")).toBe(0);
-    const { config } = await loadDevxConfig(dir, dir);
+    const { config } = await loadDevxConfig(dir, isolatedHome);
     expect(config.default_model).toBe("gpt-5.4");
     expect(config.agent_efforts).toEqual({});
     expect(config.default_reasoning_effort).toBeUndefined();
+    await expect(access(path.join(dir, ".devx", "config.toml"))).rejects.toThrow();
   } finally {
     log.mockRestore();
     error.mockRestore();

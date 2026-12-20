@@ -28,6 +28,7 @@ Instruções obrigatórias:
 3. Se faltar a fonte de uma conversão ou ajuste, use `ask_user` para pedir a referência e registre lacunas restantes no desenho, sem inventar o conteúdo. Defina explicitamente: pasta de destino do pacote (respeitando que `<repo>/.devx/` não sobrescreve workflows globais), `id` (sem colidir com built-ins reservados), `[routing]` (ou justificativa para modo manual), `[dependencies]`, recursos reutilizados vs privados (`agents/`, `skills/`, `tools/`, `scripts/`), tabela de etapas (`kind`: `agent`/`script`/`workflow`/`parallel`, agente, skills, `inputs`/`outputs`, `gate`, `gate_allow_skip`, `optional`, `[stages.on]`, `ask_user`, `for_each`, `reuse_session`, `on_fail`/`on_reject`), controle de custo/ergonomia (sem etapas obrigatórias de LLM redundantes quando opcionais são puladas) e critérios de validação.
 
 4. Calcule os passos do percurso padrão, do completo e dos retornos previstos. Conte contêineres, filhos, branches e tentativas. Explique quais rotas cabem no limite padrão de 20 e a expansão aplicável a for_each.
+5. Separe manifesto, configuração e flags de execução. Justifique usar ou omitir [budget] e max_tool_turns, considerando chamadas, créditos e tentativas. Identifique scripts, hooks, custom_tools e MCP, seus privilégios e quem os autoriza. Decida se convém recomendar --worktree e como validar a reversão. Avalie anexos, isolated e ask_user_mode conforme a necessidade de contexto e interação.
 Decisões já registradas: {{user_inputs}}
 
 Estruture obrigatoriamente com as seções:
@@ -63,6 +64,7 @@ Edite apenas a origem aprovada, nunca o store, o perfil global ou o lockfile. N�
 Garanta:
 - Conformidade estrita com o schema TOML do `devx` (IDs em kebab-case, frontmatter YAML simples com fechamento nos primeiros 2048 bytes nas skills, `required = false` para entradas dependentes de etapas opcionais, sem symlinks ou hardlinks).
 - Menor privilégio em agentes somente leitura (`tools = ["view", "grep", "glob"]`) e sem acoplamento indevido de stack em workflows genéricos.
+- Instruções de operação no pacote ou no resumo. Identifique as primeiras ações protegidas, explique --permissions ask, regras globais após auditoria, limites de -y e gates obrigatórios. Para --worktree, inclua pré-requisitos Git, revisão do diff integral, retomada e finalização. Nunca conceda confiança em nome do usuário.
 - Resumo claro de todos os arquivos criados/alterados e dos comandos para instalar/atualizar o workflow.
 
 Feedback de validação ou revisão para corrigir (se houver):
@@ -102,6 +104,8 @@ Instruções obrigatórias:
    - Para um embutido do próprio devx, não use workflow add. Rode `npm run typecheck`, `npm run build`, os testes aplicáveis e o auxiliar com a CLI compilada localmente e `--embutido` no lugar da pasta para validate, doctor e simulação isolada.
 4. Teste com entradas controladas os hooks, scripts e retornos por veredito relevantes. Confira o que continua disponível após invalidar artefatos e o consumo real de passos. Registre comandos executados, saídas observadas e códigos de saída.
 
+5. Confira os privilégios de cada script, hook, ferramenta e servidor MCP, incluindo argumentos, variáveis, diretórios, escrita e rede. Registre a evidência de autorização e recusa em ambiente descartável quando aplicável. Para fluxos que dependam de --worktree, comprove checkpoints, reversão e retomada em Git descartável. Identifique o que foi simulado e o que foi executado de fato.
+
 Termine com STATUS: FAIL se houver erro de schema, referência quebrada, violação de segurança ou verificação essencial bloqueada/falhando (com diagnósticos reproduzíveis). Somente com todas as validações comprovadas, termine com STATUS: PASS.
 """
 
@@ -139,7 +143,7 @@ Realize uma revisão criteriosa em português do Brasil (PT-BR), em modo somente
 Verifique:
 - Aderência ao desenho aprovado (e fidelidade conceitual à fonte de origem em conversões, sem vazar comandos/sintaxe proprietária nem deixar arquivos temporários ou logs dentro do pacote).
 - Menor privilégio nos agentes, segurança de scripts/hooks/MCP, ergonomia/custo (sem etapas obrigatórias de LLM redundantes ou duplicação desnecessária de contexto) e clareza dos prompts, gates e etapas opcionais.
-- Se todas as validações essenciais foram realmente executadas no relatório de validação.
+- Se o relatório demonstra as verificações essenciais com comandos, resultados e códigos de saída. Confronte o escopo real de scripts, hooks, custom_tools e MCP com as permissões propostas e confirme que a orientação de --worktree preserva o trabalho do usuário.
 - Se há orientação clara para instalar (`devx workflow add`) ou atualizar (`devx workflow update`).
 """
 

@@ -5,5 +5,6 @@ export interface PermissionPromptProps {
     request: PermissionPromptRequest;
     modalInput?: ModalInput;
     onResolve: (response: PermissionPromptResponse) => void;
+    onEnableAutopilot?: () => void;
 }
 export declare const PermissionPrompt: React.FC<PermissionPromptProps>;

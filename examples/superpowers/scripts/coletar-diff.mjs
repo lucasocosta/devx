@@ -39,9 +39,36 @@ function list(names, bytes) {
   return limit(names.map(name => "- " + JSON.stringify(name)).join("\n") || "(nenhum)", bytes);
 }
 
+const NO_VCS = "## Baseline\nVCS: NO_VCS\nBASE_HEAD: NONE";
+
+function parseGitBaseline(previous, head) {
+  if (previous.trimEnd() === NO_VCS) {
+    throw Error("Baseline NO_VCS incompatível com o repositório Git atual. Confira a origem antes de reiniciar.");
+  }
+  // Usar HEAD como alternativa aqui ocultaria alterações já incluídas em checkpoints.
+  const lines = previous.trimEnd().split("\n");
+  const base = lines[3]?.match(/^BASE_HEAD: ([a-f0-9]{40}|[a-f0-9]{64}|UNBORN)$/)?.[1];
+  const inventory = lines.indexOf("### Arquivos não rastreados pré-existentes");
+  if (lines[0] !== "## Baseline" || lines[1] !== "VCS: git" || !/^BRANCH: .+/.test(lines[2] ?? "") ||
+      !base || lines[4] !== "### Alterações pré-existentes" || inventory < 6 || inventory === lines.length - 1 ||
+      lines.slice(4).some(line => line.startsWith("BASE_HEAD:"))) {
+    throw Error("Baseline Git ausente ou inválida. Restaure a baseline original da execução.");
+  }
+  if (base !== "UNBORN" && (head === "UNBORN" || base.length !== head.length ||
+      optionalGit("cat-file", "-t", base) !== "commit")) {
+    throw Error("Baseline incompatível com o repositório atual. O commit de origem não está disponível.");
+  }
+  return { base, old: new Set(lines.slice(inventory + 1)) };
+}
+
 function collect(payload, initial) {
-  if (optionalGit("rev-parse", "--is-inside-work-tree") !== "true") {
-    return initial ? "## Baseline\nVCS: NO_VCS\nBASE_HEAD: NONE" :
+  const hasGit = optionalGit("rev-parse", "--is-inside-work-tree") === "true";
+  const previous = initial ? "" : baseline(payload).replace(/\r\n/g, "\n");
+  if (!initial && !hasGit && previous.trimEnd() !== NO_VCS) {
+    throw Error("Baseline inválida ou repositório Git indisponível. Confira o diretório da execução.");
+  }
+  if (!hasGit) {
+    return initial ? NO_VCS :
       "## Resumo do Diff\nVCS: NO_VCS\n\n## Diff Completo\n(sem Git disponível)\n\n## Arquivos Novos\n(indisponível)\n\n## Arquivos Omitidos\n(inventário indisponível)";
   }
   const head = optionalGit("rev-parse", "--verify", "HEAD") || "UNBORN";
@@ -69,9 +96,7 @@ function collect(payload, initial) {
       "### Arquivos não rastreados pré-existentes", list(untracked, 115000),
     ].join("\n");
   }
-  const previous = baseline(payload);
-  const base = previous.match(/^BASE_HEAD: ([a-f0-9]{40}|[a-f0-9]{64}|UNBORN)$/m)?.[1] ?? head;
-  const old = new Set(previous.split("### Arquivos não rastreados pré-existentes\n").at(-1).split("\n"));
+  const { base, old } = parseGitBaseline(previous, head);
   const fresh = untracked.filter(name => !old.has("- " + JSON.stringify(name)));
   const existing = untracked.filter(name => old.has("- " + JSON.stringify(name)));
   const tree = base === "UNBORN" ? git("hash-object", "-t", "tree", "--stdin").trim() : base;

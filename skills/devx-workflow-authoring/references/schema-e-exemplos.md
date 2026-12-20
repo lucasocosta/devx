@@ -18,6 +18,7 @@ Esta referência resume o contrato validado por `src/core/schemas.ts`, `src/core
 | `[artifacts]` | tabela `{ dir }` | não | Base em disco se houver `[artifacts]`, saída com caminho ou `mode = "file"` na árvore. Caso contrário, o fluxo pode ficar em memória. Padrão `.devx/specs/{{run_slug}}` |
 | `[routing]` | tabela `{ complexities, keywords?, priority? }` | não | **Omitir torna o workflow manual / sub-workflow** (não entra no roteamento `auto`). `complexities`: subconjunto não-vazio de `["simple", "standard", "complex"]` |
 | `[dependencies]` | mapa `<id> = "<origem>"` | não (`{}`) | Dependências de sub-workflows (`"builtin:verify-and-test"`, `"github:org/repo//sub#v1.0.0"`, `"../outro-workflow"` em origem local). Chave deve coincidir com o `id` externo (aliases permitidos para `builtin:<id>`) |
+| `[budget]` | tabela | não | `max_ai_credits` positivo e/ou `max_calls` inteiro positivo para a execução raiz |
 | `[[stages]]` | array (mín. 1) | sim | Lista ordenada de etapas |
 
 ### Campos de `[[stages]]`
@@ -32,13 +33,27 @@ Esta referência resume o contrato validado por `src/core/schemas.ts`, `src/core
   - `[[stages.outputs]]`: `{ key, from?, path?, mode = "capture" | "file", required = true | false, required_sections = [], description? }` (`from` só em `kind = "workflow"`; no máximo 1 saída `mode = "capture"` em `agent`/`script`; em `parallel`, declare 1 saída `mode = "capture"` por branch com chaves e caminhos disjuntos).
   - `[[stages.before]]` e `[[stages.after]]`: `{ name, command? | script?, args = [], timeout_ms?, env = [] }` (exatamente um entre `command` ou `script`; `name` único por fase).
 - **Exclusivos de `kind = "agent"`**:
-  - `agent` (obrigatório), `prompt_template` (obrigatório), `subagents = []`, `skills = []`, `optional_skills = []`, `custom_tools = []`, `mcp_servers = []`, `model?`, `reasoning_effort?`, `ask_user` (`false` padrão — libera a tool nativa `ask_user` na mesma sessão com persistência e `{{user_inputs}}`), `isolated = true` (omite anexos, respostas anteriores e contexto automático do agente e desativa o reuso de sessão), `ask_user_mode` (`"legacy"` padrão | `"elicitation"` para formulários tipados de até 32 campos e 100 opções por campo, sem modo URL; só aceito quando `ask_user = true`), `reuse_session` (`false` padrão — tenta retomar a sessão anterior do SDK na mesma etapa/item com validação de fingerprint incluindo `ask_user_mode` e fallback seguro).
+  - `agent` (obrigatório), `prompt_template` (obrigatório), `subagents = []`, `skills = []`, `optional_skills = []`, `custom_tools = []`, `mcp_servers = []`, `model?`, `reasoning_effort?`, `max_tool_turns?`, `ask_user` (`false` padrão — libera a tool nativa `ask_user` na mesma sessão com persistência e `{{user_inputs}}`), `isolated = true` (omite anexos, respostas anteriores e contexto automático do agente e desativa o reuso de sessão), `ask_user_mode` (`"legacy"` padrão | `"elicitation"` para formulários tipados de até 32 campos e 100 opções por campo, sem modo URL; só aceito quando `ask_user = true`), `reuse_session` (`false` padrão — tenta retomar a sessão anterior do SDK na mesma etapa/item com validação de fingerprint incluindo `ask_user_mode` e fallback seguro).
 - **Exclusivos de `kind = "script"`**:
   - `command` (`string[]`) **ou** `script` (caminho relativo à pasta do workflow), `args = []`, `timeout_ms?` (máx. `3600000`), `env = []`.
 - **Exclusivos de `kind = "workflow"`**:
   - `workflow` (obrigatório), `gates` (`"inherit"` padrão | `"skip"`), `for_each?` (chave de artefato JSON estrito `[{ id, title?, depends_on?, ... }]` ou array de strings; proibido aninhar `for_each`), `max_items?` (1–50, padrão `20`), `max_item_steps?` (1–20, padrão `10`).
 - **Exclusivos de `kind = "parallel"`**:
-  - `branches` (`[[stages.branches]]`, mín. 2; cada branch aceita apenas `id`, `title`, `description?`, `agent`, `skills`, `optional_skills`, `prompt_template`, `inputs`, `outputs` com 1 saída `mode = "capture"`, `model?`, `reasoning_effort?`), `concurrency?` (1–4, padrão `2`). O agente de cada branch deve ter `tools` explícita contendo apenas ferramentas embutidas de leitura (`view`, `grep`, `glob`, `read_file`, `list_dir`) sem `custom_tools` nem `mcp_servers`.
+  - `branches` (`[[stages.branches]]`, mín. 2; cada branch aceita apenas `id`, `title`, `description?`, `agent`, `skills`, `optional_skills`, `prompt_template`, `inputs`, `outputs` com 1 saída `mode = "capture"`, `model?`, `reasoning_effort?`, `max_tool_turns?`), `concurrency?` (1–4, padrão `2`). O agente de cada branch deve ter `tools` explícita contendo apenas ferramentas embutidas de leitura (`view`, `grep`, `glob`, `read_file`, `list_dir`) sem `custom_tools` nem `mcp_servers`.
+
+### Limites e configuração
+
+- `max_tool_turns` aceita inteiros de 1 a 200. O valor da etapa `agent` ou de cada `[[stages.branches]]` substitui o de `agents/<id>.toml`. O contêiner `parallel` e as etapas `script` e `workflow` proíbem o campo.
+- O orçamento agregado abrange filhos, branches e novas tentativas. Para cada campo, a CLI usa primeiro `--max-credits` ou `--max-calls`, depois `[budget]` de `config.toml` (projeto sobre global) e por último `[budget]` do `workflow.toml` raiz. A verificação entre chamadas permite que chamadas em curso ultrapassem o saldo de créditos. O limite de 20 passos conta também etapas sem LLM.
+- Só em `config.toml`, `[context]` controla compactação via `infinite_sessions` (booleano), `compaction_threshold` (0,5 a 0,95) e `buffer_exhaustion_threshold` (0,5 a 0,99). Se definir os dois limiares, o primeiro deve ser menor. Use ponto decimal em TOML.
+
+### Interação, anexos e sessões
+
+- Use `--attach caminho` repetível ou `/attach` na TUI para arquivo (`file`), diretório (`directory`), trecho (`selection`, por exemplo `src/app.ts:10-30`) ou imagem (`blob`). Até 10 anexos e 20 MiB totais, 5 MiB por arquivo e 256 KiB por seleção. Reenvie os necessários com `devx resume <runId> --attach caminho`. Para entradas contratuais use `--artifact chave=caminho`.
+- `isolated = true` só vale em etapa `agent`. Use quando o revisor deve julgar o documento sem a entrevista. Tarefa, entradas, feedback, intervenções e acesso a disco continuam conforme o prompt e as ferramentas. Hooks ainda podem receber `userInputs`. Branches paralelos omitem anexos e respostas anteriores, mas compartilham contexto do projeto e disco.
+- Prefira `legacy` para entrevista sequencial. Com `ask_user = true` e `ask_user_mode = "elicitation"`, agrupe decisões independentes em formulários tipados de até 32 campos e 100 opções por campo, sem modo URL. Trate recusas e cancelamentos como decisões pendentes. O preenchimento requer interação, indisponível em CI, sem TTY ou com `-y`.
+- O steering tenta entregar a orientação durante o turno ativo e recorre à fila quando a entrega imediata está indisponível. Registre decisões duráveis no artefato aprovado.
+- O fingerprint de `reuse_session` inclui diretório, etapa/item, agente, modelo, esforço, skills, ferramentas, MCP, turnos, modo de perguntas, metadados de anexos, permissões, sandbox e rastreamento. Mudanças podem exigir sessão nova. A gravação usa cassette v3 para anexos, eventos de resposta ou reuso de sessão. Proteja as gravações que contenham respostas.
 
 ### Placeholders em `prompt_template`
 - `{{task}}` — tarefa informada pelo usuário
@@ -79,6 +94,20 @@ O motor injeta as entradas disponíveis sem marcador explícito. Para `path` sem
 
 ---
 
+### Confiança e execução local
+
+Antes de rodar etapas de script, hooks, `custom_tools` ou MCP, o motor verifica autorização. Revise código, argumentos, ambiente, caminhos e servidores. A opção `--permissions ask` é o padrão real. Com `--permissions rules`, configure `[permissions]` em `~/.devx/config.toml` com regras restritas em `allow_scripts` e `allow_mcp`. Use `trusted_workflows` apenas após revisar todos os recursos declarados pelo ID e reavalie a cada atualização. Escrita e shell do agente usam `allow_write` e `allow_shell`. A seção local `[permissions]` em `.devx/config.toml` é ignorada. Sem TTY ou com `-y`, ações sem autorização são negadas. `--permissions approve-all` ou `--allow-all` pressupõe confiança total. Gates obrigatórios continuam independentes.
+
+A autenticação de shell usa entrada mascarada separada. Não peça senhas em prompts ou formulários. `--sandbox off|auto|required` controla o sandbox experimental do SDK (padrão `off`). Scripts locais continuam exigindo confiança. Em custom tools o runtime chama `reportProgress` automaticamente quando disponível, mantendo o protocolo JSON de entrada e a saída do script.
+
+### Worktree Git e reversão
+
+Na raiz limpa com HEAD, rode `devx doctor --worktree` e acrescente `--worktree` ao comando de execução. O motor fixa o diretório da worktree, cria checkpoints por etapa raiz e mostra diffs da etapa e acumulado nos gates. Sem alterações, o checkpoint reutiliza o commit. Ao revisar com reversão, restaura a etapa atual ou o bloco `parallel` inteiro. Reverter uma revisão preserva a implementação anterior e pode manter memória da sessão. Confira arquivos e testes ao retomar.
+
+Em falha, preserve a pasta e use `devx resume <runId>`. Consulte `devx worktree list` e `devx worktree diff <runId>`. Ao concluir, escolha `keep`, `apply` ou `discard` com `--worktree-finalize` (padrão sem interação `keep`). Depois de manter, use `devx worktree apply <runId>` ou `devx worktree discard <runId>`. Evite commits manuais e troca de branch. Revise `.gitignore` e o diff nativo, pois `git add -A` inclui arquivos novos não ignorados e a aplicação usa o patch integral, mesmo que o relatório filtre segredos ou `.devx/specs`. Fora de `--worktree`, `--track-changes` é rastreamento experimental do SDK.
+
+---
+
 ## 2. Recursos Privados do Pacote
 
 ### Agente (`agents/<id>.toml`)
@@ -93,7 +122,7 @@ custom_tools = []                    # opcional: IDs em tools/<id>.toml
 mcp_servers = []                     # opcional: IDs configurados em config.toml
 # model = "claude-sonnet-4.5"        # opcional
 # reasoning_effort = "medium"        # opcional: low | medium | high | xhigh
-# max_tool_turns = 20                # opcional
+# max_tool_turns = 20                # 1–200, substituível por etapa ou branch
 prompt = """
 Você atua em modo somente leitura (use apenas view, grep e glob).
 Analise o repositório e produza o artefato solicitado em português do Brasil (PT-BR).

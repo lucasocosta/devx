@@ -75,7 +75,12 @@ import {
   resolveRunAttachment,
   toAttachmentMetadata,
 } from "../core/attachments.js";
-import { permissionCategoryLabel, permissionDecisionLabel } from "../core/permissions.js";
+import {
+  permissionCategoryLabel,
+  permissionDecisionLabel,
+  resolveFallbackPermissionMode,
+  resolvePermissionPolicy,
+} from "../core/permissions.js";
 import {
   ComposeView,
   computeComposeStageViewport,
@@ -122,6 +127,14 @@ export interface HarnessAppProps {
   fullScreen?: boolean;
   onComplete?: (state: WorkflowRunState) => void;
   onError?: (error: Error) => void;
+}
+
+export function parseAutopilotCommand(raw: string): "toggle" | "on" | "off" | null {
+  const normalized = raw.trim().toLowerCase().replace(/\s+/g, " ");
+  if (normalized === "/piloto" || normalized === "/autopilot") return "toggle";
+  if (normalized === "/piloto on" || normalized === "/autopilot on") return "on";
+  if (normalized === "/piloto off" || normalized === "/autopilot off") return "off";
+  return null;
 }
 
 function summarizeMessageText(content: string): string | undefined {
@@ -243,6 +256,14 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [pendingElicitation, setPendingElicitation] = useState<ElicitationRequest | null>(null);
   const [pendingPermission, setPendingPermission] = useState<PermissionPromptRequest | null>(null);
   const [pendingShellAuth, setPendingShellAuth] = useState<ShellAuthRequest | null>(null);
+  const [autopilotEnabled, setAutopilotEnabled] = useState<boolean>(
+    () => runOptions.permissions?.mode === "approve-all",
+  );
+  const [autopilotNote, setAutopilotNote] = useState<string | null>(null);
+  const fallbackPolicyMode = useMemo(() => {
+    const resolved = resolvePermissionPolicy(runOptions.permissions, runOptions.workingDirectory);
+    return resolveFallbackPermissionMode(resolved);
+  }, [runOptions.permissions, runOptions.workingDirectory]);
   const [attachments, setAttachments] = useState<RunAttachment[]>(() => [...(runOptions.attachments ?? [])]);
   const [attachmentNote, setAttachmentNote] = useState<{ text: string; isError?: boolean } | null>(null);
   const [composerInput, setComposerInput] = useState("");
@@ -443,6 +464,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   pendingPermissionRef.current = pendingPermission;
   const pendingShellAuthRef = useRef(pendingShellAuth);
   pendingShellAuthRef.current = pendingShellAuth;
+  const autopilotEnabledRef = useRef(autopilotEnabled);
   const modelPickerOpenRef = useRef(modelPickerOpen);
   modelPickerOpenRef.current = modelPickerOpen;
   const historyOpenRef = useRef(historyOpen);
@@ -527,6 +549,55 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     },
     [],
   );
+
+  const drainPendingPermissionsForAutopilot = useCallback(() => {
+    const remaining: typeof permissionQueueRef.current = [];
+    const toApprove: typeof permissionQueueRef.current = [];
+    const active = activePermissionEntryRef.current;
+    if (active && !active.request.managedApprovalRequired) {
+      activePermissionEntryRef.current = null;
+      toApprove.push(active);
+    }
+    while (permissionQueueRef.current.length > 0) {
+      const item = permissionQueueRef.current.shift()!;
+      if (item.request.managedApprovalRequired) {
+        remaining.push(item);
+      } else {
+        toApprove.push(item);
+      }
+    }
+    permissionQueueRef.current = remaining;
+    if (!activePermissionEntryRef.current) {
+      const nextActive = permissionQueueRef.current.shift() ?? null;
+      activePermissionEntryRef.current = nextActive;
+      setPendingPermission(nextActive?.request ?? null);
+    }
+    for (const entry of toApprove) {
+      entry.cleanup?.();
+      entry.resolve({ action: "approve_autopilot" });
+    }
+  }, []);
+
+  const setAutopilotState = useCallback(
+    (next: boolean) => {
+      const changed = autopilotEnabledRef.current !== next;
+      autopilotEnabledRef.current = next;
+      setAutopilotEnabled(next);
+      const message = next
+        ? "Piloto automático ativado — confirmações obrigatórias mantidas."
+        : `Piloto automático desativado — voltando à política ${fallbackPolicyMode}.`;
+      if (modeRef.current === "compose") setAutopilotNote(message);
+      if (changed && modeRef.current !== "compose") {
+        pushTimelineEvent("info", "piloto", message, next ? "ON" : "OFF");
+      }
+      if (next) {
+        drainPendingPermissionsForAutopilot();
+      }
+    },
+    [drainPendingPermissionsForAutopilot, fallbackPolicyMode, pushTimelineEvent],
+  );
+  const setAutopilotStateRef = useRef(setAutopilotState);
+  setAutopilotStateRef.current = setAutopilotState;
 
   const toggleStageExpanded = useCallback((stageKey: string) => {
     setExpandedStages((prev) => {
@@ -778,6 +849,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       if (!trimmed) return;
 
       const controller = new AbortController();
+      const runSignal = runOptions.signal
+        ? AbortSignal.any([runOptions.signal, controller.signal])
+        : controller.signal;
       const firstRun = !runController.current;
       runController.current = controller;
       if (viewingHistorySessionRef.current) {
@@ -792,6 +866,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       setActiveAgent(undefined);
       setOverride(undefined);
       setModelStatusNote(null);
+      setAutopilotNote(null);
       const startedNow = Date.now();
       setActiveTask(trimmed);
       setMode("running");
@@ -845,18 +920,17 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           resumedFromRunId: extra?.resumedFromRunId ?? (firstRun ? runOptions.resumedFromRunId : undefined),
           task: trimmed,
           workflowId: explicitWorkflowId,
-          signal: runOptions.signal
-            ? AbortSignal.any([runOptions.signal, controller.signal])
-            : controller.signal,
+          signal: runSignal,
           defaultModel: override === null ? undefined : defaultModel,
           modelOverride: override ?? undefined,
           defaultReasoningEffort: defaultEffort,
           reasoningEffortOverride: effortOverride,
+          isAutopilotEnabled: () => autopilotEnabledRef.current,
           attachments: attachmentsRef.current.length ? attachmentsRef.current : undefined,
           worktreeFinalizeHandler: runOptions.autoApprove
             ? undefined
             : async (request, signal) => {
-                if (controller.signal.aborted || signal?.aborted) return { action: "keep" };
+                if (runSignal.aborted || signal?.aborted) return { action: "keep" };
                 return new Promise<WorktreeFinalizeDecision>((resolve) => {
                   worktreeFinalizeResolverRef.current = resolve;
                   setPendingWorktreeFinalize(request);
@@ -875,7 +949,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           userInputHandler: runOptions.autoApprove
             ? undefined
             : async (request, signal) => {
-                if (controller.signal.aborted || signal?.aborted) {
+                if (runSignal.aborted || signal?.aborted) {
                   return { answer: "", wasFreeform: true, cancelled: true };
                 }
                 return new Promise<UserInputResponse>((resolve) => {
@@ -897,8 +971,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
                     resolve({ answer: "", wasFreeform: true, cancelled: true });
                   };
                   const combined = signal
-                    ? AbortSignal.any([controller.signal, signal])
-                    : controller.signal;
+                    ? AbortSignal.any([runSignal, signal])
+                    : runSignal;
                   combined.addEventListener("abort", onAbort, { once: true });
                   entry.cleanup = () => combined.removeEventListener("abort", onAbort);
                   if (!activeUserInputEntryRef.current) {
@@ -912,7 +986,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           elicitationHandler: runOptions.autoApprove
             ? undefined
             : async (request, signal) => {
-                if (controller.signal.aborted || signal?.aborted) {
+                if (runSignal.aborted || signal?.aborted) {
                   return { action: "cancel" };
                 }
                 return new Promise<ElicitationResponse>((resolve) => {
@@ -934,8 +1008,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
                     resolve({ action: "cancel" });
                   };
                   const combined = signal
-                    ? AbortSignal.any([controller.signal, signal])
-                    : controller.signal;
+                    ? AbortSignal.any([runSignal, signal])
+                    : runSignal;
                   combined.addEventListener("abort", onAbort, { once: true });
                   entry.cleanup = () => combined.removeEventListener("abort", onAbort);
                   if (!activeElicitationEntryRef.current) {
@@ -949,8 +1023,11 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           permissionHandler: runOptions.autoApprove
             ? undefined
             : async (request, signal) => {
-                if (controller.signal.aborted || signal?.aborted) {
+                if (runSignal.aborted || signal?.aborted) {
                   return { action: "abort" };
+                }
+                if (autopilotEnabledRef.current && !request.managedApprovalRequired) {
+                  return { action: "approve_autopilot" };
                 }
                 return new Promise<PermissionPromptResponse>((resolve) => {
                   const entry: {
@@ -971,8 +1048,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
                     resolve({ action: "abort" });
                   };
                   const combined = signal
-                    ? AbortSignal.any([controller.signal, signal])
-                    : controller.signal;
+                    ? AbortSignal.any([runSignal, signal])
+                    : runSignal;
                   combined.addEventListener("abort", onAbort, { once: true });
                   entry.cleanup = () => combined.removeEventListener("abort", onAbort);
                   if (!activePermissionEntryRef.current) {
@@ -986,7 +1063,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           shellAuthHandler: runOptions.autoApprove
             ? undefined
             : async (request, signal) => {
-                if (controller.signal.aborted || signal?.aborted) {
+                if (runSignal.aborted || signal?.aborted) {
                   return { action: "cancel" };
                 }
                 return new Promise<ShellAuthResponse>((resolve) => {
@@ -1008,8 +1085,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
                     resolve({ action: "cancel" });
                   };
                   const combined = signal
-                    ? AbortSignal.any([controller.signal, signal])
-                    : controller.signal;
+                    ? AbortSignal.any([runSignal, signal])
+                    : runSignal;
                   combined.addEventListener("abort", onAbort, { once: true });
                   entry.cleanup = () => combined.removeEventListener("abort", onAbort);
                   if (!activeShellAuthEntryRef.current) {
@@ -1260,7 +1337,17 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         runController.current?.abort();
         return;
       }
-      if (pendingShellAuthRef.current || pendingPermissionRef.current || pendingElicitationRef.current) {
+      // Segurança: ShellAuthPrompt captura todas as teclas para nunca vazar entrada no campo de senha.
+      if (pendingShellAuthRef.current) {
+        modalInput.current?.(input, key);
+        return;
+      }
+      // Atalho global Ctrl+Y alterna o Piloto automático em qualquer tela (incluindo PermissionPrompt).
+      if (key.ctrl && input.toLowerCase() === "y") {
+        setAutopilotStateRef.current(!autopilotEnabledRef.current);
+        return;
+      }
+      if (pendingPermissionRef.current || pendingElicitationRef.current) {
         modalInput.current?.(input, key);
         return;
       }
@@ -1323,6 +1410,15 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           if (!draft) return;
           if (loadingAttachment.current) {
             setAttachmentNote({ text: "Aguarde a leitura do anexo e pressione Enter novamente." });
+            return;
+          }
+          const autopilotCmd = parseAutopilotCommand(draft);
+          if (autopilotCmd) {
+            taskDraftRef.current = "";
+            setTaskDraft("");
+            setAutopilotStateRef.current(
+              autopilotCmd === "toggle" ? !autopilotEnabledRef.current : autopilotCmd === "on",
+            );
             return;
           }
           if (draft === "/detach" || draft === "/detach all" || draft === "/attach clear") {
@@ -1561,6 +1657,13 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           if (nextTask) {
             composerInputRef.current = "";
             setComposerInput("");
+            const autopilotCmd = parseAutopilotCommand(nextTask);
+            if (autopilotCmd) {
+              setAutopilotStateRef.current(
+                autopilotCmd === "toggle" ? !autopilotEnabledRef.current : autopilotCmd === "on",
+              );
+              return;
+            }
             const selected = workflowChoicesRef.current[workflowChoiceIdxRef.current];
             attachmentsRef.current = [];
             setAttachments([]);
@@ -1604,6 +1707,15 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       if (key.return) {
         const msg = composerInputRef.current.trim();
         if (msg) {
+          const autopilotCmd = parseAutopilotCommand(msg);
+          if (autopilotCmd) {
+            composerInputRef.current = "";
+            setComposerInput("");
+            setAutopilotStateRef.current(
+              autopilotCmd === "toggle" ? !autopilotEnabledRef.current : autopilotCmd === "on",
+            );
+            return;
+          }
           setLastSentNote({ text: msg });
           void engine.intervene(msg).catch((error: unknown) => {
             setErrorMessage(error instanceof Error ? error.message : String(error));
@@ -2167,7 +2279,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           pushTimelineEvent(
             "decision",
             "permissão",
-            `${permissionCategoryLabel(event.record.category)}: ${event.record.target} → ${permissionDecisionLabel(event.record.decision)}`,
+            `${event.record.reason === "piloto automático" ? "Piloto automático · " : ""}${permissionCategoryLabel(event.record.category)}: ${event.record.target} → ${permissionDecisionLabel(event.record.decision)}`,
           );
           break;
         }
@@ -2362,7 +2474,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
 
   const handleResolvePermission = (response: PermissionPromptResponse) => {
     const active = activePermissionEntryRef.current;
-    if (!active || active.request.id !== pendingPermission?.id) return;
+    if (!active || active.request !== pendingPermission) return;
     activePermissionEntryRef.current = null;
     active?.cleanup?.();
     const next = permissionQueueRef.current.shift() ?? null;
@@ -2404,7 +2516,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             setDefaultModel(result.defaultModel);
             setDefaultEffort(result.defaultReasoningEffort);
           }
-          setModelStatusNote("salvo em .devx/config.toml");
+          if (modeRef.current === "compose") setModelStatusNote("salvo em ~/.devx/config.toml");
         })
         .catch(() => {
           if (version === saveVersion.current)
@@ -2516,12 +2628,12 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           </Box>
           <Box flexShrink={0}>
             <Text color="yellow" bold>
-              ⚡ {formatAiCreditsBadge(sessionUsage)}
+              [Ctrl+Y] Piloto:{autopilotEnabled ? "on" : "off"} · ⚡ {formatAiCreditsBadge(sessionUsage)}
             </Text>
           </Box>
         </Box>
         <Text dimColor wrap="truncate-end">
-          Confirmação de permissão (política de segurança do devx)
+          {pendingPermission.managedApprovalRequired ? "Confirmação humana obrigatória" : "Confirmação de permissão"}
         </Text>
         <Box
           flexDirection="column"
@@ -2533,6 +2645,11 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             modalInput={modalInput}
             request={pendingPermission}
             onResolve={handleResolvePermission}
+            onEnableAutopilot={() => {
+              if (activePermissionEntryRef.current?.request === pendingPermission) {
+                setAutopilotStateRef.current(true);
+              }
+            }}
           />
         </Box>
       </Box>
@@ -2551,7 +2668,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           </Box>
           <Box flexShrink={0}>
             <Text color="yellow" bold>
-              ⚡ {formatAiCreditsBadge(sessionUsage)}
+              [Ctrl+Y] Piloto:{autopilotEnabled ? "on" : "off"} · ⚡ {formatAiCreditsBadge(sessionUsage)}
             </Text>
           </Box>
         </Box>
@@ -2586,7 +2703,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           </Box>
           <Box flexShrink={0}>
             <Text color="yellow" bold>
-              ⚡ {formatAiCreditsBadge(sessionUsage)}
+              [Ctrl+Y] Piloto:{autopilotEnabled ? "on" : "off"} · ⚡ {formatAiCreditsBadge(sessionUsage)}
             </Text>
           </Box>
         </Box>
@@ -2621,7 +2738,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           </Box>
           <Box flexShrink={0}>
             <Text color="yellow" bold>
-              ⚡ {formatAiCreditsBadge(sessionUsage)}
+              [Ctrl+Y] Piloto:{autopilotEnabled ? "on" : "off"} · ⚡ {formatAiCreditsBadge(sessionUsage)}
             </Text>
           </Box>
         </Box>
@@ -2660,7 +2777,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           </Box>
           <Box flexShrink={0}>
             <Text color="yellow" bold>
-              ⚡ {formatAiCreditsBadge(sessionUsage)}
+              [Ctrl+Y] Piloto:{autopilotEnabled ? "on" : "off"} · ⚡ {formatAiCreditsBadge(sessionUsage)}
             </Text>
           </Box>
         </Box>
@@ -2710,6 +2827,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         budget={sessionBudget}
         attachmentsCount={viewingHistorySession ? (viewingHistorySession.attachments?.length ?? 0) : attachments.length}
         worktreeBranch={viewingHistorySession ? viewingHistorySession.worktree?.branch : worktreeBranch}
+        autopilotEnabled={autopilotEnabled}
       />
 
       {historyOpen && sessionStore ? (
@@ -2778,6 +2896,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
               fromStage={runController.current ? undefined : runOptions.fromStage}
               workingDirectory={runOptions.workingDirectory}
               hasHistory={Boolean(sessionStore)}
+              autopilotEnabled={autopilotEnabled}
+              autopilotNote={autopilotNote}
             />
           )}
         </Box>
@@ -2859,6 +2979,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             activeTab={activeTab}
             showDetails={showDetails}
             mouseEnabled={mouseEnabled}
+            autopilotEnabled={autopilotEnabled}
             hasHistory={Boolean(sessionStore)}
             historySession={
               viewingHistorySession

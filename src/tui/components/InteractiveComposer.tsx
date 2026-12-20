@@ -1,4 +1,5 @@
 import React from "react";
+import { useTerminalSize } from "../input.js";
 import { Box, Text } from "ink";
 import type { InterventionDelivery } from "../../core/types.js";
 
@@ -16,6 +17,7 @@ export interface InteractiveComposerProps {
   activeTab?: "feed" | "artifacts";
   showDetails?: boolean;
   mouseEnabled?: boolean;
+  autopilotEnabled?: boolean;
   hasHistory?: boolean;
   historySession?: {
     runId: string;
@@ -32,10 +34,15 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
   activeTab = "feed",
   showDetails = false,
   mouseEnabled = true,
+  autopilotEnabled = false,
   hasHistory = false,
   historySession = null,
 }) => {
   const isTyping = value.length > 0;
+  const { columns } = useTerminalSize();
+  const pilot = `[Ctrl+Y] Piloto:${autopilotEnabled ? "on" : "off"}`;
+  const mouse = `[Ctrl+T] Mouse:${mouseEnabled ? "on" : "off"}`;
+  const compact = (columns || 80) < (mode === "running" ? 125 : 165);
 
   if (mode === "finished") {
     if (!interactiveLoop) {
@@ -61,7 +68,7 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
             <Box flexShrink={0}>
               <Text dimColor>
                 {historySession?.resumableFromStage
-                  ? `[Ctrl+R] retomar (${historySession.resumableFromStage}) · [Ctrl+L] lista`
+                  ? `[Ctrl+R] retomar · [Ctrl+L] lista`
                   : "Enter inicia · [Ctrl+N] início · [Esc] sair"}
               </Text>
             </Box>
@@ -85,11 +92,9 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
           </Box>
         </Box>
         <Text dimColor wrap="truncate-end">
-          [Enter] {isTyping ? "Rodar" : "Abrir"} · [Ctrl+O] Agente
-          {historySession?.resumableFromStage ? " · [Ctrl+R] Retomar" : ""}
-          {hasHistory ? " · [Ctrl+L] Histórico" : ""} · [Ctrl+N] Início · [Esc] Sair
-          {hasArtifacts ? ` · [Tab] ${activeTab === "feed" ? "Artefatos" : "Atividade"}` : ""}
-          {` · [Ctrl+T] Mouse:${mouseEnabled ? "on" : "off"}`}
+          {compact
+            ? `${pilot}  ${mouse}  [Ctrl+N] Início  [Esc] Sair`
+            : `[Enter] ${isTyping ? "Rodar" : "Abrir"} · [Ctrl+O] Agente${historySession?.resumableFromStage ? " · [Ctrl+R] Retomar" : ""}${hasHistory ? " · [Ctrl+L] Histórico" : ""} · [Ctrl+N] Início · [Esc] Sair${hasArtifacts ? " · [Tab]" : ""} · ${pilot} · ${mouse}`}
         </Text>
       </Box>
     );
@@ -149,9 +154,9 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
       </Box>
 
       <Text dimColor wrap="truncate-end">
-        [Enter] {isTyping ? "Enviar" : "Abrir"} · [Ctrl+O] Agente · [Ctrl+D] {showDetails ? "Ocultar" : "Detalhes"} · [Ctrl+C] Sair
-        {hasArtifacts ? " · [Tab]" : ""}
-        {` · [Ctrl+T] Mouse:${mouseEnabled ? "on" : "off"}`}
+        {compact
+          ? `${pilot}  ${mouse}  [Ctrl+O] Agente  [Ctrl+C] Sair`
+          : `[Enter] ${isTyping ? "Enviar" : "Abrir"} · [Ctrl+O] Agente · [Ctrl+D] ${showDetails ? "Ocultar" : "Detalhes"} · [Ctrl+C] Sair${hasArtifacts ? " · [Tab]" : ""} · ${pilot} · ${mouse}`}
       </Text>
     </Box>
   );

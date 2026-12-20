@@ -70,6 +70,7 @@ export interface StageRunRequest {
     permissionHandler?: PermissionHandler;
     /** Política de permissões efetiva da execução (fallback quando permissionHandler não for fornecido). */
     permissionPolicy?: PermissionPolicyConfig;
+    isAutopilotEnabled?: () => boolean;
     /** Configuração opcional de sandbox nativo do SDK (`off`, `auto`, `required`). */
     sandboxConfig?: RuntimeSandboxConfig;
     /** True quando há handler interativo real (permissão/shell-auth) que pode aguardar resposta humana. */

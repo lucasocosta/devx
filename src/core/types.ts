@@ -388,9 +388,15 @@ export interface PermissionPromptRequest extends EventScopeMeta {
   sessionRuleLabel: string;
   details?: string[];
   managedApprovalRequired?: boolean;
+  noSession?: boolean;
 }
 
-export type PermissionPromptAction = "approve_once" | "approve_session" | "deny" | "abort";
+export type PermissionPromptAction =
+  | "approve_once"
+  | "approve_session"
+  | "approve_autopilot"
+  | "deny"
+  | "abort";
 
 export interface PermissionPromptResponse {
   action: PermissionPromptAction;

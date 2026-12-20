@@ -7,11 +7,14 @@ import {
   AgentDefinitionSchema,
   createHarness,
   LocalScriptExecutor,
+  GitWorktreeSandbox,
+  resolveRunAttachments,
   WorkflowStore,
   AgentRegistry,
   MockAgentRuntime,
   RESERVED_BUILTIN_WORKFLOW_IDS,
   SkillRegistry,
+  type StageRunRequest,
   ToolDefinitionSchema,
   WorkflowDefinitionSchema,
   WorkflowEngine,
@@ -357,6 +360,28 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
     expect(hook("bmad/scripts/checar-contrato.mjs", "review", { verdict: "pass", output: "VERDICT: patch" })).toBe(1);
   });
 
+  it.each(["superpowers", "bmad", "spec-kit"])("%s distingue NO_VCS e UNBORN e recusa bases inválidas", async dir => {
+    const cwd = await makeTempDir("devx-base-");
+    const script = path.join(REPO_ROOT, "examples", dir, "scripts/coletar-diff.mjs");
+    const run = (mode: string, baseline?: string) => spawnSync(process.execPath, [script, mode], {
+      cwd, encoding: "utf8", input: JSON.stringify({ artifacts: { baseline } }),
+    });
+    const semGit = run("baseline").stdout;
+    expect(run("diff", semGit).stdout).toContain("VCS: NO_VCS");
+    execFileSync("git", ["init", "-q"], { cwd });
+    const unborn = run("baseline").stdout;
+    expect(unborn).toContain("BASE_HEAD: UNBORN");
+    await writeFile(path.join(cwd, "novo.ts"), "início\n");
+    execFileSync("git", ["add", "novo.ts"], { cwd });
+    expect(run("diff", unborn).stdout).toContain("+início");
+    for (const base of [undefined, semGit, unborn.replace("UNBORN", "inválido"), unborn + "BASE_HEAD: UNBORN\n"]) {
+      const result = run("diff", base);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("Baseline");
+      expect(result.stdout).toBe("");
+    }
+  });
+
   it("coleta staged, unstaged e inventário com BASE igual a HEAD sem vazar nomes escapados nem exceder 256 KiB", async () => {
     const cwd = await makeTempDir("devx-diff-");
     const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
@@ -368,10 +393,16 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
     git("config", "diff.noprefix", "true");
     await writeFile(path.join(cwd, "app.ts"), "inicial\n");
     git("add", "app.ts");
-    expect(run("bmad", "diff")).toContain("+inicial");
+    expect(run("bmad", "diff", run("bmad", "baseline"))).toContain("+inicial");
     git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "init");
     await writeFile(path.join(cwd, "prévio.ts"), "anterior");
     const base = run("bmad", "baseline");
+    const invalid = base.replace(/^BASE_HEAD: .+$/m, "BASE_HEAD: " + "0".repeat(40));
+    const missing = spawnSync(process.execPath, [script("bmad"), "diff"], {
+      cwd, encoding: "utf8", input: JSON.stringify({ artifacts: { baseline: invalid } }),
+    });
+    expect(missing.status).toBe(1);
+    expect(missing.stderr).toContain("commit de origem");
     await mkdir(path.join(cwd, "á"));
     await mkdir(path.join(cwd, ".devx"));
     for (const name of ["á/.env.local", ".devx/log", "segredo.key", "credentials.json"]) {
@@ -432,7 +463,7 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
     expect(gates).toEqual(cause === "bad_plan" ? [] : [cause]);
   });
 
-  it("exercita scripts reais (coletar-diff e hooks), lentes paralelas e roteamento por veredito nos exemplos v2.0.0", async () => {
+  it.each([false, true])("exercita scripts reais, lentes e correções nos três exemplos (worktree=%s)", async worktree => {
     const homeDir = await makeTempDir("devx-examples-real-home-");
     const workingDirectory = await makeTempDir("devx-examples-real-git-");
 
@@ -462,9 +493,9 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
           ].join("\n"),
         },
         implementar: async (req) => {
-          await writeFile(path.join(workingDirectory, "app.ts"), `export const x = ${req.attempt + 1};\n`, "utf8");
-          await writeFile(path.join(workingDirectory, "novo.ts"), "export const ok = true;\n", "utf8");
-          await writeFile(path.join(workingDirectory, ".env"), "SECRET_TOKEN=nao_vazar\n", "utf8");
+          await writeFile(path.join(req.sandbox.workingDirectory, "app.ts"), `export const x = ${req.attempt + 1};\n`, "utf8");
+          await writeFile(path.join(req.sandbox.workingDirectory, "novo.ts"), "export const ok = true;\n", "utf8");
+          await writeFile(path.join(req.sandbox.workingDirectory, ".env"), "SECRET_TOKEN=nao_vazar\n", "utf8");
           return {
             output: "## Baseline\ngit\n## Alterações\napp.ts\n## Progresso\nT1\n## Verificação\nOK\n## Desvios\nNenhum",
           };
@@ -493,6 +524,7 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
       workingDirectory,
       homeDir,
       runtime: bmadRuntime,
+      sandbox: worktree ? new GitWorktreeSandbox({ homeDir, runSlug: "bmad" }) : undefined,
       scriptExecutor: new LocalScriptExecutor(),
     });
     const bmadState = await bmadHarness.engine.run({
@@ -513,8 +545,23 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
     expect(bmadState.artifacts.diff_evidencia).toContain("novo.ts");
     expect(bmadState.artifacts.diff_evidencia).not.toContain("SECRET_TOKEN=nao_vazar");
     expect(bmadState.artifacts.diff_evidencia).toContain(".env");
+    const diff = bmadState.artifacts.diff_evidencia!;
+    if (worktree) {
+      expect(diff.match(/\+export const ok = true;/g)).toHaveLength(1);
+      expect(diff).not.toContain("+export const x = 2;");
+      expect(diff).toContain("Novos não rastreados: 0");
+    } else {
+      expect(diff).toContain('## Arquivos Novos\n\n- "novo.ts"');
+      expect(diff).not.toContain("+export const ok = true;");
+    }
     const bmadImplRuns = bmadState.stageResults.filter((r) => r.stageId === "implementar");
     expect(bmadImplRuns.map((r) => r.sessionMode)).toEqual(["fresh", "resumed"]);
+
+    // Cria o arquivo só na primeira tentativa. O diff final precisa sobreviver ao retorno.
+    const criarArquivo = async (req: StageRunRequest) => {
+      if (req.attempt === 1) await writeFile(path.join(req.sandbox.workingDirectory, "entrega.ts"), "export const entrega = 1;\n");
+      return { output: (req.captureSections ?? []).join("\n") };
+    };
 
     // 2) Superpowers: revisar VERDICT: fix -> volta para implementar (reuse_session) -> VERDICT: pass -> entregar
     let spRevCalls = 0;
@@ -526,9 +573,7 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
         planejar: {
           output: "## Objetivo\nO\n## Restrições globais\nR\n## Tarefas\nT\n## Foco da revisão\nF",
         },
-        implementar: {
-          output: "## Alterações\nA\n## Evidências\nE\n## Decisões\nD\n## Pendências\nNenhuma",
-        },
+        implementar: criarArquivo,
         "verificar#1/verify-and-test/test#1": { output: "STATUS: PASS" },
         "verificar#2/verify-and-test/test#1": { output: "STATUS: PASS" },
         revisar: async () => {
@@ -549,18 +594,25 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
       workingDirectory,
       homeDir,
       runtime: spRuntime,
+      sandbox: worktree ? new GitWorktreeSandbox({ homeDir, runSlug: "sp" }) : undefined,
       scriptExecutor: new LocalScriptExecutor(),
     });
     const spState = await spHarness.engine.run({
       permissions: { mode: "approve-all" },
       workingDirectory,
       task: "Testar Superpowers v2 real",
+      attachments: await resolveRunAttachments(["app.ts"], workingDirectory),
       includeOptionalStages: ["revisar-desenho"],
       workflowId: "superpowers-devx",
       autoApprove: true,
     });
-    expect(spState.status).toBe("completed");
+    expect(spState.status, spState.stageResults.at(-1)?.error).toBe("completed");
+    expect(spState.artifacts.diff_evidencia).toContain(worktree ? "+export const entrega = 1;" : "entrega.ts");
     expect(spState.stageResults.slice(0, 4).map(r => r.stageId)).toEqual(["desenhar", "revisar-desenho", "aprovar-desenho", "planejar"]);
+    expect(spRuntime.calls.find(c => c.stageId === "desenhar")?.attachments).toHaveLength(1);
+    const designReview = spRuntime.calls.find(c => c.stageId === "revisar-desenho")!;
+    expect(designReview.attachments).toBeUndefined();
+    expect(designReview.prompt).toContain("rascunho.md");
     expect(spRevCalls).toBe(2);
     expect(spState.stageResults.filter((r) => r.stageId === "implementar").map((r) => r.sessionMode)).toEqual([
       "fresh",
@@ -583,9 +635,7 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
         checklist: {
           output: "## Checklist\n- [ ] CHK001 Verificar requisito\n## Decisões do Revisor\nWAIVER: CHK001 | Aprovado pelo revisor",
         },
-        implementation: {
-          output: "## Alterações\nA\n## Progresso\nT001\n## Evidências\nOK",
-        },
+        implementation: criarArquivo,
         "verify#1/verify-and-test/test#1": { output: "STATUS: PASS" },
         "verify#2/verify-and-test/test#1": { output: "STATUS: PASS" },
         convergence: async () => {
@@ -603,6 +653,7 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
       workingDirectory,
       homeDir,
       runtime: skRuntime,
+      sandbox: worktree ? new GitWorktreeSandbox({ homeDir, runSlug: "sk" }) : undefined,
       scriptExecutor: new LocalScriptExecutor(),
     });
     const skState = await skHarness.engine.run({
@@ -613,11 +664,12 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
       autoApprove: true,
       includeOptionalStages: ["constitution", "clarify", "checklist", "analysis"],
     });
-    expect(skState.status).toBe("completed");
+    expect(skState.status, skState.stageResults.at(-1)?.error).toBe("completed");
+    expect(skState.artifacts.diff_evidencia).toContain(worktree ? "+export const entrega = 1;" : "entrega.ts");
     expect(skConvCalls).toBe(2);
     expect(skState.stageResults.filter((r) => r.stageId === "implementation").map((r) => r.sessionMode)).toEqual([
       "fresh",
       "resumed",
     ]);
-  });
+  }, 30000);
 });

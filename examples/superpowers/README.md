@@ -11,12 +11,33 @@ Requer Node.js 22+ e devx com o built-in verify-and-test. Instale esta pasta com
 `devx run "Descreva a mudança" -w superpowers-devx`.
 Para atualizar a instalação após editar a origem: `devx workflow update superpowers-devx`.
 Não há roteamento automático, serviços remotos ou configuração privada obrigatória.
-Escolha/crie o worktree e entre nele ANTES de iniciar a execução: o cwd permanece
-fixo. Scripts são localizados no pacote e executados no projeto alvo.
 
 Desenhar (`ask_user`) → revisar-desenho (opcional, `[stages.on]`) → aprovar-desenho (candidato gerado por script) → planejar (`on_fail = desenhar`) → capturar-baseline (`script`) → implementar (`reuse_session`) → verificar (sub-workflow) → coletar-diff (`script` pós-testes) → revisar (`[stages.on]`: `pass`/`fix`/`decidir` com `gate_allow_skip = false`) → entregar. A revisão opcional pode ser ativada com `--run-optional revisar-desenho` ou pulada com `--skip-optional revisar-desenho`; padrão `skip`.
 
 Dúvidas do desenho são resolvidas diretamente na mesma sessão via `ask_user` (persistidas em `{{user_inputs}}`), sem gastar tentativas de erro. Em `revisar`, bloqueantes objetivos (`VERDICT: fix`) voltam automaticamente para `implementar` (que tenta retomar sua sessão preservando progresso e a baseline inicial), enquanto dilemas (`VERDICT: decidir`) abrem um gate humano obrigatório (`gate_allow_skip = false`). O diff rastreado da árvore atual com inventário de arquivos novos e alterações do tester é coletado por `scripts/coletar-diff.mjs` e entregue ao revisor somente leitura. Hooks bloqueiam planejamento com decisões abertas e entrega sem `STATUS: PASS` nos testes ou com `VERDICT: fix` na revisão.
+
+## Permissões e custo
+
+O primeiro pedido de autorização de script ocorre em `aprovar-desenho`. O pacote usa `scripts/conferir-contrato.mjs` para preparar o candidato e conferir desenho, testes e entrega nos hooks. A revisão opcional do desenho recebe o rascunho sem anexos, respostas anteriores ou contexto automático. O coletor `scripts/coletar-diff.mjs` registra a base e gera evidência após os testes. Scripts e hooks são resolvidos no pacote e executados no diretório de trabalho do projeto. O mock padrão simula essas ações.
+
+Na execução real, revise o código antes de confirmar em `--permissions ask` (padrão). Para automatizar após auditoria, configure `mode = "rules"` em `[permissions]` de `~/.devx/config.toml` com `allow_scripts` restrito ou `trusted_workflows` para IDs integralmente confiáveis. Revise as regras após atualizar o pacote. A política local é ignorada. Escrita e shell exigem autorização própria. Com `-y` ou sem TTY, ações sem autorização prévia são recusadas. Gates obrigatórios continuam exigindo decisão humana.
+
+Defina o orçamento conforme o projeto com `--max-credits` e `--max-calls` ou `[budget]` em `config.toml`. Cada flag substitui o limite correspondente. O teto de passos do motor continua independente.
+
+## Execução em worktree Git
+
+Na raiz limpa do repositório com HEAD válido, confira `.gitignore` e execute
+
+```sh
+devx doctor --worktree -w superpowers-devx
+devx run "Descreva a mudança" -w superpowers-devx --worktree
+```
+
+Deixe a branch e os commits sob controle do devx. O motor registra checkpoints por etapa raiz. Nos gates, compare o diff da etapa com o acumulado. Revisar com reversão restaura apenas a etapa corrente ou todo o bloco `parallel`. Reverter a revisão preserva a implementação anterior e pode manter a memória de `reuse_session`. Em falha, a worktree fica disponível para `devx resume <runId>`. Confira arquivos e testes ao retomar.
+
+**Antes de aplicar**, use `devx worktree list` e `devx worktree diff <runId>`. O filtro do coletor protege apenas o relatório. Os checkpoints usam `git add -A` e `apply` aplica o patch integral, inclusive arquivos rastreados e novos não ignorados como `.devx/specs/`. Evite segredos. Os arquivos novos já incluídos em checkpoints aparecem no patch do coletor. Os ainda não rastreados aparecem por nome. Se a baseline estiver inválida ou o Git mudar de disponibilidade, confira a origem e restaure a base correta antes de continuar.
+
+Na conclusão, escolha `keep` (padrão com `-y`), `apply` ou `discard`. Se mantiver a worktree, use depois `devx worktree apply <runId>` para aplicar ou `devx worktree discard <runId>` para descartar. Sem `--worktree`, o coletor continua ativo e `--track-changes` oferece rastreamento experimental do SDK.
 
 ## Inventário e perímetro
 
@@ -46,7 +67,7 @@ usa o caminho executing-plans e não reproduz todo o harness nem a variante cara
 
 ## Custo e adaptações
 
-O desenho é um rascunho até a aprovação após a revisão opcional. Rejeite com orientações para voltar ao desenho. Só a versão aprovada segue como `spec`. A rota Native é fixa. A integração e a limpeza ficam para decisão posterior.
+O desenho é um rascunho até a aprovação após a revisão opcional. Rejeite com orientações para voltar ao desenho. Só a versão aprovada segue como `spec`. A rota Native é fixa. O agente deixa integração e limpeza para decisão humana na finalização ou depois dela.
 
 São 9 etapas raiz por padrão e 10 com revisão do desenho. Com o tester filho, o percurso custa 10 ou 11 dos 20 passos. Cada volta por `fix` custa mais 5 passos. Sem outros retornos cabem duas voltas no padrão e uma com revisão do desenho.
 

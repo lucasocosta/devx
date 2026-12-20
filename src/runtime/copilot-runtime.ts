@@ -564,6 +564,7 @@ export function buildCopilotSessionOptions(
   }
 
   const fallbackPolicyHandler = createSdkPermissionHandler({
+    isAutopilotEnabled: request.isAutopilotEnabled,
     policy: resolvePermissionPolicy(
       request.permissionPolicy,
       request.sandbox.workingDirectory,

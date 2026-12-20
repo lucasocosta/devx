@@ -439,6 +439,7 @@ export function buildCopilotSessionOptions(request, options = {}) {
         };
     }
     const fallbackPolicyHandler = createSdkPermissionHandler({
+        isAutopilotEnabled: request.isAutopilotEnabled,
         policy: resolvePermissionPolicy(request.permissionPolicy, request.sandbox.workingDirectory, "ask"),
         memory: new PermissionSessionMemory(),
         context: {

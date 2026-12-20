@@ -100,6 +100,20 @@ command = ["node", "-e", "console.log('pre-ok')"]
     expect(cliDetail).toContain("Decisões de permissão (2):");
     expect(cliDetail).toContain("aprovada nesta sessão");
 
+    const automatic = await engine.run({
+      task: "Autorizar apenas os recursos locais",
+      workingDirectory: projectDir,
+      workflowId: "script-trust",
+      permissions: { mode: "ask" },
+      isAutopilotEnabled: () => true,
+      permissionHandler: () => ({ action: "abort" }),
+    });
+    expect(automatic.status).toBe("completed");
+    expect((await sessionStore.get(automatic.runId))?.permissionDecisions).toMatchObject([
+      { category: "hook", reason: "piloto automático" },
+      { category: "script", reason: "piloto automático" },
+    ]);
+
     // 3. Abort no prompt de permissão aborta execução imediatamente
     const abortedState = await engine.run({
       task: "Abortar no prompt",

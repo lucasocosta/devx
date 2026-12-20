@@ -12,6 +12,8 @@ export interface ResolvedPermissionPolicy {
     allowScripts: string[];
     trustedWorkflows: string[];
 }
+export declare function hasConfiguredPermissionRules(policy: Pick<ResolvedPermissionPolicy, "allowRead" | "allowWrite" | "allowShell" | "allowUrl" | "allowMcp" | "allowScripts" | "trustedWorkflows">): boolean;
+export declare function resolveFallbackPermissionMode(policy: ResolvedPermissionPolicy): PermissionPolicyMode;
 export declare function resolvePermissionPolicy(config: PermissionPolicyConfig | undefined, workingDirectory: string, defaultMode?: PermissionPolicyMode): ResolvedPermissionPolicy;
 export declare function resolveSandboxConfig(config: PermissionPolicyConfig | undefined, overrideMode?: SandboxMode): RuntimeSandboxConfig;
 /** Per-run values stay in memory only. Filter before truncating or normalizing. */
@@ -70,6 +72,7 @@ export interface EvaluatePermissionInput {
     };
     interactive: boolean;
     handler?: PermissionPromptHandler;
+    isAutopilotEnabled?: () => boolean;
     signal?: AbortSignal;
     onPromptRequested?: (request: PermissionPromptRequest) => void;
     onDecisionRecorded?: (record: PermissionDecisionRecord) => void;
@@ -90,6 +93,7 @@ export declare function createSdkPermissionHandler(options: {
     context: EvaluatePermissionInput["context"];
     interactive: boolean;
     handler?: PermissionPromptHandler;
+    isAutopilotEnabled?: () => boolean;
     signal?: AbortSignal;
     onPromptRequested?: (request: PermissionPromptRequest) => void;
     onDecisionRecorded?: (record: PermissionDecisionRecord) => void;

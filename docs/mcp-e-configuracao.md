@@ -1,15 +1,15 @@
 # Configuração Geral e Servidores MCP
 
-O `devx` lê configurações em **dois níveis** (mesclados automaticamente, com prioridade para o projeto):
+O `devx` lê configurações em **dois níveis**:
 
-1. **Global do usuário**: `~/.devx/config.toml`
-2. **Local do projeto**: `<repositório>/.devx/config.toml`
+1. **Global do usuário**: `~/.devx/config.toml` (preferências pessoais: `default_model`, `default_reasoning_effort`, `[agent_models]`, `[agent_efforts]`, `[permissions]`, `[sandbox].worktree_finalize`, além de padrões de `[mcp_servers]`, `[budget]`, `[context]`)
+2. **Local do projeto**: `<repositório>/.devx/config.toml` (configurações compartilháveis do projeto: `[project_context]`, `[mcp_servers]`, `[budget]`, `[context]`, `[sandbox].track_file_changes`)
 
-Servidores MCP são declarados na seção `[mcp_servers.<id>]` em `~/.devx/config.toml` (global) ou `<repositório>/.devx/config.toml` (por projeto). O projeto configura os servidores apenas pelo `config.toml`. Workflows instalados fazem referência a eles por ID. Preferências de modelo e esforço por ID também valem para agentes privados homônimos.
+Servidores MCP são declarados na seção `[mcp_servers.<id>]` em `~/.devx/config.toml` (global) ou `<repositório>/.devx/config.toml` (por projeto). O projeto configura os servidores apenas pelo `config.toml`. Workflows instalados fazem referência a eles por ID. Preferências de modelo e esforço são exclusivas de `~/.devx/config.toml` (chaves locais legadas em `.devx/config.toml` são ignoradas com aviso no `devx doctor`) e também valem para agentes privados homônimos.
 
 ---
 
-## 1. Modelos e Nível de Raciocínio (`config.toml`)
+## 1. Modelos e Nível de Raciocínio (`~/.devx/config.toml`)
 
 ```toml
 default_model = "claude-sonnet-4.5"
@@ -30,16 +30,16 @@ tester = "low"
 
 ### Comandos rápidos da CLI
 ```bash
-devx models                          # lista modelos disponíveis na conta Copilot + config atual
-devx models set claude-sonnet-4.5    # salva default_model em .devx/config.toml
-devx models set planner=gpt-5.4      # define modelo específico para um agente
-devx models reset [agente]           # remove override local e herda ~/.devx/config.toml
-devx models effort high              # salva default_reasoning_effort
-devx models effort planner=xhigh     # define effort para um agente
-devx models effort reset [agente]    # remove override local de effort
+devx models                          # lista modelos disponíveis na conta Copilot + config global
+devx models set claude-sonnet-4.5    # salva default_model em ~/.devx/config.toml
+devx models set planner=gpt-5.4      # define modelo global específico para um agente
+devx models reset [agente]           # remove modelo global configurado
+devx models effort high              # salva default_reasoning_effort em ~/.devx/config.toml
+devx models effort planner=xhigh     # define esforço global para um agente
+devx models effort reset [agente]    # remove esforço global configurado
 ```
 
-> Na TUI, pressione **`Ctrl+P`** para escolher modelo e effort interativamente. Salvar modelo ou effort em `.devx/config.toml` **preserva os valores** de todos os seus `[mcp_servers.*]` e placeholders `${VAR}`.
+> Na TUI, pressione **`Ctrl+P`** para escolher modelo e esforço. Pressione **Enter** para salvar ou **Espaço** para aplicar só na próxima execução. Salvar modelo ou esforço em `~/.devx/config.toml` **preserva integralmente** `[sandbox]`, `[permissions]`, `[budget]`, `[context]`, `[mcp_servers.*]` e placeholders `${VAR}`.
 
 ### Variáveis de ambiente da CLI
 - `DEVX_STAGE_TIMEOUT_MS`: tempo limite (em milissegundos) de espera por etapa no Copilot SDK (padrão: `600000` = 10 minutos).
@@ -201,6 +201,19 @@ sandbox_mcp_servers = true
 - **`ask` (padrão seguro na CLI/TUI real):** aprova automaticamente leitura dentro do diretório do projeto e pede confirmação interativa (`[a]` uma vez, `[s]` sempre nesta sessão, `[n]` negar, `[q]` abortar) para escrita, shell, rede/URL, MCP, scripts, hooks e ferramentas customizadas.
 - **`rules`:** aprova automaticamente o que casar com as allowlists (`allow_read`, `allow_write`, `allow_shell`, `allow_url`, `allow_mcp`, `allow_scripts`, `trusted_workflows`) e pergunta (ou nega se não interativo) no restante.
 - **`approve-all` (ou atalho `--allow-all`):** modo permissivo explícito para CI ou ambientes confiáveis.
+
+### Piloto automático na TUI (`Ctrl+Y`, `/piloto` e `[p]`)
+
+Durante uma sessão interativa da TUI, você pode ligar ou desligar o **Piloto automático** a qualquer momento — sem gravar nem modificar `~/.devx/config.toml`:
+- **`Ctrl+Y`** alterna o piloto na tela inicial, durante a execução, nas abas de atividade e artefatos, no histórico e nos diálogos. Durante a autenticação de shell, o atalho é ignorado para proteger a entrada mascarada.
+- **`/piloto`**, **`/piloto on`**, **`/piloto off`** (e aliases **`/autopilot`**, **`/autopilot on`**, **`/autopilot off`**): funciona no composer inicial e no composer durante a execução (sem enviar como orientação ao agente).
+- **`[p]` no prompt de permissão**: ativa o Piloto automático e aprova os pedidos elegíveis. Os pedidos que exigem confirmação humana não oferecem essa opção e continuam na fila na ordem original.
+- Para examinar comandos ou detalhes longos antes de aprovar, use **PgUp** e **PgDn**. O rodapé indica a página atual e o total.
+
+**Limites garantidos pelo Piloto automático:**
+- Libera **somente permissões** (ferramentas do agente e confiança local de `scripts`, `hooks`, `custom_tools` e `MCP`), registrando `"piloto automático"` na auditoria da sessão (ações com `managedApprovalRequired` continuam exigindo confirmação explícita).
+- **Nunca pula ou viola:** gates de aprovação (`gate = "approval"` e `gate_allow_skip = false`), blocos `parallel` (`readOnlyStrict`), perguntas humanas (`ask_user` / `elicitation`), autenticação de shell (`ShellAuthPrompt`) nem a finalização de `--worktree`.
+- Ao desligar o Piloto automático durante a execução (mesmo se a sessão iniciou com `--allow-all`), o motor retoma o modo original `ask` ou `rules`. Se a sessão começou em `approve-all`, usa `rules` quando houver regras (inclusive `allow_read = []`) e `ask` nos demais casos.
 
 **Precedência e regras de segurança:**
 - As flags da CLI prevalecem sobre `~/.devx/config.toml`. O padrão é `ask` em execuções reais. A seção `[permissions]` local é ignorada integralmente para impedir que o repositório se autorize ou desative o sandbox.

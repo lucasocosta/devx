@@ -13,6 +13,7 @@ export interface InteractiveComposerProps {
     activeTab?: "feed" | "artifacts";
     showDetails?: boolean;
     mouseEnabled?: boolean;
+    autopilotEnabled?: boolean;
     hasHistory?: boolean;
     historySession?: {
         runId: string;

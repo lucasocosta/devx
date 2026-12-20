@@ -13,6 +13,7 @@ export interface PermissionPromptProps {
   request: PermissionPromptRequest;
   modalInput?: ModalInput;
   onResolve: (response: PermissionPromptResponse) => void;
+  onEnableAutopilot?: () => void;
 }
 
 interface PermissionOption {
@@ -26,12 +27,13 @@ export const PermissionPrompt: React.FC<PermissionPromptProps> = ({
   request,
   modalInput,
   onResolve,
+  onEnableAutopilot,
 }) => {
   const options = useMemo<PermissionOption[]>(() => {
     const list: PermissionOption[] = [
       { key: "a", action: "approve_once", label: "[a] Aprovar uma vez", color: "green" },
     ];
-    if (!request.managedApprovalRequired) {
+    if (!request.managedApprovalRequired && !request.noSession) {
       list.push({
         key: "s",
         action: "approve_session",
@@ -39,12 +41,20 @@ export const PermissionPrompt: React.FC<PermissionPromptProps> = ({
         color: "cyan",
       });
     }
+    if (!request.managedApprovalRequired && onEnableAutopilot) {
+      list.push({
+        key: "p",
+        action: "approve_autopilot",
+        label: "[p] Piloto automático (aprovar permissões nesta sessão)",
+        color: "yellow",
+      });
+    }
     list.push(
       { key: "n", action: "deny", label: "[n] Negar", color: "yellow" },
       { key: "q", action: "abort", label: "[q] Abortar execução", color: "red" },
     );
     return list;
-  }, [request.managedApprovalRequired, request.sessionRuleLabel]);
+  }, [onEnableAutopilot, request.noSession, request.managedApprovalRequired, request.sessionRuleLabel]);
 
   const [selectedIndex, setSelectedIndex] = useState(0);
   const selectedRef = useRef(0);
@@ -53,6 +63,8 @@ export const PermissionPrompt: React.FC<PermissionPromptProps> = ({
   optionsRef.current = options;
   const onResolveRef = useRef(onResolve);
   onResolveRef.current = onResolve;
+  const onEnableAutopilotRef = useRef(onEnableAutopilot);
+  onEnableAutopilotRef.current = onEnableAutopilot;
 
   useLayoutEffect(() => {
     setSelectedIndex(0);
@@ -61,16 +73,14 @@ export const PermissionPrompt: React.FC<PermissionPromptProps> = ({
 
   const { columns } = useTerminalSize();
   const width = Math.max(24, (columns || 80) - 8);
-  const summaryLines = useMemo(
-    () => wrapAnsi(request.summary, width, { hard: true, trim: false }).split("\n").slice(0, 3),
-    [request.summary, width],
-  );
-  const detailLines = useMemo(() => {
-    if (!request.details?.length) return [];
-    return request.details
-      .flatMap((line) => wrapAnsi(line, width, { hard: true, trim: false }).split("\n"))
-      .slice(0, 3);
-  }, [request.details, width]);
+  const lines = useMemo(() => [request.summary, ...(request.details ?? [])].flatMap(
+    (text, index) => wrapAnsi(text, width, { hard: true, trim: false }).split("\n")
+      .map(line => ({ line, detail: index > 0 })),
+  ), [request.summary, request.details, width]);
+  const pageSize = 6;
+  const [page, setPage] = useState(0);
+  const pageCount = Math.ceil(lines.length / pageSize);
+  useLayoutEffect(() => setPage(0), [request.id, width]);
 
   const handleInput = useCallback(
     (
@@ -78,6 +88,8 @@ export const PermissionPrompt: React.FC<PermissionPromptProps> = ({
       key: {
         escape: boolean;
         return: boolean;
+        pageUp: boolean;
+        pageDown: boolean;
         upArrow: boolean;
         downArrow: boolean;
         ctrl: boolean;
@@ -88,8 +100,16 @@ export const PermissionPrompt: React.FC<PermissionPromptProps> = ({
         onResolveRef.current({ action: "abort" });
         return;
       }
+      if (key.ctrl && input.toLowerCase() === "y" && onEnableAutopilotRef.current) {
+        onEnableAutopilotRef.current();
+        return;
+      }
       if (!key.escape && (key.ctrl || key.meta)) return;
 
+      if (key.pageUp || key.pageDown) {
+        setPage(current => Math.max(0, Math.min(pageCount - 1, current + (key.pageUp ? -1 : 1))));
+        return;
+      }
       const currentOptions = optionsRef.current;
       if (key.upArrow) {
         selectedRef.current = (selectedRef.current + currentOptions.length - 1) % currentOptions.length;
@@ -107,16 +127,26 @@ export const PermissionPrompt: React.FC<PermissionPromptProps> = ({
       }
       if (key.return) {
         const chosen = currentOptions[selectedRef.current];
-        if (chosen) onResolveRef.current({ action: chosen.action });
+        if (chosen) {
+          if (chosen.action === "approve_autopilot" && onEnableAutopilotRef.current) {
+            onEnableAutopilotRef.current();
+          } else {
+            onResolveRef.current({ action: chosen.action });
+          }
+        }
         return;
       }
       const lower = input.toLowerCase();
       const matched = currentOptions.find((opt) => opt.key === lower);
       if (matched) {
-        onResolveRef.current({ action: matched.action });
+        if (matched.action === "approve_autopilot" && onEnableAutopilotRef.current) {
+          onEnableAutopilotRef.current();
+        } else {
+          onResolveRef.current({ action: matched.action });
+        }
       }
     },
-    [],
+    [pageCount],
   );
 
   useModalInput(handleInput, modalInput);
@@ -134,14 +164,9 @@ export const PermissionPrompt: React.FC<PermissionPromptProps> = ({
         </Box>
 
         <Box flexDirection="column" marginTop={1}>
-          {summaryLines.map((line, idx) => (
-            <Text key={`perm-sum-${idx}`} color="white" bold={idx === 0} wrap="truncate">
+          {lines.slice(page * pageSize, (page + 1) * pageSize).map(({ line, detail }, idx) => (
+            <Text key={idx} dimColor={detail} bold={!detail && idx === 0} wrap="truncate">
               {line || " "}
-            </Text>
-          ))}
-          {detailLines.map((line, idx) => (
-            <Text key={`perm-det-${idx}`} dimColor wrap="truncate">
-              {line}
             </Text>
           ))}
         </Box>
@@ -164,7 +189,10 @@ export const PermissionPrompt: React.FC<PermissionPromptProps> = ({
         </Box>
 
         <Box marginTop={1}>
-          <Text dimColor>[a/s/n/q] escolher · [↑/↓ + Enter] confirmar · [Esc] abortar</Text>
+          <Text dimColor wrap="truncate-end">
+            [{options.map(option => option.key).join("/")}]{" "}
+            {pageCount > 1 ? `[PgUp/PgDn] ${page + 1}/${pageCount}` : "escolher"} · [↑/↓ + Enter] · [Esc] abortar
+          </Text>
         </Box>
       </Box>
     </Box>

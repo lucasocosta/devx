@@ -2,6 +2,20 @@ import { lstatSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
+export function hasConfiguredPermissionRules(policy) {
+    return Boolean(policy.allowRead !== undefined ||
+        policy.allowWrite.length > 0 ||
+        policy.allowShell.length > 0 ||
+        policy.allowUrl.length > 0 ||
+        policy.allowMcp.length > 0 ||
+        policy.allowScripts.length > 0 ||
+        policy.trustedWorkflows.length > 0);
+}
+export function resolveFallbackPermissionMode(policy) {
+    if (policy.mode !== "approve-all")
+        return policy.mode;
+    return hasConfiguredPermissionRules(policy) ? "rules" : "ask";
+}
 export function resolvePermissionPolicy(config, workingDirectory, defaultMode = "ask") {
     return {
         mode: config?.mode ?? defaultMode,
@@ -396,12 +410,12 @@ export function describeSdkPermissionRequest(request, invocation, workingDirecto
         }
     }
 }
-function isApprovedByPolicyRules(policy, descriptor, workflowId) {
+function isApprovedByPolicyRules(policy, descriptor, workflowId, approveAllReason = "modo approve-all") {
     if (descriptor.managedApprovalRequired) {
         return { matched: false };
     }
     if (policy.mode === "approve-all") {
-        return { matched: true, reason: "modo approve-all" };
+        return { matched: true, reason: approveAllReason };
     }
     if (descriptor.requireOnce)
         return { matched: false };
@@ -464,9 +478,16 @@ function isApprovedByPolicyRules(policy, descriptor, workflowId) {
     }
 }
 export async function evaluatePermissionRequest(input) {
-    const { policy, memory, context, interactive, handler, signal } = input;
+    const { policy, memory, context, interactive, handler, isAutopilotEnabled, signal } = input;
     const descriptor = input.descriptor;
     signal?.throwIfAborted();
+    const autopilotActive = isAutopilotEnabled ? Boolean(isAutopilotEnabled()) : undefined;
+    const effectivePolicy = autopilotActive === undefined
+        ? policy
+        : {
+            ...policy,
+            mode: autopilotActive ? "approve-all" : resolveFallbackPermissionMode(policy),
+        };
     const key = createHash("sha256").update(JSON.stringify([context.workflowId, descriptor.sessionRuleKey])).digest("hex");
     const requireOnce = descriptor.managedApprovalRequired || descriptor.requireOnce || descriptor.noSession;
     const label = sanitizePermissionText(descriptor.sessionRuleLabel, input.redact);
@@ -480,12 +501,12 @@ export async function evaluatePermissionRequest(input) {
         ...(context.scope ?? {}),
         category: descriptor.category,
         source: descriptor.source,
-        target: descriptor.target,
+        target: sanitizePermissionText(descriptor.target, input.redact),
         decision,
         ...(reason ? { reason } : {}),
     });
-    // 1. Verifica regras da política
-    const ruleCheck = isApprovedByPolicyRules(policy, descriptor, context.workflowId);
+    // 1. Verifica regras da política (incluindo Piloto automático dinâmico)
+    const ruleCheck = isApprovedByPolicyRules(effectivePolicy, descriptor, context.workflowId, autopilotActive ? "piloto automático" : "modo approve-all");
     if (ruleCheck.matched) {
         const record = buildRecord("approved_by_rule", ruleCheck.reason);
         input.onDecisionRecorded?.(record);
@@ -513,9 +534,11 @@ export async function evaluatePermissionRequest(input) {
     }
     // 3. Se não houver handler interativo (ex.: -y sem approve-all ou execução sem TTY), nega explicitamente!
     if (!interactive || !handler) {
-        const reason = policy.mode === "rules"
-            ? `Ação "${descriptor.summary}" não corresponde às regras configuradas em [permissions] e não há confirmação interativa disponível.`
-            : `Ação "${descriptor.summary}" requer confirmação (política "${policy.mode}"), mas a execução está em modo não interativo. Use --allow-all (--permissions approve-all) ou configure [permissions] em ~/.devx/config.toml.`;
+        const reason = descriptor.managedApprovalRequired
+            ? "Esta ação exige confirmação humana, mesmo com --allow-all. Execute em um terminal interativo sem -y."
+            : effectivePolicy.mode === "rules"
+                ? `Ação "${descriptor.summary}" não corresponde às regras configuradas em [permissions] e não há confirmação interativa disponível.`
+                : `Ação "${descriptor.summary}" requer confirmação (política "${effectivePolicy.mode}"), mas a execução está em modo não interativo. Use --allow-all (--permissions approve-all) ou configure [permissions] em ~/.devx/config.toml.`;
         const record = buildRecord("denied_non_interactive", reason);
         input.onDecisionRecorded?.(record);
         return {
@@ -539,15 +562,28 @@ export async function evaluatePermissionRequest(input) {
         category: descriptor.category,
         source: descriptor.source,
         summary: descriptor.summary,
-        target: descriptor.target,
+        target: sanitizePermissionText(descriptor.target, input.redact),
         sessionRuleKey: key,
         sessionRuleLabel: label,
         ...(descriptor.details && descriptor.details.length > 0 ? { details: descriptor.details } : {}),
-        ...(requireOnce ? { managedApprovalRequired: true } : {}),
+        ...(descriptor.managedApprovalRequired ? { managedApprovalRequired: true } : {}),
+        ...(requireOnce ? { noSession: true } : {}),
     };
     input.onPromptRequested?.(promptRequest);
     const response = await handler(promptRequest, signal);
     signal?.throwIfAborted();
+    if (response.action === "approve_autopilot" && !descriptor.managedApprovalRequired) {
+        const record = buildRecord("approved_by_rule", "piloto automático");
+        input.onDecisionRecorded?.(record);
+        return {
+            approved: true,
+            aborted: false,
+            decision: "approved_by_rule",
+            sdkResult: { kind: "approved" },
+            record,
+            reason: "piloto automático",
+        };
+    }
     if (response.action === "approve_session" && !requireOnce) {
         memory.remember(key);
         const record = buildRecord("approved_session", label);
@@ -607,6 +643,7 @@ export function createSdkPermissionHandler(options) {
             context: options.context,
             interactive: options.interactive,
             handler: options.handler,
+            isAutopilotEnabled: options.isAutopilotEnabled,
             signal: options.signal,
             onPromptRequested: options.onPromptRequested,
             onDecisionRecorded: options.onDecisionRecorded,

@@ -34,4 +34,5 @@ export interface HarnessAppProps {
     onComplete?: (state: WorkflowRunState) => void;
     onError?: (error: Error) => void;
 }
+export declare function parseAutopilotCommand(raw: string): "toggle" | "on" | "off" | null;
 export declare const HarnessApp: React.FC<HarnessAppProps>;

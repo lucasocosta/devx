@@ -17,6 +17,7 @@ import {
   loadDevxConfig,
   resolveMcpServerForSdk,
   saveDevxConfig,
+  saveUserDevxConfig,
   type AgentDefinition,
   type AgentRuntime,
   type HarnessEvent,
@@ -184,7 +185,7 @@ X-Tenant = "acme"
       headers: { "X-Tenant": "acme" },
     });
 
-    // Salvar modelo/effort no projeto NÃO pode apagar [mcp_servers.github] nem expandir ${VAR}.
+    // Salvar MCP no projeto e modelo/effort no config global NÃO pode apagar [mcp_servers] nem expandir ${VAR}.
     await saveDevxConfig(projectDir, {
       mcp_servers: {
         crm: {
@@ -195,10 +196,13 @@ X-Tenant = "acme"
         },
       },
     });
-    await saveDevxConfig(projectDir, {
-      default_model: "gpt-5.4",
-      default_reasoning_effort: "high",
-    });
+    await saveUserDevxConfig(
+      {
+        default_model: "gpt-5.4",
+        default_reasoning_effort: "high",
+      },
+      homeDir,
+    );
 
     const rawSaved = await readFile(path.join(projectDir, ".devx", "config.toml"), "utf8");
     expect(rawSaved).toContain('Authorization = "Bearer ${CRM_TOKEN}"');

@@ -266,7 +266,7 @@ title = "Lente Cega (somente diff e código)"
 agent = "reviewer"
 skills = ["code-review", "entrega-revisao"]
 prompt_template = """
-Você é o REVISOR CEGO (sem acesso ao plano). Inspecione APENAS `diff_evidencia` e os arquivos do código diretamente tocados ou chamados. Trace ramos alcançáveis, erros, regressões, segurança e efeitos colaterais com localização e evidência concreta. Não invente achados.
+Você é o REVISOR CEGO (sem plano no prompt). Inspecione APENAS `diff_evidencia` e os arquivos do código diretamente tocados ou chamados. Trace ramos alcançáveis, erros, regressões, segurança e efeitos colaterais com localização e evidência concreta. Não invente achados.
 """
 
 [[stages.branches.inputs]]

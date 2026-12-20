@@ -112,12 +112,17 @@ prompt_template = "{{task}}"
       "utf8",
     );
 
+    await mkdir(path.join(tmpHome, ".devx"), { recursive: true });
+    await writeFile(
+      path.join(tmpHome, ".devx", "config.toml"),
+      `default_model = "modelo-inexistente-xyz"\n`,
+      "utf8",
+    );
+
     await mkdir(path.join(projectDir, ".devx"), { recursive: true });
     await writeFile(
       path.join(projectDir, ".devx", "config.toml"),
       `
-default_model = "modelo-inexistente-xyz"
-
 [mcp_servers.secret-http]
 type = "http"
 url = "https://mcp.example.test/api"
@@ -369,4 +374,25 @@ it("respeita PATH do servidor sem revelar o valor expandido", async () => {
     sourceEnv: { ...process.env, BIN: "SEGREDO_BIN" } });
   expect(report.checks.find(c => c.id === "mcp.local")?.status).toBe("ok");
   expect(JSON.stringify(report)).not.toContain("SEGREDO_BIN");
+});
+
+it("emite aviso amigável quando .devx/config.toml local define modelo ou esforço", async () => {
+  await mkdir(path.join(projectDir, ".devx"), { recursive: true });
+  await writeFile(
+    path.join(projectDir, ".devx", "config.toml"),
+    `default_model = "gpt-5.4"\n[agent_efforts]\nplanner = "high"\n`,
+    "utf8",
+  );
+  const harness = createHarness({ workingDirectory: projectDir, homeDir: tmpHome, mock: true });
+  const report = await runDoctor({
+    ...harness,
+    workingDirectory: projectDir,
+    homeDir: tmpHome,
+    mock: true,
+  });
+  const cfgCheck = report.checks.find((c) => c.id === "config.toml");
+  expect(cfgCheck?.status).toBe("warn");
+  expect(cfgCheck?.message).toContain("default_model");
+  expect(cfgCheck?.message).toContain("agent_efforts");
+  expect(cfgCheck?.hint).toContain("~/.devx/config.toml");
 });

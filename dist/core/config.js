@@ -96,12 +96,25 @@ export function resolveUserConfigPath(homeDir = os.homedir()) {
 export function resolveProjectConfigPath(workingDirectory) {
     return path.join(path.resolve(workingDirectory), ".devx", "config.toml");
 }
-async function readConfig(filePath) {
+const modelKeys = ["default_model", "default_reasoning_effort", "agent_models", "agent_efforts"];
+async function readConfig(filePath, ignoredLocalModelKeys) {
     try {
         const dir = path.dirname(filePath);
         const root = path.basename(dir) === ".devx" ? path.dirname(dir) : dir;
         const { text } = await readWorkspaceText(root, path.relative(root, filePath).split(path.sep).join("/"), 1024 * 1024);
-        return parseTomlString(text, DevxConfigSchema, filePath);
+        if (!ignoredLocalModelKeys)
+            return parseTomlString(text, DevxConfigSchema, filePath);
+        // Preferências legadas podem usar valores que o esquema atual já não aceita.
+        const projectSchema = z.preprocess(raw => {
+            const project = { ...raw };
+            for (const key of modelKeys) {
+                if (Object.hasOwn(project, key))
+                    ignoredLocalModelKeys.push(key);
+                delete project[key];
+            }
+            return project;
+        }, DevxConfigSchema);
+        return parseTomlString(text, projectSchema, filePath);
     }
     catch (error) {
         if (error.code === "ENOENT")
@@ -117,6 +130,7 @@ export async function loadDevxConfig(workingDirectory, homeDir = os.homedir()) {
     const projectConfigPath = resolveProjectConfigPath(workingDirectory);
     const loadedFrom = [];
     const mcpServerSources = {};
+    const ignoredLocalModelKeys = [];
     let merged = {
         agent_models: {},
         agent_efforts: {},
@@ -124,7 +138,8 @@ export async function loadDevxConfig(workingDirectory, homeDir = os.homedir()) {
     };
     const uniquePaths = Array.from(new Set([userConfigPath, projectConfigPath]));
     for (const cfgPath of uniquePaths) {
-        const parsed = await readConfig(cfgPath);
+        const isUserConfig = cfgPath === userConfigPath;
+        const parsed = await readConfig(cfgPath, isUserConfig ? undefined : ignoredLocalModelKeys);
         if (!parsed)
             continue;
         loadedFrom.push(cfgPath);
@@ -134,10 +149,7 @@ export async function loadDevxConfig(workingDirectory, homeDir = os.homedir()) {
             default_reasoning_effort: parsed.default_reasoning_effort ?? merged.default_reasoning_effort,
             agent_efforts: { ...merged.agent_efforts, ...parsed.agent_efforts },
             default_model: parsed.default_model ?? merged.default_model,
-            agent_models: {
-                ...merged.agent_models,
-                ...parsed.agent_models,
-            },
+            agent_models: { ...merged.agent_models, ...parsed.agent_models },
             // Replace each MCP server definition wholesale by ID so project overrides never mix global headers/env with local URL/command.
             mcp_servers: {
                 ...merged.mcp_servers,
@@ -168,11 +180,11 @@ export async function loadDevxConfig(workingDirectory, homeDir = os.homedir()) {
                 }
                 : {}),
             // Only the user's file may grant trust or change sandbox policy.
-            permissions: cfgPath === userConfigPath ? parsed.permissions : merged.permissions,
+            permissions: isUserConfig ? parsed.permissions : merged.permissions,
             // Only ~/.devx/config.toml may define worktree_finalize (project config cannot force apply/discard).
             ...(parsed.sandbox || merged.sandbox
                 ? {
-                    sandbox: cfgPath === userConfigPath
+                    sandbox: isUserConfig
                         ? { ...merged.sandbox, ...parsed.sandbox }
                         : {
                             ...merged.sandbox,
@@ -190,6 +202,7 @@ export async function loadDevxConfig(workingDirectory, homeDir = os.homedir()) {
         projectConfigPath,
         loadedFrom,
         mcpServerSources,
+        ...(ignoredLocalModelKeys.length > 0 ? { ignoredLocalModelKeys } : {}),
     };
 }
 function escapeTomlString(value) {
@@ -254,7 +267,7 @@ function serializeMcpServerToml(id, server) {
 export function serializeDevxConfigToml(config) {
     config = DevxConfigSchema.parse(config);
     const lines = [
-        "# Configuração local do devx (gerada automaticamente)",
+        "# Configuração do devx (gerada automaticamente)",
     ];
     if (config.default_model) {
         lines.push(`default_model = "${escapeTomlString(config.default_model)}"`);
@@ -359,9 +372,26 @@ export function serializeDevxConfigToml(config) {
             lines.push(`sandbox_mcp_servers = ${config.permissions.sandbox_mcp_servers}`);
         }
     }
+    if (config.sandbox) {
+        if (lines.length > 1)
+            lines.push("");
+        lines.push("[sandbox]");
+        if (config.sandbox.worktree_finalize !== undefined) {
+            lines.push(`worktree_finalize = "${config.sandbox.worktree_finalize}"`);
+        }
+        if (config.sandbox.track_file_changes !== undefined) {
+            lines.push(`track_file_changes = ${config.sandbox.track_file_changes}`);
+        }
+    }
     return `${lines.join("\n")}\n`;
 }
 const pendingWrites = new Map();
+/**
+ * Updates `~/.devx/config.toml` (global user config) cleanly.
+ */
+export async function saveUserDevxConfig(patch, homeDir = os.homedir()) {
+    return saveDevxConfig(homeDir, patch, resolveUserConfigPath(homeDir));
+}
 /**
  * Updates `<workingDirectory>/.devx/config.toml` (or `targetPath` when specified) cleanly.
  */
@@ -429,6 +459,7 @@ async function updateConfig(filePath, patch) {
         ...(current.budget ? { budget: current.budget } : {}),
         ...(current.context ? { context: current.context } : {}),
         ...(current.permissions ? { permissions: current.permissions } : {}),
+        ...(current.sandbox ? { sandbox: current.sandbox } : {}),
     });
     await mkdir(path.dirname(filePath), { recursive: true });
     const temporary = `${filePath}.${randomUUID()}.tmp`;

@@ -72,6 +72,8 @@ export interface WorkflowRunOptions {
     /** Anexos nativos (arquivo, diretório, seleção de linhas ou imagem) enviados às etapas agent. */
     attachments?: RunAttachment[];
     permissions?: PermissionPolicyConfig;
+    /** Callback dinâmico (ex.: toggle "Piloto automático" da TUI) para ativar/desativar aprovação automática de permissões em runtime. */
+    isAutopilotEnabled?: () => boolean;
     sandboxConfig?: RuntimeSandboxConfig;
     autoApprove?: boolean;
     maxTotalSteps?: number;

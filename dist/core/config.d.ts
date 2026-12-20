@@ -153,6 +153,7 @@ export interface LoadedDevxConfig {
     projectConfigPath: string;
     loadedFrom: string[];
     mcpServerSources: Record<string, string>;
+    ignoredLocalModelKeys?: string[];
 }
 export declare function resolveUserConfigPath(homeDir?: string): string;
 export declare function resolveProjectConfigPath(workingDirectory: string): string;
@@ -177,6 +178,13 @@ export interface SaveDevxConfigPatch {
      */
     mcp_servers?: Record<string, McpServerDefinition | null>;
 }
+/**
+ * Updates `~/.devx/config.toml` (global user config) cleanly.
+ */
+export declare function saveUserDevxConfig(patch: SaveDevxConfigPatch, homeDir?: string): Promise<{
+    filePath: string;
+    config: DevxConfig;
+}>;
 /**
  * Updates `<workingDirectory>/.devx/config.toml` (or `targetPath` when specified) cleanly.
  */

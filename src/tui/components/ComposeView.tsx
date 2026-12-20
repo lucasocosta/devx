@@ -185,6 +185,8 @@ export interface ComposeViewProps {
   fromStage?: string;
   workingDirectory?: string;
   hasHistory?: boolean;
+  autopilotEnabled?: boolean;
+  autopilotNote?: string | null;
 }
 
 export function resolveComposeMatchedWorkflow(
@@ -232,6 +234,8 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   fromStage,
   workingDirectory,
   hasHistory = false,
+  autopilotEnabled = false,
+  autopilotNote = null,
 }) => {
   const matchedWorkflow = resolveComposeMatchedWorkflow(
     availableWorkflows,
@@ -274,7 +278,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
     hasPreloadRow,
     isFullScreen,
   });
-  const shortFooter = columns && columns < (hasHistory ? 94 : 74);
+  const shortFooter = columns && columns < (hasHistory ? 98 : 82);
   const margin = stageViewport.compact ? 0 : 1;
   const totalStages = matchedWorkflow?.stages?.length ?? 0;
   const scrollArrow =
@@ -372,11 +376,20 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         <Box justifyContent="space-between" gap={2}>
           <Text wrap="truncate-end">
             Modelo: <Text bold color={selectedModel ? "magenta" : "white"}>
-              {selectedModel ?? "auto (padrão do agente/Copilot)"}{reasoningEffort ? ` (${reasoningEffort})` : ""}
+              {selectedModel ?? (shortFooter || modelStatusNote ? "auto" : "auto (padrão do agente/Copilot)")}{reasoningEffort ? ` (${reasoningEffort})` : ""}
             </Text>
-            {modelStatusNote ? <Text color="green"> · {modelStatusNote}</Text> : null}
+            {!shortFooter && !modelStatusNote && autopilotNote ? (
+              <Text color={autopilotEnabled ? "yellow" : "cyan"}> · {autopilotNote}</Text>
+            ) : null}
           </Text>
-          <Box flexShrink={0}><Text dimColor>[Ctrl+P] escolher modelo</Text></Box>
+          {modelStatusNote ? (
+            <Box flexShrink={0}>
+              <Text color={modelStatusNote.startsWith("falha") ? "red" : "green"}>{modelStatusNote}</Text>
+            </Box>
+          ) : null}
+          {!modelStatusNote || !shortFooter ? (
+            <Box flexShrink={0}><Text dimColor>[Ctrl+P] escolher modelo</Text></Box>
+          ) : null}
         </Box>
 
         <Box justifyContent="space-between" gap={2}>
@@ -461,7 +474,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         {Object.keys(agentModelOverrides).length > 0 ? (
           <Box marginTop={0}>
             <Text dimColor wrap="truncate-end">
-              Modelos por papel (.devx/config.toml):{" "}
+              Modelos por papel (~/.devx/config.toml):{" "}
               <Text color="magenta">
                 {Object.entries(agentModelOverrides)
                   .map(([agentId, modelId]) => `${agentId}=${modelId}`)
@@ -485,15 +498,21 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
 
       {/* Footer Keybindings */}
       <Box marginTop={margin} justifyContent="space-between" gap={2} paddingX={1}>
-        <Box gap={2} flexShrink={0}>
+        <Box gap={columns && columns < 114 ? 1 : 2} flexShrink={0}>
           <Text wrap="truncate-end">
-            <Text bold color="cyan">[Enter]</Text>{shortFooter ? null : <Text dimColor> Iniciar workflow</Text>}
+            <Text bold color="cyan">[Enter]</Text>{shortFooter ? null : <Text dimColor> Iniciar</Text>}
           </Text>
           <Text wrap="truncate-end">
             <Text bold color="cyan">[Tab]</Text>{shortFooter ? null : <Text dimColor> Workflow</Text>}
           </Text>
           <Text wrap="truncate-end">
             <Text bold color="magenta">[Ctrl+P]</Text>{shortFooter ? null : <Text dimColor> Modelo</Text>}
+          </Text>
+          <Text wrap="truncate-end">
+            <Text bold color={autopilotEnabled ? "yellow" : "cyan"}>[Ctrl+Y]</Text>
+            <Text color={autopilotEnabled ? "yellow" : undefined} dimColor={!autopilotEnabled}>
+              {autopilotEnabled ? " Piloto:on" : " Piloto:off"}
+            </Text>
           </Text>
           {hasHistory ? (
             <Text wrap="truncate-end">

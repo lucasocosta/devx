@@ -4,14 +4,15 @@ description: Executa plano com TDD, registro recuperável e diagnóstico por cau
 ---
 
 # Execução com evidências
-Execute as tarefas sequencialmente no cwd original; não delegue por tarefa.
+Execute as tarefas sequencialmente no diretório de trabalho da execução; não delegue por tarefa.
 Leia desenho e plano, confira conflitos entre interfaces e registre decisões.
 O desenho é autoridade; correções menores do plano exigem decisão documentada,
 razão e custo se errada. Mudança de escopo bloqueia implementação até nova aprovação.
 
 Antes de editar, verifique branch, HEAD, status e baseline da suíte no projeto alvo.
-Use isolamento já escolhido antes da execução. Não crie worktree esperando mudar
-o cwd do motor. Em main/master sem autorização explícita, crie branch no mesmo cwd.
+Com `--worktree`, mantenha a branch gerenciada pelo devx e deixe os checkpoints
+para o motor. Fora desse modo, em main/master sem autorização explícita para
+trabalhar na branch, crie uma branch no mesmo diretório.
 Não misture alterações preexistentes; não faça commits, push, merge ou limpeza sem
 a autorização aplicável ao projeto. Registre BASE e HEAD reais e arquivos alterados.
 

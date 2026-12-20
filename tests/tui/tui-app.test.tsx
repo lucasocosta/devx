@@ -394,7 +394,7 @@ describe("Ink + React TUI interactive harness tests", () => {
 
       const updatedCompose = await waitForFrame(
         () => app.lastFrame(),
-        (f) => f.includes("claude-sonnet-4.5") && f.includes("salvo em .devx/config.toml"),
+        (f) => f.includes("claude-sonnet-4.5") && f.includes("salvo em ~/.devx/config.toml"),
       );
       expect(updatedCompose).toContain("claude-sonnet-4.5");
       expect(savedModels).toEqual(["claude-sonnet-4.5"]);
@@ -527,12 +527,12 @@ it("volta imediatamente ao conteúdo anterior após rolar além do fim", async (
   }
 });
 
-it("restaura o modelo global após remover o padrão local", async () => {
+it("volta ao modo automático ao remover o modelo global", async () => {
   const { engine } = createHarness({ workingDirectory: process.cwd(), mock: true });
-  const save = vi.fn(async () => ({ defaultModel: "global" }));
+  const save = vi.fn(async () => ({ defaultModel: undefined }));
   const app = render(<HarnessApp engine={engine} runtimeName="mock" sandboxKind="local"
-    runOptions={{ workingDirectory: process.cwd(), defaultModel: "local" }}
-    availableModels={[{ id: "local", name: "Local" }]} onSaveDefaultModel={save} />);
+    runOptions={{ workingDirectory: process.cwd(), defaultModel: "global" }}
+    availableModels={[{ id: "global", name: "Global" }]} onSaveDefaultModel={save} />);
   try {
     await new Promise<void>((resolve) => setImmediate(resolve));
     app.stdin.write("\x10");
@@ -540,7 +540,7 @@ it("restaura o modelo global após remover o padrão local", async () => {
     await new Promise<void>((resolve) => setImmediate(resolve));
     app.stdin.write("\x1b[A");
     app.stdin.write("\r");
-    await waitForFrame(app.lastFrame, (f) => f.includes("Modelo: global"));
+    await waitForFrame(app.lastFrame, (f) => f.includes("Modelo: auto") && f.includes("salvo em ~/.devx/config.toml"));
     expect(save).toHaveBeenCalledWith(null);
   } finally {
     app.unmount();
@@ -550,7 +550,8 @@ it("restaura o modelo global após remover o padrão local", async () => {
 it("seleciona effort sem auto duplicado e avança com Enter em duas aprovações a 80x24", async () => {
   const runtime = new MockAgentRuntime({ scripts: { plan: { output: "界".repeat(900) + " FIM" } } });
   const { engine } = createHarness({ workingDirectory: process.cwd(), runtime });
-  const save = vi.fn(async () => {});
+  const saving = Promise.withResolvers<void>();
+  const save = vi.fn(() => saving.promise);
   const subscribe = vi.spyOn(engine, "subscribe");
   const app = render(<HarnessApp engine={engine} runtimeName="mock" sandboxKind="local" interactiveLoop fullScreen
     runOptions={{ workingDirectory: process.cwd(), workflowId: "feature" }}
@@ -583,8 +584,13 @@ it("seleciona effort sem auto duplicado e avança com Enter em duas aprovações
     const gate = await wait("[a/Enter] Aprovar");
     checkViewport(gate, 80, 24);
     expect(gate).toContain("0,015 AI credits");
+    saving.resolve();
+    app.stdin.write("\x19");
+    expect(await wait("Piloto:on")).toContain("[a/Enter] Aprovar");
     app.stdin.write("r");
     checkViewport(await wait("Enter envia · Esc cancela"), 80, 24);
+    app.stdin.write("\x19");
+    expect(await wait("Piloto:off")).toContain("Enter envia · Esc cancela");
     app.stdin.write("\x1b[");
     app.stdin.write("<0;8;");
     app.stdin.write("12Mtexto");

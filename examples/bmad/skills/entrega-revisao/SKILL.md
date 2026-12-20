@@ -7,7 +7,7 @@ allowed-tools: [view, grep, glob]
 
 # Revisão por evidências e triagem por causa
 
-Atue somente em leitura. A revisão acontece em duas lentes independentes (`lente-cega` sem acesso ao plano e `lente-cobertura` com plano, diff e testes) seguidas de `revisar` (triagem).
+Atue somente em leitura. A revisão acontece em duas lentes independentes (`lente-cega` sem o plano no prompt e `lente-cobertura` com plano, diff e testes) seguidas de `revisar` (triagem). O motor omite anexos e respostas anteriores nas duas lentes. O contexto do projeto e o disco continuam compartilhados em modo somente leitura. Não procure o plano em disco na lente cega.
 
 - **Lente cega**: leia apenas `diff_evidencia` e o código tocado/chamado. Trace ramos alcançáveis, fronteiras, erros e regressões sem viés do plano.
 - **Lente de cobertura**: compare `plan`, `diff_evidencia` e `test_report`, demonstrando regressões concretas ou lacunas reais de cobertura sem inventar achados.
