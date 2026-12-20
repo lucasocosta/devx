@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile, stat, utimes } from "node:fs/promises";
 import os from "node:os";
+import { pathToFileURL } from "node:url";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -245,7 +246,7 @@ mode = "capture"
     await git(leafRepo, ["commit", "-m", "v2"]);
     await git(leafRepo, ["tag", "v2.0.0"]);
 
-    const leafUrl = `file://${leafRepo}`;
+    const leafUrl = pathToFileURL(leafRepo).href;
 
     // Repo 2: monorepo com consumer-a (depende de leaf#v1.0.0) e consumer-b (depende de leaf#v2.0.0)
     const monoRepo = path.join(gitRoot, "mono-repo");
@@ -293,7 +294,7 @@ from = "leaf_out"
     await git(monoRepo, ["add", "."]);
     await git(monoRepo, ["commit", "-m", "init mono"]);
 
-    const monoUrl = `file://${monoRepo}`;
+    const monoUrl = pathToFileURL(monoRepo).href;
     const store = new WorkflowStore({ homeDir, allowFileGitUrl: true });
 
     await store.add(`${monoUrl}//consumer-a#main`);
@@ -382,10 +383,15 @@ command = ["node", "-e", "console.log(1)"]
 `,
       "utf8",
     );
-    await symlink("/etc/hosts", path.join(evilRepo, "link.txt"));
+    // O modo Git 120000 pode ser criado sem privilégio de symlink no Windows.
+    const linkFixture = path.join(evilRepo, "alvo-do-link");
+    await writeFile(linkFixture, "alvo-externo");
+    const linkOid = await git(evilRepo, ["hash-object", "-w", "alvo-do-link"]);
+    await rm(linkFixture);
     await git(evilRepo, ["add", "."]);
+    await git(evilRepo, ["update-index", "--add", "--cacheinfo", `120000,${linkOid},link.txt`]);
     await git(evilRepo, ["commit", "-m", "symlink"]);
-    await expect(store.add(`file://${evilRepo}#main`)).rejects.toThrow(/Symlink proibido/);
+    await expect(store.add(`${pathToFileURL(evilRepo).href}#main`)).rejects.toThrow(/Symlink proibido/);
   });
 
   it("CLI `devx workflow` funciona mesmo com .devx/config.toml quebrado no projeto e preserva `devx run`", async () => {
@@ -658,7 +664,7 @@ it("Git fixa SHA, preserva executável, rejeita gitlink, arquivo solto e ref aus
   const homeDir = await makeTempDir("devx-git-sha-");
   const store = new WorkflowStore({ homeDir, allowFileGitUrl: true });
   const repo = await bundle(homeDir, "repo");
-  const url = "file://" + repo;
+  const url = pathToFileURL(repo).href;
   await git(repo, ["init", "-b", "main"]);
   await writeFile(path.join(repo, "run.sh"), "#!/bin/sh\n", { mode: 0o755 });
   await git(repo, ["add", "."]);
@@ -666,7 +672,9 @@ it("Git fixa SHA, preserva executável, rejeita gitlink, arquivo solto e ref aus
   const sha = await git(repo, ["rev-parse", "HEAD"]);
   const result = await store.add(url + "#" + sha);
   expect(result.commit).toBe(sha);
-  expect((await stat(path.join(result.storePath, "run.sh"))).mode & 0o111).toBe(0o111);
+  if (process.platform !== "win32") {
+    expect((await stat(path.join(result.storePath, "run.sh"))).mode & 0o111).toBe(0o111);
+  }
   await git(repo, ["update-index", "--add", "--cacheinfo", "160000," + sha + ",nested"]);
   await git(repo, ["commit", "-m", "gitlink"]);
   const tmp = await makeTempDir("devx-git-work-");
@@ -720,7 +728,7 @@ it("limpa apenas órfãos reconhecidos e preserva o lock quando falha a escrita"
   const other = await store.add(await bundle(homeDir, "two"));
   await writeFile(store.lockFilePath, previous);
   await mkdir(path.join(store.storeDir, "other@111111111111"));
-  await symlink(root.storePath, path.join(store.storeDir, "link@111111111111"));
+  await symlink(root.storePath, path.join(store.storeDir, "link@111111111111"), "junction");
   await store.update();
   await expect(stat(other.storePath)).rejects.toMatchObject({ code: "ENOENT" });
   expect(await readdir(store.storeDir)).toContain("other@111111111111");
@@ -747,7 +755,7 @@ it("impede dependência fora da pasta pai, cópia recursiva do store e remoção
   await rm(store.storeDir, { recursive: true });
   const fake = path.join(homeDir, path.basename(installed.storePath));
   await mkdir(fake);
-  await symlink(homeDir, store.storeDir);
+  await symlink(homeDir, store.storeDir, "junction");
   await expect(store.update()).rejects.toThrow(/inseguro/);
   expect((await store.remove("external")).prunedStoreDirs).toEqual([]);
   expect((await stat(fake)).isDirectory()).toBe(true);
@@ -761,7 +769,7 @@ it("atualiza branch transitiva sem alterar outra raiz, distingue tag homônima e
   await git(repo, ["init", "-b", "main"]);
   await git(repo, ["add", "."]);
   await git(repo, ["commit", "-m", "leaf v1"]);
-  const url = "file://" + repo;
+  const url = pathToFileURL(repo).href;
   const dep = parent("leaf", url + "#refs/heads/main");
   const a = await store.add(await bundle(homeDir, "a", dep));
   const b = await store.add(await bundle(homeDir, "b", dep));

@@ -530,6 +530,8 @@ prompt_template = "B: {{task}}"
     await store.add(pkgDir);
 
     const prevHome = process.env.HOME;
+    const prevProfile = process.env.USERPROFILE;
+    process.env.USERPROFILE = homeDir;
     process.env.HOME = homeDir;
     try {
       // 1) Sem config.toml nem CLI -> usa workflow.toml (max_calls = 1) -> falha (código 1)
@@ -593,7 +595,10 @@ prompt_template = "B: {{task}}"
       ]);
       expect(codeFromCli).toBe(1);
     } finally {
-      process.env.HOME = prevHome;
+      if (prevProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = prevProfile;
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
     }
   });
 });

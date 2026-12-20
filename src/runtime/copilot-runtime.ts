@@ -1,3 +1,4 @@
+import { redactSecrets } from "../core/redact.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
@@ -1249,7 +1250,7 @@ export class CopilotSdkRuntime implements AgentRuntime {
             toolError;
           const detailedOutput =
             typeof rawDetailed === "string" && rawDetailed.trim()
-              ? truncateOutput(redact(rawDetailed), 8_000)
+              ? truncateOutput(redactSecrets(redact(rawDetailed)), 8_000)
               : undefined;
           const resultSummary = summarizeToolResult(
             event.data.success,
@@ -1633,7 +1634,8 @@ function summarizeArgs(args: unknown): string {
 function sanitizeToolArgs(value: unknown, depth = 0): unknown {
   if (value === null || value === undefined) return value;
   if (typeof value === "string") {
-    return value.length > 400 ? `${value.slice(0, 397)}...` : value;
+    const safe = redactSecrets(value);
+    return safe.length > 400 ? `${safe.slice(0, 397)}...` : safe;
   }
   if (typeof value === "number" || typeof value === "boolean") return value;
   if (depth >= 3) return "[...]";
@@ -1664,7 +1666,7 @@ function summarizeToolResult(
   error?: string,
 ): string | undefined {
   if (!success) {
-    return error ? error.replace(/\s+/g, " ").slice(0, 120) : "falhou";
+    return error ? redactSecrets(error).replace(/\s+/g, " ").slice(0, 120) : "falhou";
   }
   if (fileEdits && fileEdits.length > 0) {
     return fileEdits.length === 1
@@ -1672,7 +1674,7 @@ function summarizeToolResult(
       : `${fileEdits.length} arquivos alterados`;
   }
   if (content) {
-    const firstLine = content
+    const firstLine = redactSecrets(content)
       .split("\n")
       .map((l) => l.trim())
       .find((l) => l.length > 0);

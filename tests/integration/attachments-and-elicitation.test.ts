@@ -65,6 +65,8 @@ gate = "none"
     const again = { ...options, initialReusableSessions: state.reusableSessions };
     await first.engine.run(again);
     expect(runtime.calls.at(-1)?.resumeSessionId).toBeTruthy();
+    await first.engine.run({ ...again, permissions: { mode: "rules", allow_shell: ["npm test"] } });
+    expect(runtime.calls.at(-1)?.resumeSessionId).toBeUndefined();
     const legacy = createHarness({ ...await setupForm("legacy"), runtime });
     await legacy.engine.run(again);
     expect(runtime.calls.at(-1)?.resumeSessionId).toBeUndefined();
@@ -375,9 +377,14 @@ gate = "none"
       "utf8",
     );
 
+    const token = "github_pat_" + "1aB_".repeat(12);
+    const outro = "ghp_" + "z".repeat(36);
     const schema: ElicitationSchema = {
       type: "object",
-      properties: { nome: { type: "string", title: "Nome" } },
+      properties: {
+        nome: { type: "string", title: "Nome", minLength: 20 },
+        valores: { type: "array", items: { type: "string", enum: [token, outro, "ok"] } },
+      },
       required: ["nome"],
     };
 
@@ -403,12 +410,14 @@ gate = "none"
       workingDirectory: tmpDir,
       workflowId: "rec-el",
       attachments,
-      elicitationHandler: async () => ({ action: "accept", content: { nome: "devx" } }),
+      elicitationHandler: async () => ({ action: "accept", content: { nome: token, valores: [outro, token, "ok"] } }),
     });
     expect(recState.status).toBe("completed");
     await recorder.stop();
 
     const cassetteRaw = await readFile(cassettePath, "utf8");
+    expect(cassetteRaw).not.toContain(token);
+    expect(cassetteRaw).not.toContain(outro);
     expect(cassetteRaw).not.toContain(VALID_PNG.toString("base64"));
     const cassette = JSON.parse(cassetteRaw) as { version: number; interactions: Array<{ attachments?: unknown[] }> };
     expect(cassette.version).toBe(3);
@@ -439,13 +448,15 @@ gate = "none"
     expect(replayState.userInputs?.[0]).toMatchObject({
       mode: "elicitation",
       action: "accept",
-      fields: { nome: "devx" },
+      fields: { nome: "[REDACTED]", valores: ["[REDACTED-2]", "[REDACTED-1]", "ok"] },
     });
   });
 
   it("runCli aceita --attach em --mock --headless -y e falha com erro claro para anexo inválido", async () => {
     await writeFile(path.join(tmpDir, "nota.txt"), "conteúdo válido\nsegunda linha\n", "utf8");
     const prevHome = process.env.HOME;
+    const prevProfile = process.env.USERPROFILE;
+    process.env.USERPROFILE = tmpHome;
     process.env.HOME = tmpHome;
     try {
       const code = await runCli([
@@ -477,6 +488,8 @@ gate = "none"
         ]),
       ).rejects.toThrow(/não encontrado/i);
     } finally {
+      if (prevProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = prevProfile;
       if (prevHome === undefined) delete process.env.HOME;
       else process.env.HOME = prevHome;
     }
@@ -547,7 +560,7 @@ approval.close();
 console.log(JSON.stringify({ status: state.status, userInputs: state.userInputs }));
 `,
           ],
-          { env: { ...process.env, HOME: tmpHome } },
+          { env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome } },
         );
         let stdout = "";
         let stderr = "";

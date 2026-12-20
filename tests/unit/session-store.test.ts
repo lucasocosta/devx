@@ -416,10 +416,12 @@ it("serializa instâncias, repara o índice e rejeita IDs inseguros, vazios ou a
   await expect(store.get("abc")).rejects.toThrow(/ambíguo/);
   expect(await store.get("inexistente")).toBeUndefined();
   await writeFile(index, JSON.stringify({ version: 1, sessions: [null] }));
-  await symlink(path.join(store.sessionsDir, "run-abc1.json"), path.join(store.sessionsDir, "run-link.json"));
+  if (process.platform !== "win32") {
+    await symlink(path.join(store.sessionsDir, "run-abc1.json"), path.join(store.sessionsDir, "run-link.json"));
+  }
   expect(await store.list()).toHaveLength(3);
   expect(JSON.parse(await readFile(index, "utf8")).sessions).toHaveLength(3);
-  expect(await store.get("run-link")).toBeUndefined();
+  if (process.platform !== "win32") expect(await store.get("run-link")).toBeUndefined();
   await store.prune({ keep: 1 });
   await expect(store.delete(" ")).rejects.toThrow(/ID/);
   expect(await store.list()).toHaveLength(1);
@@ -427,7 +429,7 @@ it("serializa instâncias, repara o índice e rejeita IDs inseguros, vazios ou a
 
 it("recalcula a retomada e exclui artefatos posteriores e caminhos inseguros", async () => {
   await writeFile(path.join(projectB, "segredo"), "externo");
-  await symlink(projectB, path.join(projectA, "link"));
+  await symlink(projectB, path.join(projectA, "link"), "junction");
   const session = makeSyntheticSession({
     status: "awaiting_approval",
     resumePoint: { fromStage: "plan", reason: "desatualizado", availableArtifacts: [] },
@@ -555,4 +557,35 @@ it("preserves completion order and subsequent messages when reopening parallel t
     outputSummary: "Plano", lastCompletedToolId: null,
     tools: [{ status: "error" }, { status: "ok" }],
   });
+});
+
+it("redige respostas humanas, formulários, erros e orientações no registro e no índice", async () => {
+  const secret = "ghp_" + "B7a9".repeat(9);
+  const store = new SessionStore({ homeDir: tmpHome });
+  const timestamp = new Date().toISOString();
+  const original = makeSyntheticSession({
+    task: `Configure ${secret}`, error: secret,
+    userInputs: [{ id: "resposta-1", timestamp, workflowId: "feature", stageId: "plan", attempt: 1,
+      question: "Confirme", answer: secret, wasFreeform: true, mode: "elicitation", action: "accept",
+      fields: { valor: secret, lista: [secret, "ok"], autorizado: true } }],
+    interventions: [{ timestamp, message: secret, delivery: "immediate" }],
+    decisions: [{ timestamp, stageId: "plan", action: "revise", feedback: secret }],
+    timeline: [{ kind: "event", id: "evento-1", entryKind: "error", label: "Erro", detail: secret }],
+  });
+  await store.save(original);
+  const raw = await readFile(path.join(store.sessionsDir, `${original.runId}.json`), "utf8");
+  const index = await readFile(path.join(store.sessionsDir, "index.json"), "utf8");
+  expect(raw + index).not.toContain(secret);
+  const saved = await store.get(original.runId);
+  expect(saved?.userInputs?.[0]?.answer).toBe("[REDACTED]");
+  expect(saved?.userInputs?.[0]?.fields).toEqual({ valor: "[REDACTED]", lista: ["[REDACTED]", "ok"], autorizado: true });
+  expect(saved?.interventions[0]?.message).toBe("[REDACTED]");
+  expect(saved?.decisions[0]?.feedback).toBe("[REDACTED]");
+  expect(saved?.error).toBe("[REDACTED]");
+  expect(original.error).toBe(secret);
+  // Simula um registro anterior à redação e a reconstrução do índice.
+  await writeFile(path.join(store.sessionsDir, `${original.runId}.json`), JSON.stringify(original));
+  await rm(path.join(store.sessionsDir, "index.json"));
+  expect((await store.list())[0]?.task).toBe("Configure [REDACTED]");
+  expect(await readFile(path.join(store.sessionsDir, "index.json"), "utf8")).not.toContain(secret);
 });

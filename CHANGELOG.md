@@ -1,0 +1,174 @@
+# Histórico de alterações
+
+Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
+As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
+Os marcos abaixo correspondem ao histórico Git do projeto; a versão do pacote permanece em 0.14.0 até a publicação.
+
+## [Unreleased]
+
+### Adicionado
+
+- Base de publicação da v1.0.0: CI em Linux e Windows com Node.js 22, licença MIT e guias atualizados.
+- Redação de formatos claros de credenciais no histórico e nos cassettes, preservando hashes Git, UUIDs e caminhos comuns.
+
+### Corrigido
+
+- `reuse_session = true` preserva o handle da sessão limpa após uma revisão humana sem reversão no gate, permitindo entregar o feedback na sessão retomada.
+- Fixtures de testes com permissões POSIX, links simbólicos e URLs Git ajustados para execução multiplataforma.
+
+### Contrato de estabilidade da v1.0.0
+
+- São estáveis os comandos documentados da CLI, os manifestos TOML de workflows/agentes/tools, os contratos de artefatos, scripts e hooks, os gates, o roteamento por vereditos e as políticas documentadas de configuração e permissões. Mudanças incompatíveis nesses contratos exigem uma versão principal.
+- A estrutura persistida de sessões/cassettes é versionada; a retomada respeita validação de compatibilidade, recursos disponíveis e integridade da worktree. Não há garantia de disponibilidade indefinida de handles externos do SDK.
+- `--sandbox`, `--track-changes` e `rewind` permanecem **experimentais**, dependentes das capacidades e políticas do Copilot SDK/CLI. Podem mudar em versões secundárias; `--sandbox required` falha quando a proteção exigida não pode ser aplicada. O rewind exige confirmação humana.
+- A sandbox Git de `--worktree` oferece isolamento de alterações e checkpoints; processos continuam com os acessos do usuário. Respostas de modelos, catálogo, preços e disponibilidade dos serviços externos não integram a garantia de estabilidade do devx.
+
+## [0.14.0]
+
+### Adicionado
+
+- Piloto automático alternável na TUI, configuração global de modelo e atualização do fluxo de autoria e dos exemplos.
+
+## [0.13.1]
+
+### Corrigido
+
+- Exibição e rolagem de todas as etapas de workflows longos na TUI.
+
+## [0.13.0]
+
+### Adicionado
+
+- Sandbox Git por worktree, checkpoints de etapas, prévia de diff, reversão parcial, retomada e aplicação das alterações.
+
+## [0.12.0]
+
+### Adicionado
+
+- Anexos nativos de arquivos, seleções e imagens; formulários de elicitation.
+
+## [0.11.0]
+
+### Adicionado
+
+- Política unificada de permissões, autenticação de shell com entrada mascarada e sandbox opcional do SDK.
+
+## [0.10.0]
+
+### Adicionado
+
+- Steering durante execução, `max_tool_turns`, orçamento `[budget]` e compactação configurável.
+
+## [0.9.0]
+
+### Adicionado
+
+- Vereditos `[stages.on]`, `ask_user`, `for_each`, branches `parallel` e reuso de sessões; exemplos de workflows v2.0.0.
+
+## [0.8.1]
+
+### Adicionado
+
+- Pacotes instaláveis de exemplo: Superpowers, BMAD e Spec Kit.
+
+## [0.8.0]
+
+### Adicionado
+
+- Workflow `workflow-author`, skill portátil de autoria, verificação independente e recursos sem dependência de uma stack específica.
+
+## [0.7.0]
+
+### Adicionado
+
+- Contexto automático do projeto e diagnóstico preflight `devx doctor`.
+
+## [0.6.0]
+
+### Adicionado
+
+- Etapas opcionais com decisão antes da execução, custo zero ao pular e opções correspondentes na CLI.
+
+## [0.5.1]
+
+### Corrigido
+
+- Resumo atual no accordion recolhido após recuperação de erros.
+
+## [0.5.0]
+
+### Adicionado
+
+- Histórico de sessões, métricas de gastos, retomada e visualizador na TUI.
+
+## [0.4.0]
+
+### Adicionado
+
+- Workflows autocontidos, composição com sub-workflows e distribuição por Git.
+
+## [0.3.1]
+
+### Corrigido
+
+- Ordem fixa da lista de workflows ao mover o seletor na TUI.
+
+## [0.3.0]
+
+### Adicionado
+
+- Etapas de script, hooks `before`/`after`, tools customizadas, servidores MCP e guias de uso.
+
+## [0.2.7]
+
+### Adicionado
+
+- Artefatos TOML declarativos, entrega inline/por caminho, retomada com artefatos pré-carregados e workflow SDD.
+
+## [0.2.6]
+
+### Adicionado
+
+- Feed agrupado por agente, inspetor com janela de contexto e cliques do mouse.
+
+## [0.2.5]
+
+### Corrigido
+
+- Limpeza da tela cheia, dimensionamento ConPTY e contagem de AI Credits por sessão.
+
+## [0.2.4]
+
+### Adicionado
+
+- TUI em tela cheia e uso de AI Credits por sessão; ajustes de largura no Windows.
+
+## [0.2.3]
+
+### Adicionado
+
+- Seleção de esforço de raciocínio e correções de bloqueios no fluxo da TUI.
+
+## [0.2.2]
+
+### Corrigido
+
+- Distribuição de `dist/` pré-compilado e remoção de `prepare` para instalação global pelo GitHub.
+
+## [0.2.1]
+
+### Adicionado
+
+- Execução via npx/GitHub e instalação global no PATH.
+
+## [0.2.0]
+
+### Adicionado
+
+- TUI em PT-BR com streaming, seletor de modelo, configuração persistente e robustez de execução.
+
+## [0.1.0]
+
+### Adicionado
+
+- Harness inicial CLI/TUI com workflows TOML, agentes e skills sob demanda e integração com Copilot SDK 2.0.

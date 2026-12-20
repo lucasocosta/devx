@@ -379,8 +379,10 @@ console.log(JSON.stringify({
     expect(await blocked.handler!({ text: "x" }, invocation)).toMatchObject({ resultType: "failure", error: expect.stringMatching(/replay/) });
     const outside = await makeTempDir("devx-outside-");
     await writeFile(path.join(outside, "test.mjs"), 'console.log("fora")');
-    await symlink(path.join(outside, "test.mjs"), path.join(cwd, "link.mjs"));
-    for (const script of ["link.mjs", path.relative(cwd, path.join(outside, "test.mjs"))]) {
+    if (process.platform !== "win32") await symlink(path.join(outside, "test.mjs"), path.join(cwd, "link.mjs"));
+    const unsafeScripts = [path.relative(cwd, path.join(outside, "test.mjs")),
+      ...(process.platform !== "win32" ? ["link.mjs"] : [])];
+    for (const script of unsafeScripts) {
       const unsafe = createCopilotScriptTool({ ...toolDef, script }, { ...context, scriptExecutor: new LocalScriptExecutor() });
       expect(await unsafe.handler!({ text: "x" }, invocation)).toMatchObject({ resultType: "failure" });
     }

@@ -520,7 +520,7 @@ it("aborta com pipe incompleto ou inválido e reabre o pré-gate na retomada aut
   const cli = (args: string[], input: string, status: number) => {
     const child = spawnSync(process.execPath, ["--import", "tsx", "src/cli.ts", ...args,
       "--mock", "--headless", "--cwd", tmpDir], {
-      env: { ...process.env, HOME: tmpHome }, encoding: "utf8", input, timeout: 10000,
+      env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome }, encoding: "utf8", input, timeout: 10000,
     });
     expect(child.status, child.stderr + child.stdout).toBe(status);
     return child.stdout;

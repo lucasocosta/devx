@@ -519,10 +519,10 @@ export class GitWorktreeSandbox {
         if (await inspectPath(path.join(admin, "locked")))
             throw new Error("A worktree está bloqueada pelo Git.");
         const commonPath = await realpath(common.stdout.trim());
-        if (!(await lstat(path.join(realWorktree, ".git"))).isFile() || origin.stdout.trim() !== realOriginal ||
+        if (!(await lstat(path.join(realWorktree, ".git"))).isFile() || origin.stdout.trim().replaceAll("/", path.sep) !== realOriginal ||
             path.dirname(admin) !== path.join(commonPath, "worktrees") || await realpath(worktreeCommon.stdout.trim()) !== commonPath ||
             originalBranch.stdout.trim() === branch.stdout.trim() ||
-            (await readFile(path.join(admin, "gitdir"), "utf8")).trim() !== path.join(realWorktree, ".git") ||
+            (await readFile(path.join(admin, "gitdir"), "utf8")).trim().replaceAll("/", path.sep) !== path.join(realWorktree, ".git") ||
             branch.stdout.trim() !== "refs/heads/" + wt.branch) {
             throw new Error("Vínculo da worktree com o repositório ou a branch foi alterado externamente.");
         }

@@ -469,6 +469,7 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
 
     // Cria repositório Git real com arquivo inicial, alteração não commitada, arquivo novo e .env sensível
     execFileSync("git", ["init", "-q"], { cwd: workingDirectory });
+    execFileSync("git", ["config", "core.autocrlf", "false"], { cwd: workingDirectory });
     execFileSync("git", ["config", "user.name", "Test"], { cwd: workingDirectory });
     execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: workingDirectory });
     await writeFile(path.join(workingDirectory, "app.ts"), "export const x = 1;\n", "utf8");

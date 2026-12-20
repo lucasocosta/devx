@@ -783,7 +783,7 @@ it("CLI --headless lê ask_user e gate obrigatório no mesmo stdin e aborta no E
     process.exitCode = await runCli(["run","test","--headless","--mock","--cwd",process.env.HOME,"-w","resume-qa"]);
   `;
   const run = (input: string) => spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
-    input, encoding: "utf8", env: { ...process.env, HOME: homeDir }, timeout: 12000,
+    input, encoding: "utf8", env: { ...process.env, HOME: homeDir, USERPROFILE: homeDir }, timeout: 12000,
   });
   const ok = run("0\n2\ns\na\n");
   expect(ok.status, ok.stderr + ok.stdout).toBe(0);

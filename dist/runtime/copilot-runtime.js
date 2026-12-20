@@ -1,3 +1,4 @@
+import { redactSecrets } from "../core/redact.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { CopilotClient, defineTool, } from "@microsoft/copilot-sdk";
@@ -1111,7 +1112,7 @@ export class CopilotSdkRuntime {
                             event.data.result?.content ??
                             toolError;
                     const detailedOutput = typeof rawDetailed === "string" && rawDetailed.trim()
-                        ? truncateOutput(redact(rawDetailed), 8_000)
+                        ? truncateOutput(redactSecrets(redact(rawDetailed)), 8_000)
                         : undefined;
                     const resultSummary = summarizeToolResult(event.data.success, started?.name !== "ask_user" && event.data.result?.content ? redact(event.data.result.content) : undefined, fileEdits, toolError);
                     request.emit({
@@ -1472,7 +1473,8 @@ function sanitizeToolArgs(value, depth = 0) {
     if (value === null || value === undefined)
         return value;
     if (typeof value === "string") {
-        return value.length > 400 ? `${value.slice(0, 397)}...` : value;
+        const safe = redactSecrets(value);
+        return safe.length > 400 ? `${safe.slice(0, 397)}...` : safe;
     }
     if (typeof value === "number" || typeof value === "boolean")
         return value;
@@ -1499,7 +1501,7 @@ function truncateOutput(text, maxChars) {
 }
 function summarizeToolResult(success, content, fileEdits, error) {
     if (!success) {
-        return error ? error.replace(/\s+/g, " ").slice(0, 120) : "falhou";
+        return error ? redactSecrets(error).replace(/\s+/g, " ").slice(0, 120) : "falhou";
     }
     if (fileEdits && fileEdits.length > 0) {
         return fileEdits.length === 1
@@ -1507,7 +1509,7 @@ function summarizeToolResult(success, content, fileEdits, error) {
             : `${fileEdits.length} arquivos alterados`;
     }
     if (content) {
-        const firstLine = content
+        const firstLine = redactSecrets(content)
             .split("\n")
             .map((l) => l.trim())
             .find((l) => l.length > 0);

@@ -20,7 +20,7 @@ WorkflowEngine (src/core/workflow-engine.ts)
   ├── ToolRegistry       -> tools/*.toml do workflow ou do pacote
   ├── McpRegistry        -> [mcp_servers] nos arquivos config.toml global e local
   ├── ScriptExecutor     -> etapas script, hooks before/after, tools
-  ├── ExecutionSandbox   -> LocalSandbox (pronto para Kubernetes)
+  ├── ExecutionSandbox   -> LocalSandbox / GitWorktreeSandbox / KubernetesSandbox
   └── AgentRuntime
         ├── CopilotSdkRuntime   (produção — Microsoft Copilot SDK 2.0)
         ├── MockAgentRuntime    (--mock — determinístico sem LLM)
@@ -31,7 +31,7 @@ WorkflowEngine (src/core/workflow-engine.ts)
 
 ## 2. Como funcionam os Agentes e o Isolamento de Contexto
 
-No `devx`, **cada etapa de agente (`kind = "agent"`) cria uma nova sessão isolada no Copilot SDK 2.0** (`client.createSession(...)`):
+Por padrão, cada etapa de agente (`kind = "agent"`) cria uma sessão isolada no Copilot SDK 2.0 (`client.createSession(...)`). A opção `reuse_session = true` permite retomar uma sessão compatível da mesma etapa (`resumeSession(...)`), após execução limpa e `disconnect()` confirmado:
 
 - **Janela de contexto própria**: o `planner`, o `developer`, o `tester` e o `reviewer` não compartilham o histórico bruto de conversa entre si. Isso evita poluição de contexto e reduz consumo de tokens.
 - **Escopo restrito de ferramentas**: cada agente declara quais ferramentas nativas pode usar (`tools = ["view", "grep", "glob"]` para agentes somente leitura, ou omitido para acesso completo).
@@ -46,7 +46,7 @@ No `devx`, **cada etapa de agente (`kind = "agent"`) cria uma nova sessão isola
 
 ## 3. Handoff entre Etapas (Artefatos)
 
-Como cada etapa roda em uma sessão isolada, o contexto passa de um agente para o próximo de forma **explícita e controlada** via artefatos:
+Entre etapas distintas, o contexto passa de um agente para o próximo de forma **explícita e controlada** via artefatos:
 
 1. **Legado (`artifact_key`)**: a resposta textual da etapa é salva sob `artifact_key` (ou o ID da etapa de agente quando omitido) e injetada via `{{artifacts.<chave>}}`.
 2. **Declarativo (`[artifacts]`, `[[stages.inputs]]`, `[[stages.outputs]]`)**:
@@ -66,9 +66,9 @@ Desde a **`v0.4.0`**, o `devx` separa claramente o **catálogo global da máquin
 | --- | --- | --- |
 | **Built-ins do `devx`** | `<pacote>/workflows/<id>/`, `agents/`, `skills/`, `tools/` | 6 workflows padrão (`quick-fix`, `feature`, `architecture`, `sdd`, `verify-and-test`, `workflow-author`) e agentes/skills base |
 | **Store global** | `~/.devx/store/<id>@<hash>/` + `~/.devx/workflows.lock.toml` | Workflows auto-contidos instalados via `devx workflow add` e suas dependências versionadas |
-| **Config global** | `~/.devx/config.toml` | Modelo padrão, `reasoning_effort` e servidores MCP globais |
+| **Config global** | `~/.devx/config.toml` | Modelo/effort, permissões, MCP, orçamento, contexto e finalização da worktree |
 | **Histórico global** | `~/.devx/sessions/` | Histórico de sessões (`index.json` + `<runId>.json`) com passos, artefatos e métricas de gastos |
-| **Config do projeto** | `<cwd>/.devx/config.toml` | Overrides de modelo/effort e servidores MCP específicos deste repositório |
+| **Config do projeto** | `<cwd>/.devx/config.toml` | MCP, orçamento e contexto do repositório. Modelo, esforço e `[permissions]` locais são ignorados |
 | **Artefatos do projeto** | `<cwd>/.devx/specs/<slug>/` | Artefatos gerados durante a execução (ex.: `spec.md`, `plan.md`, `tasks.md`) |
 
 Cada workflow em pasta (`<id>/workflow.toml`) resolve seus recursos primeiro na sua própria pasta (`agents/`, `skills/`, `tools/`) e usa os recursos embutidos como alternativa. O caminho de `script` é sempre relativo à pasta do pacote que o declara. Consulte [Distribuição e Sub-workflows](./distribuicao-e-subworkflows.md).
@@ -95,6 +95,7 @@ A TUI roda em tela cheia (*alternate screen buffer*) e restaura o terminal autom
 
 | Atalho / Ação | O que faz |
 | --- | --- |
+| `Ctrl+Y` / `/piloto on` / `/piloto off` | Alterna o Piloto automático da sessão para permissões elegíveis |
 | `Ctrl+P` | Abre o seletor de modelo e nível de raciocínio (`↑/↓` modelo, `←/→` effort, `Enter` salva, `Espaço` aplica só na próxima execução) |
 | `Ctrl+L` | Abre o **Histórico de Sessões e Métricas** (inspecionar sessões passadas, ver gastos agregados, excluir ou retomar com `r` / `Ctrl+R`) |
 | `Tab` | Na tela inicial: troca o workflow. Em execução: alterna entre `Atividade` e `Artefatos` |
@@ -143,8 +144,31 @@ O `doctor` percorre as dependências instaladas, valida agentes e subagentes e v
 
 ### Persistência e retomada de sessões
 
-O `SessionRecorder` começa em `workflow.started`. Erros de configuração anteriores a esse evento não geram sessões. Cada execução grava um arquivo JSON local com permissões `0600`. A fila agrupa eventos enquanto há uma gravação em andamento. Uma trava de arquivo serializa alterações entre processos e cada arquivo é publicado por renomeação atômica. Os registros individuais permitem reconstruir o índice, inclusive após interrupção entre duas gravações. O motor aguarda a gravação final antes de notificar os assinantes de `workflow.completed`. Uma falha de gravação gera um aviso sem interromper o workflow. A API aceita `sessionStore: null` no harness ou `recordHistory: false` em uma execução.
+O `SessionRecorder` começa em `workflow.started`. Erros de configuração anteriores a esse evento não geram sessões. Cada execução grava um arquivo JSON local com modo `0600` em sistemas POSIX. No Windows, o controle de acesso depende das permissões do diretório. A fila agrupa eventos enquanto há uma gravação em andamento. Uma trava de arquivo serializa alterações entre processos e cada arquivo é publicado por renomeação atômica. Os registros individuais permitem reconstruir o índice, inclusive após interrupção entre duas gravações. O motor aguarda a gravação final antes de notificar os assinantes de `workflow.completed`. Uma falha de gravação gera um aviso sem interromper o workflow. A API aceita `sessionStore: null` no harness ou `recordHistory: false` em uma execução.
 
 As métricas somam o uso registrado por sessão e por modelo. O par `sourceSessionId` e `usageId` identifica chamadas repetidas. A taxa de sucesso considera apenas sessões concluídas, abortadas ou com falha. Gravações reais com `--record` entram nos totais. Simulações com `--mock` e reproduções com `--replay` exigem `history stats --include-simulated`.
 
 A retomada cria uma sessão com `resumedFromRunId`. O plano reaproveita entradas pré-carregadas e saídas das etapas anteriores. Arquivos válidos no projeto têm preferência sobre a cópia do histórico. Uma cópia truncada exige substituição por `--artifact` se o arquivo não estiver disponível. A TUI permite consultar outros projetos e restringe a retomada ao projeto aberto. A CLI usa o diretório original ou `--cwd` para um projeto movido. A listagem e as métricas também estão disponíveis por `devx sessions`.
+
+## 7. Controle do motor, entradas e limites
+
+- **Vereditos:** `[stages.on]` mapeia os valores de `VERDICT:` para uma etapa ou um destino reservado (`next`, `gate`, `complete`, `fail`). O motor valida os destinos e limita loops com `max_attempts`, orçamento e teto de passos. Os artefatos são publicados conforme o resultado e a decisão do gate.
+- **Perguntas:** `ask_user = true` permite coletar entradas humanas. O modo legado oferece pergunta, escolhas e texto livre; `ask_user_mode = "elicitation"` usa formulário tipado com validação de schema e ações `accept`, `decline` ou `cancel`. As respostas entram em `{{user_inputs}}` e no histórico.
+- **Composição:** `for_each` executa os itens com checkpoints e limite por item. `kind = "parallel"` exige pelo menos duas branches e impõe `readOnlyStrict`: branches não podem escrever nem executar shell, mesmo com aprovação automática.
+- **Reuso:** o fingerprint de `reuse_session` inclui agente, ferramentas, modelo/effort, anexos, permissões, sandbox e diretório. Feedback humano não invalida esse fingerprint. Uma rejeição com revisão pode entregar feedback na mesma sessão limpa; reversão da etapa, falhas ou detach não confirmado descartam o handle. O histórico registra `sessionMode` e, quando houver falha na retomada, `sessionFallbackReason`.
+- **Steering:** `engine.intervene()` entrega orientações como `immediate` quando há um único agente ativo com suporte do runtime. Fora dessa janela, durante gates ou branches paralelas, a orientação fica `queued` para a próxima etapa/tentativa. Na TUI, o campo de mensagem usa esse mecanismo.
+- **Orçamento:** `[budget]` e flags da CLI limitam chamadas e AI Credits; os limites são verificados entre unidades de execução e não interrompem uma resposta só porque a métrica final ultrapassou o teto. `max_tool_turns` da etapa prevalece sobre o agente e é enviado como `execution.maxToolTurns`; `[context]` controla compactação. Consulte a [configuração](./mcp-e-configuracao.md).
+
+## 8. Permissões, anexos e isolamento de alterações
+
+A política unificada cobre ferramentas do SDK, scripts, hooks, custom tools e MCP. As flags `--permissions ask|rules|approve-all` prevalecem sobre a configuração global; a política local é ignorada. `allow_scripts` e `trusted_workflows` autorizam recursos conhecidos em modo `rules`. O Piloto automático (`Ctrl+Y`, `/piloto`) altera aprovações elegíveis apenas na sessão atual: gates obrigatórios, `ask_user`/`elicitation`, autenticação de shell e finalização de worktree mantêm a interação humana. O componente `ShellAuthPrompt` recebe senhas/passphrases com entrada mascarada, sem armazenar a credencial no histórico.
+
+Anexos usam tipos nativos do SDK: `file`, `selection` com intervalo de linhas e `blob` para imagens. O motor verifica caminhos, tamanho, tipo e integridade; etapas isoladas não recebem esses anexos. O histórico e os cassettes guardam metadados, sem base64 bruto.
+
+Com `--worktree`, `GitWorktreeSandbox` cria uma branch e uma worktree em `~/.devx/worktrees/`. Etapas aprovadas geram checkpoints Git. Rejeitar com reversão restaura o início daquela etapa, preservando as anteriores; ao concluir, é possível aplicar, manter ou descartar. Aborto/falha preserva o estado para `resume`, que valida a identidade e as alterações pendentes antes de continuar na mesma worktree. Scripts, hooks e ferramentas também usam esse diretório de execução. O código do pacote continua sendo resolvido na origem do workflow. Essa sandbox isola alterações Git; o isolamento opcional de processos do SDK é outro recurso.
+
+## 9. Persistência e estabilidade
+
+`SessionStore` mantém índice, etapas, métricas, decisões, entradas e ponto de retomada em `~/.devx/sessions/`. Antes de persistir, o devx mascara formatos claros de tokens GitHub, chaves de API, Bearer tokens, chaves privadas e senhas em URLs com `[REDACTED]`; a mesma proteção vale para cassettes. Essa redação é básica e conservadora: não altera hashes Git nem IDs comuns e não promete detectar todo segredo arbitrário. A sanitização não reescreve registros individuais antigos nem remove dados do repositório Git. A retomada e o replay usam os valores mascarados do JSON. Quando várias opções de um formulário contêm credenciais, o cassette pode usar máscaras numeradas para distingui-las.
+
+O [contrato da v1.0.0](../CHANGELOG.md) estabiliza a CLI e os formatos documentados. `--sandbox`, `--track-changes` e `rewind` são experimentais por dependerem do Copilot SDK/CLI. O histórico de conversas externo e a disponibilidade dos modelos continuam sujeitos ao serviço.

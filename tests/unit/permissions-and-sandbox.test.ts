@@ -136,7 +136,7 @@ describe("Pacote 2: Configuração [permissions] e CLI flags", () => {
 describe("Pacote 2: Avaliador unificado de permissões", () => {
   it.each(["ask", "rules"] as const)("nega escapes de leitura em %s mesmo com allow_read amplo", async mode => {
     const root = await makeTempDir("devx-read-");
-    await symlink(os.tmpdir(), path.join(root, "link"), "dir");
+    await symlink(os.tmpdir(), path.join(root, "link"), "junction");
     const handler = createSdkPermissionHandler({
       policy: resolvePermissionPolicy({ mode, allow_read: ["**"] }, root),
       memory: new PermissionSessionMemory(), interactive: false,

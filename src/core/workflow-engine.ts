@@ -1,3 +1,4 @@
+import { redactSecrets } from "./redact.js";
 import { lstat, mkdir } from "node:fs/promises";
 import { stripVTControlCharacters } from "node:util";
 import path from "node:path";
@@ -370,6 +371,10 @@ export function renderPromptTemplate(
   }
 
   return rendered.trim();
+}
+
+function isUsableSessionId(id: string | undefined): id is string {
+  return !!id?.trim() && !id.includes("[REDACTED]") && !id.includes("[oculto]") && redactSecrets(id) === id;
 }
 
 export class WorkflowEngine {
@@ -1934,7 +1939,7 @@ export class WorkflowEngine {
               success: ok,
               durationMs: execRes.durationMs,
               resultSummary: ok
-                ? (execRes.stdout.split(/\r?\n/).find((l) => l.trim())?.trim().slice(0, 120) ?? "ok")
+                ? (redactSecrets(execRes.stdout).split(/\r?\n/).find((l) => l.trim())?.trim().slice(0, 120) ?? "ok")
                 : execRes.error,
               detailedOutput: combinedDetail || undefined,
               error: ok ? undefined : execRes.error,
@@ -2567,7 +2572,7 @@ export class WorkflowEngine {
               success: ok,
               durationMs: execRes.durationMs,
               resultSummary: ok
-                ? (execRes.stdout.split(/\r?\n/).find((l) => l.trim())?.trim().slice(0, 120) ?? "exit 0")
+                ? (redactSecrets(execRes.stdout).split(/\r?\n/).find((l) => l.trim())?.trim().slice(0, 120) ?? "exit 0")
                 : execRes.error,
               detailedOutput: combinedDetail || undefined,
               error: ok ? undefined : execRes.error,
@@ -3513,6 +3518,7 @@ export class WorkflowEngine {
                 }),
               );
               if (existingHandle?.stageKey === reusableSessionKey &&
+                  isUsableSessionId(existingHandle.sessionId) &&
                   existingHandle.fingerprint === reusableSessionFingerprint) {
                 resumeSessionId = existingHandle.sessionId;
               }
@@ -4050,6 +4056,41 @@ export class WorkflowEngine {
           error: effectiveError,
         };
 
+        const saveCleanSession = () => {
+          // Salva handle de sessão reutilizável SOMENTE após êxito limpo e detach confirmado.
+          if (
+            stage.reuse_session &&
+            reusableSessionKey &&
+            reusableSessionFingerprint &&
+            isUsableSessionId(runtimeResponse.sdkSessionId) &&
+            runtimeResponse.status === "passed" &&
+            runtimeResponse.sessionDetached === true &&
+            effectiveStatus === "passed" &&
+            !effectiveError &&
+            resolvedVerdictTarget !== "fail" &&
+            !childAborted &&
+            !runtimeResponse.userInputFailure &&
+            !options.signal?.aborted
+          ) {
+            const entry: ReusableSessionEntry = {
+              stageKey: reusableSessionKey,
+              sessionId: runtimeResponse.sdkSessionId,
+              fingerprint: reusableSessionFingerprint,
+              updatedAt: new Date().toISOString(),
+            };
+            shared.reusableSessions.set(reusableSessionKey, entry);
+            rootState.reusableSessions ??= {};
+            rootState.reusableSessions[reusableSessionKey] = structuredClone(entry);
+            this.emit({
+              type: "session.reusable_updated",
+              timestamp: entry.updatedAt,
+              ...stageScope,
+              stageKey: reusableSessionKey,
+              entry: structuredClone(entry),
+            });
+          }
+        };
+
         // Handle Human-in-the-loop (HITL) approval gate BEFORE publishing artifacts into shared state
         const shouldOpenGate = effectiveStatus === "passed" && (stage.gate === "approval" || resolvedVerdictTarget === "gate");
         if (shouldOpenGate) {
@@ -4246,6 +4287,8 @@ export class WorkflowEngine {
                 result: stageResult,
               });
               if (limit) break;
+              // A revisão humana mantém a conversa limpa para receber o feedback.
+              if (!decision.revertChanges) saveCleanSession();
               const targetId = stage.on_reject ?? stage.id;
               const targetIdx = stageIndexById.get(targetId) ?? cursor;
               feedbackByStage.set(
@@ -4431,37 +4474,6 @@ export class WorkflowEngine {
           }
         };
 
-        const saveCleanSession = () => {
-          // Salva handle de sessão reutilizável SOMENTE após êxito limpo e detach confirmado.
-          if (
-            stage.reuse_session &&
-            reusableSessionKey &&
-            reusableSessionFingerprint &&
-            runtimeResponse.sdkSessionId &&
-            runtimeResponse.status === "passed" &&
-            runtimeResponse.sessionDetached === true &&
-            !childAborted &&
-            !runtimeResponse.userInputFailure &&
-            !options.signal?.aborted
-          ) {
-            const entry: ReusableSessionEntry = {
-              stageKey: reusableSessionKey,
-              sessionId: runtimeResponse.sdkSessionId,
-              fingerprint: reusableSessionFingerprint,
-              updatedAt: new Date().toISOString(),
-            };
-            shared.reusableSessions.set(reusableSessionKey, entry);
-            rootState.reusableSessions ??= {};
-            rootState.reusableSessions[reusableSessionKey] = structuredClone(entry);
-            this.emit({
-              type: "session.reusable_updated",
-              timestamp: entry.updatedAt,
-              ...stageScope,
-              stageKey: reusableSessionKey,
-              entry: structuredClone(entry),
-            });
-          }
-        };
         if (stage.for_each) clearCheckpoint(checkpointKey);
 
         lastStageOutput = runtimeResponse.output;

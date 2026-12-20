@@ -31,6 +31,7 @@ async function git(args: string[], cwd: string): Promise<string> {
 async function initGitRepo(withCommit = true): Promise<string> {
   const dir = await makeTempDir("devx-wt-repo-");
   await git(["init"], dir);
+  await git(["config", "core.autocrlf", "false"], dir);
   await git(["config", "user.name", "Tester"], dir);
   await git(["config", "user.email", "tester@local"], dir);
   await git(["config", "commit.gpgsign", "false"], dir);
@@ -269,7 +270,7 @@ describe("GitWorktreeSandbox (unit)", () => {
     const dir = ctx.workingDirectory;
     const bytes = Buffer.from([0, 255, 235, 0, 22]);
     await rename(path.join(dir, "app.txt"), path.join(dir, "-novo"));
-    await chmod(path.join(dir, "-novo"), 0o755);
+    if (process.platform !== "win32") await chmod(path.join(dir, "-novo"), 0o755);
     await rm(path.join(dir, "antigo"));
     await writeFile(path.join(dir, "dados.bin"), bytes);
     await writeFile(path.join(dir, ".env"), "NUNCA PUBLICAR");

@@ -59,7 +59,7 @@ describe("Automatic project context discovery and engine integration", () => {
     try {
       const outsideFile = path.join(outsideDir, "secret.md");
       await writeFile(outsideFile, "SEGREDO EXTERNO", "utf8");
-      await symlink(outsideFile, path.join(projectDir, "AGENTS.md"));
+      if (process.platform !== "win32") await symlink(outsideFile, path.join(projectDir, "AGENTS.md"));
       await writeFile(path.join(projectDir, "CLAUDE.md"), "   \n  ", "utf8");
       await writeFile(path.join(projectDir, "binary.md"), Buffer.from([0x61, 0x00, 0x62]));
       await writeFile(path.join(projectDir, "good.md"), "Convenção válida", "utf8");
@@ -69,7 +69,9 @@ describe("Automatic project context discovery and engine integration", () => {
       });
       expect(ctx.sources.map((s) => s.relativePath)).toEqual(["good.md"]);
       expect(ctx.promptBlock).not.toContain("SEGREDO EXTERNO");
-      expect(ctx.skipped.some((s) => s.relativePath === "AGENTS.md" && s.reason.includes("symlink"))).toBe(true);
+      if (process.platform !== "win32") {
+        expect(ctx.skipped.some((s) => s.relativePath === "AGENTS.md" && s.reason.includes("symlink"))).toBe(true);
+      }
       expect(ctx.skipped.some((s) => s.relativePath === "../secret.md")).toBe(true);
       expect(ctx.skipped.some((s) => s.relativePath === "binary.md" && s.reason.includes("binário"))).toBe(true);
       expect(ctx.skipped.some((s) => s.relativePath === "missing.md")).toBe(true);

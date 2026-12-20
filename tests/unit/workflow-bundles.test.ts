@@ -292,7 +292,7 @@ command = ["node", "-e", "console.log(1)"]
 `,
       "utf8",
     );
-    await symlink(outsideAgents, path.join(symWf, "agents"));
+    await symlink(outsideAgents, path.join(symWf, "agents"), "junction");
 
     const symReg = new WorkflowRegistry([symRoot]);
     await expect(symReg.discover()).rejects.toThrow(/symlink/i);
@@ -366,9 +366,12 @@ it("invalida o escopo ao redescobrir e não substitui recursos privados quebrado
   });
   await other.toolRegistry?.ensureDiscovered();
   expect(other.toolRegistry?.getScriptRoot("lookup")).toBe(root);
-  await symlink(path.join(baseTools, "lookup.toml"), tool);
-  await registry.discover();
-  await expect(validate()).rejects.toThrow(/inseguro/);
+  // Links de arquivos exigem privilégio extra no Windows.
+  if (process.platform !== "win32") {
+    await symlink(path.join(baseTools, "lookup.toml"), tool);
+    await registry.discover();
+    await expect(validate()).rejects.toThrow(/inseguro/);
+  }
 });
 
 it("rejeita raiz simbólica e caminhos que saem da pasta de scripts", async () => {

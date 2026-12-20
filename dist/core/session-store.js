@@ -1,3 +1,4 @@
+import { redactSecrets, redactSecretsInPayload } from "./redact.js";
 import { randomUUID } from "node:crypto";
 import { constants, lstat, mkdir, open, readdir, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -193,13 +194,14 @@ const recordSchema = sessionMetadata.extend({
 function truncateText(value, maxChars) {
     if (value === undefined)
         return undefined;
+    value = redactSecrets(value);
     if (value.length <= maxChars)
         return value;
     const omitted = value.length - maxChars;
     return `${value.slice(0, maxChars)}\n... [${omitted} caracteres truncados no histórico]`;
 }
 function summarizeOutput(content) {
-    const cleaned = content
+    const cleaned = redactSecrets(content)
         .split("\n")
         .map((line) => line.trim().replace(/^#+\s*/, ""))
         .find((line) => line.length > 0);
@@ -267,14 +269,15 @@ export function summarizeSessionRecord(record) {
     const toolCalls = record.stageRuns.reduce((sum, s) => sum + (s.toolCounts?.total ?? s.tools.length), 0);
     const failedToolCalls = record.stageRuns.reduce((sum, s) => sum + (s.toolCounts?.error ?? s.tools.filter((t) => t.status === "error").length), 0);
     const resumePoint = computeResumePoint(record);
+    const task = redactSecrets(record.task);
     return {
         version: SESSION_RECORD_VERSION,
         runId: record.runId,
         ...(record.resumedFromRunId ? { resumedFromRunId: record.resumedFromRunId } : {}),
         workingDirectory: normalizeWorkingDirectory(record.workingDirectory),
-        task: record.task.length > MAX_SUMMARY_TASK_CHARS
-            ? `${record.task.slice(0, MAX_SUMMARY_TASK_CHARS - 3)}...`
-            : record.task,
+        task: task.length > MAX_SUMMARY_TASK_CHARS
+            ? `${task.slice(0, MAX_SUMMARY_TASK_CHARS - 3)}...`
+            : task,
         workflowId: record.workflowId,
         workflowName: record.workflowName,
         complexity: record.complexity,
@@ -1265,6 +1268,8 @@ export class SessionStore {
         return path.join(this.sessionsDir, `${valid}.json`);
     }
     async atomicWriteJson(targetPath, data) {
+        if (targetPath === this.indexPath)
+            data = redactSecretsInPayload(data);
         await mkdir(path.dirname(targetPath), { recursive: true });
         const tmpPath = `${targetPath}.${randomUUID()}.tmp`;
         try {
@@ -1377,7 +1382,7 @@ export class SessionStore {
     }
     async save(record) {
         SessionIdSchema.parse(record.runId);
-        record = structuredClone(record);
+        record = redactSecretsInPayload(record);
         const summary = summarizeSessionRecord(record);
         await this.enqueue(async () => {
             const current = await this.readIndexUnsafe();

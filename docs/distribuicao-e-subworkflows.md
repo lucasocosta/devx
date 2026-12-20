@@ -24,7 +24,7 @@ meu-workflow/
 ### Isolamento de recursos (sem conflito entre workflows)
 - Quando `meu-workflow/workflow.toml` referencia um agente, skill ou tool, o `devx` busca **primeiro dentro da pasta do próprio workflow** e só faz fallback para os **recursos built-in do `devx`** (`planner`, `developer`, `tester`, `reviewer`, `architect` e skills padrão).
 - Os recursos privados de `meu-workflow` **nunca vazam** nem sobrescrevem recursos de outro workflow.
-- **Sem sobrescrita local no projeto**: diretórios de recursos no projeto **não** alteram o catálogo global. O `<repo>/.devx/` fica dedicado exclusivamente a `config.toml` (modelo, effort e servidores MCP do projeto) e artefatos gerados (`.devx/specs/...`).
+- **Sem sobrescrita local no projeto**: diretórios de recursos no projeto **não** alteram o catálogo global. O `<repo>/.devx/` pode conter `config.toml` (MCP, orçamento e contexto), `instructions.md` e artefatos gerados (`.devx/specs/...`).
 - **Scripts vs `cwd`**: `script = "scripts/validar.mjs"` resolve o arquivo dentro da pasta do workflow no store, mas executa o processo com `cwd` no diretório do projeto alvo (`workingDirectory`). Comandos nativos (`command = ["npm", "test"]`) rodam diretamente no projeto alvo.
 
 ---
@@ -80,7 +80,7 @@ devx workflow remove meu-workflow
 
 Use uma branch, tag ou SHA completo de 40 dígitos hexadecimais após `#`. Se branch e tag tiverem o mesmo nome, informe `#refs/heads/nome` ou `#refs/tags/nome`. Sem referência, o Git usa `HEAD`. Para repositórios privados, prefira SSH com a chave disponível no agente e o host já verificado. O instalador ignora a configuração global do Git e rejeita URLs com credenciais embutidas.
 
-`devx workflow add` copia os arquivos sem executar scripts. Revise a origem antes de instalar, pois workflows com roteamento podem ser escolhidos automaticamente e executar comandos com suas permissões. A pasta local é copiada a partir de `--cwd` e alterações posteriores exigem `update`. Cada pacote aceita até 500 arquivos e 20 MiB. Links simbólicos, submódulos e arquivos com múltiplos links físicos são recusados.
+`devx workflow add` copia os arquivos sem executar scripts. Revise a origem antes de instalar, pois workflows com roteamento podem ser escolhidos automaticamente; a execução de seus recursos passa pela política de permissões. A pasta local é copiada a partir de `--cwd` e alterações posteriores exigem `update`. Cada pacote aceita até 500 arquivos e 20 MiB. Links simbólicos, submódulos e arquivos com múltiplos links físicos são recusados.
 
 Em `[dependencies]`, a chave precisa coincidir com o ID do manifesto externo. Uma origem `builtin:<id>` admite um alias. Workflows locais podem usar caminhos relativos à pasta que contém o manifesto, como `../verificar`, dentro da pasta pai do workflow que declara a dependência. Workflows obtidos por Git só podem depender de Git ou de embutidos. O limite é de 64 nós por raiz e cinco níveis abaixo dela.
 
@@ -97,6 +97,9 @@ id = "entrega-backend"
 name = "Entrega Backend"
 description = "Implementa e executa a suíte reutilizável de verificação."
 version = "1.0.0"
+
+[artifacts]
+dir = ".devx/specs/{{run_slug}}"
 
 [dependencies]
 verify-and-test = "builtin:verify-and-test"
@@ -118,7 +121,7 @@ id = "test"
 kind = "workflow"
 title = "Testar e Verificar"
 workflow = "verify-and-test"
-gates = "inherit"                 # "inherit" (padrão) ou "skip" (pula gates internos do filho)
+gates = "inherit"                 # "inherit" (padrão) ou "skip" (pula apenas gates dispensáveis do filho)
 gate = "none"                     # gate opcional do próprio contêiner
 max_attempts = 3
 on_fail = "implement"
@@ -141,3 +144,27 @@ on_fail = "implement"
 - **Proteção estática e em execução**: `devx validate` percorre todo o grafo, detecta ciclos (`A -> B -> A`), valida profundidade máxima (5 níveis) e verifica se todos os artefatos exportados (`from`) existem no workflow filho.
 - **Gates e rascunhos seguros**: quando o contêiner pai tem `gate = "approval"` e exporta para `path`, o rascunho editável fica isolado em `.calls/` até a aprovação — só então o arquivo final é gravado e publicado.
 - **Exemplo real incluso no `devx`**: o workflow built-in `verify-and-test` é reutilizado como etapa `kind = "workflow"` dentro de `feature` e `sdd`, e também pode ser rodado diretamente com `devx run "Rodar testes" -w verify-and-test`.
+
+## 5. Confiança de workflows externos
+
+`devx workflow add` instala e fixa conteúdo no store global, sem executar scripts nem conceder confiança. A conferência de integridade do lockfile verifica que o pacote instalado não mudou; a autorização para executá-lo é uma decisão separada. Revise prompts, scripts, hooks, tools, MCP e dependências antes de concedê-la.
+
+A política global `~/.devx/config.toml` aceita `allow_scripts` e `trusted_workflows` em `[permissions]`. Em `rules`, uma autorização ao ID da raiz não se estende implicitamente aos IDs dos sub-workflows; cada filho é avaliado. As flags `--permissions ask|rules|approve-all` prevalecem sobre a configuração global. Um pacote ou repositório não pode se autorizar através de `[permissions]` local, que é ignorada. Instalar ou atualizar um pacote não muda essas regras.
+
+## 6. Autoria e pacotes de exemplo
+
+O workflow embutido manual `workflow-author` cria, converte e ajusta pacotes TOML, com recursos privados, contratos de artefatos e verificação. Ele usa a skill portátil [`devx-workflow-authoring`](../skills/devx-workflow-authoring/SKILL.md), que também pode ser instalada em assistentes externos. O fluxo de autoria inclui validar schema e referências e exercitar o pacote com mock.
+
+```sh
+devx run "Criar um workflow de revisão em ./revisao" -w workflow-author
+```
+
+Há três pacotes completos em [`examples/`](../examples/README.md): [`superpowers`](../examples/superpowers/), [`bmad`](../examples/bmad/) e [`spec-kit`](../examples/spec-kit/). Eles mostram composição, artefatos, vereditos e ciclos de revisão, com instruções próprias de instalação:
+
+```sh
+devx workflow add github:lucasocosta/devx//examples/superpowers
+devx workflow add github:lucasocosta/devx//examples/bmad
+devx workflow add github:lucasocosta/devx//examples/spec-kit
+```
+
+Os exemplos seguem as mesmas regras de confiança de qualquer workflow externo. A disponibilidade de recursos experimentais do SDK (`--sandbox`, `--track-changes`, `rewind`) não faz parte da estabilidade dos manifestos; consulte o [contrato da v1.0.0](../CHANGELOG.md).

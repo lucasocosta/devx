@@ -179,7 +179,7 @@ devx run "Corrigir typo no README" --record .devx/cassettes/quick-fix.json
 devx run "Corrigir typo no README" --replay .devx/cassettes/quick-fix.json
 ```
 
-A política de permissões é configurada em `~/.devx/config.toml`. O projeto não pode alterar essa política em seu próprio arquivo. Na TUI, você pode ligar/desligar o **Piloto automático** com **Ctrl+Y** (exceto durante a autenticação de shell), `/piloto` (`/piloto on`, `/piloto off`, `/autopilot`) ou ativá-lo com `[p]` em pedidos elegíveis. Ele libera apenas permissões nesta sessão e **nunca** pula gates de aprovação, `ask_user`/`elicitation`, `ShellAuthPrompt`, `readOnlyStrict` em `parallel` ou a finalização de `--worktree`. Em CI, `-y` aprova os gates do workflow e recusa pedidos de permissão sem regra. Reserve `--allow-all` para projetos confiáveis. Veja [permissões e sandbox](docs/mcp-e-configuracao.md#permissões-confiança-e-sandbox-permissions).
+A política de permissões é configurada em `~/.devx/config.toml`. O projeto não pode alterar essa política em seu próprio arquivo. Na TUI, você pode ligar/desligar o **Piloto automático** com **Ctrl+Y** (exceto durante a autenticação de shell), `/piloto` (`/piloto on`, `/piloto off`, `/autopilot`) ou ativá-lo com `[p]` em pedidos elegíveis. Ele libera apenas permissões nesta sessão e **nunca** pula gates de aprovação, `ask_user`/`elicitation`, `ShellAuthPrompt`, `readOnlyStrict` em `parallel` ou a finalização de `--worktree`. Em CI, `-y` aprova os gates que permitem aprovação automática e recusa pedidos de permissão sem regra. Reserve `--allow-all` para projetos confiáveis. Veja [permissões e sandbox](docs/mcp-e-configuracao.md#permissões-confiança-e-sandbox-permissions).
 
 ### Worktree isolada, checkpoints e reversão (`--worktree`)
 
@@ -304,3 +304,7 @@ npm test          # Camadas 1 a 3 de testes unitários, integração, reproduç�
 npm run typecheck # Verificação estrita de TypeScript
 npm run test:live # Camada 4 opcional com teste real no Copilot SDK 2.0
 ```
+
+## Estabilidade e licença
+
+A preparação da v1.0.0 estabelece estabilidade para a CLI e os contratos TOML documentados. `--sandbox`, `--track-changes` e `rewind` permanecem experimentais, sujeitos ao suporte do Copilot SDK/CLI. Veja o contrato completo e os marcos por versão no [CHANGELOG](CHANGELOG.md). O projeto é distribuído sob a [licença MIT](LICENSE).

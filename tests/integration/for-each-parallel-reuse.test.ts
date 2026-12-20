@@ -701,3 +701,93 @@ max_attempts = 1
   expect(capped.stageResults.at(-1)?.error).toMatch(/limite local/i);
   expect(runtime.calls.filter(c => c.stageId === "fallback")).toHaveLength(1);
 });
+
+it.each(["limpa", "sem detach", "erro", "cancelada", "expirada"] as const)(
+  "reuso após revisão humana com sessão %s", async (caso) => {
+    const detached = caso !== "sem detach";
+    const homeDir = await makeTempDir("devx-reuse-gate-home-");
+    const workingDirectory = await makeTempDir("devx-reuse-gate-repo-");
+    await installWorkflow(homeDir, "gate-reuse", `
+id = "gate-reuse"
+name = "Revisão com reuso"
+description = "Mantém a conversa ao receber feedback humano"
+[[stages]]
+id = "implement"
+title = "Implementar"
+agent = "developer"
+reuse_session = true
+gate = "approval"
+max_attempts = 2
+prompt_template = "{{task}} Feedback: {{feedback}}"
+  `);
+    const calls: Array<{ resume?: string; prompt: string }> = [];
+    const runtime = {
+      name: "mock-gate-reuse",
+      scriptMode: "mock" as const,
+      async executeStage(req: import("../../src/index.js").StageRunRequest) {
+        calls.push({ resume: req.resumeSessionId, prompt: req.prompt });
+        if (req.attempt === 2 && caso !== "limpa" && detached) {
+          return { status: "failed" as const, output: "", invokedSkills: [], error: "interrompida",
+            sdkSessionId: "sessao-gate-limpa", sessionDetached: true,
+            userInputFailure: caso === "cancelada" ? "cancelled" as const
+              : caso === "expirada" ? "failed" as const : undefined };
+        }
+        return { status: "passed" as const, output: "Pronto", invokedSkills: [],
+          sdkSessionId: "sessao-gate-limpa", sessionDetached: detached,
+          sessionMode: req.resumeSessionId ? "resumed" as const : "fresh" as const };
+      },
+    };
+    const harness = createHarness({ workingDirectory, homeDir, runtime });
+    const state = await harness.engine.run({ workingDirectory, task: "Implemente", workflowId: "gate-reuse",
+      approvalHandler: async req => req.attempt === 1
+        ? { action: "revise", feedback: "Ajuste a validação da porta" }
+        : { action: "approve" },
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.resume).toBeUndefined();
+    expect(calls[1]?.resume).toBe(detached ? "sessao-gate-limpa" : undefined);
+    expect(calls[1]?.prompt).toContain("Ajuste a validação da porta");
+    if (caso !== "limpa" && detached) {
+      expect(state.status).toBe(caso === "cancelada" ? "aborted" : "failed");
+      expect(state.reusableSessions?.implement).toBeUndefined();
+      const saved = await harness.sessionStore!.get(state.runId);
+      expect(saved).toBeDefined();
+      expect(saved?.reusableSessions?.implement).toBeUndefined();
+      return;
+    }
+    expect(state.status).toBe("completed");
+    expect(state.stageResults.map(result => result.sessionMode)).toEqual(["fresh", detached ? "resumed" : "fresh"]);
+  },
+);
+
+it("redige credenciais em eventos e respostas persistidos no cassette", async () => {
+  const homeDir = await makeTempDir("devx-cassette-redact-home-");
+  const workingDirectory = await makeTempDir("devx-cassette-redact-repo-");
+  await installWorkflow(homeDir, "cassette-redact", `
+id = "cassette-redact"
+name = "Cassette com redação"
+description = "Não grava credenciais em claro"
+[[stages]]
+id = "implement"
+title = "Implementar"
+agent = "developer"
+prompt_template = "{{task}}"
+`);
+  const secret = "sk-ant-api03-" + "abcD1234".repeat(5);
+  const innerRuntime = new MockAgentRuntime({ scripts: { implement: req => {
+    req.emit({ type: "agent.message", timestamp: new Date().toISOString(), stageId: req.stageId,
+      agentId: req.agent.id, content: `Resposta: ${secret}` });
+    return { output: `Resposta: ${secret}` };
+  } } });
+  const cassettePath = path.join(workingDirectory, "cassette.json");
+  const runtime = new RecordReplayRuntime({ mode: "record", cassettePath, innerRuntime });
+  const harness = createHarness({ workingDirectory, homeDir, runtime });
+  const state = await harness.engine.run({ task: "Teste", workingDirectory, workflowId: "cassette-redact" });
+  expect(state.status).toBe("completed");
+  const raw = await readFile(cassettePath, "utf8");
+  expect(raw).not.toContain(secret);
+  const cassette = JSON.parse(raw);
+  expect(cassette.interactions[0]?.response.output).toBe("Resposta: [REDACTED]");
+  expect(cassette.interactions[0]?.events.find((e: { type: string }) => e.type === "agent.message")?.content)
+    .toBe("Resposta: [REDACTED]");
+});

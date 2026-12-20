@@ -1,8 +1,9 @@
+import { redactSecrets, redactSecretsInPayload } from "../core/redact.js";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { toAttachmentMetadata } from "../core/attachments.js";
-import { formatElicitationAnswerSummary, normalizeElicitationSchema, validateElicitationResponse } from "../core/elicitation.js";
+import { getArrayEnumOptions, getFieldEnumOptions, formatElicitationAnswerSummary, normalizeElicitationSchema, validateElicitationResponse } from "../core/elicitation.js";
 import { SecretFilter } from "../core/permissions.js";
 // Mantém a identidade relativa das origens de uso sem persistir handles do SDK.
 function sanitizeInteraction(item, previousId) {
@@ -30,6 +31,68 @@ function sanitizeInteraction(item, previousId) {
         return value;
     }));
     return { ...item, ...payload };
+}
+// Duas opções distintas não podem virar a mesma máscara. Para texto livre com
+// restrições de tamanho/formato, o replay aceita apenas o valor já mascarado.
+function redactInteraction(item) {
+    const safe = redactSecretsInPayload(item);
+    const records = [
+        ...safe.events.flatMap(e => e.type === "user_input.resolved" ? [e.record] : []),
+        ...(safe.response.userInputs ?? []),
+    ];
+    for (const [index, event] of item.events.entries()) {
+        const target = safe.events[index];
+        if (event.type !== "elicitation.requested" || target?.type !== "elicitation.requested")
+            continue;
+        const answers = records.filter(r => r.mode === "elicitation" && r.id === target.request.id);
+        const original = item.response.userInputs?.find(r => r.id === event.request.id);
+        for (const [name, field] of Object.entries(event.request.requestedSchema.properties)) {
+            const options = getArrayEnumOptions(field) ?? getFieldEnumOptions(field);
+            const value = original?.fields?.[name];
+            if (!options) {
+                if (field.type !== "string")
+                    continue;
+                const values = [value, field.default].filter((v) => typeof v === "string");
+                if (values.some(v => redactSecrets(v) !== v)) {
+                    target.request.requestedSchema.properties[name] = {
+                        type: "string", enum: [...new Set(values.map(redactSecrets))],
+                    };
+                }
+                continue;
+            }
+            const masked = options.map(o => redactSecrets(o.value));
+            if (new Set(masked).size === masked.length)
+                continue;
+            const used = new Set(masked);
+            const aliases = new Map();
+            let count = 0;
+            for (const { value } of options) {
+                if (redactSecrets(value) === value)
+                    continue;
+                let alias;
+                do {
+                    alias = `[REDACTED-${++count}]`;
+                } while (used.has(alias));
+                used.add(alias);
+                aliases.set(value, alias);
+            }
+            const replace = (v) => aliases.get(v) ?? redactSecrets(v);
+            target.request.requestedSchema.properties[name] = JSON.parse(JSON.stringify(field, (_, v) => typeof v === "string" ? replace(v) : v));
+            for (const answer of answers) {
+                if (!answer.fields)
+                    continue;
+                if (Array.isArray(value))
+                    answer.fields[name] = value.map(replace);
+                if (typeof value === "string")
+                    answer.fields[name] = replace(value);
+            }
+        }
+        for (const answer of answers) {
+            if (answer.action)
+                answer.answer = formatElicitationAnswerSummary(answer.action, answer.fields);
+        }
+    }
+    return safe;
 }
 /**
  * Record & Replay cassette runtime:
@@ -288,7 +351,7 @@ export class RecordReplayRuntime {
             const cassette = {
                 version: hasV3Features ? 3 : hasScoped ? 2 : 1,
                 recordedAt: new Date().toISOString(),
-                interactions: this.recordedInteractions,
+                interactions: this.recordedInteractions.map(redactInteraction),
             };
             const temporary = `${this.cassettePath}.${randomUUID()}.tmp`;
             try {

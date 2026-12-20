@@ -37,6 +37,7 @@ async function git(args: string[], cwd: string): Promise<string> {
 async function initGitRepo(): Promise<string> {
   const dir = await makeTempDir("devx-wt-int-repo-");
   await git(["init"], dir);
+  await git(["config", "core.autocrlf", "false"], dir);
   await git(["config", "user.name", "Tester"], dir);
   await git(["config", "user.email", "tester@local"], dir);
   await git(["config", "commit.gpgsign", "false"], dir);
@@ -80,6 +81,7 @@ prompt_template = "Crie arquivo 1"
 [[stages]]
 id = "step2"
 title = "Etapa 2"
+reuse_session = true
 agent = "developer"
 gate = "approval"
 max_attempts = 2
@@ -98,8 +100,9 @@ prompt_template = "Crie arquivo 2"
         if (req.attempt === 1) {
           await writeFile(path.join(req.sandbox.workingDirectory, "ruim.txt"), "descartar\n", "utf8");
           await writeFile(path.join(req.sandbox.workingDirectory, "etapa2.txt"), "versao ruim\n", "utf8");
-          return { status: "passed", output: "Etapa 2 tentativa 1", invokedSkills: [] };
+          return { status: "passed", output: "Etapa 2 tentativa 1", sdkSessionId: "revertida", sessionDetached: true, invokedSkills: [] };
         }
+        expect(req.resumeSessionId).toBeUndefined();
         await writeFile(path.join(req.sandbox.workingDirectory, "etapa2.txt"), "versao boa\n", "utf8");
         return { status: "passed", output: "Etapa 2 tentativa 2", invokedSkills: [] };
       },

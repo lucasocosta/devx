@@ -91,8 +91,9 @@ describe("Pacote 3 (unit): Anexos Nativos", () => {
     await mkdir(path.join(root, "pasta"), { recursive: true });
     await writeFile(path.join(root, "pasta/.env"), "segredo");
     await writeFile(path.join(tmpDir, "fora"), "privado");
-    await symlink(path.join(tmpDir, "fora"), path.join(root, "link"));
-    for (const name of ["../fora", "link", "pasta", "."]) await expect(resolveRunAttachment(name, root)).rejects.toThrow();
+    if (process.platform !== "win32") await symlink(path.join(tmpDir, "fora"), path.join(root, "link"));
+    const invalidPaths = ["../fora", "pasta", ".", ...(process.platform !== "win32" ? ["link"] : [])];
+    for (const name of invalidPaths) await expect(resolveRunAttachment(name, root)).rejects.toThrow();
     const file = path.join(root, "a");
     await writeFile(file, Buffer.from([0xff, 0xfe]));
     await expect(resolveRunAttachment("a:1-1", root)).rejects.toThrow(/binário/);
@@ -195,7 +196,9 @@ describe("Pacote 3 (unit): Anexos Nativos", () => {
     await writeFile(path.join(tmpDir, "falso.png"), "isto não é png", "utf8");
     await writeFile(path.join(tmpDir, "curto.ts"), "a\nb\n", "utf8");
     await writeFile(path.join(tmpDir, ".env"), "SECRET=123\n", "utf8");
-    await symlink(path.join(tmpDir, "nao-existe.txt"), path.join(tmpDir, "link-quebrado.txt"));
+    if (process.platform !== "win32") {
+      await symlink(path.join(tmpDir, "nao-existe.txt"), path.join(tmpDir, "link-quebrado.txt"));
+    }
 
     await expect(resolveRunAttachment("inexistente.ts", tmpDir)).rejects.toThrow(/não encontrado/i);
     await expect(resolveRunAttachment("vazio.txt", tmpDir)).rejects.toThrow(/vazio/i);
@@ -203,7 +206,9 @@ describe("Pacote 3 (unit): Anexos Nativos", () => {
     await expect(resolveRunAttachment("curto.ts:0-2", tmpDir)).rejects.toThrow(/Intervalo de linhas inválido/i);
     await expect(resolveRunAttachment("curto.ts:3-2", tmpDir)).rejects.toThrow(/Intervalo de linhas inválido/i);
     await expect(resolveRunAttachment("curto.ts:1-5", tmpDir)).rejects.toThrow(/fora do arquivo/i);
-    await expect(resolveRunAttachment("link-quebrado.txt", tmpDir)).rejects.toThrow(/Symlink inválido/i);
+    if (process.platform !== "win32") {
+      await expect(resolveRunAttachment("link-quebrado.txt", tmpDir)).rejects.toThrow(/Symlink inválido/i);
+    }
     await expect(resolveRunAttachment(".env", tmpDir)).rejects.toThrow(/sensível\/segredo/i);
 
     const bigPng = Buffer.alloc(MAX_BLOB_BYTES + 16);

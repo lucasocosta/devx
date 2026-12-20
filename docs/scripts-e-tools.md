@@ -263,3 +263,23 @@ custom_tools = ["buscar_issue"]
 - Os argumentos enviados pelo modelo são validados pelo `devx` antes de invocar o script (tipos, campos obrigatórios, `enum`, `items_type`, chaves desconhecidas e limite de 64 KB).
 - Em erro de validação, exit code != 0 ou timeout, o `devx` devolve um `ToolResultObject` (`resultType: "failure"` ou `"timeout"`) para que o agente entenda o erro e consiga se recuperar.
 - Use `devx list` para ver as ferramentas base. Use `devx validate` para conferir também as definições privadas referenciadas e os caminhos de scripts, inclusive em sub-workflows.
+
+## 7. Confiança e permissões (desde a v0.11.0)
+
+A instalação de um workflow não autoriza sua execução. Etapas de script, hooks e custom tools passam pela mesma política de permissões usada pelo runtime:
+
+- `--permissions ask`: pede autorização para ações protegidas; em execução sem interação, ações sem autorização são negadas.
+- `--permissions rules`: aplica regras globais; ações não cobertas ainda pedem autorização ou são negadas sem interação.
+- `--permissions approve-all`: autoriza as ações protegidas elegíveis. Gates humanos obrigatórios continuam ativos.
+
+O modo `ask` permite automaticamente leituras dentro do projeto. Configure regras apenas em `~/.devx/config.toml`; `[permissions]` no projeto é ignorada integralmente. Por exemplo, `allow_scripts = ["scripts/check.mjs"]` autoriza um script conhecido e `trusted_workflows = ["meu-workflow"]` autoriza recursos do workflow confiável. Cada sub-workflow é avaliado pelo próprio ID. Regras de shell e MCP são independentes: veja [MCP e configuração](./mcp-e-configuracao.md#permissões-confiança-e-sandbox-permissions).
+
+O Piloto automático da TUI pode aprovar permissões elegíveis na sessão atual, mas não responde a gates, formulários ou autenticação de shell. Não coloque credenciais em argumentos ou texto de scripts; o ambiente explícito continua necessário para variáveis protegidas.
+
+## 8. Progresso das tools e execução com worktree
+
+O runtime chama automaticamente o `reportProgress` opcional do SDK ao iniciar e concluir custom script tools, incluindo falha, timeout e cancelamento. O script mantém seu contrato JSON de entrada e stdout/stderr; não precisa chamar o SDK. Uma falha no canal de progresso não derruba a execução da ferramenta.
+
+Com `--worktree`, scripts, hooks e custom tools rodam com `cwd` na worktree, assim como o agente. O caminho de `script` continua relativo ao pacote que o declarou; o executor não copia o código do workflow para o repositório. Em etapas e hooks, escreva saídas usando os caminhos do contexto e, quando disponível, `DEVX_ARTIFACTS_DIR`, evitando caminhos fixos do repositório original. Alterações versionáveis entram no diff/checkpoint da etapa e podem ser revertidas no gate ou aplicadas ao final; efeitos fora da worktree e chamadas externas não são revertidos por Git.
+
+Para portabilidade, prefira `.mjs` e APIs de Node (`node:fs`, `node:path`). Scripts `.sh`, `.py` e `.ps1` exigem seus interpretadores no PATH. Valide o pacote com `devx validate` e faça uma execução `--mock` antes de autorizar scripts reais.
