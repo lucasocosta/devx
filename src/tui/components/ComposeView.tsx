@@ -3,6 +3,9 @@ import { selectAutomaticWorkflow } from "../../core/workflow-registry.js";
 import { complexityLabels } from "../../core/labels.js";
 import React from "react";
 import { Box, Text } from "ink";
+import wrapAnsi from "wrap-ansi";
+import stringWidth from "string-width";
+import { frameHeight } from "../input.js";
 import type { GateMode, RunAttachmentMetadata, TaskComplexity } from "../../core/types.js";
 
 export interface TuiWorkflowStagePreview {
@@ -22,10 +25,150 @@ export interface TuiWorkflowSummary {
   stages?: TuiWorkflowStagePreview[];
 }
 
+export interface PackedComposeStageItem {
+  stage: TuiWorkflowStagePreview;
+  index: number;
+  title: string;
+  badge: string;
+  arrow: boolean;
+}
+
+function stageBadgeText(stage: TuiWorkflowStagePreview): string {
+  if (stage.optional && stage.gate === "approval") return " [opcional · aprovação]";
+  if (stage.optional) return " [opcional]";
+  if (stage.gate === "approval") return " [aprovação]";
+  return "";
+}
+
+/** Keep whole stages together whenever possible. Each continuation is scrollable. */
+export function packComposeStageLines(
+  stages: TuiWorkflowStagePreview[],
+  innerWidth: number,
+): PackedComposeStageItem[][] {
+  const width = Math.max(1, innerWidth);
+  const lines: PackedComposeStageItem[][] = [];
+  let used = 0;
+  for (const [index, stage] of stages.entries()) {
+    const title = `${index + 1}. ${stage.title.replace(/\s+/g, " ")}`;
+    const badge = stageBadgeText(stage);
+    const arrow = index < stages.length - 1;
+    const size = stringWidth(title + badge);
+    const reserve = arrow ? 2 : 0;
+    const item = { stage, index, title, badge, arrow };
+    if (used && used + 3 + size + reserve <= width) {
+      lines.at(-1)!.push(item);
+      used += 3 + size;
+    } else if (size <= width) {
+      lines.push([{ ...item, arrow: arrow && size + reserve <= width }]);
+      used = size;
+    } else {
+      const wrap = (text: string) => wrapAnsi(text, width, { hard: true }).split("\n");
+      for (const part of wrap(title)) {
+        lines.push([{ ...item, title: part, badge: "", arrow: false }]);
+      }
+      const lastTitle = lines.at(-1)![0]!;
+      if (stringWidth(lastTitle.title + badge) <= width) {
+        lastTitle.badge = badge;
+      } else {
+        for (const part of wrap(badge.trim())) {
+          lines.push([{ ...item, title: "", badge: part, arrow: false }]);
+        }
+      }
+      const last = lines.at(-1)![0]!;
+      last.arrow = arrow && stringWidth(last.title + last.badge) + reserve <= width;
+      used = 0;
+    }
+  }
+  return lines;
+}
+
+export interface ComposeStageViewport {
+  compact: boolean;
+  minimal: boolean;
+  lines: PackedComposeStageItem[][];
+  visibleLines: PackedComposeStageItem[][];
+  scrollOffset: number;
+  maxScrollOffset: number;
+  hasOverflow: boolean;
+  showInlineHint: boolean;
+  firstVisibleStage: number;
+  lastVisibleStage: number;
+}
+
+export function computeComposeStageViewport(params: {
+  stages: TuiWorkflowStagePreview[];
+  columns?: number;
+  rows?: number;
+  stageScrollOffset?: number;
+  hasAgentModelOverrides?: boolean;
+  hasPreloadMarginZero?: boolean;
+  hasPreloadRow?: boolean;
+  isFullScreen?: boolean;
+}): ComposeStageViewport {
+  const innerWidth = params.columns ? Math.max(1, params.columns - 8) : Infinity;
+  const lines = packComposeStageLines(params.stages, innerWidth);
+  // Fixed vertical chrome in Compose mode:
+  // Header (2) + root paddingY when not fullScreen (2 or 0) +
+  // ComposeView marginTop (1) + Task Input Card (9) +
+  // Preview Card chrome (6 + catalogMargin + overridesRow + preloadRow) +
+  // Footer (2).
+  const fixedRows =
+    2 +
+    (params.isFullScreen === false ? 2 : 0) +
+    1 +
+    9 +
+    6 +
+    (params.hasPreloadMarginZero ? 0 : 1) +
+    (params.hasAgentModelOverrides ? 1 : 0) +
+    (params.hasPreloadRow ? 1 : 0) +
+    2;
+
+  const height = params.rows ? frameHeight(params.rows) : Infinity;
+  // Drop the top, input, preview, stage and footer margins together when
+  // the normal layout cannot accommodate even one stage.
+  const compact = height < fixedRows + 1;
+  // Below the two-card minimum, keep only the header, task and workflow.
+  const minimal = height < fixedRows - 6 + 1;
+  const reservedRows = minimal
+    ? 4 + (params.isFullScreen === false ? 2 : 0)
+    : fixedRows - (compact ? 6 : 0);
+  const maxStageRows = Math.max(1, height - reservedRows);
+
+  const hasOverflow = lines.length > maxStageRows;
+  const showInlineHint = hasOverflow && maxStageRows >= 2;
+  const visibleRowCapacity = hasOverflow
+    ? Math.max(1, maxStageRows - (showInlineHint ? 1 : 0))
+    : lines.length;
+  const maxScrollOffset = Math.max(0, lines.length - visibleRowCapacity);
+  const scrollOffset = Math.max(0, Math.min(params.stageScrollOffset ?? 0, maxScrollOffset));
+  const visibleLines = lines.slice(scrollOffset, scrollOffset + visibleRowCapacity);
+  const firstVisibleStage = visibleLines[0]?.[0] ? visibleLines[0][0].index + 1 : 0;
+  const lastLine = visibleLines[visibleLines.length - 1];
+  const lastVisibleStage = lastLine?.[lastLine.length - 1]
+    ? lastLine[lastLine.length - 1]!.index + 1
+    : params.stages.length;
+
+  return {
+    compact,
+    minimal,
+    lines,
+    visibleLines,
+    scrollOffset,
+    maxScrollOffset,
+    hasOverflow,
+    showInlineHint,
+    firstVisibleStage,
+    lastVisibleStage,
+  };
+}
+
 export interface ComposeViewProps {
   taskDraft: string;
   workflowChoices: string[];
   columns?: number;
+  rows?: number;
+  isFullScreen?: boolean;
+  stageScrollOffset?: number;
   selectedWorkflowChoice: string;
   selectedModel?: string;
   reasoningEffort?: string;
@@ -44,10 +187,35 @@ export interface ComposeViewProps {
   hasHistory?: boolean;
 }
 
+export function resolveComposeMatchedWorkflow(
+  availableWorkflows: TuiWorkflowSummary[],
+  selectedWorkflowChoice: string,
+  taskDraft: string,
+  detectedComplexity?: TaskComplexity,
+): TuiWorkflowSummary | undefined {
+  if (selectedWorkflowChoice !== "auto") {
+    return availableWorkflows.find((w) => w.id === selectedWorkflowChoice);
+  }
+  return selectAutomaticWorkflow(
+    availableWorkflows.map((w) => ({
+      ...w,
+      routing:
+        w.complexities.length > 0
+          ? { complexities: w.complexities, keywords: w.keywords, priority: w.priority }
+          : undefined,
+    })),
+    taskDraft,
+    detectedComplexity,
+  ).selected;
+}
+
 export const ComposeView: React.FC<ComposeViewProps> = ({
   taskDraft,
   workflowChoices,
   columns,
+  rows,
+  isFullScreen,
+  stageScrollOffset = 0,
   selectedWorkflowChoice,
   selectedModel,
   reasoningEffort,
@@ -65,20 +233,12 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   workingDirectory,
   hasHistory = false,
 }) => {
-  const matchedWorkflow =
-    selectedWorkflowChoice !== "auto"
-      ? availableWorkflows.find((w) => w.id === selectedWorkflowChoice)
-      : selectAutomaticWorkflow(
-          availableWorkflows.map((w) => ({
-            ...w,
-            routing:
-              w.complexities.length > 0
-                ? { complexities: w.complexities, keywords: w.keywords, priority: w.priority }
-                : undefined,
-          })),
-          taskDraft,
-          detectedComplexity,
-        ).selected;
+  const matchedWorkflow = resolveComposeMatchedWorkflow(
+    availableWorkflows,
+    selectedWorkflowChoice,
+    taskDraft,
+    detectedComplexity,
+  );
 
   // Reserve bordas, margens, rótulo, destaque e atalho. Os IDs são ASCII.
   const largura = columns ? columns - 8 - "Workflow: ".length - "  [Tab] trocar".length - 2 : Infinity;
@@ -99,9 +259,79 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
     matchedWorkflow?.stages?.filter((s) => s.gate === "approval").length ?? 0;
   const optionalCount =
     matchedWorkflow?.stages?.filter((s) => s.optional).length ?? 0;
+  const hasAgentModelOverrides = Object.keys(agentModelOverrides).length > 0;
+  const hasPreloadMarginZero = Boolean(initialArtifacts || fromStage);
+  const hasPreloadRow = Boolean(
+    (initialArtifacts && Object.keys(initialArtifacts).length > 0) || fromStage,
+  );
+  const stageViewport = computeComposeStageViewport({
+    stages: matchedWorkflow?.stages ?? [],
+    columns,
+    rows,
+    stageScrollOffset,
+    hasAgentModelOverrides,
+    hasPreloadMarginZero,
+    hasPreloadRow,
+    isFullScreen,
+  });
+  const shortFooter = columns && columns < (hasHistory ? 94 : 74);
+  const margin = stageViewport.compact ? 0 : 1;
+  const totalStages = matchedWorkflow?.stages?.length ?? 0;
+  const scrollArrow =
+    stageViewport.scrollOffset > 0 && stageViewport.scrollOffset < stageViewport.maxScrollOffset
+      ? "↑↓"
+      : stageViewport.scrollOffset === 0
+        ? "↓"
+        : "↑";
+  const stageRangeLabel =
+    stageViewport.firstVisibleStage === stageViewport.lastVisibleStage
+      ? `etapa ${stageViewport.firstVisibleStage} de ${totalStages}`
+      : `etapas ${stageViewport.firstVisibleStage}–${stageViewport.lastVisibleStage} de ${totalStages}`;
+
+  const compactHint = stageViewport.hasOverflow && !stageViewport.showInlineHint ? (
+    <Box flexShrink={0}>
+      <Text dimColor wrap="truncate-end">
+        {`[↑/↓] ${stageViewport.firstVisibleStage}–${stageViewport.lastVisibleStage}/${totalStages}`}
+      </Text>
+    </Box>
+  ) : null;
+  const stageLines = (
+    <Box flexDirection="column" marginTop={margin} flexShrink={0}>
+      {stageViewport.visibleLines.map((line, lineIdx) => (
+        <Text key={stageViewport.scrollOffset + lineIdx} wrap="truncate-end">
+          {line.map(({ stage, title, badge, arrow }, i) => (
+            <React.Fragment key={stage.id}>
+              <Text color={stage.optional ? "cyan" : stage.gate === "approval" ? "yellow" : "white"}>
+                {title}
+              </Text>
+              <Text dimColor>{badge}{arrow ? (i === line.length - 1 ? " →" : " → ") : ""}</Text>
+            </React.Fragment>
+          ))}
+        </Text>
+      ))}
+      {stageViewport.showInlineHint ? (
+        <Text dimColor wrap="truncate-end">
+          {scrollArrow} Mostrando {stageRangeLabel} · [↑/↓] rolar para ver todas
+        </Text>
+      ) : null}
+    </Box>
+  );
+
+  if (stageViewport.minimal) {
+    return (
+      <Box flexDirection="column" overflow="hidden">
+        <Text wrap="truncate-start">❯ {taskDraft.replace(/\s+/g, " ")}▌</Text>
+        <Box justifyContent="space-between">
+          <Text wrap="truncate-end">[Tab] {matchedWorkflow?.id ?? selectedWorkflowChoice}</Text>
+          {compactHint}
+        </Box>
+        {stageLines}
+      </Box>
+    );
+  }
 
   return (
-    <Box flexDirection="column" marginTop={1}>
+    <Box flexDirection="column" marginTop={margin}>
       {/* Task Input Card */}
       <Box
         flexDirection="column"
@@ -110,10 +340,10 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         paddingX={2}
         paddingY={0}
       >
-        <Text bold color="cyan">
+        <Text bold color="cyan" wrap="truncate-end">
           O que vamos construir ou corrigir agora?
         </Text>
-        <Box marginY={1}>
+        <Box marginY={margin}>
           <Box flexShrink={0}><Text bold color="cyan">{"❯ "}</Text></Box>
           <Text bold={!!taskDraft} dimColor={!taskDraft} wrap="truncate-start">
             {taskDraft ? taskDraft.replace(/\s+/g, " ") : "Descreva a tarefa em linguagem natural..."}
@@ -176,7 +406,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         borderColor="gray"
         paddingX={2}
         paddingY={0}
-        marginTop={1}
+        marginTop={margin}
       >
         {matchedWorkflow ? (
           <>
@@ -205,34 +435,13 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                 {matchedWorkflow.stages ? ` · ${gateCount} aprovações` : ""}
                 {optionalCount > 0 ? ` · ${optionalCount} ${optionalCount === 1 ? "opcional" : "opcionais"}` : ""}
               </Text>
+              {compactHint}
             </Box>
 
             {matchedWorkflow.stages && matchedWorkflow.stages.length > 0 ? (
-              <Box marginTop={1}>
-                <Text wrap="truncate-end">
-                  {matchedWorkflow.stages.map((st, idx) => (
-                    <React.Fragment key={st.id}>
-                      <Text>
-                        <Text color={st.optional ? "cyan" : st.gate === "approval" ? "yellow" : "white"}>
-                          {idx + 1}. {st.title}
-                        </Text>
-                        {st.optional && st.gate === "approval" ? (
-                          <Text dimColor> [opcional · aprovação]</Text>
-                        ) : st.optional ? (
-                          <Text dimColor> [opcional]</Text>
-                        ) : st.gate === "approval" ? (
-                          <Text dimColor> [aprovação]</Text>
-                        ) : null}
-                      </Text>
-                      {idx < matchedWorkflow.stages!.length - 1 ? (
-                        <Text dimColor> → </Text>
-                      ) : null}
-                    </React.Fragment>
-                  ))}
-                </Text>
-              </Box>
+              stageLines
             ) : (
-              <Box marginTop={1}>
+              <Box marginTop={margin}>
                 <Text dimColor wrap="truncate-end">{matchedWorkflow.name}</Text>
               </Box>
             )}
@@ -275,27 +484,27 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
       </Box>
 
       {/* Footer Keybindings */}
-      <Box marginTop={1} justifyContent="space-between" gap={2} paddingX={1}>
+      <Box marginTop={margin} justifyContent="space-between" gap={2} paddingX={1}>
         <Box gap={2} flexShrink={0}>
-          <Text>
-            <Text bold color="cyan">[Enter]</Text> <Text dimColor>Iniciar workflow</Text>
+          <Text wrap="truncate-end">
+            <Text bold color="cyan">[Enter]</Text>{shortFooter ? null : <Text dimColor> Iniciar workflow</Text>}
           </Text>
-          <Text>
-            <Text bold color="cyan">[Tab]</Text> <Text dimColor>Workflow</Text>
+          <Text wrap="truncate-end">
+            <Text bold color="cyan">[Tab]</Text>{shortFooter ? null : <Text dimColor> Workflow</Text>}
           </Text>
-          <Text>
-            <Text bold color="magenta">[Ctrl+P]</Text> <Text dimColor>Modelo</Text>
+          <Text wrap="truncate-end">
+            <Text bold color="magenta">[Ctrl+P]</Text>{shortFooter ? null : <Text dimColor> Modelo</Text>}
           </Text>
           {hasHistory ? (
-            <Text>
-              <Text bold color="cyan">[Ctrl+L]</Text> <Text dimColor>Histórico</Text>
+            <Text wrap="truncate-end">
+              <Text bold color="cyan">[Ctrl+L]</Text>{shortFooter ? null : <Text dimColor> Histórico</Text>}
             </Text>
           ) : null}
-          <Text>
+          <Text wrap="truncate-end">
             <Text bold color="cyan">[Esc]</Text> <Text dimColor>Sair</Text>
           </Text>
         </Box>
-        {workingDirectory ? <Text dimColor wrap="truncate-start">{workingDirectory}</Text> : null}
+        {workingDirectory && !shortFooter ? <Text dimColor wrap="truncate-start">{workingDirectory}</Text> : null}
       </Box>
     </Box>
   );

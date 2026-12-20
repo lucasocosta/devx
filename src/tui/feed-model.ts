@@ -407,6 +407,132 @@ function formatCompactStageElapsed(ms: number): string {
   return `${mins}m${String(rem).padStart(2, "0")}s`;
 }
 
+export interface StagePipelineWindow {
+  start: number;
+  end: number;
+  focusIndex: number;
+  hasLeftEllipsis: boolean;
+  hasRightEllipsis: boolean;
+  /** Prefix of an oversized, single visible label, excluding its icon and space. */
+  clippedText?: string;
+}
+
+export function stagePipelineWidth(columns: number): number {
+  return Math.max(0, columns - 2);
+}
+
+export function activeStageIndex(stages: StageSummaryItem[]): number {
+  const active = stages.findIndex(
+    (s) => s.status === "running" || s.status === "awaiting_approval",
+  );
+  if (active >= 0) return active;
+  const failed = stages.findIndex((s) => s.status === "failed");
+  if (failed >= 0) return failed;
+  for (let i = stages.length - 1; i >= 0; i--) {
+    if (stages[i]!.status !== "pending") return i;
+  }
+  return 0;
+}
+
+export function stageElapsedText(stage: StageSummaryItem, nowMs?: number): string {
+  const elapsedMs =
+    typeof stage.durationMs === "number"
+      ? stage.durationMs
+      : stage.startedAtMs && nowMs
+        ? Math.max(0, nowMs - stage.startedAtMs)
+        : undefined;
+  return typeof elapsedMs === "number" && stage.status !== "pending"
+      ? ` (${formatCompactStageElapsed(elapsedMs)})`
+      : "";
+}
+
+function stageStepperWidth(stage: StageSummaryItem, nowMs?: number): number {
+  return 2 + stringWidth(stage.title + stageElapsedText(stage, nowMs));
+}
+
+/**
+ * Computes the visible slice of stages in the 1-line StagePipeline stepper,
+ * keeping the currently active stage in view when a workflow has many stages.
+ */
+export function computeStagePipelineWindow(
+  stages: StageSummaryItem[],
+  nowMs?: number,
+  width = Infinity,
+): StagePipelineWindow {
+  if (stages.length === 0 || width <= 0) {
+    return { start: 0, end: 0, focusIndex: 0, hasLeftEllipsis: false, hasRightEllipsis: false };
+  }
+  const focusIndex = activeStageIndex(stages);
+  const widths = stages.map((stage) => stageStepperWidth(stage, nowMs));
+  const sepWidth = stringWidth(" → ");
+  const totalWidth =
+    widths.reduce((sum, w) => sum + w, 0) + Math.max(0, stages.length - 1) * sepWidth;
+
+  if (!Number.isFinite(width) || totalWidth <= width) {
+    return {
+      start: 0,
+      end: stages.length,
+      focusIndex,
+      hasLeftEllipsis: false,
+      hasRightEllipsis: false,
+    };
+  }
+
+  const windowWidth = (start: number, end: number): number => {
+    let total = 0;
+    for (let i = start; i < end; i++) {
+      total += widths[i]!;
+      if (i > start) total += sepWidth;
+    }
+    if (start > 0) total += 2; // "… "
+    if (end < stages.length) total += 2; // " …"
+    return total;
+  };
+
+  let start = focusIndex;
+  let end = focusIndex + 1;
+
+  if (windowWidth(start, end) > width) {
+    // Prioritize the active label over context markers. Clip once here so
+    // clicks also exclude the ellipsis after a double-width grapheme.
+    const remaining = width - widths[start]!;
+    const hasLeftEllipsis = start > 0 && remaining >= 2;
+    const hasRightEllipsis = end < stages.length && remaining >= (hasLeftEllipsis ? 4 : 2);
+    const single = { start, end, focusIndex, hasLeftEllipsis, hasRightEllipsis };
+    if (remaining >= 0) return single;
+    const stage = stages[start]!;
+    const text = stage.title + stageElapsedText(stage, nowMs);
+    let clippedText = "";
+    let space = width - 3; // icon, space and truncation mark
+    for (const { segment } of new Intl.Segmenter().segment(text)) {
+      space -= stringWidth(segment);
+      if (space < 0) break;
+      clippedText += segment;
+    }
+    return { ...single, clippedText };
+  }
+
+  // Prefer showing the immediate next stage if it fits alongside the active stage.
+  if (end < stages.length && windowWidth(start, end + 1) <= width) {
+    end++;
+  }
+  // Then pull in preceding context, followed by any remaining upcoming stages.
+  while (start > 0 && windowWidth(start - 1, end) <= width) {
+    start--;
+  }
+  while (end < stages.length && windowWidth(start, end + 1) <= width) {
+    end++;
+  }
+
+  return {
+    start,
+    end,
+    focusIndex,
+    hasLeftEllipsis: start > 0,
+    hasRightEllipsis: end < stages.length,
+  };
+}
+
 /**
  * Computes exact 1-based terminal column ranges for each stage in the
  * 1-line StagePipeline stepper so mouse clicks open the exact clicked stage.
@@ -417,41 +543,28 @@ export function computeStagePipelineHitRegions(
   leftPadding = 1,
   width = Infinity,
 ): StageHitRegion[] {
+  const win = computeStagePipelineWindow(stages, nowMs, width);
   const regions: StageHitRegion[] = [];
-  let col = 1 + leftPadding; // 1-based column after root paddingX
+  let col = 1 + leftPadding + (win.hasLeftEllipsis ? 2 : 0); // 1-based column after root paddingX
 
-  for (let idx = 0; idx < stages.length; idx++) {
+  for (let idx = win.start; idx < win.end; idx++) {
     const stage = stages[idx]!;
-    const elapsedMs =
-      typeof stage.durationMs === "number"
-        ? stage.durationMs
-        : stage.startedAtMs && nowMs
-          ? Math.max(0, nowMs - stage.startedAtMs)
-          : undefined;
-    const elapsedStr =
-      typeof elapsedMs === "number" && stage.status !== "pending"
-        ? ` (${formatCompactStageElapsed(elapsedMs)})`
-        : "";
-    // icon (1 col) + space (1 col) + title + elapsed
-    const labelText = `✓ ${stage.title}${elapsedStr}`;
-    const width = stringWidth(labelText);
+    const itemWidth = win.clippedText === undefined
+      ? stageStepperWidth(stage, nowMs)
+      : Math.min(width - 1, 2 + stringWidth(win.clippedText));
+    if (itemWidth <= 0) continue;
     regions.push({
       stageId: stage.id,
       startCol: col,
-      endCol: col + width - 1,
+      endCol: col + itemWidth - 1,
     });
-    col += width;
-    if (idx < stages.length - 1) {
+    col += itemWidth;
+    if (idx < win.end - 1) {
       col += stringWidth(" → ");
     }
   }
 
-  const last = leftPadding + width;
-  if (col - 1 <= last) return regions;
-  // The last visible column belongs to Ink's truncation ellipsis.
-  return regions.filter((r) => r.startCol < last).map((r) => ({
-    ...r, endCol: Math.min(r.endCol, last - 1),
-  }));
+  return regions;
 }
 
 

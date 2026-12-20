@@ -1342,3 +1342,220 @@ key = "${id}"
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it("exibe todas as etapas de workflows longos em múltiplas linhas e permite rolar em 80×24", async () => {
+  const { engine } = createHarness({ workingDirectory: process.cwd(), mock: true });
+  const longStages = [
+    { id: "s1", title: "Entender e desenhar", gate: "none" as const },
+    { id: "s2", title: "Conferir se o desenho permite construir", gate: "none" as const, optional: true },
+    { id: "s3", title: "Aprovar o desenho após a checagem do construtor", gate: "approval" as const },
+    { id: "s4", title: "Planejar entregas testáveis", gate: "approval" as const },
+    { id: "s5", title: "Registrar baseline do repositório", gate: "none" as const },
+    { id: "s6", title: "Implementar por TDD e registrar evidências", gate: "none" as const },
+    { id: "s7", title: "Verificar implementação independentemente", gate: "none" as const },
+    { id: "s8", title: "Coletar diff verificável pós-testes", gate: "none" as const },
+    { id: "s9", title: "Revisar diff, impacto e aderência", gate: "none" as const },
+    { id: "s10", title: "Preparar entrega preservando a branch", gate: "approval" as const },
+  ];
+  const app = render(
+    <HarnessApp
+      engine={engine}
+      runtimeName="mock"
+      sandboxKind="local"
+      fullScreen={true}
+      interactiveLoop={true}
+      runOptions={{ workingDirectory: process.cwd(), workflowId: "superpowers-devx" }}
+      availableWorkflows={[
+        {
+          id: "superpowers-devx",
+          name: "Superpowers DevX",
+          complexities: [],
+          stageCount: longStages.length,
+          stages: longStages,
+        },
+        {
+          id: "curto",
+          name: "Curto",
+          complexities: ["simple"],
+          stageCount: 1,
+          stages: [{ id: "only", title: "Etapa única", gate: "none" }],
+        },
+      ]}
+    />,
+  );
+  try {
+    Object.defineProperties(app.stdout, {
+      rows: { value: 40, configurable: true },
+      columns: { value: 150, configurable: true },
+    });
+    app.stdout.emit("resize");
+
+    const wide = await waitForFrame(
+      app.lastFrame,
+      (f) => f.includes("1. Entender e desenhar") && f.includes("10. Preparar entrega preservando a branch"),
+    );
+    checkViewport(wide, 150, 40);
+    expect(wide).toContain("6. Implementar por TDD e registrar evidências");
+    expect(wide).not.toContain("[↑/↓] rolar");
+
+    // Em terminal pequeno (80x24), mantém o viewport intacto e rola até a etapa 10 com ↓/PageDown
+    Object.defineProperties(app.stdout, {
+      rows: { value: 24, configurable: true },
+      columns: { value: 80, configurable: true },
+    });
+    app.stdout.emit("resize");
+
+    const compactTop = await waitForFrame(
+      app.lastFrame,
+      (f) => f.includes("1. Entender e desenhar") && f.includes("[↑/↓] rolar"),
+    );
+    checkViewport(compactTop, 80, 24);
+
+    await new Promise((r) => setTimeout(r, 25));
+    // Uma linha visível por página, sem saltar etapas intermediárias.
+    for (const stage of longStages.slice(1)) {
+      app.stdin.write("\x1b[6~");
+      await waitForFrame(app.lastFrame, f => f.includes(stage.title));
+    }
+    const compactBottom = await waitForFrame(
+      app.lastFrame,
+      (f) => f.includes("10. Preparar entrega preservando a branch"),
+    );
+    checkViewport(compactBottom, 80, 24);
+  } finally {
+    app.unmount();
+  }
+});
+
+function renderLongCompose(fullScreen = true, overrides = false) {
+  const { engine } = createHarness({ workingDirectory: process.cwd(), mock: true });
+  const stages = Array.from({ length: 10 }, (_, i) => ({
+    id: `s${i + 1}`, title: `Fase ${i + 1} de desenvolvimento e verificação`, gate: "approval" as const,
+    optional: i === 1,
+  }));
+  return render(<HarnessApp engine={engine} runtimeName="mock" sandboxKind="local" interactiveLoop
+    fullScreen={fullScreen}
+    runOptions={{ workingDirectory: process.cwd(), workflowId: "longo",
+      agentModelOverrides: overrides ? { developer: "modelo" } : undefined }}
+    availableWorkflows={[
+      { id: "longo", name: "Longo", complexities: [], stageCount: stages.length, stages },
+      { id: "curto", name: "Curto", complexities: [], stageCount: 1,
+        stages: [{ id: "only", title: "Etapa única", gate: "none" }] },
+    ]} />);
+}
+
+function resizeCompose(app: ReturnType<typeof renderLongCompose>, columns: number, rows: number) {
+  Object.defineProperties(app.stdout, {
+    rows: { value: rows, configurable: true },
+    columns: { value: columns, configurable: true },
+  });
+  app.stdout.emit("resize");
+}
+
+it.each([44, 46])("preserva etapa e aviso em linhas distintas a %i×24", async columns => {
+  const app = renderLongCompose();
+  try {
+    resizeCompose(app, columns, 24);
+    const top = await waitForFrame(app.lastFrame, f => f.includes("Mostrando etapa 1 de 10"));
+    checkViewport(top, columns, 24);
+    expect(top).toMatch(/1\. Fase 1 .*\n.*Mostrando etapa 1/);
+    app.stdin.write("\x1b[B");
+    checkViewport(await waitForFrame(app.lastFrame, f => f.includes("verificação [aprovação]")), columns, 24);
+  } finally { app.unmount(); }
+});
+
+it("compacta margens fora de tela cheia e preserva o indicador com overrides", async () => {
+  for (const fullScreen of [false, true]) {
+    const app = renderLongCompose(fullScreen, fullScreen);
+    try {
+      resizeCompose(app, 80, 24);
+      const top = await waitForFrame(app.lastFrame, f => f.includes(fullScreen ? "[↑/↓] 1–1/10" : "[↑/↓] rolar"));
+      checkViewport(top, 80, 24);
+      expect(top).toContain("1. Fase 1");
+      expect(top).toContain("[Esc] Sair");
+      if (fullScreen) expect(top).toContain("developer=modelo");
+    } finally { app.unmount(); }
+  }
+});
+
+it("rola pela página visível, roda e setas, limita no resize e reinicia com Tab", async () => {
+  const app = renderLongCompose();
+  const wait = (label: string) => waitForFrame(app.lastFrame, f => f.includes(label));
+  try {
+    resizeCompose(app, 80, 24);
+    await wait("Mostrando etapa 1 de 10");
+    app.stdin.write("\x1b[6~");
+    await wait("Mostrando etapa 2 de 10");
+    app.stdin.write("\x1b[<65;5;17M");
+    await wait("Mostrando etapa 3 de 10");
+    app.stdin.write("\x1b[<64;5;17M");
+    await wait("Mostrando etapa 2 de 10");
+    for (let i = 3; i <= 10; i++) {
+      app.stdin.write("\x1b[B");
+      await wait(`Mostrando etapa ${i} de 10`);
+    }
+    resizeCompose(app, 80, 28);
+    checkViewport(await wait("Mostrando etapas 6–10"), 80, 28);
+    app.stdin.write("\x1b[A");
+    await wait("Mostrando etapas 5–9");
+    app.stdin.write("\x1b[5~");
+    await wait("Mostrando etapas 1–5");
+    app.stdin.write("\x1b[6~");
+    await wait("Mostrando etapas 6–10");
+    app.stdin.write("\t");
+    await wait("Etapa única");
+    app.stdin.write("\x1b[Z");
+    await wait("Mostrando etapas 1–5");
+  } finally { app.unmount(); }
+});
+
+it("abre a etapa correta pelo stepper e pela primeira linha deslocada dos detalhes", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "devx-details-"));
+  try {
+    const definitions = Array.from({ length: 10 }, (_, i) => `
+[[stages]]
+id = "s${i + 1}"
+title = "Entrega número ${i + 1}"
+agent = "developer"
+prompt_template = "Implementar"
+`).join("");
+    await writeFile(path.join(dir, "longo.toml"), `id = "longo"
+name = "Longo"
+description = "Workflow de teste"
+${definitions}`);
+    const { engine } = createHarness({ workingDirectory: dir, runtime: new MockAgentRuntime(), workflowDirs: [dir] });
+    const app = render(<HarnessApp engine={engine} runtimeName="mock" sandboxKind="local" interactiveLoop fullScreen
+      runOptions={{ workingDirectory: dir, task: "teste", workflowId: "longo", autoApprove: true }} />);
+    const wait = (text: string) => waitForFrame(app.lastFrame, f => f.includes(text));
+    try {
+      resizeCompose(app, 80, 24);
+      const stepper = (await wait("CONCLUÍDO")).split("\n")[4]!;
+      expect(stepper).toContain("… ");
+      expect(stepper).toContain("Entrega número 10");
+      app.stdin.write(`\x1b[<0;${stringWidth(stepper.split("Entrega número 10")[0]!) + 1};5M`);
+      await wait("Agente · Entrega número 10");
+      app.stdin.write("\x1b");
+      await wait("[Ctrl+D] detalhes");
+      app.stdin.write("\x04");
+      const drawer = await wait("[Ctrl+D] ocultar");
+      checkViewport(drawer, 80, 24);
+      const first = drawer.split("\n")[6]!.match(/Entrega número (\d+)/);
+      expect(Number(first?.[1])).toBeGreaterThan(1);
+      app.stdin.write("\x1b[<0;8;7M");
+      await wait(`Agente · ${first![0]} (developer)`);
+    } finally { app.unmount(); }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+it("mantém a tarefa e a rolagem quando nem os cartões compactos cabem", async () => {
+  const app = renderLongCompose();
+  try {
+    resizeCompose(app, 44, 12);
+    const frame = await waitForFrame(app.lastFrame, f => f.includes("[Tab] longo"));
+    checkViewport(frame, 44, 12);
+    expect(frame).toContain("1. Fase 1");
+    expect(frame).toContain("Mostrando");
+    app.stdin.write("\x1b[B");
+    await waitForFrame(app.lastFrame, f => !f.includes("1. Fase 1") && f.includes("verificação"));
+  } finally { app.unmount(); }
+});

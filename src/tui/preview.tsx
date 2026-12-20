@@ -11,7 +11,7 @@ import {
 } from "./components/ActivityFeed.js";
 import { AgentModal } from "./components/AgentModal.js";
 import { ApprovalPrompt } from "./components/ApprovalPrompt.js";
-import { ComposeView, type TuiWorkflowSummary } from "./components/ComposeView.js";
+import { ComposeView, computeComposeStageViewport, resolveComposeMatchedWorkflow, type TuiWorkflowSummary } from "./components/ComposeView.js";
 import { InteractiveComposer } from "./components/InteractiveComposer.js";
 import { ModelPicker } from "./components/ModelPicker.js";
 import { renderTui } from "./run-tui.js";
@@ -298,6 +298,9 @@ const SCENES = [
   "8: Concluído",
 ] as const;
 
+const previewTask = "Adicionar exportação CSV aos relatórios";
+const previewWorkflow = resolveComposeMatchedWorkflow(MOCK_WORKFLOWS, "auto", previewTask, "standard");
+
 const UiPreviewApp: React.FC = () => {
   const { exit } = useApp();
   const { rows, columns } = useTerminalSize();
@@ -317,6 +320,18 @@ const UiPreviewApp: React.FC = () => {
   }, []);
 
   const layout = feedLayout((rows || 24) - 1, MOCK_RUNNING_STAGES.length, showDetails, sceneIdx === 2, false);
+  const composeRows = rows ? Math.max(1, rows - 1) : undefined;
+  const compose = computeComposeStageViewport({
+    rows: composeRows,
+    columns,
+    stages: previewWorkflow?.stages ?? [],
+    hasAgentModelOverrides: true,
+    isFullScreen: true,
+    stageScrollOffset: scrollOffset,
+  });
+  useEffect(() => {
+    if (sceneIdx === 0) setScrollOffset((prev) => Math.min(prev, compose.maxScrollOffset));
+  }, [sceneIdx, compose.maxScrollOffset]);
   const isGateScene = sceneIdx === 4 || sceneIdx === 5;
   const isModelScene = sceneIdx === 1;
   const isAgentModalScene = sceneIdx === 3;
@@ -380,6 +395,12 @@ const UiPreviewApp: React.FC = () => {
           setGateNotice(null);
           return;
         }
+        if (sceneIdx === 0 && (key.upArrow || key.downArrow || key.pageUp || key.pageDown)) {
+          const step = key.pageUp || key.pageDown ? compose.visibleLines.length : 1;
+          const delta = key.upArrow || key.pageUp ? -step : step;
+          setScrollOffset((prev) => Math.max(0, Math.min(compose.maxScrollOffset, prev + delta)));
+          return;
+        }
         if (key.upArrow) {
           setScrollOffset((prev) => (sceneIdx === 6 ? Math.max(0, prev - 1) : prev + 1));
           return;
@@ -420,7 +441,11 @@ const UiPreviewApp: React.FC = () => {
             task="Adicionar exportação CSV aos relatórios"
           />
           <ComposeView
-            taskDraft="Adicionar exportação CSV aos relatórios"
+            columns={columns}
+            rows={composeRows}
+            isFullScreen
+            stageScrollOffset={compose.scrollOffset}
+            taskDraft={previewTask}
             workflowChoices={["auto", "quick-fix", "feature", "architecture"]}
             selectedWorkflowChoice="auto"
             selectedModel={selectedModel}

@@ -10,7 +10,7 @@ import { buildResumePlan, computeResumePoint, } from "../core/session-store.js";
 import { classifyTaskComplexity } from "../core/workflow-registry.js";
 import { FALLBACK_COPILOT_MODELS } from "../runtime/copilot-runtime.js";
 import { feedLayout, frameHeight, eraseLast, useTerminalSize } from "./input.js";
-import { buildFeedRows, computeStagePipelineHitRegions, createStageRunRecord, withToolHistory, } from "./feed-model.js";
+import { activeStageIndex, buildFeedRows, computeStagePipelineHitRegions, stagePipelineWidth, createStageRunRecord, withToolHistory, } from "./feed-model.js";
 import { clickedLabel, createMouseInput, writeMouseTracking } from "./mouse.js";
 import { Header } from "./components/Header.js";
 import { StagePipeline, pipelineDetails } from "./components/StagePipeline.js";
@@ -24,7 +24,7 @@ import { PermissionPrompt } from "./components/PermissionPrompt.js";
 import { ShellAuthPrompt } from "./components/ShellAuthPrompt.js";
 import { MAX_ATTACHMENTS_PER_RUN, checkAttachmentLimits, resolveRunAttachment, toAttachmentMetadata, } from "../core/attachments.js";
 import { permissionCategoryLabel, permissionDecisionLabel } from "../core/permissions.js";
-import { ComposeView, } from "./components/ComposeView.js";
+import { ComposeView, computeComposeStageViewport, resolveComposeMatchedWorkflow, } from "./components/ComposeView.js";
 import { InteractiveComposer } from "./components/InteractiveComposer.js";
 import { ModelPicker } from "./components/ModelPicker.js";
 import { SessionHistoryModal } from "./components/SessionHistoryModal.js";
@@ -73,6 +73,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const [artifacts, setArtifacts] = useState([]);
     const [activeTab, setActiveTab] = useState("feed");
     const [scrollOffset, setScrollOffset] = useState(0);
+    const [composeStageScroll, setComposeStageScroll] = useState(0);
     const [showDetails, setShowDetails] = useState(false);
     const [streamingText, setStreamingText] = useState("");
     const [activeAgent, setActiveAgent] = useState(undefined);
@@ -174,7 +175,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const layout = feedLayout((termRows || 24) - (isFullScreen ? 0 : 2), stages.length, showDetails, activeTab === "feed" && !!streamingText, !!errorMessage);
     const visibleRows = isFullScreen ? layout.visibleRows : bounded ? Math.min(12, layout.visibleRows) : 12;
     const detailRows = bounded ? layout.detailRows : stages.length + 4;
-    const details = pipelineDetails(stages.length, detailRows, termColumns || 80, sessionUsage, sessionBudget);
+    const details = pipelineDetails(stages.length, detailRows, termColumns || 80, sessionUsage, sessionBudget, activeStageIndex(stages));
     const gateRows = termRows
         ? Math.max(1, isFullScreen ? frameHeight(termRows) - 12 : Math.min(14, termRows - 14))
         : 14;
@@ -276,6 +277,8 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     showDetailsRef.current = showDetails;
     const detailsRef = useRef(details);
     detailsRef.current = details;
+    const composeStageMaxScrollRef = useRef(0);
+    const composeStagePageRef = useRef(1);
     const isFullScreenRef = useRef(isFullScreen);
     isFullScreenRef.current = isFullScreen;
     const termColumnsRef = useRef(termColumns || 80);
@@ -409,8 +412,13 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             modalMouse.current?.(ev);
             return;
         }
-        if (modeRef.current === "compose")
+        if (modeRef.current === "compose") {
+            if (ev.kind === "wheel_up" || ev.kind === "wheel_down") {
+                const delta = ev.kind === "wheel_down" ? 1 : -1;
+                setComposeStageScroll((prev) => Math.max(0, Math.min(composeStageMaxScrollRef.current, prev + delta)));
+            }
             return;
+        }
         if (ev.kind === "wheel_up" || ev.kind === "wheel_down") {
             const increase = (ev.kind === "wheel_up") === (activeTabRef.current === "feed");
             setScrollOffset((prev) => Math.max(0, Math.min(maxOffsetRef.current, prev + (increase ? 3 : -3))));
@@ -426,7 +434,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         const feedStartRow = 11 + topOffset + detailsHeight;
         // 1. Click on StagePipeline stepper bar → open Agent Modal for clicked stage
         if (ev.y === stepperRow) {
-            const regions = computeStagePipelineHitRegions(stagesRef.current, nowMsRef.current, 1, termColumnsRef.current - 2);
+            const regions = computeStagePipelineHitRegions(stagesRef.current, nowMsRef.current, 1, stagePipelineWidth(termColumnsRef.current));
             const hit = regions.find((r) => ev.x >= r.startCol && ev.x <= r.endCol);
             if (hit) {
                 openAgentModalForStageId(hit.stageId, "overview");
@@ -440,7 +448,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         }
         // 3. Click on a stage row inside the expanded StagePipeline details drawer
         if (showDetailsRef.current && ev.y >= summaryRow + 1 && ev.y < summaryRow + 1 + detailsRef.current.stageCount) {
-            const stageItem = stagesRef.current[ev.y - (summaryRow + 1)];
+            const stageItem = stagesRef.current[detailsRef.current.stageStart + (ev.y - (summaryRow + 1))];
             if (stageItem) {
                 openAgentModalForStageId(stageItem.id, "overview");
             }
@@ -1019,6 +1027,23 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                 const next = (workflowChoiceIdxRef.current + delta + total) % total;
                 workflowChoiceIdxRef.current = next;
                 setWorkflowChoiceIdx(next);
+                setComposeStageScroll(0);
+                return;
+            }
+            if (key.upArrow) {
+                setComposeStageScroll((prev) => Math.max(0, prev - 1));
+                return;
+            }
+            if (key.downArrow) {
+                setComposeStageScroll((prev) => Math.min(composeStageMaxScrollRef.current, prev + 1));
+                return;
+            }
+            if (key.pageUp) {
+                setComposeStageScroll((prev) => Math.max(0, prev - composeStagePageRef.current));
+                return;
+            }
+            if (key.pageDown) {
+                setComposeStageScroll((prev) => Math.min(composeStageMaxScrollRef.current, prev + composeStagePageRef.current));
                 return;
             }
             if (key.escape) {
@@ -2046,6 +2071,27 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             return null;
         return classifyTaskComplexity(taskDraft);
     }, [taskDraft, runOptions.complexityOverride]);
+    const composeMatchedWorkflow = mode === "compose" ? resolveComposeMatchedWorkflow(availableWorkflows, selectedWorkflowChoice, taskDraft, adaptivePreview?.complexity) : undefined;
+    const composeInitialArtifacts = runController.current ? undefined : runOptions.initialArtifacts;
+    const composeFromStage = runController.current ? undefined : runOptions.fromStage;
+    const composeStageViewport = computeComposeStageViewport({
+        stages: composeMatchedWorkflow?.stages ?? [],
+        columns: termColumns,
+        rows: termRows,
+        stageScrollOffset: composeStageScroll,
+        hasAgentModelOverrides: Object.keys(runOptions.agentModelOverrides ?? {}).length > 0,
+        hasPreloadMarginZero: Boolean(composeInitialArtifacts || composeFromStage),
+        hasPreloadRow: Boolean((composeInitialArtifacts && Object.keys(composeInitialArtifacts).length > 0) || composeFromStage),
+        isFullScreen,
+    });
+    composeStageMaxScrollRef.current = composeStageViewport.maxScrollOffset;
+    composeStagePageRef.current = composeStageViewport.visibleLines.length;
+    useLayoutEffect(() => {
+        setComposeStageScroll((prev) => Math.min(prev, composeStageViewport.maxScrollOffset));
+    }, [composeStageViewport.maxScrollOffset]);
+    useLayoutEffect(() => {
+        setComposeStageScroll(0);
+    }, [composeMatchedWorkflow?.id]);
     const elapsedSeconds = runStartedAtMs !== null ? Math.max(0, Math.floor((nowMs - runStartedAtMs) / 1000)) : undefined;
     const displayedModel = mode === "compose" ? selectedModel ?? "auto" : activeStageModel ?? "auto";
     const rootBoxProps = isFullScreen
@@ -2099,7 +2145,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                     } }) })) : mode === "compose" ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: modelPickerOpen ? (_jsx(ModelPicker, { models: modelsCatalog, modalInput: modalInput, currentEffort: selectedEffort, currentModel: selectedModel, loading: loadingModels, onSelect: handleSelectModel, onCancel: () => {
                         modelPickerOpenRef.current = false;
                         setModelPickerOpen(false);
-                    } })) : (_jsx(ComposeView, { taskDraft: taskDraft, workflowChoices: workflowChoices, columns: termColumns, selectedWorkflowChoice: selectedWorkflowChoice, selectedModel: selectedModel, reasoningEffort: selectedEffort, modelStatusNote: modelStatusNote, agentModelOverrides: runOptions.agentModelOverrides, availableWorkflows: availableWorkflows, detectedComplexity: adaptivePreview?.complexity, loadedCount: loadedAgents.length + loadedSkills.length, availableAgentsCount: availableAgentsCount, availableSkillsCount: availableSkillsCount, initialArtifacts: runController.current ? undefined : runOptions.initialArtifacts, attachments: attachments.map(toAttachmentMetadata), attachmentNote: attachmentNote, fromStage: runController.current ? undefined : runOptions.fromStage, workingDirectory: runOptions.workingDirectory, hasHistory: Boolean(sessionStore) })) })) : inspectedAgent && inspectedStageRun ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(AgentModal, { stageRun: inspectedStageRun, initialTab: inspectedAgent.tab, initialToolCallId: inspectedAgent.toolCallId, workingDirectory: displayedDirectory, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, maxContentLines: agentModalRows, modalInput: modalInput, modalMouse: modalMouse, topRow: isFullScreen ? 4 : 5, onClose: () => {
+                    } })) : (_jsx(ComposeView, { taskDraft: taskDraft, workflowChoices: workflowChoices, columns: termColumns, rows: termRows, isFullScreen: isFullScreen, stageScrollOffset: composeStageViewport.scrollOffset, selectedWorkflowChoice: selectedWorkflowChoice, selectedModel: selectedModel, reasoningEffort: selectedEffort, modelStatusNote: modelStatusNote, agentModelOverrides: runOptions.agentModelOverrides, availableWorkflows: availableWorkflows, detectedComplexity: adaptivePreview?.complexity, loadedCount: loadedAgents.length + loadedSkills.length, availableAgentsCount: availableAgentsCount, availableSkillsCount: availableSkillsCount, initialArtifacts: runController.current ? undefined : runOptions.initialArtifacts, attachments: attachments.map(toAttachmentMetadata), attachmentNote: attachmentNote, fromStage: runController.current ? undefined : runOptions.fromStage, workingDirectory: runOptions.workingDirectory, hasHistory: Boolean(sessionStore) })) })) : inspectedAgent && inspectedStageRun ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(AgentModal, { stageRun: inspectedStageRun, initialTab: inspectedAgent.tab, initialToolCallId: inspectedAgent.toolCallId, workingDirectory: displayedDirectory, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, maxContentLines: agentModalRows, modalInput: modalInput, modalMouse: modalMouse, topRow: isFullScreen ? 4 : 5, onClose: () => {
                         inspectedAgentRef.current = null;
                         setInspectedAgent(null);
                     } }) })) : (_jsxs(_Fragment, { children: [_jsx(StagePipeline, { detailRows: detailRows, stages: stages, loadedAgents: viewingHistorySession?.loadedAgents ?? loadedAgents, loadedSkills: viewingHistorySession?.loadedSkills ?? loadedSkills, projectContextSources: viewingHistorySession ? viewingHistorySession.projectContextSources ?? [] : projectContextSources, totalAgentsCount: availableAgentsCount, totalSkillsCount: availableSkillsCount, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, showDetails: showDetails, usage: sessionUsage, budget: sessionBudget }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ActivityFeed, { streamRows: bounded ? layout.streamRows : undefined, maxVisible: visibleRows, rows: feedRows, selectedRowId: selectedRowId, streamingText: streamingText, activeAgent: activeAgent, spinnerFrame: SPINNER_FRAMES[spinnerIdx], artifacts: artifacts, activeTab: activeTab, scrollOffset: scrollOffset }) }), errorMessage ? (_jsx(Box, { borderStyle: "round", borderColor: "red", paddingX: 1, marginTop: 1, width: "100%", children: _jsxs(Text, { color: "red", wrap: "truncate-end", children: ["Erro: ", errorMessage.replace(/\s+/g, " ")] }) })) : null, _jsx(InteractiveComposer, { mode: mode, value: composerInput, interactiveLoop: interactiveLoop, lastSentNote: lastSentNote, hasArtifacts: artifacts.length > 0, activeTab: activeTab, showDetails: showDetails, mouseEnabled: mouseEnabled, hasHistory: Boolean(sessionStore), historySession: viewingHistorySession

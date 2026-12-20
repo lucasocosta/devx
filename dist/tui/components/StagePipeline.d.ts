@@ -27,10 +27,11 @@ export interface StagePipelineProps {
     budget?: RunBudget;
     detailRows?: number;
 }
-export declare function pipelineDetails(count: number, limit: number, columns: number, usage?: UsageMetrics, budget?: RunBudget): {
+export declare function pipelineDetails(count: number, limit: number, columns: number, usage?: UsageMetrics, budget?: RunBudget, focusIndex?: number): {
     usageLines: string[];
     contextRows: number;
     stageCount: number;
+    stageStart: number;
     height: number;
 };
 export declare const StagePipeline: React.FC<StagePipelineProps>;

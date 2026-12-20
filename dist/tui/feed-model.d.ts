@@ -160,6 +160,23 @@ export interface StageHitRegion {
     /** 1-based inclusive end column */
     endCol: number;
 }
+export interface StagePipelineWindow {
+    start: number;
+    end: number;
+    focusIndex: number;
+    hasLeftEllipsis: boolean;
+    hasRightEllipsis: boolean;
+    /** Prefix of an oversized, single visible label, excluding its icon and space. */
+    clippedText?: string;
+}
+export declare function stagePipelineWidth(columns: number): number;
+export declare function activeStageIndex(stages: StageSummaryItem[]): number;
+export declare function stageElapsedText(stage: StageSummaryItem, nowMs?: number): string;
+/**
+ * Computes the visible slice of stages in the 1-line StagePipeline stepper,
+ * keeping the currently active stage in view when a workflow has many stages.
+ */
+export declare function computeStagePipelineWindow(stages: StageSummaryItem[], nowMs?: number, width?: number): StagePipelineWindow;
 /**
  * Computes exact 1-based terminal column ranges for each stage in the
  * 1-line StagePipeline stepper so mouse clicks open the exact clicked stage.

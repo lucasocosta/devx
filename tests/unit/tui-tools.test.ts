@@ -1,3 +1,4 @@
+import stringWidth from "string-width";
 import { describe, expect, it } from "vitest";
 import { clickedLabel, createMouseInput, extractMouseEvents } from "../../src/tui/mouse.js";
 import {
@@ -10,7 +11,18 @@ import {
   renderContextBar,
   summarizeToolCounts,
 } from "../../src/tui/tool-format.js";
-import { buildFeedRows, createStageRunRecord, withToolHistory, stageToolSummary, computeStagePipelineHitRegions } from "../../src/tui/feed-model.js";
+import {
+  buildFeedRows,
+  computeStagePipelineHitRegions,
+  computeStagePipelineWindow,
+  createStageRunRecord,
+  stageToolSummary,
+  withToolHistory,
+} from "../../src/tui/feed-model.js";
+import {
+  computeComposeStageViewport,
+  packComposeStageLines,
+} from "../../src/tui/components/ComposeView.js";
 
 describe("SGR mouse event parser", () => {
   it("parses single, stripped-ESC, batched press+release, and wheel packets without leaking text", () => {
@@ -190,7 +202,8 @@ it("excludes padding, gaps and the clipped ellipsis from wide labels", () => {
   const regions = computeStagePipelineHitRegions(["界", "Teste", "Outro"].map((title) => ({
     id: title, title, agent: "a", gate: "none", status: "pending",
   })), undefined, 1, 11);
-  expect(regions).toEqual([{ stageId: "界", startCol: 2, endCol: 5 }, { stageId: "Teste", startCol: 9, endCol: 11 }]);
+  // Only whole neighboring labels fit. The remaining room is not clickable.
+  expect(regions).toEqual([{ stageId: "界", startCol: 2, endCol: 5 }]);
 });
 
 it("isolates the same tool ID across retries and bounds retained payloads", () => {
@@ -288,4 +301,121 @@ describe("Collapsed stage accordion", () => {
     expect(details(run)).toMatchObject([errorRow]);
     expect(details({ ...run, error: "Timeout" })).toMatchObject([{ isError: true, text: "Erro: Timeout" }]);
   });
+});
+
+describe("long workflow stage packing and active-stage windowing", () => {
+  const tenStages = [
+    { id: "s1", title: "Entender e desenhar", gate: "none" as const },
+    { id: "s2", title: "Conferir se o desenho permite construir", gate: "none" as const, optional: true },
+    { id: "s3", title: "Aprovar o desenho após a checagem do construtor", gate: "approval" as const },
+    { id: "s4", title: "Planejar entregas testáveis", gate: "approval" as const },
+    { id: "s5", title: "Registrar baseline do repositório", gate: "none" as const },
+    { id: "s6", title: "Implementar por TDD e registrar evidências", gate: "none" as const },
+    { id: "s7", title: "Verificar implementação independentemente", gate: "none" as const },
+    { id: "s8", title: "Coletar diff verificável pós-testes", gate: "none" as const },
+    { id: "s9", title: "Revisar diff, impacto e aderência", gate: "none" as const },
+    { id: "s10", title: "Preparar entrega preservando a branch", gate: "approval" as const },
+  ];
+
+  it("wraps all 10 stages across multiple lines without overflow on a typical terminal", () => {
+    const lines = packComposeStageLines(tenStages, 142);
+    expect(lines.length).toBeGreaterThan(1);
+    expect(lines.flat().map((item) => item.index + 1)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+    const wide = computeComposeStageViewport({
+      stages: tenStages,
+      columns: 150,
+      rows: 40,
+      isFullScreen: true,
+    });
+    expect(wide.hasOverflow).toBe(false);
+    expect(wide.visibleLines).toHaveLength(lines.length);
+    expect(wide.firstVisibleStage).toBe(1);
+    expect(wide.lastVisibleStage).toBe(10);
+  });
+
+  it("bounds height and supports clamped scrolling on compact 80x24 terminals", () => {
+    const top = computeComposeStageViewport({
+      stages: tenStages,
+      columns: 80,
+      rows: 24,
+      stageScrollOffset: 0,
+      isFullScreen: true,
+    });
+    expect(top.hasOverflow).toBe(true);
+    expect(top.showInlineHint).toBe(true);
+    expect(top.visibleLines).toHaveLength(1);
+    expect(top.maxScrollOffset).toBeGreaterThan(0);
+
+    const bottom = computeComposeStageViewport({
+      stages: tenStages,
+      columns: 80,
+      rows: 24,
+      stageScrollOffset: 999,
+      isFullScreen: true,
+    });
+    expect(bottom.scrollOffset).toBe(bottom.maxScrollOffset);
+    expect(bottom.lastVisibleStage).toBe(10);
+  });
+
+  it("windows the 1-line StagePipeline stepper around the running stage and keeps hit regions aligned", () => {
+    const pipelineStages = tenStages.map((s, idx) => ({
+      id: s.id,
+      title: s.title,
+      agent: "developer",
+      gate: s.gate,
+      status: (idx < 5 ? "completed" : idx === 5 ? "running" : "pending") as
+        | "completed"
+        | "running"
+        | "pending",
+      durationMs: idx < 5 ? 12_000 : undefined,
+    }));
+
+    const win = computeStagePipelineWindow(pipelineStages, undefined, 90);
+    expect(win.focusIndex).toBe(5);
+    expect(win.start).toBeLessThanOrEqual(5);
+    expect(win.end).toBeGreaterThan(5);
+    expect(win.hasLeftEllipsis).toBe(true);
+    expect(win.hasRightEllipsis).toBe(true);
+
+    const regions = computeStagePipelineHitRegions(pipelineStages, undefined, 1, 90);
+    expect(regions.some((r) => r.stageId === "s6")).toBe(true);
+    // Left ellipsis "… " occupies 2 columns after leftPadding (col 2..3), so first visible stage starts at col 4.
+    expect(regions[0]!.startCol).toBe(4);
+  });
+});
+
+it("reserva colunas para grafemas largos e exclui reticências da etapa em foco", () => {
+  const stages = ["A", "界界界界界", "B"].map((title, i) => ({
+    id: title, title, agent: "dev", gate: "none" as const,
+    status: i === 1 ? "failed" as const : "completed" as const,
+  }));
+  expect(computeStagePipelineWindow(stages, undefined, 8)).toMatchObject({
+    focusIndex: 1, start: 1, end: 2, clippedText: "界界",
+  });
+  expect(computeStagePipelineHitRegions(stages, undefined, 1, 8)).toEqual([
+    { stageId: stages[1]!.id, startCol: 2, endCol: 7 },
+  ]);
+  expect(computeStagePipelineHitRegions(stages, undefined, 1, 1)).toEqual([]);
+  const completed = stages.map(s => ({ ...s, status: "completed" as const }));
+  expect(computeStagePipelineWindow(completed, undefined, 8)).toMatchObject({ focusIndex: 2, start: 2 });
+  const pending = stages.map(s => ({ ...s, status: "pending" as const }));
+  expect(computeStagePipelineWindow(pending, undefined, 8)).toMatchObject({
+    focusIndex: 0, start: 0, end: 1, hasRightEllipsis: true,
+  });
+});
+
+it("contabiliza continuações de títulos e preserva o badge de aprovação", () => {
+  const stage = { id: "wide", title: "界".repeat(28) + " revisão final", optional: true, gate: "approval" as const };
+  const stages = [stage, { ...stage, id: "next", title: "fim" }];
+  const lines = packComposeStageLines(stages, 36);
+  expect(lines.length).toBeGreaterThan(2);
+  const text = lines.map(line => line.map(i => i.title + i.badge + (i.arrow ? " →" : "")).join(" "));
+  expect(text.every(t => stringWidth(t) <= 36)).toBe(true);
+  expect(text.join("").match(/界/g)).toHaveLength(28);
+  expect(text.join(" ")).toContain("[opcional · aprovação]");
+  const viewport = computeComposeStageViewport({ stages, rows: 24, columns: 44, stageScrollOffset: 1 });
+  expect(viewport.firstVisibleStage).toBe(1);
+  expect(viewport.maxScrollOffset).toBe(lines.length - 1);
+  expect(computeComposeStageViewport({ stages }).hasOverflow).toBe(false);
 });

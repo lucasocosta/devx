@@ -2,6 +2,7 @@ import React from "react";
 import wrapAnsi from "wrap-ansi";
 import { Box, Text, useStdout } from "ink";
 import { budgetUsage, formatBudgetLimit, formatUsageDetails } from "../../core/usage.js";
+import { activeStageIndex, computeStagePipelineWindow, stageElapsedText, stagePipelineWidth } from "../feed-model.js";
 import type {
   GateMode,
   ProjectContextSourceRef,
@@ -40,14 +41,6 @@ export interface StagePipelineProps {
   detailRows?: number;
 }
 
-function formatCompactElapsed(ms: number): string {
-  const secs = Math.max(0, Math.floor(ms / 1000));
-  if (secs < 60) return `${secs}s`;
-  const mins = Math.floor(secs / 60);
-  const rem = secs % 60;
-  return `${mins}m${String(rem).padStart(2, "0")}s`;
-}
-
 function stageBadge(
   status: StageStatus,
   spinnerFrame: string,
@@ -80,6 +73,7 @@ export function pipelineDetails(
   columns: number,
   usage?: UsageMetrics,
   budget?: RunBudget,
+  focusIndex = 0,
 ) {
   const budgetText = formatBudgetLimit(budget);
   const usageText = usage
@@ -91,7 +85,17 @@ export function pipelineDetails(
     : [];
   const contextRows = limit - usageLines.length;
   const stageCount = Math.min(count, Math.max(0, contextRows - 2));
-  return { usageLines, contextRows, stageCount, height: stageCount + Math.min(2, contextRows) + usageLines.length };
+  const stageStart =
+    stageCount > 0 && count > stageCount
+      ? Math.max(0, Math.min(count - stageCount, focusIndex - Math.floor(stageCount / 2)))
+      : 0;
+  return {
+    usageLines,
+    contextRows,
+    stageCount,
+    stageStart,
+    height: stageCount + Math.min(2, contextRows) + usageLines.length,
+  };
 }
 
 export const StagePipeline: React.FC<StagePipelineProps> = ({
@@ -109,13 +113,18 @@ export const StagePipeline: React.FC<StagePipelineProps> = ({
   detailRows = stages.length + 4,
 }) => {
   const { stdout } = useStdout();
-  const { usageLines, contextRows, stageCount } = pipelineDetails(
+  const columns = stdout.columns || 80;
+  const focusIndex = activeStageIndex(stages);
+  const { usageLines, contextRows, stageCount, stageStart } = pipelineDetails(
     stages.length,
     detailRows,
-    stdout.columns || 80,
+    columns,
     showDetails ? usage : undefined,
     showDetails ? budget : undefined,
+    focusIndex,
   );
+  const stepperWindow = computeStagePipelineWindow(stages, nowMs, stagePipelineWidth(columns));
+  const visibleStepperStages = stages.slice(stepperWindow.start, stepperWindow.end);
   const agentRatio =
     typeof totalAgentsCount === "number" && totalAgentsCount > 0
       ? `${loadedAgents.length}/${totalAgentsCount}`
@@ -142,47 +151,44 @@ export const StagePipeline: React.FC<StagePipelineProps> = ({
         {stages.length === 0 ? (
           <Text dimColor>Preparando etapas do workflow...</Text>
         ) : (
-          stages.map((stage, idx) => {
-            const badge = stageBadge(stage.status, spinnerFrame);
-            const active =
-              stage.status === "running" || stage.status === "awaiting_approval";
-            const elapsedMs =
-              typeof stage.durationMs === "number"
-                ? stage.durationMs
-                : stage.startedAtMs && nowMs
-                  ? Math.max(0, nowMs - stage.startedAtMs)
-                  : undefined;
+          <>
+            {stepperWindow.hasLeftEllipsis ? <Text dimColor>… </Text> : null}
+            {visibleStepperStages.map((stage, idx) => {
+              const badge = stageBadge(stage.status, spinnerFrame);
+              const active =
+                stage.status === "running" || stage.status === "awaiting_approval";
+              const clipped = stepperWindow.clippedText;
 
-            return (
-              <React.Fragment key={stage.id}>
-                <Text>
-                  <Text color={badge.color} bold>
-                    {badge.icon}{" "}
+              return (
+                <React.Fragment key={stage.id}>
+                  <Text>
+                    <Text color={badge.color} bold>
+                      {badge.icon}{" "}
+                    </Text>
+                    <Text
+                      bold={active}
+                      color={
+                        stage.status === "completed"
+                          ? "green"
+                          : stage.status === "awaiting_approval"
+                            ? "yellow"
+                            : stage.status === "failed"
+                              ? "red"
+                              : active
+                                ? "white"
+                                : "gray"
+                      }
+                    >
+                      {clipped ?? stage.title}
+                    </Text>
+                    <Text dimColor>{clipped === undefined ? stageElapsedText(stage, nowMs) : "…"}</Text>
                   </Text>
-                  <Text
-                    bold={active}
-                    color={
-                      stage.status === "completed"
-                        ? "green"
-                        : stage.status === "awaiting_approval"
-                          ? "yellow"
-                          : stage.status === "failed"
-                            ? "red"
-                            : active
-                              ? "white"
-                              : "gray"
-                    }
-                  >
-                    {stage.title}
-                  </Text>
-                  {typeof elapsedMs === "number" && stage.status !== "pending" ? (
-                    <Text dimColor>{` (${formatCompactElapsed(elapsedMs)})`}</Text>
-                  ) : null}
-                </Text>
-                {idx < stages.length - 1 ? <Text dimColor> → </Text> : null}
-              </React.Fragment>
-            );
-          })
+                  {idx < visibleStepperStages.length - 1 ? <Text dimColor> → </Text> : null}
+                </React.Fragment>
+              );
+            })}
+            {stepperWindow.hasRightEllipsis ? <Text dimColor> …</Text> : null}
+          </>
         )}
       </Text>
 
@@ -211,7 +217,7 @@ export const StagePipeline: React.FC<StagePipelineProps> = ({
       {/* Optional expanded details drawer */}
       {showDetails ? (
         <Box flexDirection="column" paddingLeft={1}>
-          {stages.slice(0, stageCount).map((stage) => {
+          {stages.slice(stageStart, stageStart + stageCount).map((stage) => {
             const badge = stageBadge(stage.status, spinnerFrame);
             return (
               <Text wrap="truncate-end" key={`detail-${stage.id}`}>

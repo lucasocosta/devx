@@ -41,8 +41,10 @@ import type { RuntimeModelInfo } from "../runtime/agent-runtime.js";
 import { FALLBACK_COPILOT_MODELS } from "../runtime/copilot-runtime.js";
 import { feedLayout, frameHeight, eraseLast, useTerminalSize, type ModalInput } from "./input.js";
 import {
+  activeStageIndex,
   buildFeedRows,
   computeStagePipelineHitRegions,
+  stagePipelineWidth,
   createStageRunRecord,
   withToolHistory,
   type FeedRow,
@@ -76,6 +78,8 @@ import {
 import { permissionCategoryLabel, permissionDecisionLabel } from "../core/permissions.js";
 import {
   ComposeView,
+  computeComposeStageViewport,
+  resolveComposeMatchedWorkflow,
   type TuiWorkflowStagePreview,
   type TuiWorkflowSummary,
 } from "./components/ComposeView.js";
@@ -191,6 +195,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [artifacts, setArtifacts] = useState<StageArtifactItem[]>([]);
   const [activeTab, setActiveTab] = useState<"feed" | "artifacts">("feed");
   const [scrollOffset, setScrollOffset] = useState(0);
+  const [composeStageScroll, setComposeStageScroll] = useState(0);
   const [showDetails, setShowDetails] = useState(false);
   const [streamingText, setStreamingText] = useState<string>("");
   const [activeAgent, setActiveAgent] = useState<string | undefined>(undefined);
@@ -340,7 +345,14 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   );
   const visibleRows = isFullScreen ? layout.visibleRows : bounded ? Math.min(12, layout.visibleRows) : 12;
   const detailRows = bounded ? layout.detailRows : stages.length + 4;
-  const details = pipelineDetails(stages.length, detailRows, termColumns || 80, sessionUsage, sessionBudget);
+  const details = pipelineDetails(
+    stages.length,
+    detailRows,
+    termColumns || 80,
+    sessionUsage,
+    sessionBudget,
+    activeStageIndex(stages),
+  );
   const gateRows = termRows
     ? Math.max(1, isFullScreen ? frameHeight(termRows) - 12 : Math.min(14, termRows - 14))
     : 14;
@@ -463,6 +475,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   showDetailsRef.current = showDetails;
   const detailsRef = useRef(details);
   detailsRef.current = details;
+  const composeStageMaxScrollRef = useRef(0);
+  const composeStagePageRef = useRef(1);
   const isFullScreenRef = useRef(isFullScreen);
   isFullScreenRef.current = isFullScreen;
   const termColumnsRef = useRef(termColumns || 80);
@@ -610,7 +624,15 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         modalMouse.current?.(ev);
         return;
       }
-      if (modeRef.current === "compose") return;
+      if (modeRef.current === "compose") {
+        if (ev.kind === "wheel_up" || ev.kind === "wheel_down") {
+          const delta = ev.kind === "wheel_down" ? 1 : -1;
+          setComposeStageScroll((prev) =>
+            Math.max(0, Math.min(composeStageMaxScrollRef.current, prev + delta)),
+          );
+        }
+        return;
+      }
 
       if (ev.kind === "wheel_up" || ev.kind === "wheel_down") {
         const increase = (ev.kind === "wheel_up") === (activeTabRef.current === "feed");
@@ -631,7 +653,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
 
       // 1. Click on StagePipeline stepper bar → open Agent Modal for clicked stage
       if (ev.y === stepperRow) {
-        const regions = computeStagePipelineHitRegions(stagesRef.current, nowMsRef.current, 1, termColumnsRef.current - 2);
+        const regions = computeStagePipelineHitRegions(stagesRef.current, nowMsRef.current, 1, stagePipelineWidth(termColumnsRef.current));
         const hit = regions.find((r) => ev.x >= r.startCol && ev.x <= r.endCol);
         if (hit) {
           openAgentModalForStageId(hit.stageId, "overview");
@@ -647,7 +669,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
 
       // 3. Click on a stage row inside the expanded StagePipeline details drawer
       if (showDetailsRef.current && ev.y >= summaryRow + 1 && ev.y < summaryRow + 1 + detailsRef.current.stageCount) {
-        const stageItem = stagesRef.current[ev.y - (summaryRow + 1)];
+        const stageItem = stagesRef.current[detailsRef.current.stageStart + (ev.y - (summaryRow + 1))];
         if (stageItem) {
           openAgentModalForStageId(stageItem.id, "overview");
         }
@@ -1273,6 +1295,23 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           const next = (workflowChoiceIdxRef.current + delta + total) % total;
           workflowChoiceIdxRef.current = next;
           setWorkflowChoiceIdx(next);
+          setComposeStageScroll(0);
+          return;
+        }
+        if (key.upArrow) {
+          setComposeStageScroll((prev) => Math.max(0, prev - 1));
+          return;
+        }
+        if (key.downArrow) {
+          setComposeStageScroll((prev) => Math.min(composeStageMaxScrollRef.current, prev + 1));
+          return;
+        }
+        if (key.pageUp) {
+          setComposeStageScroll((prev) => Math.max(0, prev - composeStagePageRef.current));
+          return;
+        }
+        if (key.pageDown) {
+          setComposeStageScroll((prev) => Math.min(composeStageMaxScrollRef.current, prev + composeStagePageRef.current));
           return;
         }
         if (key.escape) {
@@ -2382,6 +2421,34 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     if (!taskDraft.trim()) return null;
     return classifyTaskComplexity(taskDraft);
   }, [taskDraft, runOptions.complexityOverride]);
+  const composeMatchedWorkflow = mode === "compose" ? resolveComposeMatchedWorkflow(
+    availableWorkflows,
+    selectedWorkflowChoice,
+    taskDraft,
+    adaptivePreview?.complexity,
+  ) : undefined;
+  const composeInitialArtifacts = runController.current ? undefined : runOptions.initialArtifacts;
+  const composeFromStage = runController.current ? undefined : runOptions.fromStage;
+  const composeStageViewport = computeComposeStageViewport({
+    stages: composeMatchedWorkflow?.stages ?? [],
+    columns: termColumns,
+    rows: termRows,
+    stageScrollOffset: composeStageScroll,
+    hasAgentModelOverrides: Object.keys(runOptions.agentModelOverrides ?? {}).length > 0,
+    hasPreloadMarginZero: Boolean(composeInitialArtifacts || composeFromStage),
+    hasPreloadRow: Boolean(
+      (composeInitialArtifacts && Object.keys(composeInitialArtifacts).length > 0) || composeFromStage,
+    ),
+    isFullScreen,
+  });
+  composeStageMaxScrollRef.current = composeStageViewport.maxScrollOffset;
+  composeStagePageRef.current = composeStageViewport.visibleLines.length;
+  useLayoutEffect(() => {
+    setComposeStageScroll((prev) => Math.min(prev, composeStageViewport.maxScrollOffset));
+  }, [composeStageViewport.maxScrollOffset]);
+  useLayoutEffect(() => {
+    setComposeStageScroll(0);
+  }, [composeMatchedWorkflow?.id]);
 
   const elapsedSeconds =
     runStartedAtMs !== null ? Math.max(0, Math.floor((nowMs - runStartedAtMs) / 1000)) : undefined;
@@ -2692,6 +2759,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
               taskDraft={taskDraft}
               workflowChoices={workflowChoices}
               columns={termColumns}
+              rows={termRows}
+              isFullScreen={isFullScreen}
+              stageScrollOffset={composeStageViewport.scrollOffset}
               selectedWorkflowChoice={selectedWorkflowChoice}
               selectedModel={selectedModel}
               reasoningEffort={selectedEffort}

@@ -7,7 +7,7 @@ import { StagePipeline } from "./components/StagePipeline.js";
 import { ActivityFeed, } from "./components/ActivityFeed.js";
 import { AgentModal } from "./components/AgentModal.js";
 import { ApprovalPrompt } from "./components/ApprovalPrompt.js";
-import { ComposeView } from "./components/ComposeView.js";
+import { ComposeView, computeComposeStageViewport, resolveComposeMatchedWorkflow } from "./components/ComposeView.js";
 import { InteractiveComposer } from "./components/InteractiveComposer.js";
 import { ModelPicker } from "./components/ModelPicker.js";
 import { renderTui } from "./run-tui.js";
@@ -278,6 +278,8 @@ const SCENES = [
     "7: Artefatos",
     "8: Concluído",
 ];
+const previewTask = "Adicionar exportação CSV aos relatórios";
+const previewWorkflow = resolveComposeMatchedWorkflow(MOCK_WORKFLOWS, "auto", previewTask, "standard");
 const UiPreviewApp = () => {
     const { exit } = useApp();
     const { rows, columns } = useTerminalSize();
@@ -295,6 +297,19 @@ const UiPreviewApp = () => {
         return () => clearInterval(t);
     }, []);
     const layout = feedLayout((rows || 24) - 1, MOCK_RUNNING_STAGES.length, showDetails, sceneIdx === 2, false);
+    const composeRows = rows ? Math.max(1, rows - 1) : undefined;
+    const compose = computeComposeStageViewport({
+        rows: composeRows,
+        columns,
+        stages: previewWorkflow?.stages ?? [],
+        hasAgentModelOverrides: true,
+        isFullScreen: true,
+        stageScrollOffset: scrollOffset,
+    });
+    useEffect(() => {
+        if (sceneIdx === 0)
+            setScrollOffset((prev) => Math.min(prev, compose.maxScrollOffset));
+    }, [sceneIdx, compose.maxScrollOffset]);
     const isGateScene = sceneIdx === 4 || sceneIdx === 5;
     const isModelScene = sceneIdx === 1;
     const isAgentModalScene = sceneIdx === 3;
@@ -347,6 +362,12 @@ const UiPreviewApp = () => {
                 setGateNotice(null);
                 return;
             }
+            if (sceneIdx === 0 && (key.upArrow || key.downArrow || key.pageUp || key.pageDown)) {
+                const step = key.pageUp || key.pageDown ? compose.visibleLines.length : 1;
+                const delta = key.upArrow || key.pageUp ? -step : step;
+                setScrollOffset((prev) => Math.max(0, Math.min(compose.maxScrollOffset, prev + delta)));
+                return;
+            }
             if (key.upArrow) {
                 setScrollOffset((prev) => (sceneIdx === 6 ? Math.max(0, prev - 1) : prev + 1));
                 return;
@@ -357,7 +378,7 @@ const UiPreviewApp = () => {
             }
         }
     }, { isActive: true });
-    return (_jsxs(Box, { flexDirection: "column", width: columns, height: rows ? frameHeight(rows) : undefined, overflow: "hidden", paddingX: 1, paddingY: 0, children: [_jsxs(Text, { color: "magenta", bold: true, wrap: "truncate-end", children: ["PR\u00C9VIA \u00B7 ", SCENES[sceneIdx], " \u00B7 [1\u20138] cena \u00B7 [\u2190/\u2192] ", isModelScene ? "esforço" : isAgentModalScene ? "abas" : "cena", " \u00B7 [Ctrl+C] sair"] }), sceneIdx === 0 ? (_jsxs(_Fragment, { children: [_jsx(Header, { workflowName: "orquestrador interativo", workflowId: "auto", complexity: "standard", runtimeName: "copilot-sdk", modelName: selectedModel ?? "auto", reasoningEffort: effort, sandboxKind: "local", status: "idle", task: "Adicionar exporta\u00E7\u00E3o CSV aos relat\u00F3rios" }), _jsx(ComposeView, { taskDraft: "Adicionar exporta\u00E7\u00E3o CSV aos relat\u00F3rios", workflowChoices: ["auto", "quick-fix", "feature", "architecture"], selectedWorkflowChoice: "auto", selectedModel: selectedModel, reasoningEffort: effort, agentModelOverrides: { planner: "claude-opus-4.5", tester: "gpt-5-mini" }, availableWorkflows: MOCK_WORKFLOWS, detectedComplexity: "standard", availableAgentsCount: 4, availableSkillsCount: 6, workingDirectory: "~/projects/devx" })] })) : null, sceneIdx === 1 ? (_jsxs(_Fragment, { children: [_jsx(Header, { workflowName: "orquestrador interativo", workflowId: "auto", complexity: "standard", runtimeName: "copilot-sdk", modelName: selectedModel ?? "auto", reasoningEffort: effort, sandboxKind: "local", status: "idle", task: "Adicionar exporta\u00E7\u00E3o CSV aos relat\u00F3rios" }), _jsx(ModelPicker, { models: FALLBACK_COPILOT_MODELS, currentModel: selectedModel, currentEffort: effort, onSelect: (modelId, _, level) => {
+    return (_jsxs(Box, { flexDirection: "column", width: columns, height: rows ? frameHeight(rows) : undefined, overflow: "hidden", paddingX: 1, paddingY: 0, children: [_jsxs(Text, { color: "magenta", bold: true, wrap: "truncate-end", children: ["PR\u00C9VIA \u00B7 ", SCENES[sceneIdx], " \u00B7 [1\u20138] cena \u00B7 [\u2190/\u2192] ", isModelScene ? "esforço" : isAgentModalScene ? "abas" : "cena", " \u00B7 [Ctrl+C] sair"] }), sceneIdx === 0 ? (_jsxs(_Fragment, { children: [_jsx(Header, { workflowName: "orquestrador interativo", workflowId: "auto", complexity: "standard", runtimeName: "copilot-sdk", modelName: selectedModel ?? "auto", reasoningEffort: effort, sandboxKind: "local", status: "idle", task: "Adicionar exporta\u00E7\u00E3o CSV aos relat\u00F3rios" }), _jsx(ComposeView, { columns: columns, rows: composeRows, isFullScreen: true, stageScrollOffset: compose.scrollOffset, taskDraft: previewTask, workflowChoices: ["auto", "quick-fix", "feature", "architecture"], selectedWorkflowChoice: "auto", selectedModel: selectedModel, reasoningEffort: effort, agentModelOverrides: { planner: "claude-opus-4.5", tester: "gpt-5-mini" }, availableWorkflows: MOCK_WORKFLOWS, detectedComplexity: "standard", availableAgentsCount: 4, availableSkillsCount: 6, workingDirectory: "~/projects/devx" })] })) : null, sceneIdx === 1 ? (_jsxs(_Fragment, { children: [_jsx(Header, { workflowName: "orquestrador interativo", workflowId: "auto", complexity: "standard", runtimeName: "copilot-sdk", modelName: selectedModel ?? "auto", reasoningEffort: effort, sandboxKind: "local", status: "idle", task: "Adicionar exporta\u00E7\u00E3o CSV aos relat\u00F3rios" }), _jsx(ModelPicker, { models: FALLBACK_COPILOT_MODELS, currentModel: selectedModel, currentEffort: effort, onSelect: (modelId, _, level) => {
                             setEffort(level);
                             setSelectedModel(modelId);
                             setSceneIdx(0);
