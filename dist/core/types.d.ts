@@ -74,6 +74,80 @@ export interface UserInputRecord extends EventScopeMeta {
     wasFreeform: boolean;
 }
 export type UserInputHandler = (request: UserInputRequest, signal?: AbortSignal) => Promise<UserInputResponse> | UserInputResponse;
+export type PermissionPolicyMode = "ask" | "rules" | "approve-all";
+export type SandboxMode = "off" | "auto" | "required";
+export type PermissionCategory = "read" | "write" | "shell" | "url" | "mcp" | "script" | "hook" | "custom-tool" | "memory" | "other";
+export interface PermissionPolicyConfig {
+    mode?: PermissionPolicyMode;
+    allow_read?: string[];
+    allow_write?: string[];
+    allow_shell?: string[];
+    allow_url?: string[];
+    allow_mcp?: string[];
+    allow_scripts?: string[];
+    trusted_workflows?: string[];
+    sandbox?: SandboxMode;
+    sandbox_mcp_servers?: boolean;
+}
+export interface RuntimeSandboxConfig {
+    mode: SandboxMode;
+    sandboxMcpServers: boolean;
+}
+export interface PermissionPromptRequest extends EventScopeMeta {
+    id: string;
+    workflowId: string;
+    stageId: string;
+    stageTitle: string;
+    agentId: string;
+    attempt: number;
+    category: PermissionCategory;
+    source: "sdk" | "devx";
+    summary: string;
+    target: string;
+    sessionRuleKey: string;
+    sessionRuleLabel: string;
+    details?: string[];
+    managedApprovalRequired?: boolean;
+}
+export type PermissionPromptAction = "approve_once" | "approve_session" | "deny" | "abort";
+export interface PermissionPromptResponse {
+    action: PermissionPromptAction;
+}
+export type PermissionPromptHandler = (request: PermissionPromptRequest, signal?: AbortSignal) => Promise<PermissionPromptResponse> | PermissionPromptResponse;
+export type PermissionDecisionOutcome = "approved" | "approved_session" | "approved_by_rule" | "denied" | "denied_by_rules" | "denied_non_interactive" | "aborted";
+export interface PermissionDecisionRecord extends EventScopeMeta {
+    id: string;
+    timestamp: string;
+    workflowId: string;
+    stageId: string;
+    attempt: number;
+    category: PermissionCategory;
+    source: "sdk" | "devx";
+    target: string;
+    decision: PermissionDecisionOutcome;
+    reason?: string;
+}
+export interface ShellAuthRequest extends EventScopeMeta {
+    id: string;
+    requestId: string;
+    workflowId: string;
+    stageId: string;
+    stageTitle: string;
+    agentId: string;
+    attempt: number;
+    program: string;
+    prompt: string;
+    inputKind: "secret" | "text" | "confirm";
+    command: string;
+    cwd: string;
+}
+export type ShellAuthResponse = {
+    action: "accept";
+    value: string;
+} | {
+    action: "cancel";
+};
+export type ShellAuthHandler = (request: ShellAuthRequest, signal?: AbortSignal) => Promise<ShellAuthResponse> | ShellAuthResponse;
 export type StageStatus = "pending" | "running" | "awaiting_approval" | "completed" | "failed" | "skipped";
 export interface LoadedResourceEvent extends EventScopeMeta {
     kind: "agent" | "skill" | "tool" | "mcp";
@@ -207,6 +281,7 @@ export interface WorkflowRunState {
     artifactsDir?: string;
     projectContextSources?: ProjectContextSourceRef[];
     userInputs?: UserInputRecord[];
+    permissionDecisions?: PermissionDecisionRecord[];
     forEachCheckpoints?: Record<string, ForEachStageCheckpoint>;
     reusableSessions?: Record<string, ReusableSessionEntry>;
     loadHistory: LoadedResourceEvent[];
@@ -367,6 +442,21 @@ export type HarnessEvent = {
     timestamp: string;
     stageId: string;
     record: UserInputRecord;
+} & EventScopeMeta) | ({
+    type: "permission.requested";
+    timestamp: string;
+    request: PermissionPromptRequest;
+} & EventScopeMeta) | ({
+    type: "permission.resolved";
+    timestamp: string;
+    stageId: string;
+    record: PermissionDecisionRecord;
+} & EventScopeMeta) | ({
+    type: "runtime.warning";
+    timestamp: string;
+    stageId?: string;
+    code?: string;
+    message: string;
 } & EventScopeMeta) | {
     type: "human.intervention";
     timestamp: string;

@@ -12,11 +12,16 @@ import {
   AgentIdSchema,
   ArtifactKeySchema,
   ModelIdSchema,
+  PermissionPolicyModeSchema,
   ReasoningEffortSchema,
+  SandboxModeSchema,
   type ReasoningEffort,
   loadDevxConfig,
   resolveInfiniteSessionsConfig,
+  resolveSandboxConfig,
   saveDevxConfig,
+  permissionCategoryLabel,
+  permissionDecisionLabel,
   WorkflowStore,
   SessionStore,
   buildResumePlan,
@@ -34,7 +39,14 @@ import {
   type GateDecision,
   type HumanApprovalRequest,
   type InitialArtifactInput,
+  type PermissionPolicyConfig,
+  type PermissionPolicyMode,
+  type PermissionPromptRequest,
+  type PermissionPromptResponse,
   type RuntimeModelInfo,
+  type SandboxMode,
+  type ShellAuthRequest,
+  type ShellAuthResponse,
   type TaskComplexity,
   type UserInputRequest,
   type UserInputResponse,
@@ -73,6 +85,9 @@ export interface ParsedCliArgs {
   skipOptionalStages?: string[];
   maxAiCredits?: number;
   maxCalls?: number;
+  permissionsMode?: PermissionPolicyMode;
+  allowAll?: boolean;
+  sandboxMode?: SandboxMode;
   noProjectContext?: boolean;
   checkNetwork?: boolean;
   recordPath?: string;
@@ -230,6 +245,22 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
       result.maxAiCredits = parsePositiveNumberFlag(token, valueFor());
     } else if (token === "--max-calls") {
       result.maxCalls = parseNonNegativeIntFlag(token, valueFor(), 1);
+    } else if (token === "--permissions") {
+      const value = valueFor();
+      const parsedMode = PermissionPolicyModeSchema.safeParse(value);
+      if (!parsedMode.success) {
+        throw new Error(`Valor inválido para --permissions: "${value}". Use ask, rules ou approve-all.`);
+      }
+      result.permissionsMode = parsedMode.data;
+    } else if (token === "--allow-all") {
+      result.allowAll = true;
+    } else if (token === "--sandbox") {
+      const value = valueFor();
+      const parsedSandbox = SandboxModeSchema.safeParse(value);
+      if (!parsedSandbox.success) {
+        throw new Error(`Valor inválido para --sandbox: "${value}". Use off, auto ou required.`);
+      }
+      result.sandboxMode = parsedSandbox.data;
     } else if (token === "--no-project-context") {
       result.noProjectContext = true;
     } else if (token === "--check-network") {
@@ -250,6 +281,9 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
   }
   if (result.recordPath && result.replayPath) throw new Error("Use apenas --record ou --replay.");
   if (result.mock && result.replayPath) throw new Error("Use apenas --mock ou --replay.");
+  if (result.allowAll && result.permissionsMode) {
+    throw new Error(`Conflito: --allow-all não pode ser combinado com --permissions ${result.permissionsMode}.`);
+  }
   if (result.includeOptionalStages && result.skipOptionalStages) {
     const overlap = result.includeOptionalStages.find((id) => result.skipOptionalStages!.includes(id));
     if (overlap) {
@@ -291,6 +325,7 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
     for (const flag of ["--workflow", "-w", "--complexity", "-c", "--model", "-m", "--effort", "-e",
       "--mock", "--headless", "--auto-approve", "-y", "--artifact", "-a", "--from-stage",
       "--run-optional", "--skip-optional", "--max-credits", "--max-calls",
+      "--permissions", "--allow-all", "--sandbox",
       "--no-project-context", "--record", "--replay"]) allowed.add(flag);
   }
   for (const flag of flags) {
@@ -397,6 +432,9 @@ Opções:
                                        Em run, tui e resume. -y usa optional_default (padrão: skip).
       --max-credits <num>              Limite de orçamento de AI credits nesta execução (ex.: 2.5)
       --max-calls <int>                Limite de chamadas LLM nesta execução (inteiro >= 1)
+      --permissions <modo>             Política de permissões: ask | rules | approve-all (padrão: ask)
+      --allow-all                      Atalho explícito para --permissions approve-all (CI / confiança total)
+      --sandbox <modo>                 Sandbox nativo experimental do SDK: off | auto | required (padrão: off)
       --no-project-context             Desativa o contexto automático em run, tui e resume
       --check-network                  No \`devx doctor\`, testa conectividade HTTP dos MCPs remotos
       --all                            No histórico/métricas, inclui todos os projetos
@@ -480,6 +518,108 @@ function createApprovalPrompt() {
       } finally {
         signal?.removeEventListener("abort", close);
       }
+    },
+    async askPermission(request: PermissionPromptRequest, signal?: AbortSignal): Promise<PermissionPromptResponse> {
+      const close = () => rl?.close();
+      signal?.throwIfAborted();
+      signal?.addEventListener("abort", close, { once: true });
+      try {
+        console.log(`\n=== Permissão (${permissionCategoryLabel(request.category)}): ${request.stageTitle} ===`);
+        console.log(request.summary);
+        for (const detail of request.details ?? []) {
+          console.log(`  ${detail}`);
+        }
+        const promptText = request.managedApprovalRequired
+          ? "[a] Aprovar uma vez / [n] Negar / [q] Abortar: "
+          : `[a] Aprovar uma vez / [s] Sempre nesta sessão (${request.sessionRuleLabel}) / [n] Negar / [q] Abortar: `;
+        while (true) {
+          const answer = (await read(promptText))?.toLowerCase();
+          if (answer === undefined) return { action: "abort" };
+          if (answer === "a" || answer === "aprovar" || answer === "approve") return { action: "approve_once" };
+          if (!request.managedApprovalRequired && (answer === "s" || answer === "sempre" || answer === "session")) {
+            return { action: "approve_session" };
+          }
+          if (answer === "n" || answer === "negar" || answer === "deny") return { action: "deny" };
+          if (answer === "q" || answer === "abortar" || answer === "abort") return { action: "abort" };
+        }
+      } finally {
+        signal?.removeEventListener("abort", close);
+      }
+    },
+    async askShellAuth(request: ShellAuthRequest, signal?: AbortSignal): Promise<ShellAuthResponse> {
+      if (!inputStream.isTTY || !outputStream.isTTY || signal?.aborted) {
+        return { action: "cancel" };
+      }
+      // All answers use raw input, including text and confirmation (no echo).
+      if (typeof inputStream.setRawMode !== "function") {
+        return { action: "cancel" };
+      }
+      if (rl) {
+        rl.close();
+        rl = undefined;
+        lines = undefined;
+      }
+      console.log(`\n=== Autenticação de shell (${request.program}) ===`);
+      console.log(`Comando: ${request.command}`);
+      outputStream.write(`${request.prompt} ${request.inputKind === "confirm" ? "[s/n]" : "(entrada oculta)"}: `);
+      return new Promise<ShellAuthResponse>((resolve) => {
+        let buffer = "";
+        let settled = false;
+        const prevRaw = inputStream.isRaw;
+        const finish = (response: ShellAuthResponse) => {
+          if (settled) return;
+          settled = true;
+          inputStream.off("data", onData);
+          inputStream.off("end", onAbort);
+          inputStream.off("close", onAbort);
+          signal?.removeEventListener("abort", onAbort);
+          try {
+            inputStream.setRawMode(Boolean(prevRaw));
+          } catch {
+            // ignora erro ao restaurar modo do terminal
+          }
+          inputStream.pause();
+          outputStream.write("\n");
+          buffer = "";
+          resolve(response);
+        };
+        const onAbort = () => finish({ action: "cancel" });
+        const onData = (chunk: Buffer | string) => {
+          const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+          for (const ch of text) {
+            if (ch === "\u0003" || ch === "\u001b") {
+              finish({ action: "cancel" });
+              return;
+            }
+            if (ch === "\r" || ch === "\n") {
+              const value = buffer;
+              if (request.inputKind === "confirm") {
+                finish(/^(s|sim|y|yes)$/i.test(value) ? { action: "accept", value: "yes" } : { action: "cancel" });
+              } else {
+                finish(value ? { action: "accept", value } : { action: "cancel" });
+              }
+              return;
+            }
+            if (ch === "\u007f" || ch === "\b") {
+              buffer = Array.from(buffer).slice(0, -1).join("");
+              continue;
+            }
+            if (ch >= " ") {
+              buffer += ch;
+            }
+          }
+        };
+        try {
+          inputStream.setRawMode(true);
+          inputStream.resume();
+          inputStream.on("data", onData);
+          inputStream.once("end", onAbort);
+          inputStream.once("close", onAbort);
+          signal?.addEventListener("abort", onAbort, { once: true });
+        } catch {
+          finish({ action: "cancel" });
+        }
+      });
     },
   };
 
@@ -848,10 +988,26 @@ export async function runCli(argv: string[]): Promise<number> {
   const loadedConfig = await loadDevxConfig(effectiveCwd);
   const devxConfig = loadedConfig.config;
 
+  const explicitPermissionMode =
+    parsed.permissionsMode ??
+    (parsed.allowAll ? "approve-all" : undefined) ??
+    devxConfig.permissions?.mode;
+  const isSimulatedCliRun = parsed.mock || Boolean(parsed.replayPath);
+  const effectivePermissions: PermissionPolicyConfig | undefined =
+    explicitPermissionMode || devxConfig.permissions || !isSimulatedCliRun
+      ? {
+          ...(devxConfig.permissions ?? {}),
+          mode: explicitPermissionMode ?? (isSimulatedCliRun ? "approve-all" : "ask"),
+        }
+      : undefined;
+  const effectiveSandboxConfig = resolveSandboxConfig(devxConfig.permissions, parsed.sandboxMode);
+
   const executionBudgetAndContext = {
     maxAiCredits: parsed.maxAiCredits ?? devxConfig.budget?.max_ai_credits,
     maxCalls: parsed.maxCalls ?? devxConfig.budget?.max_calls,
     infiniteSessions: resolveInfiniteSessionsConfig(devxConfig.context),
+    ...(effectivePermissions ? { permissions: effectivePermissions } : {}),
+    sandboxConfig: effectiveSandboxConfig,
   };
 
   const modelOptions = {
@@ -1221,6 +1377,14 @@ export async function runCli(argv: string[]): Promise<number> {
             `  [artefato] ${event.key}${event.relativePath ? ` -> ${event.relativePath}` : ""}${event.source === "preloaded" ? " (pré-carregado)" : ""}`,
           );
           break;
+        case "permission.resolved":
+          console.log(
+            `${indent}  [permissão] ${permissionCategoryLabel(event.record.category)}: ${event.record.target} -> ${permissionDecisionLabel(event.record.decision)}`,
+          );
+          break;
+        case "runtime.warning":
+          console.warn(`${indent}  [aviso] ${event.message}`);
+          break;
         case "stage.completed":
           console.log(
             `${indent}[etapa:${event.result.stageId}] ${statusLabels[event.result.status]} (${event.result.durationMs}ms)`,
@@ -1259,6 +1423,11 @@ export async function runCli(argv: string[]): Promise<number> {
       autoApprove: parsed.autoApprove,
       approvalHandler: parsed.autoApprove ? undefined : approval.ask,
       userInputHandler: parsed.autoApprove ? undefined : approval.askUser,
+      permissionHandler: parsed.autoApprove || !inputStream.isTTY || !outputStream.isTTY ? undefined : approval.askPermission,
+      shellAuthHandler:
+        parsed.autoApprove || !inputStream.isTTY || !outputStream.isTTY
+          ? undefined
+          : approval.askShellAuth,
     }).finally(() => {
       unsubscribe();
       approval.close();

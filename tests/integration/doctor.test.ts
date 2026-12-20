@@ -256,7 +256,7 @@ gate = "none"
     expect(report.ok).toBe(true);
     expect(listModelsSpy).not.toHaveBeenCalled();
     expect(report.checks.find(c => c.id === "context.project")?.message).toContain("sem agentes");
-    const result = await harness.engine.run({ task: "teste", workflowId: "only-script", workingDirectory: projectDir });
+    const result = await harness.engine.run({ permissions: { mode: "approve-all" }, task: "teste", workflowId: "only-script", workingDirectory: projectDir });
     expect(result.status).toBe("completed");
     expect(result.projectContextSources).toBeUndefined();
     expect(report.checks.find((c) => c.id === "runtime.auth")?.message).toContain(

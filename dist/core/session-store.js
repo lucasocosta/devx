@@ -106,6 +106,19 @@ const recordSchema = sessionMetadata.extend({
         answer: z.string(),
         wasFreeform: z.boolean(),
     })).optional(),
+    permissionDecisions: z.array(z.object({
+        id: z.string(),
+        timestamp: z.string(),
+        workflowId: z.string(),
+        stageId: z.string(),
+        attempt: z.number().int().positive(),
+        callPath: z.string().optional(),
+        category: z.enum(["read", "write", "shell", "url", "mcp", "script", "hook", "custom-tool", "memory", "other"]),
+        source: z.enum(["sdk", "devx"]),
+        target: z.string(),
+        decision: z.enum(["approved", "approved_session", "approved_by_rule", "denied", "denied_by_rules", "denied_non_interactive", "aborted"]),
+        reason: z.string().optional(),
+    })).optional(),
     forEachCheckpoints: z.record(z.string(), z.object({
         stageId: z.string(),
         fingerprint: z.string(),
@@ -804,6 +817,21 @@ export class SessionRecorder {
                 const stageTitle = (event.callPath ? undefined : this.stageTitles.get(event.stageId)) ?? event.stageId;
                 this.pushTimelineEvent("decision", "pergunta", `${stageTitle}: ${truncateText(event.record.question, 80)} -> ${truncateText(event.record.answer, 80)}`, event.timestamp);
                 this.scheduleCheckpoint();
+                break;
+            }
+            case "permission.resolved": {
+                rec.permissionDecisions ??= [];
+                rec.permissionDecisions.push({
+                    ...event.record,
+                    target: truncateText(event.record.target, MAX_TOOL_SUMMARY_CHARS) ?? event.record.target,
+                    ...(event.record.reason ? { reason: truncateText(event.record.reason, MAX_TOOL_SUMMARY_CHARS) } : {}),
+                });
+                this.pushTimelineEvent("decision", "permissão", `[${event.record.category}] ${truncateText(event.record.target, 80)} -> ${event.record.decision}`, event.timestamp);
+                this.scheduleCheckpoint();
+                break;
+            }
+            case "runtime.warning": {
+                this.pushTimelineEvent("info", "aviso", truncateText(event.message, MAX_TOOL_SUMMARY_CHARS) ?? event.message, event.timestamp, event.code);
                 break;
             }
             case "human.intervention": {

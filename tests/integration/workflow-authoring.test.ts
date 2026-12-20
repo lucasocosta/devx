@@ -417,6 +417,7 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
     const { engine } = createHarness({ workingDirectory, homeDir, runtime, scriptExecutor: new LocalScriptExecutor() });
     const gates: string[] = [];
     const state = await engine.run({
+      permissions: { mode: "approve-all" },
       workingDirectory, workflowId: "entrega-adaptativa", task: "Verificar triagem",
       includeOptionalStages: ["retrospectiva"],
       skipOptionalStages: ["descobrir", "ux", "arquitetura"],
@@ -495,6 +496,7 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
       scriptExecutor: new LocalScriptExecutor(),
     });
     const bmadState = await bmadHarness.engine.run({
+      permissions: { mode: "approve-all" },
       workingDirectory,
       task: "Testar BMAD v2 real",
       includeOptionalStages: ["descobrir", "retrospectiva"],
@@ -550,6 +552,7 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
       scriptExecutor: new LocalScriptExecutor(),
     });
     const spState = await spHarness.engine.run({
+      permissions: { mode: "approve-all" },
       workingDirectory,
       task: "Testar Superpowers v2 real",
       includeOptionalStages: ["revisar-desenho"],
@@ -603,6 +606,7 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
       scriptExecutor: new LocalScriptExecutor(),
     });
     const skState = await skHarness.engine.run({
+      permissions: { mode: "approve-all" },
       workingDirectory,
       task: "Testar Spec Kit v2 real",
       workflowId: "spec-kit-devx",

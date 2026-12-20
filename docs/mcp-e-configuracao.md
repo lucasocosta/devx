@@ -177,3 +177,50 @@ devx validate
 ```
 
 Na TUI, abra a **Modal do Agente (`Ctrl+O`)** para confirmar quais `Servidores MCP` e `Tools customizadas` foram declarados para aquela etapa. A lista não confirma a conexão.
+
+## Permissões, confiança e sandbox (`[permissions]`)
+
+A seção `[permissions]` em `~/.devx/config.toml` unifica a política de permissões do Copilot SDK (`permissions.onRequest`), a confiança em recursos locais executados fora do SDK (`kind = "script"`, hooks `before`/`after`, `custom_tools` e `mcp_servers`) e o sandbox nativo opcional.
+
+```toml
+[permissions]
+mode = "ask"                  # "ask" | "rules" | "approve-all"
+allow_read = ["**"]
+allow_write = ["src/**", "tests/**"]
+allow_shell = ["npm test*", "git status"]
+allow_url = ["https://api.github.com/*"]
+allow_mcp = ["github"]
+allow_scripts = ["lint", "scripts/check.sh"]
+trusted_workflows = ["feature"]
+sandbox = "off"               # "off" | "auto" | "required" (experimental)
+sandbox_mcp_servers = true
+```
+
+### Modos de permissão (`--permissions` / `--allow-all`)
+
+- **`ask` (padrão seguro na CLI/TUI real):** aprova automaticamente leitura dentro do diretório do projeto e pede confirmação interativa (`[a]` uma vez, `[s]` sempre nesta sessão, `[n]` negar, `[q]` abortar) para escrita, shell, rede/URL, MCP, scripts, hooks e ferramentas customizadas.
+- **`rules`:** aprova automaticamente o que casar com as allowlists (`allow_read`, `allow_write`, `allow_shell`, `allow_url`, `allow_mcp`, `allow_scripts`, `trusted_workflows`) e pergunta (ou nega se não interativo) no restante.
+- **`approve-all` (ou atalho `--allow-all`):** modo permissivo explícito para CI ou ambientes confiáveis.
+
+**Precedência e regras de segurança:**
+- As flags da CLI prevalecem sobre `~/.devx/config.toml`. O padrão é `ask` em execuções reais. A seção `[permissions]` local é ignorada integralmente para impedir que o repositório se autorize ou desative o sandbox.
+- As regras globais por nome valem em **todos os projetos**, inclusive se um projeto redefinir um servidor, script ou workflow com o mesmo ID. Evite curingas e IDs genéricos. A confiança no workflow pai não se estende ao filho.
+- Em `ask` e `rules`, leituras externas, com `..` ou links simbólicos exigem aprovação individual mesmo com `allow_read = ["**"]`. A verificação de caminho ocorre na solicitação e não impede trocas posteriores do arquivo. O sandbox do SDK não isola scripts, hooks ou ferramentas locais do Devx.
+- **Interação com `-y` (`--auto-approve`):** `-y` aprova gates de workflow automaticamente, mas **nunca** aprova permissões sensíveis silenciosamente fora de `approve-all`. Em modo `ask` ou `rules` sem terminal interativo (ou com `-y`), ações não cobertas por regras são **negadas explicitamente**. Para CI totalmente não interativo, combine `-y` com `--allow-all` (ou configure `mode = "rules"` com as allowlists necessárias).
+- **Branches paralelos (`kind = "parallel"`):** o modo `readOnlyStrict` é **sempre soberano** — mutações, shell, MCP e ferramentas customizadas são sempre negados em branches paralelos, mesmo sob `--allow-all`.
+- **Histórico sem segredos:** decisões de permissão são registradas em `devx history show <runId>` com alvo e resultado sanitizados (sem expandir variáveis de ambiente ou tokens).
+
+### Autenticação de shell (`sudo`, `ssh`, `git`)
+
+Quando um comando executado pelo agente solicita senha, passphrase ou confirmação (`interaction.onShellAuthenticationRequest` do Copilot SDK):
+- Na TUI, o `devx` exibe um prompt dedicado com entrada **100% mascarada (`••••••`)** para segredos (`Enter` envia, `Esc`/`Ctrl+C` cancela).
+- No modo `--headless`, a entrada oculta só é lida quando há TTY interativo; sem TTY ou com `-y`, a solicitação é **cancelada explicitamente**.
+- **Nunca gravada:** a resposta é enviada exclusivamente ao processo que a solicitou e **nunca** é salva em `SessionRecord`, eventos `HarnessEvent`, cassettes (`--record`/`--replay`) ou logs.
+
+### Sandbox nativo opcional (`--sandbox`, experimental)
+
+O suporte a `permissions.sandbox` do Copilot SDK é **experimental** e **opt-in** (`sandbox = "off"` por padrão), pois o isolamento de processo/arquivos varia entre Linux (bubblewrap), macOS (seatbelt) e Windows (AppContainer), mantendo diretórios temporários e caches de ferramentas graváveis por padrão no SDK:
+- `off` (padrão): não envia configuração de sandbox ao SDK.
+- `auto`: tenta ativar o sandbox (`addCurrentWorkingDirectory: true` e `sandboxMcpServers` conforme `sandbox_mcp_servers`). Se o runtime/plataforma não suportar sandbox, faz fallback controlado sem sandbox registrando um aviso claro.
+- `required`: exige sandbox ativo em `createSession` e `resumeSession`. Se a plataforma ou política rejeitar o sandbox, a execução **falha explicitamente** em vez de prosseguir sem isolamento.
+- Alterar `--sandbox` ou o modo de permissão invalida o fingerprint de `reuse_session`, garantindo que sessões criadas sem sandbox não sejam reaproveitadas sob `--sandbox required` (e vice-versa).

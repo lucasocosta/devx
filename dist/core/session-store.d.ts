@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { ArtifactRecord, ContextWindowUsage, ForEachStageCheckpoint, GateAction, GateKind, GateMode, OptionalStageDefault, HarnessEvent, InterventionDelivery, ProducedArtifactRef, ProjectContextSourceRef, ReusableSessionEntry, RunBudget, SessionReuseMode, StageExecutionKind, StageExecutionResult, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, UserInputRecord, WorkflowRunState } from "./types.js";
+import type { ArtifactRecord, ContextWindowUsage, ForEachStageCheckpoint, GateAction, GateKind, GateMode, OptionalStageDefault, HarnessEvent, InterventionDelivery, ProducedArtifactRef, ProjectContextSourceRef, ReusableSessionEntry, RunBudget, SessionReuseMode, StageExecutionKind, StageExecutionResult, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, PermissionDecisionRecord, UserInputRecord, WorkflowRunState } from "./types.js";
 export declare const SESSION_RECORD_VERSION = 1;
 export declare const SessionIdSchema: z.ZodString;
 export interface SessionStageSummary {
@@ -158,6 +158,7 @@ export interface SessionRecord {
         delivery?: InterventionDelivery;
     }>;
     userInputs?: UserInputRecord[];
+    permissionDecisions?: PermissionDecisionRecord[];
     forEachCheckpoints?: Record<string, ForEachStageCheckpoint>;
     usageKeys?: string[];
     reusableSessions?: Record<string, ReusableSessionEntry>;

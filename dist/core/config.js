@@ -58,6 +58,21 @@ export function resolveInfiniteSessionsConfig(context) {
     }
     return Object.keys(resolved).length > 0 ? resolved : undefined;
 }
+export const PermissionPolicyModeSchema = z.enum(["ask", "rules", "approve-all"]);
+export const SandboxModeSchema = z.enum(["off", "auto", "required"]);
+const PermissionRuleListSchema = z.array(z.string().trim().min(1, "Regra de permissão não pode ser vazia.")).max(200);
+export const PermissionsConfigSchema = z.strictObject({
+    mode: PermissionPolicyModeSchema.optional(),
+    allow_read: PermissionRuleListSchema.optional(),
+    allow_write: PermissionRuleListSchema.optional(),
+    allow_shell: PermissionRuleListSchema.optional(),
+    allow_url: PermissionRuleListSchema.optional(),
+    allow_mcp: PermissionRuleListSchema.optional(),
+    allow_scripts: PermissionRuleListSchema.optional(),
+    trusted_workflows: PermissionRuleListSchema.optional(),
+    sandbox: SandboxModeSchema.optional(),
+    sandbox_mcp_servers: z.boolean().optional(),
+});
 export const DevxConfigSchema = z.strictObject({
     default_reasoning_effort: ReasoningEffortSchema.optional(),
     agent_efforts: z.record(AgentIdSchema, ReasoningEffortSchema).default({}),
@@ -67,6 +82,7 @@ export const DevxConfigSchema = z.strictObject({
     project_context: ProjectContextConfigSchema.optional(),
     budget: BudgetConfigSchema.optional(),
     context: ContextCompactionConfigSchema.optional(),
+    permissions: PermissionsConfigSchema.optional(),
 });
 export function resolveUserConfigPath(homeDir = os.homedir()) {
     return path.join(path.resolve(homeDir), ".devx", "config.toml");
@@ -145,6 +161,8 @@ export async function loadDevxConfig(workingDirectory, homeDir = os.homedir()) {
                     },
                 }
                 : {}),
+            // Only the user's file may grant trust or change sandbox policy.
+            permissions: cfgPath === userConfigPath ? parsed.permissions : merged.permissions,
         };
     }
     return {
@@ -287,6 +305,41 @@ export function serializeDevxConfigToml(config) {
             lines.push(`buffer_exhaustion_threshold = ${config.context.buffer_exhaustion_threshold}`);
         }
     }
+    if (config.permissions) {
+        if (lines.length > 1)
+            lines.push("");
+        lines.push("[permissions]");
+        if (config.permissions.mode !== undefined) {
+            lines.push(`mode = "${config.permissions.mode}"`);
+        }
+        if (config.permissions.allow_read !== undefined) {
+            lines.push(`allow_read = ${formatTomlStringArray(config.permissions.allow_read)}`);
+        }
+        if (config.permissions.allow_write !== undefined) {
+            lines.push(`allow_write = ${formatTomlStringArray(config.permissions.allow_write)}`);
+        }
+        if (config.permissions.allow_shell !== undefined) {
+            lines.push(`allow_shell = ${formatTomlStringArray(config.permissions.allow_shell)}`);
+        }
+        if (config.permissions.allow_url !== undefined) {
+            lines.push(`allow_url = ${formatTomlStringArray(config.permissions.allow_url)}`);
+        }
+        if (config.permissions.allow_mcp !== undefined) {
+            lines.push(`allow_mcp = ${formatTomlStringArray(config.permissions.allow_mcp)}`);
+        }
+        if (config.permissions.allow_scripts !== undefined) {
+            lines.push(`allow_scripts = ${formatTomlStringArray(config.permissions.allow_scripts)}`);
+        }
+        if (config.permissions.trusted_workflows !== undefined) {
+            lines.push(`trusted_workflows = ${formatTomlStringArray(config.permissions.trusted_workflows)}`);
+        }
+        if (config.permissions.sandbox !== undefined) {
+            lines.push(`sandbox = "${config.permissions.sandbox}"`);
+        }
+        if (config.permissions.sandbox_mcp_servers !== undefined) {
+            lines.push(`sandbox_mcp_servers = ${config.permissions.sandbox_mcp_servers}`);
+        }
+    }
     return `${lines.join("\n")}\n`;
 }
 const pendingWrites = new Map();
@@ -356,6 +409,7 @@ async function updateConfig(filePath, patch) {
         ...(current.project_context ? { project_context: current.project_context } : {}),
         ...(current.budget ? { budget: current.budget } : {}),
         ...(current.context ? { context: current.context } : {}),
+        ...(current.permissions ? { permissions: current.permissions } : {}),
     });
     await mkdir(path.dirname(filePath), { recursive: true });
     const temporary = `${filePath}.${randomUUID()}.tmp`;

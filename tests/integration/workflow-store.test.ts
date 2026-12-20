@@ -175,6 +175,7 @@ command = ["node", "-e", "console.log(1)"]
     expect(harness.workflowRegistry.getEntry("check-pack")?.sourceKind).toBe("installed");
 
     const state = await harness.engine.run({
+      permissions: { mode: "approve-all" },
       task: "Rodar check-pack",
       workflowId: "check-pack",
       workingDirectory: projectDir,
@@ -311,12 +312,14 @@ from = "leaf_out"
     expect(harness.workflowRegistry.get("leaf-check")).toBeUndefined();
 
     const stateA = await harness.engine.run({
+      permissions: { mode: "approve-all" },
       task: "Run A",
       workflowId: "consumer-a",
       workingDirectory: projectDir,
       autoApprove: true,
     });
     const stateB = await harness.engine.run({
+      permissions: { mode: "approve-all" },
       task: "Run B",
       workflowId: "consumer-b",
       workingDirectory: projectDir,
@@ -354,6 +357,7 @@ from = "leaf_out"
 
     await harness.workflowRegistry.discover();
     const stateA2 = await harness.engine.run({
+      permissions: { mode: "approve-all" },
       task: "Run A v2",
       workflowId: "consumer-a",
       workingDirectory: projectDir,
@@ -518,7 +522,7 @@ custom_tools = ["read_marker"]`);
     },
   });
   for (const [workflowId, expected] of [["a", "D2"], ["b", "D1"]] as const) {
-    const state = await harness.engine.run({ workflowId, task: "Testar", workingDirectory: homeDir, autoApprove: true });
+    const state = await harness.engine.run({ permissions: { mode: "approve-all" }, workflowId, task: "Testar", workingDirectory: homeDir, autoApprove: true });
     expect(state.status).toBe("completed");
     expect(state.artifacts.result?.trim()).toBe(expected);
   }
@@ -703,7 +707,7 @@ artifact_key = "done"
       return { output: "ok" };
     } } }),
   });
-  const state = await harness.engine.run({ task: "teste", workingDirectory: homeDir, workflowId: "running" });
+  const state = await harness.engine.run({ permissions: { mode: "approve-all" }, task: "teste", workingDirectory: homeDir, workflowId: "running" });
   expect(state.artifacts.done?.trim()).toBe("FINISHED");
   expect(await readdir(store.storeDir)).toEqual([]);
 });

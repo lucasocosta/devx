@@ -1,4 +1,4 @@
-import { CopilotClient, type CopilotClientOptions, type CreateSessionOptions, type CustomAgentConfig, type PermissionHandler, type Tool, type ToolExposure } from "@microsoft/copilot-sdk";
+import { CopilotClient, type CopilotClientOptions, type CreateSessionOptions, type CustomAgentConfig, type PermissionHandler, type Tool, type ToolExposure, type ToolInvocation } from "@microsoft/copilot-sdk";
 import { type AgentDefinition, type ToolDefinition } from "../core/schemas.js";
 import { type ScriptExecutor } from "../core/script-executor.js";
 import type { AgentRuntime, RuntimeModelInfo, StageRunRequest, StageRunResponse } from "./agent-runtime.js";
@@ -22,6 +22,7 @@ export interface CopilotScriptToolContext {
     agentId: string;
     exposure: ToolExposure;
     scriptExecutor: ScriptExecutor;
+    authorize?: (invocation: ToolInvocation) => Promise<boolean>;
     signal?: AbortSignal;
 }
 /**

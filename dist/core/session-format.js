@@ -1,5 +1,6 @@
 import path from "node:path";
 import { complexityLabels, decisionLabels, optionalDecisionLabels, statusLabels } from "./labels.js";
+import { permissionCategoryLabel, permissionDecisionLabel } from "./permissions.js";
 import { budgetUsage, formatAiCreditsBadge, formatAiCreditsBadgeWithBudget, formatBudgetLimit, formatCompactTokens, formatUsageDetails } from "./usage.js";
 export function formatSessionDuration(ms) {
     if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0)
@@ -231,6 +232,12 @@ export function formatSessionDetailCli(session) {
         lines.push(`\nPerguntas ao usuário (${session.userInputs.length}):`);
         for (const qa of session.userInputs) {
             lines.push(`  - [${qa.callPath ?? qa.stageId}] ${truncateSingleLine(qa.question, 90)} -> ${truncateSingleLine(qa.answer, 90)}`);
+        }
+    }
+    if (session.permissionDecisions && session.permissionDecisions.length > 0) {
+        lines.push(`\nDecisões de permissão (${session.permissionDecisions.length}):`);
+        for (const perm of session.permissionDecisions) {
+            lines.push(`  - [${perm.callPath ?? perm.stageId}] ${permissionCategoryLabel(perm.category)}: ${truncateSingleLine(perm.target, 90)} -> ${permissionDecisionLabel(perm.decision)}${perm.reason ? ` (${truncateSingleLine(perm.reason, 80)})` : ""}`);
         }
     }
     if (session.interventions.length > 0) {

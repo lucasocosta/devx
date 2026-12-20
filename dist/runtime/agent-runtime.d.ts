@@ -1,8 +1,8 @@
-import type { SkillProvider } from "@microsoft/copilot-sdk";
+import type { PermissionHandler, SkillProvider } from "@microsoft/copilot-sdk";
 import type { AgentDefinition, LoadedSkill, McpServerDefinition, ReasoningEffort, ToolDefinition } from "../core/schemas.js";
 import type { ScriptExecutor } from "../core/script-executor.js";
 import type { LoadedProjectContext } from "../core/project-context.js";
-import type { HarnessEvent, InfiniteSessionsConfig, SessionReuseMode, UserInputRecord, UserInputResponse } from "../core/types.js";
+import type { HarnessEvent, InfiniteSessionsConfig, PermissionPolicyConfig, RuntimeSandboxConfig, SessionReuseMode, ShellAuthResponse, UserInputRecord, UserInputResponse } from "../core/types.js";
 import type { SandboxContext } from "../sandbox/sandbox.js";
 export interface RuntimeUserInputRequest {
     question: string;
@@ -14,6 +14,16 @@ export interface RuntimeUserInputRequest {
 export type RuntimeUserInputCallback = (request: RuntimeUserInputRequest) => Promise<UserInputResponse & {
     record?: UserInputRecord;
 }>;
+export interface RuntimeShellAuthRequest {
+    requestId: string;
+    program: string;
+    prompt: string;
+    inputKind: "secret" | "text" | "confirm";
+    command: string;
+    cwd: string;
+    signal?: AbortSignal;
+}
+export type RuntimeShellAuthCallback = (request: RuntimeShellAuthRequest) => Promise<ShellAuthResponse>;
 export interface StageVerdictSpec {
     field: string;
     values: string[];
@@ -36,6 +46,16 @@ export interface StageRunRequest {
     askUser?: boolean;
     /** Callback acionado quando o agente invoca `ask_user`. */
     onUserInputRequest?: RuntimeUserInputCallback;
+    /** Callback acionado quando um comando de shell exige autenticação (sudo/ssh/git). */
+    onShellAuthenticationRequest?: RuntimeShellAuthCallback;
+    /** Handler de permissões do SDK construído a partir da política unificada (nunca sobrepõe readOnlyStrict). */
+    permissionHandler?: PermissionHandler;
+    /** Política de permissões efetiva da execução (fallback quando permissionHandler não for fornecido). */
+    permissionPolicy?: PermissionPolicyConfig;
+    /** Configuração opcional de sandbox nativo do SDK (`off`, `auto`, `required`). */
+    sandboxConfig?: RuntimeSandboxConfig;
+    /** True quando há handler interativo real (permissão/shell-auth) que pode aguardar resposta humana. */
+    interactiveHumanWait?: boolean;
     /** Teto opcional de espera humana acumulada (ms) antes de encerrar `ask_user`. */
     userInputTimeoutMs?: number;
     /** Quando true (branches paralelos), restringe estritamente a ferramentas builtin de leitura e nega mutações por padrão. */

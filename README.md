@@ -33,7 +33,7 @@ Para instalar uma versão específica, atualizar ou remover:
 
 ```bash
 # Fixar uma versão específica:
-npm install -g https://github.com/lucasocosta/devx/releases/download/v0.10.0/devx.tgz
+npm install -g https://github.com/lucasocosta/devx/releases/download/v0.11.0/devx.tgz
 
 # Atualizar para a versão mais recente:
 npm install -g https://github.com/lucasocosta/devx/releases/latest/download/devx.tgz
@@ -153,6 +153,12 @@ devx run "Adicionar exportação CSV nos relatórios" --mock
 # Modo headless para CI / scripts
 devx run "Corrigir typo no README" --mock --headless --auto-approve
 
+# Permissões explícitas e sandbox nativo opcional (experimental)
+devx run "Refatorar módulo de pagamentos" --permissions ask
+devx run "Rodar pipeline em CI" --headless -y --allow-all
+devx run "Auditar dependências" --sandbox auto
+devx run "Executar tarefa isolada" --sandbox required
+
 # Histórico de sessões, métricas de gastos e retomada
 devx history                        # lista sessões do projeto atual (use --all para todos)
 devx history show <runId>           # detalha passos, ferramentas, artefatos e gastos
@@ -165,6 +171,8 @@ devx resume <runId>                 # retoma sessão que falhou/abortou a partir
 devx run "Corrigir typo no README" --record .devx/cassettes/quick-fix.json
 devx run "Corrigir typo no README" --replay .devx/cassettes/quick-fix.json
 ```
+
+A política de permissões é configurada em `~/.devx/config.toml`. O projeto não pode alterar essa política em seu próprio arquivo. Em CI, `-y` aprova os gates do workflow e recusa pedidos de permissão sem regra. Reserve `--allow-all` para projetos confiáveis. Veja [permissões e sandbox](docs/mcp-e-configuracao.md#permissões-confiança-e-sandbox-permissions).
 
 ### Histórico e retomada
 

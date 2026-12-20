@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { SecretFilter } from "../core/permissions.js";
 import type { HarnessEvent, UserInputRecord } from "../core/types.js";
 import type {
   AgentRuntime,
@@ -168,14 +169,22 @@ export class RecordReplayRuntime implements AgentRuntime {
               return answer;
             }
           : undefined;
-        const response = await this.innerRuntime!.executeStage({
+        const secrets = new SecretFilter();
+        secrets.collect(request.mcpServers, request.customTools?.flatMap(tool => tool.env));
+        const response = secrets.payload(await this.innerRuntime!.executeStage({
           ...request,
+          onShellAuthenticationRequest: request.onShellAuthenticationRequest && (async req => {
+            const response = await request.onShellAuthenticationRequest!(req);
+            if (response.action === "accept" && req.inputKind !== "confirm") secrets.add(response.value);
+            return response;
+          }),
           onUserInputRequest: wrappedOnUserInput,
           emit: (event) => {
-            capturedEvents.push(event);
-            request.emit(event);
+            const safe = secrets.payload(event);
+            capturedEvents.push(safe);
+            request.emit(safe);
           },
-        });
+        }));
         const recordedResponse = capturedUserInputs.length && !response.userInputs?.length
           ? { ...response, userInputs: capturedUserInputs }
           : response;

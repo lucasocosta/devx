@@ -1,0 +1,620 @@
+import { lstatSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import path from "node:path";
+import { stripVTControlCharacters } from "node:util";
+export function resolvePermissionPolicy(config, workingDirectory, defaultMode = "ask") {
+    return {
+        mode: config?.mode ?? defaultMode,
+        workingDirectory: path.resolve(workingDirectory),
+        allowRead: config?.allow_read ? [...config.allow_read] : undefined,
+        allowWrite: config?.allow_write ? [...config.allow_write] : [],
+        allowShell: config?.allow_shell ? [...config.allow_shell] : [],
+        allowUrl: config?.allow_url ? [...config.allow_url] : [],
+        allowMcp: config?.allow_mcp ? [...config.allow_mcp] : [],
+        allowScripts: config?.allow_scripts ? [...config.allow_scripts] : [],
+        trustedWorkflows: config?.trusted_workflows ? [...config.trusted_workflows] : [],
+    };
+}
+export function resolveSandboxConfig(config, overrideMode) {
+    return {
+        mode: overrideMode ?? config?.sandbox ?? "off",
+        sandboxMcpServers: config?.sandbox_mcp_servers ?? true,
+    };
+}
+/** Per-run values stay in memory only. Filter before truncating or normalizing. */
+export class SecretFilter {
+    values = new Set();
+    add(value) {
+        if (value)
+            this.values.add(value);
+    }
+    collect(servers, env = []) {
+        for (const match of JSON.stringify(servers ?? {}).matchAll(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g)) {
+            this.add(process.env[match[1]]);
+        }
+        for (const key of env)
+            this.add(process.env[key]);
+    }
+    get active() { return this.values.size > 0; }
+    redact = (text) => {
+        for (const secret of [...this.values].sort((a, b) => b.length - a.length)) {
+            text = text.replaceAll(secret, "[oculto]");
+        }
+        return text;
+    };
+    payload(data) {
+        if (!this.active)
+            return data;
+        // Keep protocol discriminants intact, even for short credentials.
+        return JSON.parse(JSON.stringify(data, (key, value) => typeof value === "string" && !["type", "status", "kind", "sessionMode"].includes(key)
+            ? this.redact(value) : value));
+    }
+}
+export function sanitizePermissionText(text, redact) {
+    const cleaned = stripVTControlCharacters(redact ? redact(text) : text)
+        .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/gu, "")
+        .replace(/(https?:\/\/)[^/\s@]+@/gi, "$1[oculto]@")
+        .replace(/(\bBearer\s+)\S+/gi, "$1[oculto]")
+        .replace(/(\b(?:access[_-]?token|token|password|passwd|secret|api[_-]?key)\s*(?:[=:]\s*|\s+))(?:"[^"]*"|'[^']*'|[^&\s]+)/gi, "$1[oculto]")
+        .replace(/\s+/g, " ")
+        .trim();
+    return redact ? redact(cleaned) : cleaned;
+}
+export function permissionCategoryLabel(category) {
+    switch (category) {
+        case "read":
+            return "Leitura de arquivo";
+        case "write":
+            return "Escrita de arquivo";
+        case "shell":
+            return "Comando de shell";
+        case "url":
+            return "Acesso à rede/URL";
+        case "mcp":
+            return "Servidor/ferramenta MCP";
+        case "script":
+            return "Etapa script local";
+        case "hook":
+            return "Hook local";
+        case "custom-tool":
+            return "Ferramenta customizada";
+        case "memory":
+            return "Memória do agente";
+        default:
+            return "Ação protegida";
+    }
+}
+export function permissionDecisionLabel(decision) {
+    switch (decision) {
+        case "approved":
+            return "aprovada";
+        case "approved_session":
+            return "aprovada nesta sessão";
+        case "approved_by_rule":
+            return "aprovada por regra";
+        case "denied":
+            return "negada pelo usuário";
+        case "denied_by_rules":
+            return "negada por política";
+        case "denied_non_interactive":
+            return "negada (modo não interativo)";
+        case "aborted":
+            return "abortada pelo usuário";
+    }
+}
+/**
+ * Checks whether `candidatePath` resolves inside `workingDirectory` (or equals it).
+ */
+export function isPathWithinWorkspace(candidatePath, workingDirectory) {
+    if (!candidatePath?.trim() || candidatePath.includes("\0") ||
+        candidatePath.split(/[\\/]/).includes(".."))
+        return false;
+    const root = path.resolve(workingDirectory);
+    const rel = path.relative(root, path.resolve(root, candidatePath));
+    if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel))
+        return false;
+    // Reject even dangling symlinks and fail closed on inaccessible ancestors.
+    let current = root;
+    try {
+        for (const part of rel.split(path.sep)) {
+            if (!part)
+                continue;
+            current = path.join(current, part);
+            if (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink())
+                return false;
+        }
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+function normalizeMatchPath(value, workingDirectory) {
+    const trimmed = value?.trim();
+    if (!trimmed)
+        return "";
+    if (path.isAbsolute(trimmed)) {
+        const rel = path.relative(path.resolve(workingDirectory), path.resolve(trimmed));
+        if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
+            return rel.split(path.sep).join("/") || ".";
+        }
+        return path.resolve(trimmed).split(path.sep).join("/");
+    }
+    return trimmed.replace(/^\.\//, "").split(path.sep).join("/");
+}
+/**
+ * Safe glob/wildcard matcher supporting `*` and `**` without catastrophic backtracking.
+ */
+export function matchesPermissionPattern(value, pattern) {
+    const rawPattern = pattern.trim();
+    if (!rawPattern)
+        return false;
+    if (rawPattern === "*" || rawPattern === "**")
+        return true;
+    const text = value.trim();
+    if (!text)
+        return false;
+    if (rawPattern === text)
+        return true;
+    // Dynamic programming keeps alternating wildcard/literal patterns bounded.
+    let prev = new Uint8Array(text.length + 1);
+    prev[0] = 1;
+    for (let i = 0; i < rawPattern.length; i++) {
+        const token = rawPattern[i];
+        const globstar = token === "*" && rawPattern[i + 1] === "*";
+        if (globstar)
+            i++;
+        const next = new Uint8Array(text.length + 1);
+        if (token === "*")
+            next[0] = prev[0];
+        for (let j = 1; j <= text.length; j++) {
+            next[j] = token === "*"
+                ? Number(prev[j] || ((globstar || text[j - 1] !== "/") && next[j - 1]))
+                : Number(prev[j - 1] && token === text[j - 1]);
+        }
+        prev = next;
+    }
+    return Boolean(prev[text.length]);
+}
+function matchesAnyRule(candidates, rules, normalizePath) {
+    if (rules.length === 0)
+        return false;
+    const expanded = new Set();
+    for (const c of candidates) {
+        const trimmed = c?.trim();
+        if (!trimmed)
+            continue;
+        expanded.add(trimmed);
+        if (normalizePath) {
+            expanded.add(normalizeMatchPath(trimmed, normalizePath));
+        }
+    }
+    for (const rule of rules) {
+        const normRule = normalizePath && rule !== "*" && rule !== "**"
+            ? rule.replace(/^\.\//, "").split(path.sep).join("/")
+            : rule;
+        for (const candidate of expanded) {
+            if (matchesPermissionPattern(candidate, normRule))
+                return true;
+        }
+    }
+    return false;
+}
+export class PermissionSessionMemory {
+    approvedKeys = new Set();
+    has(ruleKey) {
+        return this.approvedKeys.has(ruleKey);
+    }
+    remember(ruleKey) {
+        if (ruleKey.trim()) {
+            this.approvedKeys.add(ruleKey);
+        }
+    }
+    list() {
+        return Array.from(this.approvedKeys);
+    }
+}
+export function describeSdkPermissionRequest(request, invocation, workingDirectory, redact) {
+    const clean = (value) => sanitizePermissionText(value, redact);
+    const promptManaged = invocation.promptRequest && ["commands", "read", "write", "url", "workflow"].includes(invocation.promptRequest.kind) &&
+        "managedApprovalRequired" in invocation.promptRequest
+        ? invocation.promptRequest.managedApprovalRequired
+        : undefined;
+    const managedApprovalRequired = Boolean((promptManaged ?? request.managedApprovalRequired) ||
+        ("requestSandboxBypass" in request && request.requestSandboxBypass) ||
+        ("requestSandboxPermissive" in request && request.requestSandboxPermissive) ||
+        ("sandboxPathGrant" in request && request.sandboxPathGrant));
+    switch (request.kind) {
+        case "read": {
+            const target = clean(request.path || ".");
+            const resolvedPath = request.resolvedPath ?? request.path;
+            const withinWorkspace = isPathWithinWorkspace(request.path, workingDirectory) &&
+                isPathWithinWorkspace(resolvedPath, workingDirectory);
+            const rel = normalizeMatchPath(request.path, workingDirectory);
+            return {
+                category: "read",
+                source: "sdk",
+                target,
+                matchCandidates: [request.path, rel, ...(request.resolvedPath ? [request.resolvedPath] : [])],
+                summary: `Ler "${target}"`,
+                sessionRuleKey: `sdk:read:${path.dirname(rel) || "."}`,
+                sessionRuleLabel: `leitura em "${clean(path.dirname(rel) || ".")}"`,
+                details: request.intention ? [clean(request.intention)] : undefined,
+                managedApprovalRequired,
+                requireOnce: !withinWorkspace,
+                withinWorkspaceRead: withinWorkspace,
+            };
+        }
+        case "write": {
+            const target = clean(request.fileName || "(arquivo)");
+            const rel = normalizeMatchPath(request.fileName, workingDirectory);
+            const dir = path.dirname(rel) || ".";
+            return {
+                category: "write",
+                source: "sdk",
+                target,
+                matchCandidates: [request.fileName, rel, ...(request.resolvedPath ? [request.resolvedPath] : [])],
+                summary: `Escrever em "${target}"`,
+                noSession: request.canOfferSessionApproval === false,
+                sessionRuleKey: `sdk:write:${dir}`,
+                sessionRuleLabel: `escrita em "${clean(dir)}"`,
+                details: [
+                    ...(request.intention ? [clean(request.intention)] : []),
+                    ...(request.requestSandboxBypass
+                        ? [`Solicita saída do sandbox${request.requestSandboxBypassReason ? `: ${clean(request.requestSandboxBypassReason)}` : ""}`]
+                        : []),
+                ].filter(Boolean),
+                managedApprovalRequired,
+                requireOnce: !isPathWithinWorkspace(request.fileName, workingDirectory) ||
+                    !isPathWithinWorkspace(request.resolvedPath ?? request.fileName, workingDirectory) ||
+                    Boolean(request.fileEdits?.length),
+            };
+        }
+        case "shell": {
+            const cmd = clean(request.fullCommandText || "(comando)");
+            const candidates = [request.fullCommandText];
+            return {
+                category: "shell",
+                source: "sdk",
+                target: cmd,
+                matchCandidates: candidates,
+                summary: `Executar shell: ${cmd}`,
+                noSession: request.canOfferSessionApproval === false,
+                sessionRuleKey: `sdk:shell:${request.fullCommandText}`,
+                sessionRuleLabel: `este comando shell exato`,
+                details: [
+                    ...(request.intention ? [clean(request.intention)] : []),
+                    ...(request.warning ? [`Aviso: ${clean(request.warning)}`] : []),
+                    ...(request.requestSandboxBypass
+                        ? [`Solicita saída do sandbox${request.requestSandboxBypassReason ? `: ${clean(request.requestSandboxBypassReason)}` : ""}`]
+                        : []),
+                ].filter(Boolean),
+                managedApprovalRequired,
+            };
+        }
+        case "url": {
+            const target = clean(request.url || "(url)");
+            let host = target;
+            try {
+                host = new URL(request.url).host || target;
+            }
+            catch {
+                // mantém target bruto
+            }
+            return {
+                category: "url",
+                source: "sdk",
+                target,
+                matchCandidates: [request.url, host],
+                summary: `Acessar URL: ${target}`,
+                sessionRuleKey: `sdk:url:${host}`,
+                sessionRuleLabel: `acesso à URL em "${clean(host)}"`,
+                details: request.intention ? [clean(request.intention)] : undefined,
+                managedApprovalRequired,
+            };
+        }
+        case "mcp": {
+            const serverName = clean(request.serverName || "mcp");
+            const toolName = clean(request.toolName || "*");
+            const target = `${serverName}/${toolName}`;
+            return {
+                category: "mcp",
+                source: "sdk",
+                target,
+                matchCandidates: [`${request.serverName}/${request.toolName}`, request.serverName],
+                summary: `Executar ferramenta MCP "${target}"`,
+                sessionRuleKey: `sdk:mcp:${request.serverName}`,
+                sessionRuleLabel: `ferramentas do servidor MCP "${serverName}"`,
+                details: request.toolTitle ? [clean(request.toolTitle)] : undefined,
+                managedApprovalRequired,
+            };
+        }
+        case "custom-tool": {
+            const toolName = clean(request.toolName || "custom-tool");
+            return {
+                category: "custom-tool",
+                source: "sdk",
+                target: toolName,
+                matchCandidates: [request.toolName, `tool:${request.toolName}`],
+                summary: `Executar ferramenta customizada "${toolName}"`,
+                sessionRuleKey: `sdk:custom-tool:${request.toolName}`,
+                sessionRuleLabel: `ferramenta customizada "${toolName}"`,
+                managedApprovalRequired,
+            };
+        }
+        case "hook": {
+            const hookName = clean(request.toolName || "hook");
+            return {
+                category: "hook",
+                source: "sdk",
+                target: hookName,
+                matchCandidates: [request.toolName, `hook:${request.toolName}`],
+                summary: `Executar hook "${hookName}"`,
+                sessionRuleKey: `sdk:hook:${request.toolName}`,
+                sessionRuleLabel: `hook "${hookName}"`,
+                managedApprovalRequired,
+            };
+        }
+        case "memory": {
+            const action = clean(request.action || "store");
+            return {
+                category: "memory",
+                source: "sdk",
+                target: action,
+                matchCandidates: [action],
+                summary: `Operação de memória do agente (${action})`,
+                sessionRuleKey: `sdk:memory:${action}`,
+                sessionRuleLabel: `operações de memória (${action})`,
+                managedApprovalRequired,
+            };
+        }
+        case "workflow":
+        case "extension-management":
+        case "extension-launch":
+        case "extension-env-access": {
+            const name = request.kind === "workflow" ? request.name : request.extensionName;
+            const operation = "operation" in request ? request.operation : request.kind;
+            const target = clean(`${request.kind}: ${name ?? ""} ${operation}`);
+            return {
+                category: "other", source: "sdk", target, matchCandidates: [],
+                summary: target, sessionRuleKey: target, sessionRuleLabel: target,
+                managedApprovalRequired, requireOnce: true,
+            };
+        }
+        default: {
+            const kind = clean(String(request.kind ?? "other"));
+            return {
+                category: "other",
+                source: "sdk",
+                target: kind,
+                matchCandidates: [kind],
+                summary: `Executar ação protegida (${kind})`,
+                sessionRuleKey: `sdk:other:${kind}`,
+                sessionRuleLabel: kind,
+                managedApprovalRequired: true,
+            };
+        }
+    }
+}
+function isApprovedByPolicyRules(policy, descriptor, workflowId) {
+    if (descriptor.managedApprovalRequired) {
+        return { matched: false };
+    }
+    if (policy.mode === "approve-all") {
+        return { matched: true, reason: "modo approve-all" };
+    }
+    if (descriptor.requireOnce)
+        return { matched: false };
+    // Workflows confiáveis autorizam recursos locais declarados (scripts, hooks, custom-tools, MCP)
+    if (policy.mode === "rules" &&
+        (descriptor.source === "devx" || descriptor.category === "mcp" || descriptor.category === "custom-tool" || descriptor.category === "hook") &&
+        matchesAnyRule([workflowId], policy.trustedWorkflows)) {
+        return { matched: true, reason: `workflow confiável "${workflowId}"` };
+    }
+    // Leitura dentro do projeto é aprovada automaticamente em "ask" e em "rules" quando allow_read não restringe.
+    if (descriptor.category === "read") {
+        if (!descriptor.withinWorkspaceRead)
+            return { matched: false };
+        if (policy.mode === "ask" && descriptor.withinWorkspaceRead) {
+            return { matched: true, reason: "leitura dentro do projeto" };
+        }
+        if (policy.mode === "rules") {
+            if (policy.allowRead) {
+                if (matchesAnyRule(descriptor.matchCandidates, policy.allowRead, policy.workingDirectory)) {
+                    return { matched: true, reason: "regra allow_read" };
+                }
+                return { matched: false };
+            }
+            if (descriptor.withinWorkspaceRead) {
+                return { matched: true, reason: "leitura dentro do projeto" };
+            }
+        }
+        return { matched: false };
+    }
+    if (policy.mode !== "rules") {
+        return { matched: false };
+    }
+    switch (descriptor.category) {
+        case "write":
+            return matchesAnyRule(descriptor.matchCandidates, policy.allowWrite, policy.workingDirectory)
+                ? { matched: true, reason: "regra allow_write" }
+                : { matched: false };
+        case "shell":
+            if (/[;&|<>$`\\\r\n]/.test(descriptor.matchCandidates[0] ?? ""))
+                return { matched: false };
+            return matchesAnyRule(descriptor.matchCandidates, policy.allowShell)
+                ? { matched: true, reason: "regra allow_shell" }
+                : { matched: false };
+        case "url":
+            return matchesAnyRule(descriptor.matchCandidates, policy.allowUrl)
+                ? { matched: true, reason: "regra allow_url" }
+                : { matched: false };
+        case "mcp":
+            return matchesAnyRule(descriptor.matchCandidates, policy.allowMcp)
+                ? { matched: true, reason: "regra allow_mcp" }
+                : { matched: false };
+        case "script":
+        case "hook":
+        case "custom-tool":
+            return matchesAnyRule(descriptor.matchCandidates, policy.allowScripts, policy.workingDirectory)
+                ? { matched: true, reason: "regra allow_scripts" }
+                : { matched: false };
+        default:
+            return { matched: false };
+    }
+}
+export async function evaluatePermissionRequest(input) {
+    const { policy, memory, context, interactive, handler, signal } = input;
+    const descriptor = input.descriptor;
+    signal?.throwIfAborted();
+    const key = createHash("sha256").update(JSON.stringify([context.workflowId, descriptor.sessionRuleKey])).digest("hex");
+    const requireOnce = descriptor.managedApprovalRequired || descriptor.requireOnce || descriptor.noSession;
+    const label = sanitizePermissionText(descriptor.sessionRuleLabel, input.redact);
+    const id = `perm-${randomUUID().slice(0, 8)}`;
+    const buildRecord = (decision, reason) => ({
+        id,
+        timestamp: new Date().toISOString(),
+        workflowId: context.workflowId,
+        stageId: context.stageId,
+        attempt: context.attempt,
+        ...(context.scope ?? {}),
+        category: descriptor.category,
+        source: descriptor.source,
+        target: descriptor.target,
+        decision,
+        ...(reason ? { reason } : {}),
+    });
+    // 1. Verifica regras da política
+    const ruleCheck = isApprovedByPolicyRules(policy, descriptor, context.workflowId);
+    if (ruleCheck.matched) {
+        const record = buildRecord("approved_by_rule", ruleCheck.reason);
+        input.onDecisionRecorded?.(record);
+        return {
+            approved: true,
+            aborted: false,
+            decision: "approved_by_rule",
+            sdkResult: { kind: "approved" },
+            record,
+            reason: ruleCheck.reason,
+        };
+    }
+    // 2. Verifica memória "sempre nesta sessão" (exceto quando managedApprovalRequired exige confirmação humana)
+    if (!requireOnce && memory.has(key)) {
+        const record = buildRecord("approved_session", label);
+        input.onDecisionRecorded?.(record);
+        return {
+            approved: true,
+            aborted: false,
+            decision: "approved_session",
+            sdkResult: { kind: "approved" },
+            record,
+            reason: descriptor.sessionRuleLabel,
+        };
+    }
+    // 3. Se não houver handler interativo (ex.: -y sem approve-all ou execução sem TTY), nega explicitamente!
+    if (!interactive || !handler) {
+        const reason = policy.mode === "rules"
+            ? `Ação "${descriptor.summary}" não corresponde às regras configuradas em [permissions] e não há confirmação interativa disponível.`
+            : `Ação "${descriptor.summary}" requer confirmação (política "${policy.mode}"), mas a execução está em modo não interativo. Use --allow-all (--permissions approve-all) ou configure [permissions] em ~/.devx/config.toml.`;
+        const record = buildRecord("denied_non_interactive", reason);
+        input.onDecisionRecorded?.(record);
+        return {
+            approved: false,
+            aborted: false,
+            decision: "denied_non_interactive",
+            sdkResult: { kind: "denied-no-approval-rule-and-could-not-request-from-user" },
+            record,
+            reason,
+        };
+    }
+    // 4. Pergunta interativamente ao usuário
+    const promptRequest = {
+        id,
+        workflowId: context.workflowId,
+        stageId: context.stageId,
+        stageTitle: context.stageTitle,
+        agentId: context.agentId,
+        attempt: context.attempt,
+        ...(context.scope ?? {}),
+        category: descriptor.category,
+        source: descriptor.source,
+        summary: descriptor.summary,
+        target: descriptor.target,
+        sessionRuleKey: key,
+        sessionRuleLabel: label,
+        ...(descriptor.details && descriptor.details.length > 0 ? { details: descriptor.details } : {}),
+        ...(requireOnce ? { managedApprovalRequired: true } : {}),
+    };
+    input.onPromptRequested?.(promptRequest);
+    const response = await handler(promptRequest, signal);
+    signal?.throwIfAborted();
+    if (response.action === "approve_session" && !requireOnce) {
+        memory.remember(key);
+        const record = buildRecord("approved_session", label);
+        input.onDecisionRecorded?.(record);
+        return {
+            approved: true,
+            aborted: false,
+            decision: "approved_session",
+            sdkResult: { kind: "approved" },
+            record,
+        };
+    }
+    if (response.action === "approve_once" || response.action === "approve_session") {
+        const record = buildRecord("approved");
+        input.onDecisionRecorded?.(record);
+        return {
+            approved: true,
+            aborted: false,
+            decision: "approved",
+            sdkResult: { kind: "approved" },
+            record,
+        };
+    }
+    if (response.action === "abort") {
+        const reason = `Execução abortada pelo usuário ao avaliar permissão para "${descriptor.summary}".`;
+        const record = buildRecord("aborted", reason);
+        input.onDecisionRecorded?.(record);
+        return {
+            approved: false,
+            aborted: true,
+            decision: "aborted",
+            sdkResult: { kind: "denied-interactively-by-user" },
+            record,
+            reason,
+        };
+    }
+    const reason = `Permissão negada pelo usuário para "${descriptor.summary}".`;
+    const record = buildRecord("denied", reason);
+    input.onDecisionRecorded?.(record);
+    return {
+        approved: false,
+        aborted: false,
+        decision: "denied",
+        sdkResult: { kind: "denied-interactively-by-user" },
+        record,
+        reason,
+    };
+}
+export function createSdkPermissionHandler(options) {
+    return async (request, invocation) => {
+        const descriptor = describeSdkPermissionRequest(request, invocation, options.policy.workingDirectory, options.redact);
+        const evaluated = await evaluatePermissionRequest({
+            redact: options.redact,
+            policy: options.policy,
+            memory: options.memory,
+            descriptor,
+            context: options.context,
+            interactive: options.interactive,
+            handler: options.handler,
+            signal: options.signal,
+            onPromptRequested: options.onPromptRequested,
+            onDecisionRecorded: options.onDecisionRecorded,
+        });
+        if (evaluated.aborted) {
+            options.onAbortRequested?.(evaluated.reason ?? "Execução abortada pelo usuário.");
+        }
+        return evaluated.sdkResult;
+    };
+}
+//# sourceMappingURL=permissions.js.map

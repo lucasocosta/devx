@@ -297,7 +297,7 @@ describe("P1.2 e P1.3: Enforcement readOnlyStrict e resumeSession no CopilotSdkR
     expect(opts.agents?.definitions?.[0]?.tools).toEqual(["view", "grep", "glob"]);
 
     const permRead = await opts.permissions!.onRequest!(
-      { kind: "read" } as Parameters<NonNullable<NonNullable<typeof opts.permissions>["onRequest"]>>[0],
+      { kind: "read", path: "README.md" } as Parameters<NonNullable<NonNullable<typeof opts.permissions>["onRequest"]>>[0],
       { sessionId: "s1" },
     );
     expect(permRead).toEqual({ kind: "approved" });

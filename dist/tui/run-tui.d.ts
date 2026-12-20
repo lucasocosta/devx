@@ -5,7 +5,7 @@ import type { WorkflowRunState } from "../core/types.js";
 import type { RuntimeModelInfo } from "../runtime/agent-runtime.js";
 import { type HarnessAppProps, type TuiWorkflowSummary } from "./App.js";
 export declare function enterFullScreen(stdout?: NodeJS.WriteStream): () => void;
-export declare function renderTui(view: (finish: () => void) => React.ReactElement, fullScreen: boolean): Promise<void>;
+export declare function renderTui(view: (finish: () => void) => React.ReactElement, fullScreen: boolean, exitOnCtrlC?: boolean): Promise<void>;
 export declare function runHarnessTui(options: {
     engine: WorkflowEngine;
     sessionStore?: SessionStore;

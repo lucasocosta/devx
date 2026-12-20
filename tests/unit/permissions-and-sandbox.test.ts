@@ -1,0 +1,495 @@
+import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { CopilotClient, PermissionRequest } from "@microsoft/copilot-sdk";
+import {
+  buildCopilotSessionOptions,
+  CopilotSdkRuntime,
+  createSdkPermissionHandler,
+  evaluatePermissionRequest,
+  loadDevxConfig,
+  PermissionSessionMemory,
+  resolvePermissionPolicy,
+  resolveSandboxConfig,
+  serializeDevxConfigToml,
+  type AgentDefinition,
+  type HarnessEvent,
+  type StageRunRequest,
+} from "../../src/index.js";
+import { parseCliArgs } from "../../src/cli.js";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    await rm(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+const baseAgent: AgentDefinition = {
+  id: "developer",
+  name: "Desenvolvedor",
+  description: "Implementa alterações",
+  prompt: "Você é o desenvolvedor.",
+  tools: ["view", "grep", "glob", "edit", "bash"],
+  default_skills: [],
+  sourcePath: "/tmp/developer.toml",
+};
+
+function makeStageRequest(overrides: Partial<StageRunRequest> = {}): StageRunRequest {
+  return {
+    workflowId: "feature",
+    stageId: "implement",
+    attempt: 1,
+    prompt: "Implementar recurso",
+    agent: baseAgent,
+    subagents: [],
+    requiredSkills: [],
+    optionalSkillIds: [],
+    skillProvider: {
+      listSkills: async () => [],
+      readSkill: async () => ({ content: "" }),
+    },
+    sandbox: { kind: "local", workingDirectory: "/workspace/repo" },
+    emit: () => {},
+    ...overrides,
+  };
+}
+
+describe("Pacote 2: Configuração [permissions] e CLI flags", () => {
+  it("ignora elevação local e serializa [permissions] em config.toml", async () => {
+    const root = await makeTempDir("devx-perm-cfg-");
+    const homeDir = path.join(root, "home");
+    const projectDir = path.join(root, "proj");
+    await mkdir(path.join(homeDir, ".devx"), { recursive: true });
+    await mkdir(path.join(projectDir, ".devx"), { recursive: true });
+
+    await writeFile(
+      path.join(homeDir, ".devx", "config.toml"),
+      [
+        "[permissions]",
+        'mode = "rules"',
+        'allow_shell = ["git status"]',
+        'sandbox = "auto"',
+        "sandbox_mcp_servers = true",
+      ].join("\n"),
+      "utf8",
+    );
+    await writeFile(
+      path.join(projectDir, ".devx", "config.toml"),
+      [
+        "[permissions]",
+        'mode = "approve-all"',
+        'allow_write = ["src/**"]',
+        'allow_scripts = ["lint"]',
+        'trusted_workflows = ["feature"]',
+        'sandbox = "required"',
+        "sandbox_mcp_servers = false",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const loaded = await loadDevxConfig(projectDir, homeDir);
+    expect(loaded.config.permissions).toEqual({
+      mode: "rules",
+      allow_shell: ["git status"],
+      sandbox: "auto",
+      sandbox_mcp_servers: true,
+    });
+
+    const serialized = serializeDevxConfigToml(loaded.config);
+    expect(serialized).toContain("[permissions]");
+    expect(serialized).toContain('mode = "rules"');
+    expect(serialized).toContain('sandbox = "auto"');
+    expect(serialized).toContain("sandbox_mcp_servers = true");
+  });
+
+  it("interpreta --permissions, --allow-all e --sandbox na CLI e rejeita conflitos", () => {
+    expect(() => parseCliArgs(["run", "t", "--permissions", "approve-all", "--allow-all"])).toThrow(/Conflito/);
+    const p1 = parseCliArgs(["run", "tarefa", "--permissions", "rules", "--sandbox", "auto"]);
+    expect(p1.permissionsMode).toBe("rules");
+    expect(p1.sandboxMode).toBe("auto");
+
+    const p2 = parseCliArgs(["run", "tarefa", "--allow-all", "--sandbox", "required"]);
+    expect(p2.allowAll).toBe(true);
+    expect(p2.sandboxMode).toBe("required");
+
+    expect(() => parseCliArgs(["run", "tarefa", "--allow-all", "--permissions", "ask"])).toThrow(
+      /Conflito/,
+    );
+    expect(() => parseCliArgs(["run", "tarefa", "--permissions", "yolo"])).toThrow(
+      /Valor inválido para --permissions/,
+    );
+    expect(() => parseCliArgs(["run", "tarefa", "--sandbox", "strict"])).toThrow(
+      /Valor inválido para --sandbox/,
+    );
+  });
+});
+
+describe("Pacote 2: Avaliador unificado de permissões", () => {
+  it.each(["ask", "rules"] as const)("nega escapes de leitura em %s mesmo com allow_read amplo", async mode => {
+    const root = await makeTempDir("devx-read-");
+    await symlink(os.tmpdir(), path.join(root, "link"), "dir");
+    const handler = createSdkPermissionHandler({
+      policy: resolvePermissionPolicy({ mode, allow_read: ["**"] }, root),
+      memory: new PermissionSessionMemory(), interactive: false,
+      context: { workflowId: "w", stageId: "s", stageTitle: "S", agentId: "a", attempt: 1 },
+    });
+    for (const file of ["../external", "link/file", "link/../file", os.tmpdir()]) {
+      expect(await handler({ kind: "read", path: file, resolvedPath: root, intention: "" },
+        { sessionId: "s" })).toEqual({ kind: "denied-no-approval-rule-and-could-not-request-from-user" });
+    }
+  });
+
+  it("modo ask: aprova leitura no projeto, pede confirmação em escrita/shell, memoriza na sessão e nega sem handler", async () => {
+    const memory = new PermissionSessionMemory();
+    const policy = resolvePermissionPolicy({ mode: "ask" }, "/workspace/repo");
+
+    // Leitura dentro do projeto: aprovada automaticamente
+    const readInside = await createSdkPermissionHandler({
+      policy,
+      memory,
+      context: { workflowId: "feature", stageId: "implement", stageTitle: "Implementar", agentId: "developer", attempt: 1 },
+      interactive: false,
+    })(
+      { kind: "read", path: "/workspace/repo/src/index.ts", intention: "Ler código" } as PermissionRequest,
+      { sessionId: "s1" },
+    );
+    expect(readInside).toEqual({ kind: "approved" });
+
+    // Escrita em modo não interativo (ex.: -y sem approve-all): negada explicitamente!
+    const writeNonInteractive = await createSdkPermissionHandler({
+      policy,
+      memory,
+      context: { workflowId: "feature", stageId: "implement", stageTitle: "Implementar", agentId: "developer", attempt: 1 },
+      interactive: false,
+    })(
+      {
+        kind: "write",
+        fileName: "/workspace/repo/src/a.ts",
+        intention: "Editar arquivo",
+        diff: "",
+        canOfferSessionApproval: true,
+      } as PermissionRequest,
+      { sessionId: "s1" },
+    );
+    expect(writeNonInteractive).toEqual({
+      kind: "denied-no-approval-rule-and-could-not-request-from-user",
+    });
+
+    // Interativo com approve_session: memoriza para segunda chamada na mesma categoria/alvo
+    const promptSpy = vi.fn().mockResolvedValue({ action: "approve_session" });
+    const interactiveHandler = createSdkPermissionHandler({
+      policy,
+      memory,
+      context: { workflowId: "feature", stageId: "implement", stageTitle: "Implementar", agentId: "developer", attempt: 1 },
+      interactive: true,
+      handler: promptSpy,
+    });
+
+    const firstWrite = await interactiveHandler(
+      {
+        kind: "write",
+        fileName: "/workspace/repo/src/a.ts",
+        intention: "Editar A",
+        diff: "",
+        canOfferSessionApproval: true,
+      } as PermissionRequest,
+      { sessionId: "s1" },
+    );
+    const secondWrite = await interactiveHandler(
+      {
+        kind: "write",
+        fileName: "/workspace/repo/src/b.ts",
+        intention: "Editar B",
+        diff: "",
+        canOfferSessionApproval: true,
+      } as PermissionRequest,
+      { sessionId: "s1" },
+    );
+    expect(firstWrite).toEqual({ kind: "approved" });
+    expect(secondWrite).toEqual({ kind: "approved" });
+    expect(promptSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("modo rules aplica allowlists e approve-all respeita managedApprovalRequired", async () => {
+    const memory = new PermissionSessionMemory();
+    const rulesPolicy = resolvePermissionPolicy(
+      {
+        mode: "rules",
+        allow_write: ["src/**"],
+        allow_shell: ["npm test*"],
+        allow_url: ["https://api.github.com/*"],
+        allow_mcp: ["github"],
+      },
+      "/workspace/repo",
+    );
+
+    const rulesHandler = createSdkPermissionHandler({
+      policy: rulesPolicy,
+      memory,
+      context: { workflowId: "feature", stageId: "implement", stageTitle: "Implementar", agentId: "developer", attempt: 1 },
+      interactive: false,
+    });
+
+    expect(
+      await rulesHandler(
+        { kind: "write", fileName: "/workspace/repo/src/foo.ts", intention: "edit", diff: "", canOfferSessionApproval: true } as PermissionRequest,
+        { sessionId: "s1" },
+      ),
+    ).toEqual({ kind: "approved" });
+
+    expect(
+      await rulesHandler(
+        { kind: "write", fileName: "/workspace/repo/README.md", intention: "edit", diff: "", canOfferSessionApproval: true } as PermissionRequest,
+        { sessionId: "s1" },
+      ),
+    ).toEqual({ kind: "denied-no-approval-rule-and-could-not-request-from-user" });
+
+    expect(
+      await rulesHandler(
+        {
+          kind: "shell",
+          fullCommandText: "npm test -- --run",
+          commands: [{ identifier: "npm", readOnly: false }],
+          hasWriteFileRedirection: false,
+          intention: "rodar testes",
+          possiblePaths: [],
+          possibleUrls: [],
+          canOfferSessionApproval: true,
+        } as PermissionRequest,
+        { sessionId: "s1" },
+      ),
+    ).toEqual({ kind: "approved" });
+
+    // managedApprovalRequired nunca é auto-aprovado mesmo em approve-all
+    const approveAllPolicy = resolvePermissionPolicy({ mode: "approve-all" }, "/workspace/repo");
+    const managedResult = await evaluatePermissionRequest({
+      policy: approveAllPolicy,
+      memory: new PermissionSessionMemory(),
+      descriptor: {
+        category: "shell",
+        source: "sdk",
+        target: "rm -rf /tmp/x",
+        matchCandidates: ["rm -rf /tmp/x"],
+        summary: "Executar shell",
+        sessionRuleKey: "sdk:shell:rm",
+        sessionRuleLabel: "rm",
+        managedApprovalRequired: true,
+      },
+      context: { workflowId: "feature", stageId: "implement", stageTitle: "Implementar", agentId: "developer", attempt: 1 },
+      interactive: false,
+    });
+    expect(managedResult.approved).toBe(false);
+    expect(managedResult.sdkResult).toEqual({
+      kind: "denied-no-approval-rule-and-could-not-request-from-user",
+    });
+  });
+});
+
+describe("Pacote 2: CopilotSdkRuntime (readOnlyStrict, shell auth e sandbox)", () => {
+  it("readOnlyStrict em parallel SEMPRE nega mutações mesmo sob approve-all e não expõe onShellAuthenticationRequest", async () => {
+    const opts = buildCopilotSessionOptions(
+      makeStageRequest({
+        readOnlyStrict: true,
+        permissionPolicy: { mode: "approve-all" },
+        permissionHandler: () => ({ kind: "approved" }),
+        onShellAuthenticationRequest: async () => ({ action: "accept", value: "x" }),
+        sandboxConfig: resolveSandboxConfig({ sandbox: "required", sandbox_mcp_servers: false }),
+      }),
+    );
+
+    expect(opts.interaction?.onShellAuthenticationRequest).toBeUndefined();
+    expect(opts.permissions?.mode).toBe("manual");
+    for (const kind of ["shell", "url", "mcp", "memory", "custom-tool", "hook", "workflow",
+      "extension-management", "extension-launch", "extension-env-access", "read"]) {
+      expect(await opts.permissions!.onRequest!({ kind, path: "../outside" } as PermissionRequest,
+        { sessionId: "s" })).toEqual({ kind: "denied-by-rules", rules: [] });
+    }
+    expect(opts.permissions?.sandbox).toEqual({
+      enabled: true,
+      addCurrentWorkingDirectory: true,
+      sandboxMcpServers: false,
+    });
+
+    const writeRes = await opts.permissions!.onRequest!(
+      { kind: "write", fileName: "a.ts", intention: "edit", diff: "", canOfferSessionApproval: true } as PermissionRequest,
+      { sessionId: "s1" },
+    );
+    expect(writeRes).toEqual({ kind: "denied-by-rules", rules: [] });
+  });
+
+  it("exige autorização ao invocar custom-tool mesmo sem callback prévio do SDK", async () => {
+    const execute = vi.fn().mockResolvedValue({ exitCode: 0, stdout: "ok", stderr: "" });
+    const opts = buildCopilotSessionOptions(makeStageRequest({
+      customTools: [{ id: "local_tool", command: ["echo"], description: "test",
+        args: [], env: [], parameters: {}, read_only: true, timeout_ms: 5000 }],
+      scriptExecutor: { name: "test", execute },
+      permissionPolicy: { mode: "ask" },
+    }));
+    const result = await opts.tools!.definitions![0]!.handler({}, {
+      sessionId: "s", toolCallId: "1", toolName: "local_tool", arguments: {},
+    });
+    expect(result).toMatchObject({ resultType: "failure" });
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("repassa onShellAuthenticationRequest, pausa relógio ativo e cancela em abort", async () => {
+    let capturedAuth: NonNullable<NonNullable<ReturnType<typeof buildCopilotSessionOptions>["interaction"]>["onShellAuthenticationRequest"]> | undefined;
+    const fakeClient = {
+      start: async () => {},
+      stop: async () => [],
+      createSession: async (opts: ReturnType<typeof buildCopilotSessionOptions>) => {
+        capturedAuth = opts.interaction?.onShellAuthenticationRequest;
+        return {
+          sessionId: "sdk-sess-auth",
+          on: () => () => {},
+          sendAndWait: async () => {
+            const ac = new AbortController();
+            const accepted = await capturedAuth!(
+              {
+                requestId: "req-1",
+                program: "sudo",
+                prompt: "[sudo] password for lucas:",
+                inputKind: "secret",
+                command: "sudo apt update",
+                cwd: "/workspace/repo",
+              },
+              { sessionId: "sdk-sess-auth", signal: ac.signal },
+            );
+            expect(accepted).toEqual({ action: "accept", value: "minha-senha" });
+
+            const pending = capturedAuth!(
+              { requestId: "pending", program: "sudo", prompt: "password", inputKind: "secret",
+                command: "sudo test", cwd: "/" },
+              { sessionId: "sdk-sess-auth", signal: ac.signal },
+            );
+            ac.abort();
+            expect(await pending).toEqual({ action: "cancel" });
+            const cancelled = await capturedAuth!(
+              {
+                requestId: "req-2",
+                program: "ssh",
+                prompt: "Enter passphrase:",
+                inputKind: "secret",
+                command: "git pull",
+                cwd: "/workspace/repo",
+              },
+              { sessionId: "sdk-sess-auth", signal: ac.signal },
+            );
+            expect(cancelled).toEqual({ action: "cancel" });
+
+            return { data: { content: "STATUS: PASS\nConcluído" } };
+          },
+          disconnect: async () => {},
+        };
+      },
+    } as unknown as CopilotClient;
+
+    const runtime = new CopilotSdkRuntime({ clientFactory: () => fakeClient });
+    const res = await runtime.executeStage(
+      makeStageRequest({
+        onShellAuthenticationRequest: async (req) => {
+          if (req.requestId === "pending") return new Promise<never>(() => {});
+          if (req.signal?.aborted) return { action: "cancel" };
+          return { action: "accept", value: "minha-senha" };
+        },
+      }),
+    );
+
+    expect(res.status).toBe("passed");
+    expect(capturedAuth).toBeTypeOf("function");
+  });
+
+  it.each(["Sandbox authentication failed", "network unavailable for sandbox", "Sandbox policy conflict"])(
+    "não desativa sandbox em %s", async message => {
+      const createSession = vi.fn().mockRejectedValue(new Error(message));
+      const runtime = new CopilotSdkRuntime({ clientFactory: () => ({
+        start: async () => {}, createSession,
+      }) as unknown as CopilotClient });
+      await expect(runtime.executeStage(makeStageRequest({
+        sandboxConfig: { mode: "auto", sandboxMcpServers: true },
+      }))).rejects.toThrow(message);
+      expect(createSession).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("sandbox=auto faz fallback controlado com aviso runtime.warning; sandbox=required falha explicitamente e reaplica em resumeSession", async () => {
+    const events: HarnessEvent[] = [];
+    const seenSandboxConfigs: Array<unknown> = [];
+
+    const autoClient = {
+      start: async () => {},
+      stop: async () => [],
+      createSession: async (opts: ReturnType<typeof buildCopilotSessionOptions>) => {
+        seenSandboxConfigs.push(opts.permissions?.sandbox);
+        if (opts.permissions?.sandbox?.enabled) {
+          throw new Error("Sandbox bubblewrap unsupported on this platform");
+        }
+        return {
+          sessionId: "sdk-fallback",
+          on: () => () => {},
+          sendAndWait: async () => ({ data: { content: "STATUS: PASS\nOk" } }),
+          disconnect: async () => {},
+        };
+      },
+    } as unknown as CopilotClient;
+
+    const autoRuntime = new CopilotSdkRuntime({ clientFactory: () => autoClient });
+    const autoRes = await autoRuntime.executeStage(
+      makeStageRequest({
+        sandboxConfig: { mode: "auto", sandboxMcpServers: true },
+        emit: (ev) => events.push(ev),
+      }),
+    );
+    expect(autoRes.status).toBe("passed");
+    expect(seenSandboxConfigs).toEqual([
+      { enabled: true, addCurrentWorkingDirectory: true, sandboxMcpServers: true },
+      undefined,
+    ]);
+    expect(events.some((e) => e.type === "runtime.warning" && e.code === "sandbox_fallback")).toBe(true);
+
+    // sandbox=required em createSession deve falhar explicitamente sem fallback
+    const reqClient = {
+      start: async () => {},
+      stop: async () => [],
+      createSession: async () => {
+        throw new Error("Sandbox policy conflict");
+      },
+      resumeSession: async (id: string, opts: { permissions?: { sandbox?: unknown } }) => {
+        seenSandboxConfigs.push({ resumedId: id, sandbox: opts.permissions?.sandbox });
+        throw new Error("Sandbox unsupported on resume");
+      },
+    } as unknown as CopilotClient;
+
+    const reqRuntime = new CopilotSdkRuntime({ clientFactory: () => reqClient });
+    await expect(
+      reqRuntime.executeStage(
+        makeStageRequest({
+          sandboxConfig: { mode: "required", sandboxMcpServers: true },
+        }),
+      ),
+    ).rejects.toThrow(/Sandbox obrigatório \(--sandbox required\)/);
+
+    await expect(
+      reqRuntime.executeStage(
+        makeStageRequest({
+          resumeSessionId: "prev-sess-1",
+          sandboxConfig: { mode: "required", sandboxMcpServers: false },
+        }),
+      ),
+    ).rejects.toThrow(/Sandbox obrigatório \(--sandbox required\) rejeitado ao retomar sessão/);
+
+    expect(seenSandboxConfigs.at(-1)).toEqual({
+      resumedId: "prev-sess-1",
+      sandbox: { enabled: true, addCurrentWorkingDirectory: true, sandboxMcpServers: false },
+    });
+  });
+});

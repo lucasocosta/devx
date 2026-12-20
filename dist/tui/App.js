@@ -17,6 +17,9 @@ import { ActivityFeed, feedTabLabels, } from "./components/ActivityFeed.js";
 import { AgentModal, } from "./components/AgentModal.js";
 import { ApprovalPrompt } from "./components/ApprovalPrompt.js";
 import { UserInputPrompt } from "./components/UserInputPrompt.js";
+import { PermissionPrompt } from "./components/PermissionPrompt.js";
+import { ShellAuthPrompt } from "./components/ShellAuthPrompt.js";
+import { permissionCategoryLabel, permissionDecisionLabel } from "../core/permissions.js";
 import { ComposeView, } from "./components/ComposeView.js";
 import { InteractiveComposer } from "./components/InteractiveComposer.js";
 import { ModelPicker } from "./components/ModelPicker.js";
@@ -102,6 +105,8 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const [modelStatusNote, setModelStatusNote] = useState(null);
     const [pendingGate, setPendingGate] = useState(null);
     const [pendingUserInput, setPendingUserInput] = useState(null);
+    const [pendingPermission, setPendingPermission] = useState(null);
+    const [pendingShellAuth, setPendingShellAuth] = useState(null);
     const [composerInput, setComposerInput] = useState("");
     const [lastSentNote, setLastSentNote] = useState(null);
     const [runStartedAtMs, setRunStartedAtMs] = useState(hasInitialTask ? Date.now() : null);
@@ -110,6 +115,10 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const gateResolverRef = useRef(null);
     const userInputQueueRef = useRef([]);
     const activeUserInputEntryRef = useRef(null);
+    const permissionQueueRef = useRef([]);
+    const activePermissionEntryRef = useRef(null);
+    const shellAuthQueueRef = useRef([]);
+    const activeShellAuthEntryRef = useRef(null);
     const entryCounterRef = useRef(0);
     const initialStartedRef = useRef(false);
     const stageTitlesRef = useRef({});
@@ -202,6 +211,10 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     pendingGateRef.current = pendingGate;
     const pendingUserInputRef = useRef(pendingUserInput);
     pendingUserInputRef.current = pendingUserInput;
+    const pendingPermissionRef = useRef(pendingPermission);
+    pendingPermissionRef.current = pendingPermission;
+    const pendingShellAuthRef = useRef(pendingShellAuth);
+    pendingShellAuthRef.current = pendingShellAuth;
     const modelPickerOpenRef = useRef(modelPickerOpen);
     modelPickerOpenRef.current = modelPickerOpen;
     const historyOpenRef = useRef(historyOpen);
@@ -363,7 +376,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const handleMouseEvent = useCallback((ev) => {
         if (!tracking.current || modelPickerOpenRef.current)
             return;
-        if (pendingUserInputRef.current || pendingGateRef.current || historyOpenRef.current || inspectedAgentRef.current) {
+        if (pendingShellAuthRef.current || pendingPermissionRef.current || pendingUserInputRef.current || pendingGateRef.current || historyOpenRef.current || inspectedAgentRef.current) {
             modalMouse.current?.(ev);
             return;
         }
@@ -598,6 +611,78 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                         }
                     });
                 },
+            permissionHandler: runOptions.autoApprove
+                ? undefined
+                : async (request, signal) => {
+                    if (controller.signal.aborted || signal?.aborted) {
+                        return { action: "abort" };
+                    }
+                    return new Promise((resolve) => {
+                        const entry = { request, resolve };
+                        const onAbort = () => {
+                            if (activePermissionEntryRef.current === entry) {
+                                activePermissionEntryRef.current = null;
+                                const next = permissionQueueRef.current.shift() ?? null;
+                                activePermissionEntryRef.current = next;
+                                setPendingPermission(next?.request ?? null);
+                            }
+                            else {
+                                const idx = permissionQueueRef.current.indexOf(entry);
+                                if (idx !== -1)
+                                    permissionQueueRef.current.splice(idx, 1);
+                            }
+                            resolve({ action: "abort" });
+                        };
+                        const combined = signal
+                            ? AbortSignal.any([controller.signal, signal])
+                            : controller.signal;
+                        combined.addEventListener("abort", onAbort, { once: true });
+                        entry.cleanup = () => combined.removeEventListener("abort", onAbort);
+                        if (!activePermissionEntryRef.current) {
+                            activePermissionEntryRef.current = entry;
+                            setPendingPermission(request);
+                        }
+                        else {
+                            permissionQueueRef.current.push(entry);
+                        }
+                    });
+                },
+            shellAuthHandler: runOptions.autoApprove
+                ? undefined
+                : async (request, signal) => {
+                    if (controller.signal.aborted || signal?.aborted) {
+                        return { action: "cancel" };
+                    }
+                    return new Promise((resolve) => {
+                        const entry = { request, resolve };
+                        const onAbort = () => {
+                            if (activeShellAuthEntryRef.current === entry) {
+                                activeShellAuthEntryRef.current = null;
+                                const next = shellAuthQueueRef.current.shift() ?? null;
+                                activeShellAuthEntryRef.current = next;
+                                setPendingShellAuth(next?.request ?? null);
+                            }
+                            else {
+                                const idx = shellAuthQueueRef.current.indexOf(entry);
+                                if (idx !== -1)
+                                    shellAuthQueueRef.current.splice(idx, 1);
+                            }
+                            resolve({ action: "cancel" });
+                        };
+                        const combined = signal
+                            ? AbortSignal.any([controller.signal, signal])
+                            : controller.signal;
+                        combined.addEventListener("abort", onAbort, { once: true });
+                        entry.cleanup = () => combined.removeEventListener("abort", onAbort);
+                        if (!activeShellAuthEntryRef.current) {
+                            activeShellAuthEntryRef.current = entry;
+                            setPendingShellAuth(request);
+                        }
+                        else {
+                            shellAuthQueueRef.current.push(entry);
+                        }
+                    });
+                },
         })
             .then((finalState) => {
             if (controller.signal.aborted)
@@ -622,6 +707,24 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                 queued.resolve({ answer: "", wasFreeform: true, cancelled: true });
             }
             setPendingUserInput(null);
+            activePermissionEntryRef.current?.cleanup?.();
+            activePermissionEntryRef.current?.resolve({ action: "abort" });
+            activePermissionEntryRef.current = null;
+            while (permissionQueueRef.current.length > 0) {
+                const queued = permissionQueueRef.current.shift();
+                queued.cleanup?.();
+                queued.resolve({ action: "abort" });
+            }
+            setPendingPermission(null);
+            activeShellAuthEntryRef.current?.cleanup?.();
+            activeShellAuthEntryRef.current?.resolve({ action: "cancel" });
+            activeShellAuthEntryRef.current = null;
+            while (shellAuthQueueRef.current.length > 0) {
+                const queued = shellAuthQueueRef.current.shift();
+                queued.cleanup?.();
+                queued.resolve({ action: "cancel" });
+            }
+            setPendingShellAuth(null);
             const error = err instanceof Error ? err : new Error(String(err));
             setErrorMessage(error.message);
             setStatus("failed");
@@ -787,6 +890,10 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const resumeHistoricalSessionRef = useRef(resumeHistoricalSession);
     resumeHistoricalSessionRef.current = resumeHistoricalSession;
     const handleGlobalInput = useCallback((input, key) => {
+        if (pendingShellAuthRef.current || pendingPermissionRef.current) {
+            modalInput.current?.(input, key);
+            return;
+        }
         if (key.ctrl && input === "c") {
             exit();
             return;
@@ -1548,6 +1655,14 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                     pushTimelineEvent("decision", "pergunta", `${stageTitle}: ${event.record.question} → ${event.record.answer}`);
                     break;
                 }
+                case "permission.resolved": {
+                    pushTimelineEvent("decision", "permissão", `${permissionCategoryLabel(event.record.category)}: ${event.record.target} → ${permissionDecisionLabel(event.record.decision)}`);
+                    break;
+                }
+                case "runtime.warning": {
+                    pushTimelineEvent("info", "aviso", event.message, event.code);
+                    break;
+                }
                 case "stage.completed": {
                     const isChild = Boolean(event.parentStageKey ?? event.result.parentStageKey);
                     const nextStatus = event.result.status === "passed"
@@ -1672,6 +1787,28 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         setPendingUserInput(next?.request ?? null);
         active?.resolve(response);
     };
+    const handleResolvePermission = (response) => {
+        const active = activePermissionEntryRef.current;
+        if (!active || active.request.id !== pendingPermission?.id)
+            return;
+        activePermissionEntryRef.current = null;
+        active?.cleanup?.();
+        const next = permissionQueueRef.current.shift() ?? null;
+        activePermissionEntryRef.current = next;
+        setPendingPermission(next?.request ?? null);
+        active?.resolve(response);
+    };
+    const handleResolveShellAuth = (response) => {
+        const active = activeShellAuthEntryRef.current;
+        if (!active || active.request.id !== pendingShellAuth?.id)
+            return;
+        activeShellAuthEntryRef.current = null;
+        active?.cleanup?.();
+        const next = shellAuthQueueRef.current.shift() ?? null;
+        activeShellAuthEntryRef.current = next;
+        setPendingShellAuth(next?.request ?? null);
+        active?.resolve(response);
+    };
     const handleSelectModel = (modelId, persist, effort) => {
         setEffortOverride(persist ? undefined : effort ?? "auto");
         const version = ++saveVersion.current;
@@ -1727,6 +1864,12 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             paddingY: 1,
             ...(bounded && mouseEnabled ? { height: frameHeight(termRows), overflow: "hidden" } : {}),
         };
+    if (pendingShellAuth) {
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: "Autentica\u00E7\u00E3o de shell solicitada pelo comando (resposta enviada apenas ao processo)" }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ShellAuthPrompt, { modalInput: modalInput, request: pendingShellAuth, onResolve: handleResolveShellAuth }, pendingShellAuth.id) })] }));
+    }
+    if (pendingPermission) {
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: "Confirma\u00E7\u00E3o de permiss\u00E3o (pol\u00EDtica de seguran\u00E7a do devx)" }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(PermissionPrompt, { modalInput: modalInput, request: pendingPermission, onResolve: handleResolvePermission }) })] }));
+    }
     if (pendingUserInput) {
         return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: "Pergunta interativa do agente (responda para continuar na mesma sess\u00E3o)" }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(UserInputPrompt, { modalInput: modalInput, request: pendingUserInput, onResolve: handleResolveUserInput }) })] }));
     }

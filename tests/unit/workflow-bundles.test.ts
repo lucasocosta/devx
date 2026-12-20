@@ -232,6 +232,7 @@ prompt_template = "{{task}}"
     expect(privCheck.valid).toBe(true);
 
     const state = await harness.engine.run({
+      permissions: { mode: "approve-all" },
       task: "rodar bundle",
       workflowId: "priv-flow",
       workingDirectory: projectDir,

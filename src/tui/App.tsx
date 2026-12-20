@@ -18,8 +18,12 @@ import type {
   HarnessEvent,
   HumanApprovalRequest,
   InterventionDelivery,
+  PermissionPromptRequest,
+  PermissionPromptResponse,
   ProjectContextSourceRef,
   RunBudget,
+  ShellAuthRequest,
+  ShellAuthResponse,
   TaskComplexity,
   UsageMetrics,
   UserInputRequest,
@@ -53,6 +57,9 @@ import {
 } from "./components/AgentModal.js";
 import { ApprovalPrompt } from "./components/ApprovalPrompt.js";
 import { UserInputPrompt } from "./components/UserInputPrompt.js";
+import { PermissionPrompt } from "./components/PermissionPrompt.js";
+import { ShellAuthPrompt } from "./components/ShellAuthPrompt.js";
+import { permissionCategoryLabel, permissionDecisionLabel } from "../core/permissions.js";
 import {
   ComposeView,
   type TuiWorkflowStagePreview,
@@ -75,7 +82,7 @@ interface InspectedAgentState {
 export interface HarnessAppProps {
   engine: WorkflowEngine;
   sessionStore?: SessionStore;
-  runOptions: Omit<WorkflowRunOptions, "approvalHandler" | "userInputHandler" | "task"> & {
+  runOptions: Omit<WorkflowRunOptions, "approvalHandler" | "userInputHandler" | "permissionHandler" | "shellAuthHandler" | "task"> & {
     task?: string;
   };
   runtimeName: string;
@@ -212,6 +219,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [modelStatusNote, setModelStatusNote] = useState<string | null>(null);
   const [pendingGate, setPendingGate] = useState<HumanApprovalRequest | null>(null);
   const [pendingUserInput, setPendingUserInput] = useState<UserInputRequest | null>(null);
+  const [pendingPermission, setPendingPermission] = useState<PermissionPromptRequest | null>(null);
+  const [pendingShellAuth, setPendingShellAuth] = useState<ShellAuthRequest | null>(null);
   const [composerInput, setComposerInput] = useState("");
   const [lastSentNote, setLastSentNote] = useState<SentNoteInfo | null>(null);
   const [runStartedAtMs, setRunStartedAtMs] = useState<number | null>(
@@ -229,6 +238,26 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const activeUserInputEntryRef = useRef<{
     request: UserInputRequest;
     resolve: (response: UserInputResponse) => void;
+    cleanup?: () => void;
+  } | null>(null);
+  const permissionQueueRef = useRef<Array<{
+    request: PermissionPromptRequest;
+    resolve: (response: PermissionPromptResponse) => void;
+    cleanup?: () => void;
+  }>>([]);
+  const activePermissionEntryRef = useRef<{
+    request: PermissionPromptRequest;
+    resolve: (response: PermissionPromptResponse) => void;
+    cleanup?: () => void;
+  } | null>(null);
+  const shellAuthQueueRef = useRef<Array<{
+    request: ShellAuthRequest;
+    resolve: (response: ShellAuthResponse) => void;
+    cleanup?: () => void;
+  }>>([]);
+  const activeShellAuthEntryRef = useRef<{
+    request: ShellAuthRequest;
+    resolve: (response: ShellAuthResponse) => void;
     cleanup?: () => void;
   } | null>(null);
   const entryCounterRef = useRef(0);
@@ -351,6 +380,10 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   pendingGateRef.current = pendingGate;
   const pendingUserInputRef = useRef(pendingUserInput);
   pendingUserInputRef.current = pendingUserInput;
+  const pendingPermissionRef = useRef(pendingPermission);
+  pendingPermissionRef.current = pendingPermission;
+  const pendingShellAuthRef = useRef(pendingShellAuth);
+  pendingShellAuthRef.current = pendingShellAuth;
   const modelPickerOpenRef = useRef(modelPickerOpen);
   modelPickerOpenRef.current = modelPickerOpen;
   const historyOpenRef = useRef(historyOpen);
@@ -526,7 +559,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const handleMouseEvent = useCallback(
     (ev: MouseEvent) => {
       if (!tracking.current || modelPickerOpenRef.current) return;
-      if (pendingUserInputRef.current || pendingGateRef.current || historyOpenRef.current || inspectedAgentRef.current) {
+      if (pendingShellAuthRef.current || pendingPermissionRef.current || pendingUserInputRef.current || pendingGateRef.current || historyOpenRef.current || inspectedAgentRef.current) {
         modalMouse.current?.(ev);
         return;
       }
@@ -794,6 +827,80 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
                   }
                 });
               },
+          permissionHandler: runOptions.autoApprove
+            ? undefined
+            : async (request, signal) => {
+                if (controller.signal.aborted || signal?.aborted) {
+                  return { action: "abort" };
+                }
+                return new Promise<PermissionPromptResponse>((resolve) => {
+                  const entry: {
+                    request: PermissionPromptRequest;
+                    resolve: (response: PermissionPromptResponse) => void;
+                    cleanup?: () => void;
+                  } = { request, resolve };
+                  const onAbort = () => {
+                    if (activePermissionEntryRef.current === entry) {
+                      activePermissionEntryRef.current = null;
+                      const next = permissionQueueRef.current.shift() ?? null;
+                      activePermissionEntryRef.current = next;
+                      setPendingPermission(next?.request ?? null);
+                    } else {
+                      const idx = permissionQueueRef.current.indexOf(entry);
+                      if (idx !== -1) permissionQueueRef.current.splice(idx, 1);
+                    }
+                    resolve({ action: "abort" });
+                  };
+                  const combined = signal
+                    ? AbortSignal.any([controller.signal, signal])
+                    : controller.signal;
+                  combined.addEventListener("abort", onAbort, { once: true });
+                  entry.cleanup = () => combined.removeEventListener("abort", onAbort);
+                  if (!activePermissionEntryRef.current) {
+                    activePermissionEntryRef.current = entry;
+                    setPendingPermission(request);
+                  } else {
+                    permissionQueueRef.current.push(entry);
+                  }
+                });
+              },
+          shellAuthHandler: runOptions.autoApprove
+            ? undefined
+            : async (request, signal) => {
+                if (controller.signal.aborted || signal?.aborted) {
+                  return { action: "cancel" };
+                }
+                return new Promise<ShellAuthResponse>((resolve) => {
+                  const entry: {
+                    request: ShellAuthRequest;
+                    resolve: (response: ShellAuthResponse) => void;
+                    cleanup?: () => void;
+                  } = { request, resolve };
+                  const onAbort = () => {
+                    if (activeShellAuthEntryRef.current === entry) {
+                      activeShellAuthEntryRef.current = null;
+                      const next = shellAuthQueueRef.current.shift() ?? null;
+                      activeShellAuthEntryRef.current = next;
+                      setPendingShellAuth(next?.request ?? null);
+                    } else {
+                      const idx = shellAuthQueueRef.current.indexOf(entry);
+                      if (idx !== -1) shellAuthQueueRef.current.splice(idx, 1);
+                    }
+                    resolve({ action: "cancel" });
+                  };
+                  const combined = signal
+                    ? AbortSignal.any([controller.signal, signal])
+                    : controller.signal;
+                  combined.addEventListener("abort", onAbort, { once: true });
+                  entry.cleanup = () => combined.removeEventListener("abort", onAbort);
+                  if (!activeShellAuthEntryRef.current) {
+                    activeShellAuthEntryRef.current = entry;
+                    setPendingShellAuth(request);
+                  } else {
+                    shellAuthQueueRef.current.push(entry);
+                  }
+                });
+              },
         })
         .then((finalState) => {
           if (controller.signal.aborted) return;
@@ -816,6 +923,24 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             queued.resolve({ answer: "", wasFreeform: true, cancelled: true });
           }
           setPendingUserInput(null);
+          activePermissionEntryRef.current?.cleanup?.();
+          activePermissionEntryRef.current?.resolve({ action: "abort" });
+          activePermissionEntryRef.current = null;
+          while (permissionQueueRef.current.length > 0) {
+            const queued = permissionQueueRef.current.shift()!;
+            queued.cleanup?.();
+            queued.resolve({ action: "abort" });
+          }
+          setPendingPermission(null);
+          activeShellAuthEntryRef.current?.cleanup?.();
+          activeShellAuthEntryRef.current?.resolve({ action: "cancel" });
+          activeShellAuthEntryRef.current = null;
+          while (shellAuthQueueRef.current.length > 0) {
+            const queued = shellAuthQueueRef.current.shift()!;
+            queued.cleanup?.();
+            queued.resolve({ action: "cancel" });
+          }
+          setPendingShellAuth(null);
           const error = err instanceof Error ? err : new Error(String(err));
           setErrorMessage(error.message);
           setStatus("failed");
@@ -998,6 +1123,10 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
 
   const handleGlobalInput = useCallback(
     (input: string, key: Key) => {
+      if (pendingShellAuthRef.current || pendingPermissionRef.current) {
+        modalInput.current?.(input, key);
+        return;
+      }
       if (key.ctrl && input === "c") {
         exit();
         return;
@@ -1809,6 +1938,20 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           break;
         }
 
+        case "permission.resolved": {
+          pushTimelineEvent(
+            "decision",
+            "permissão",
+            `${permissionCategoryLabel(event.record.category)}: ${event.record.target} → ${permissionDecisionLabel(event.record.decision)}`,
+          );
+          break;
+        }
+
+        case "runtime.warning": {
+          pushTimelineEvent("info", "aviso", event.message, event.code);
+          break;
+        }
+
         case "stage.completed": {
           const isChild = Boolean(event.parentStageKey ?? event.result.parentStageKey);
           const nextStatus =
@@ -1951,6 +2094,28 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     active?.resolve(response);
   };
 
+  const handleResolvePermission = (response: PermissionPromptResponse) => {
+    const active = activePermissionEntryRef.current;
+    if (!active || active.request.id !== pendingPermission?.id) return;
+    activePermissionEntryRef.current = null;
+    active?.cleanup?.();
+    const next = permissionQueueRef.current.shift() ?? null;
+    activePermissionEntryRef.current = next;
+    setPendingPermission(next?.request ?? null);
+    active?.resolve(response);
+  };
+
+  const handleResolveShellAuth = (response: ShellAuthResponse) => {
+    const active = activeShellAuthEntryRef.current;
+    if (!active || active.request.id !== pendingShellAuth?.id) return;
+    activeShellAuthEntryRef.current = null;
+    active?.cleanup?.();
+    const next = shellAuthQueueRef.current.shift() ?? null;
+    activeShellAuthEntryRef.current = next;
+    setPendingShellAuth(next?.request ?? null);
+    active?.resolve(response);
+  };
+
   const handleSelectModel = (modelId: string | undefined, persist: boolean, effort?: ReasoningEffort) => {
     setEffortOverride(persist ? undefined : effort ?? "auto");
     const version = ++saveVersion.current;
@@ -2008,6 +2173,77 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         paddingY: 1,
         ...(bounded && mouseEnabled ? { height: frameHeight(termRows), overflow: "hidden" as const } : {}),
       };
+
+  if (pendingShellAuth) {
+    return (
+      <Box flexDirection="column" {...rootBoxProps} paddingY={0}>
+        <Box justifyContent="space-between" gap={2} width="100%">
+          <Box flexShrink={1}>
+            <Text wrap="truncate-end">
+              {workflowName} · {displayedModel}
+              {activeEffort ? ` (${activeEffort})` : ""}
+            </Text>
+          </Box>
+          <Box flexShrink={0}>
+            <Text color="yellow" bold>
+              ⚡ {formatAiCreditsBadge(sessionUsage)}
+            </Text>
+          </Box>
+        </Box>
+        <Text dimColor wrap="truncate-end">
+          Autenticação de shell solicitada pelo comando (resposta enviada apenas ao processo)
+        </Text>
+        <Box
+          flexDirection="column"
+          flexGrow={isFullScreen ? 1 : 0}
+          flexBasis={isFullScreen ? 0 : undefined}
+          overflow="hidden"
+        >
+          <ShellAuthPrompt
+            key={pendingShellAuth.id}
+            modalInput={modalInput}
+            request={pendingShellAuth}
+            onResolve={handleResolveShellAuth}
+          />
+        </Box>
+      </Box>
+    );
+  }
+
+  if (pendingPermission) {
+    return (
+      <Box flexDirection="column" {...rootBoxProps} paddingY={0}>
+        <Box justifyContent="space-between" gap={2} width="100%">
+          <Box flexShrink={1}>
+            <Text wrap="truncate-end">
+              {workflowName} · {displayedModel}
+              {activeEffort ? ` (${activeEffort})` : ""}
+            </Text>
+          </Box>
+          <Box flexShrink={0}>
+            <Text color="yellow" bold>
+              ⚡ {formatAiCreditsBadge(sessionUsage)}
+            </Text>
+          </Box>
+        </Box>
+        <Text dimColor wrap="truncate-end">
+          Confirmação de permissão (política de segurança do devx)
+        </Text>
+        <Box
+          flexDirection="column"
+          flexGrow={isFullScreen ? 1 : 0}
+          flexBasis={isFullScreen ? 0 : undefined}
+          overflow="hidden"
+        >
+          <PermissionPrompt
+            modalInput={modalInput}
+            request={pendingPermission}
+            onResolve={handleResolvePermission}
+          />
+        </Box>
+      </Box>
+    );
+  }
 
   if (pendingUserInput) {
     return (

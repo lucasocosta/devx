@@ -341,3 +341,10 @@ Regras importantes:
 Nos quatro fluxos de implementação, a skill `typescript-engineering` é opcional e só deve ser invocada para projetos TypeScript com Node.js. Em um repositório vazio, o plano técnico deve justificar a escolha de tecnologia se ela ainda estiver em aberto.
 
 O `tester` deve ler as asserções, cobrir lacunas e registrar evidências por critério, incluindo build e teste prático do entregável quando aplicáveis. Uma verificação inaplicável exige justificativa. Uma verificação essencial bloqueada, uma falha ou uma lacuna relevante exige `STATUS: FAIL`. O agente só deve emitir `STATUS: PASS` após comprovar os critérios. O `reviewer` confere o código, os testes e o relatório em modo somente leitura com `view`, `grep` e `glob`.
+
+## Confiança de scripts, hooks, tools e `reuse_session`
+
+- Antes de executar etapas `kind = "script"`, hooks `before`/`after`, ferramentas customizadas (`custom_tools`) ou conectar servidores MCP reais (`mcp_servers`), o motor valida a ação contra a política `[permissions]` (`ask`, `rules` ou `approve-all`).
+- Em `mode = "rules"`, configure em `~/.devx/config.toml` `allow_scripts`, `allow_mcp` ou `trusted_workflows = ["<workflowId>"]` para autorizar execuções determinísticas sem prompt interativo. O motor verifica cada workflow filho pelo próprio ID e valida a chamada de ferramentas customizadas antes de executar o comando. Em `--mock` e `--replay`, scripts simulados não exigem confirmação interativa salvo quando `--permissions` for passado explicitamente.
+- Em etapas `kind = "parallel"`, a restrição `readOnlyStrict` prevalece sobre qualquer modo de permissão (incluindo `--allow-all`).
+- Em etapas com `reuse_session = true`, o modo de permissão e a configuração de `--sandbox` fazem parte do fingerprint de reutilização de sessão; mudar esses parâmetros abre uma nova sessão limpa em vez de retomar uma sessão com outra política de segurança.

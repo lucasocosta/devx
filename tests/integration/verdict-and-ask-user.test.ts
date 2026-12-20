@@ -356,6 +356,7 @@ required = true
 
     let askCalls = 0;
     const state = await harness.engine.run({
+      permissions: { mode: "approve-all" },
       workingDirectory,
       task: "Criar serviço de relatórios",
       workflowId: "entrevista-ask-user",
@@ -515,6 +516,7 @@ if (!existsSync(marker)) {
       scriptExecutor: new LocalScriptExecutor(),
     });
     const scriptState = await realScriptHarness.engine.run({
+      permissions: { mode: "approve-all" },
       workingDirectory,
       task: "Validar script com veredito",
       workflowId: "script-verdict",
@@ -558,6 +560,7 @@ required = true
       scriptExecutor: new LocalScriptExecutor(),
     });
     const truncState = await truncHarness.engine.run({
+      permissions: { mode: "approve-all" },
       workingDirectory,
       task: "Stdout truncado",
       workflowId: "script-verdict-trunc",
@@ -648,6 +651,7 @@ appendFileSync(${JSON.stringify(afterLog)}, (input.verdict ?? "none") + "->" + (
     });
     let gateCount = 0;
     const editState = await editHarness.engine.run({
+      permissions: { mode: "approve-all" },
       workingDirectory,
       task: "Editar veredito no gate",
       workflowId: "edit-reavaliacao",

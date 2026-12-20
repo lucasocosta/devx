@@ -495,7 +495,7 @@ command = ["node", "validate.cjs"]
     fs.appendFileSync("runs", "x");
   `);
   const edited = variant === "missing" ? "Sem seção" : "## OK\n" + variant;
-  const state = await engine.run({ ...options, approvalHandler: async request => {
+  const state = await engine.run({ ...options, permissions: { mode: "approve-all" }, approvalHandler: async request => {
     const draft = request.producedArtifacts![0]!.path!;
     expect(draft).not.toBe(final);
     expect(await readFile(final, "utf8")).toBe("Aprovado");

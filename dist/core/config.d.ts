@@ -14,6 +14,37 @@ export declare const ContextCompactionConfigSchema: z.ZodObject<{
 }, z.core.$strict>;
 export type ContextCompactionConfig = z.infer<typeof ContextCompactionConfigSchema>;
 export declare function resolveInfiniteSessionsConfig(context?: ContextCompactionConfig): InfiniteSessionsConfig | undefined;
+export declare const PermissionPolicyModeSchema: z.ZodEnum<{
+    ask: "ask";
+    rules: "rules";
+    "approve-all": "approve-all";
+}>;
+export declare const SandboxModeSchema: z.ZodEnum<{
+    required: "required";
+    auto: "auto";
+    off: "off";
+}>;
+export declare const PermissionsConfigSchema: z.ZodObject<{
+    mode: z.ZodOptional<z.ZodEnum<{
+        ask: "ask";
+        rules: "rules";
+        "approve-all": "approve-all";
+    }>>;
+    allow_read: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    allow_write: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    allow_shell: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    allow_url: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    allow_mcp: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    allow_scripts: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    trusted_workflows: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    sandbox: z.ZodOptional<z.ZodEnum<{
+        required: "required";
+        auto: "auto";
+        off: "off";
+    }>>;
+    sandbox_mcp_servers: z.ZodOptional<z.ZodBoolean>;
+}, z.core.$strict>;
+export type PermissionsConfig = z.infer<typeof PermissionsConfigSchema>;
 export declare const DevxConfigSchema: z.ZodObject<{
     default_reasoning_effort: z.ZodOptional<z.ZodEnum<{
         low: "low";
@@ -71,6 +102,26 @@ export declare const DevxConfigSchema: z.ZodObject<{
         infinite_sessions: z.ZodOptional<z.ZodBoolean>;
         compaction_threshold: z.ZodOptional<z.ZodNumber>;
         buffer_exhaustion_threshold: z.ZodOptional<z.ZodNumber>;
+    }, z.core.$strict>>;
+    permissions: z.ZodOptional<z.ZodObject<{
+        mode: z.ZodOptional<z.ZodEnum<{
+            ask: "ask";
+            rules: "rules";
+            "approve-all": "approve-all";
+        }>>;
+        allow_read: z.ZodOptional<z.ZodArray<z.ZodString>>;
+        allow_write: z.ZodOptional<z.ZodArray<z.ZodString>>;
+        allow_shell: z.ZodOptional<z.ZodArray<z.ZodString>>;
+        allow_url: z.ZodOptional<z.ZodArray<z.ZodString>>;
+        allow_mcp: z.ZodOptional<z.ZodArray<z.ZodString>>;
+        allow_scripts: z.ZodOptional<z.ZodArray<z.ZodString>>;
+        trusted_workflows: z.ZodOptional<z.ZodArray<z.ZodString>>;
+        sandbox: z.ZodOptional<z.ZodEnum<{
+            required: "required";
+            auto: "auto";
+            off: "off";
+        }>>;
+        sandbox_mcp_servers: z.ZodOptional<z.ZodBoolean>;
     }, z.core.$strict>>;
 }, z.core.$strict>;
 export type DevxConfig = z.infer<typeof DevxConfigSchema>;

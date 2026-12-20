@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { type ReasoningEffort, type TaskComplexity, type WorkflowRunState } from "./index.js";
+import { type ReasoningEffort, type PermissionPolicyMode, type SandboxMode, type TaskComplexity, type WorkflowRunState } from "./index.js";
 export interface ParsedCliArgs {
     command: "tui" | "run" | "list" | "validate" | "doctor" | "models" | "workflow" | "history" | "resume" | "help";
     subArgs?: string[];
@@ -30,6 +30,9 @@ export interface ParsedCliArgs {
     skipOptionalStages?: string[];
     maxAiCredits?: number;
     maxCalls?: number;
+    permissionsMode?: PermissionPolicyMode;
+    allowAll?: boolean;
+    sandboxMode?: SandboxMode;
     noProjectContext?: boolean;
     checkNetwork?: boolean;
     recordPath?: string;

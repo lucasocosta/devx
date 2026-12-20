@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import { ArtifactKeySchema, READ_ONLY_BUILTIN_TOOLS } from "./schemas.js";
 import { RESERVED_TRANSITION_TARGETS, chooseDefaultMockVerdict, extractLegacyStatus, extractStageVerdict, } from "./verdict.js";
 import { aggregateForEachOutputs, computeForEachFingerprint, formatCompletedItemsSummary, parseAndOrderForEachItems, sha256Hex, } from "./for-each.js";
+import { createSdkPermissionHandler, evaluatePermissionRequest, PermissionSessionMemory, SecretFilter, resolvePermissionPolicy, resolveSandboxConfig, sanitizePermissionText, } from "./permissions.js";
 import { MAX_WORKFLOW_DEPTH } from "./workflow-registry.js";
 import { BlockedScriptExecutor, LocalScriptExecutor, MockScriptExecutor } from "./script-executor.js";
 import { LocalSandbox } from "../sandbox/local-sandbox.js";
@@ -443,6 +444,41 @@ export class WorkflowEngine {
             state.budget = resolvedBudget;
         }
         const sandboxCtx = await this.sandbox.prepare(options.workingDirectory);
+        const isSimulatedRuntime = (this.runtime.scriptMode === "mock" && this.scriptExecutor instanceof MockScriptExecutor) ||
+            this.runtime.scriptMode === "blocked";
+        const permissionPolicy = resolvePermissionPolicy(options.permissions, sandboxCtx.workingDirectory);
+        // All surfaces share one FIFO, including concurrent requests of different kinds.
+        let tail = Promise.resolve();
+        function enqueue(signal, action) {
+            const result = tail.then(async () => {
+                if (!signal)
+                    return action();
+                signal.throwIfAborted();
+                let cancel;
+                const cancelled = new Promise((_, reject) => {
+                    cancel = () => reject(signal.reason);
+                    signal.addEventListener("abort", cancel, { once: true });
+                });
+                try {
+                    return await Promise.race([action(), cancelled]);
+                }
+                finally {
+                    signal.removeEventListener("abort", cancel);
+                }
+            });
+            tail = result.then(() => { }, () => { });
+            return result;
+        }
+        const { permissionHandler, userInputHandler, shellAuthHandler } = options;
+        options = {
+            ...options,
+            permissionHandler: permissionHandler && ((req, signal) => enqueue(signal, () => permissionHandler(req, signal))),
+            userInputHandler: userInputHandler && ((req, signal) => enqueue(signal, () => userInputHandler(req, signal))),
+            shellAuthHandler: shellAuthHandler && ((req, signal) => enqueue(signal, () => shellAuthHandler(req, signal))),
+        };
+        const sandboxConfig = options.sandboxConfig ?? resolveSandboxConfig(options.permissions);
+        const interactivePermissions = Boolean(options.permissionHandler && !options.autoApprove);
+        const enforceLocalTrust = !isSimulatedRuntime || Boolean(options.permissions?.mode);
         let preparing = true;
         const shared = {
             runId,
@@ -451,6 +487,12 @@ export class WorkflowEngine {
             complexity: selection.complexity,
             options,
             sandboxCtx,
+            permissionPolicy,
+            permissionMemory: new PermissionSessionMemory(),
+            secrets: new SecretFilter(),
+            sandboxConfig,
+            interactivePermissions,
+            enforceLocalTrust,
             approvalHandler: options.approvalHandler ??
                 (options.autoApprove
                     ? () => ({ action: "approve" })
@@ -1174,6 +1216,70 @@ export class WorkflowEngine {
                     }
                 }
                 const missingInputs = Array.from(missingInputsSet);
+                let permissionAborted = false;
+                const { secrets } = shared;
+                const permissionController = new AbortController();
+                const stageSignal = options.signal
+                    ? AbortSignal.any([options.signal, permissionController.signal])
+                    : permissionController.signal;
+                const recordPermissionDecision = (record) => {
+                    rootState.permissionDecisions ??= [];
+                    rootState.permissionDecisions.push(record);
+                    this.emit({
+                        type: "permission.resolved",
+                        timestamp: record.timestamp,
+                        ...stageScope,
+                        stageId: stage.id,
+                        record,
+                    });
+                };
+                const checkLocalTrust = async (descriptor) => {
+                    if (!shared.enforceLocalTrust) {
+                        return { ok: true };
+                    }
+                    options.signal?.throwIfAborted();
+                    const evaluated = await evaluatePermissionRequest({
+                        policy: shared.permissionPolicy,
+                        memory: shared.permissionMemory,
+                        descriptor,
+                        context: {
+                            workflowId: workflow.id,
+                            stageId: stage.id,
+                            stageTitle: displayTitle,
+                            agentId: stageAgentLabel,
+                            attempt,
+                            scope: stageScope,
+                        },
+                        interactive: shared.interactivePermissions,
+                        handler: options.permissionHandler,
+                        signal: options.signal,
+                        onPromptRequested: (request) => {
+                            this.emit({
+                                type: "permission.requested",
+                                timestamp: new Date().toISOString(),
+                                ...stageScope,
+                                request,
+                            });
+                        },
+                        onDecisionRecorded: recordPermissionDecision,
+                    });
+                    if (evaluated.aborted) {
+                        permissionAborted = true;
+                        return {
+                            ok: false,
+                            aborted: true,
+                            error: evaluated.reason ?? "Execução abortada ao avaliar permissão.",
+                        };
+                    }
+                    if (!evaluated.approved) {
+                        return {
+                            ok: false,
+                            aborted: false,
+                            error: evaluated.reason ?? `Permissão negada para "${descriptor.summary}".`,
+                        };
+                    }
+                    return { ok: true };
+                };
                 const runHooks = async (phase, hooks, getContext) => {
                     for (let i = 0; i < hooks.length; i++) {
                         const hook = hooks[i];
@@ -1181,6 +1287,30 @@ export class WorkflowEngine {
                         const displayCmd = hook.script
                             ? [hook.script, ...hook.args].join(" ")
                             : [...(hook.command ?? []), ...hook.args].join(" ");
+                        secrets.collect({}, hook.env);
+                        const safeDisplayCmd = sanitizePermissionText(displayCmd, secrets.redact);
+                        const trust = await checkLocalTrust({
+                            category: "hook",
+                            source: "devx",
+                            target: `${phase}:${hook.name} (${safeDisplayCmd})`,
+                            matchCandidates: [
+                                hook.name,
+                                `hook:${hook.name}`,
+                                `${phase}:${hook.name}`,
+                                ...(hook.script ? [hook.script] : []),
+                                ...(hook.command?.[0] ? [hook.command[0]] : []),
+                                displayCmd,
+                            ],
+                            summary: `Executar hook ${phase} "${hook.name}": ${safeDisplayCmd}`,
+                            sessionRuleKey: JSON.stringify(["hook", phase, hook]),
+                            sessionRuleLabel: `hook ${phase} "${hook.name}"`,
+                            details: [
+                                ...(hook.env.length > 0 ? [`Variáveis permitidas (nomes): ${hook.env.join(", ")}`] : []),
+                            ],
+                        });
+                        if (!trust.ok) {
+                            return { ok: false, error: trust.error };
+                        }
                         const callPrefixToken = stageCallPath ?? `${stage.id}-${attempt}`;
                         const toolCallId = `hook-${phase}-${callPrefixToken}-${i + 1}${hookContext.suffix ? `-${hookContext.suffix}` : ""}`;
                         const label = `hook:${phase}:${stage.id}:${hook.name}#${attempt}`;
@@ -1193,7 +1323,7 @@ export class WorkflowEngine {
                             toolCallId,
                             toolName: "hook",
                             toolTitle: `${phase}: ${hook.name}`,
-                            displayCommand: displayCmd,
+                            displayCommand: safeDisplayCmd,
                         });
                         const stdinPayload = JSON.stringify({
                             kind: "hook",
@@ -1216,7 +1346,7 @@ export class WorkflowEngine {
                             interventions: interventionsSnapshot,
                         });
                         options.signal?.throwIfAborted();
-                        const execRes = await this.scriptExecutor.execute({
+                        const execRes = secrets.payload(await this.scriptExecutor.execute({
                             label,
                             command: hook.command,
                             script: hook.script,
@@ -1235,7 +1365,7 @@ export class WorkflowEngine {
                                 ...(frameRelativeArtifactsDir ? { DEVX_ARTIFACTS_DIR: frameRelativeArtifactsDir } : {}),
                             },
                             signal: options.signal,
-                        });
+                        }));
                         options.signal?.throwIfAborted();
                         const ok = execRes.exitCode === 0 && !execRes.timedOut && !execRes.aborted && !execRes.error;
                         const combinedDetail = [execRes.stdout.trim(), execRes.stderr.trim()].filter(Boolean).join("\n---\n");
@@ -1776,66 +1906,91 @@ export class WorkflowEngine {
                         const displayCmd = stage.script
                             ? [stage.script, ...stage.args].join(" ")
                             : [...(stage.command ?? []), ...stage.args].join(" ");
-                        const toolCallId = `script-${stageCallPath ?? `${stage.id}-${attempt}`}`;
-                        this.emit({
-                            type: "tool.started",
-                            timestamp: new Date().toISOString(),
-                            ...stageScope,
-                            stageId: stage.id,
-                            agentId: "script",
-                            toolCallId,
-                            toolName: "script",
-                            displayCommand: displayCmd,
+                        secrets.collect({}, stage.env);
+                        const safeDisplayCmd = sanitizePermissionText(displayCmd, secrets.redact);
+                        const scriptTrust = await checkLocalTrust({
+                            category: "script",
+                            source: "devx",
+                            target: `${stage.id} (${safeDisplayCmd})`,
+                            matchCandidates: [
+                                stage.id,
+                                `script:${stage.id}`,
+                                ...(stage.script ? [stage.script] : []),
+                                ...(stage.command?.[0] ? [stage.command[0]] : []),
+                                displayCmd,
+                            ],
+                            summary: `Executar script da etapa "${stage.id}": ${safeDisplayCmd}`,
+                            sessionRuleKey: `devx:script:${workflow.id}:${stage.id}`,
+                            sessionRuleLabel: `script da etapa "${stage.id}"`,
+                            details: [
+                                ...(stage.env.length > 0 ? [`Variáveis permitidas (nomes): ${stage.env.join(", ")}`] : []),
+                            ],
                         });
-                        options.signal?.throwIfAborted();
-                        const execRes = await this.scriptExecutor.execute({
-                            label: `${stage.id}#${attempt}`,
-                            command: stage.command,
-                            script: stage.script,
-                            scriptRoot: workflowScriptRoot,
-                            args: stage.args,
-                            workingDirectory: sandboxCtx.workingDirectory,
-                            stdin: stdinPayload,
-                            timeoutMs: stage.timeout_ms,
-                            allowEnv: stage.env,
-                            extraEnv: {
-                                DEVX_WORKFLOW_ID: workflow.id,
-                                DEVX_STAGE_ID: stage.id,
-                                DEVX_ATTEMPT: String(attempt),
-                                ...(frameRelativeArtifactsDir ? { DEVX_ARTIFACTS_DIR: frameRelativeArtifactsDir } : {}),
-                            },
-                            captureSections: stage.outputs.find((out) => out.mode === "capture")?.required_sections,
-                            verdictSpec: stageVerdictSpec
-                                ? { field: stageVerdictSpec.field, defaultValue: stageVerdictSpec.defaultValue }
-                                : undefined,
-                            signal: options.signal,
-                        });
-                        options.signal?.throwIfAborted();
-                        scriptTruncated = Boolean(execRes.truncated);
-                        const ok = execRes.exitCode === 0 && !execRes.timedOut && !execRes.aborted && !execRes.error;
-                        const combinedDetail = [execRes.stdout.trim(), execRes.stderr.trim()].filter(Boolean).join("\n---\n");
-                        this.emit({
-                            type: "tool.completed",
-                            timestamp: new Date().toISOString(),
-                            ...stageScope,
-                            stageId: stage.id,
-                            agentId: "script",
-                            toolCallId,
-                            toolName: "script",
-                            success: ok,
-                            durationMs: execRes.durationMs,
-                            resultSummary: ok
-                                ? (execRes.stdout.split(/\r?\n/).find((l) => l.trim())?.trim().slice(0, 120) ?? "exit 0")
-                                : execRes.error,
-                            detailedOutput: combinedDetail || undefined,
-                            error: ok ? undefined : execRes.error,
-                        });
-                        runtimeResponse = {
-                            status: ok ? "passed" : "failed",
-                            output: execRes.stdout,
-                            invokedSkills: [],
-                            error: ok ? undefined : (execRes.error ?? `Script falhou (exit ${execRes.exitCode ?? "null"}).`),
-                        };
+                        if (!scriptTrust.ok) {
+                            runtimeResponse = { status: "failed", output: "", invokedSkills: [], error: scriptTrust.error };
+                        }
+                        else {
+                            const toolCallId = `script-${stageCallPath ?? `${stage.id}-${attempt}`}`;
+                            this.emit({
+                                type: "tool.started",
+                                timestamp: new Date().toISOString(),
+                                ...stageScope,
+                                stageId: stage.id,
+                                agentId: "script",
+                                toolCallId,
+                                toolName: "script",
+                                displayCommand: safeDisplayCmd,
+                            });
+                            options.signal?.throwIfAborted();
+                            const execRes = secrets.payload(await this.scriptExecutor.execute({
+                                label: `${stage.id}#${attempt}`,
+                                command: stage.command,
+                                script: stage.script,
+                                scriptRoot: workflowScriptRoot,
+                                args: stage.args,
+                                workingDirectory: sandboxCtx.workingDirectory,
+                                stdin: stdinPayload,
+                                timeoutMs: stage.timeout_ms,
+                                allowEnv: stage.env,
+                                extraEnv: {
+                                    DEVX_WORKFLOW_ID: workflow.id,
+                                    DEVX_STAGE_ID: stage.id,
+                                    DEVX_ATTEMPT: String(attempt),
+                                    ...(frameRelativeArtifactsDir ? { DEVX_ARTIFACTS_DIR: frameRelativeArtifactsDir } : {}),
+                                },
+                                captureSections: stage.outputs.find((out) => out.mode === "capture")?.required_sections,
+                                verdictSpec: stageVerdictSpec
+                                    ? { field: stageVerdictSpec.field, defaultValue: stageVerdictSpec.defaultValue }
+                                    : undefined,
+                                signal: options.signal,
+                            }));
+                            options.signal?.throwIfAborted();
+                            scriptTruncated = Boolean(execRes.truncated);
+                            const ok = execRes.exitCode === 0 && !execRes.timedOut && !execRes.aborted && !execRes.error;
+                            const combinedDetail = [execRes.stdout.trim(), execRes.stderr.trim()].filter(Boolean).join("\n---\n");
+                            this.emit({
+                                type: "tool.completed",
+                                timestamp: new Date().toISOString(),
+                                ...stageScope,
+                                stageId: stage.id,
+                                agentId: "script",
+                                toolCallId,
+                                toolName: "script",
+                                success: ok,
+                                durationMs: execRes.durationMs,
+                                resultSummary: ok
+                                    ? (execRes.stdout.split(/\r?\n/).find((l) => l.trim())?.trim().slice(0, 120) ?? "exit 0")
+                                    : execRes.error,
+                                detailedOutput: combinedDetail || undefined,
+                                error: ok ? undefined : execRes.error,
+                            });
+                            runtimeResponse = {
+                                status: ok ? "passed" : "failed",
+                                output: execRes.stdout,
+                                invokedSkills: [],
+                                error: ok ? undefined : (execRes.error ?? `Script falhou (exit ${execRes.exitCode ?? "null"}).`),
+                            };
+                        }
                     }
                 }
                 else if (stage.kind === "parallel") {
@@ -2063,6 +2218,8 @@ export class WorkflowEngine {
                                         prompt: branchPrompt,
                                         captureSections: branchOut.required_sections,
                                         readOnlyStrict: true,
+                                        permissionPolicy: options.permissions,
+                                        sandboxConfig: shared.sandboxConfig,
                                         ...(branchMaxToolTurns !== undefined ? { maxToolTurns: branchMaxToolTurns } : {}),
                                         ...(options.infiniteSessions ? { infiniteSessions: options.infiniteSessions } : {}),
                                         agent: { ...branchAgent, reasoning_effort: branchEffort },
@@ -2436,7 +2593,7 @@ export class WorkflowEngine {
                         const onUserInputRequest = stage.ask_user
                             ? async (runtimeReq) => {
                                 options.signal?.throwIfAborted();
-                                const signal = runtimeReq.signal ?? options.signal;
+                                const signal = runtimeReq.signal ? AbortSignal.any([runtimeReq.signal, stageSignal]) : stageSignal;
                                 signal?.throwIfAborted();
                                 if (options.autoApprove || !options.userInputHandler) {
                                     throw new Error(`A etapa "${stage.id}" solicitou resposta humana via ask_user, mas o modo atual não possui entrada interativa (ex.: -y ou sem handler).`);
@@ -2514,105 +2671,247 @@ export class WorkflowEngine {
                                 };
                             }
                             : undefined;
-                        const effectiveMaxToolTurns = stage.max_tool_turns ?? primaryAgent.max_tool_turns;
-                        let resumeSessionId;
-                        if (stage.reuse_session) {
-                            reusableSessionKey = checkpointKey;
-                            reusableSessionFingerprint = sha256Hex(JSON.stringify({
-                                workingDirectory: path.resolve(sandboxCtx.workingDirectory),
-                                workflowId: workflow.id,
-                                stageId: stage.id,
-                                agentId: primaryAgent.id,
-                                item: frame.itemBudget?.fingerprint,
-                                model: effectiveModel ?? null,
-                                reasoningEffort: reasoningEffort ?? null,
-                                maxToolTurns: effectiveMaxToolTurns ?? null,
-                                agent: primaryAgent,
-                                subagents: loadedSubagents,
-                                requiredSkills,
-                                optionalSkills: [...stage.optional_skills].sort(),
-                                customTools: loadedCustomTools,
-                                mcpServers: loadedMcpServers,
-                                askUser: Boolean(stage.ask_user),
-                                tools: primaryAgent.tools ?? null,
-                            }));
-                            if (existingHandle?.stageKey === reusableSessionKey &&
-                                existingHandle.fingerprint === reusableSessionFingerprint) {
-                                resumeSessionId = existingHandle.sessionId;
+                        // Validação de confiança para custom_tools e mcp_servers locais antes de iniciar a sessão do agente.
+                        secrets.collect(loadedMcpServers, loadedCustomTools.flatMap(tool => tool.env));
+                        let localTrustFailure;
+                        for (const tool of loadedCustomTools) {
+                            const displayToolCmd = tool.script
+                                ? [tool.script, ...tool.args].join(" ")
+                                : [...(tool.command ?? []), ...tool.args].join(" ");
+                            const safeToolCmd = sanitizePermissionText(displayToolCmd, secrets.redact);
+                            const toolTrust = await checkLocalTrust({
+                                category: "custom-tool",
+                                source: "devx",
+                                target: tool.id,
+                                matchCandidates: [
+                                    tool.id,
+                                    `tool:${tool.id}`,
+                                    ...(tool.script ? [tool.script] : []),
+                                    ...(tool.command?.[0] ? [tool.command[0]] : []),
+                                    displayToolCmd,
+                                ],
+                                summary: `Autorizar ferramenta customizada "${tool.id}" (${safeToolCmd})`,
+                                sessionRuleKey: JSON.stringify(["custom-tool", tool, customToolScriptRoots[tool.id]]),
+                                sessionRuleLabel: `ferramenta customizada "${tool.id}"`,
+                                details: [
+                                    ...(tool.env.length > 0 ? [`Variáveis permitidas (nomes): ${tool.env.join(", ")}`] : []),
+                                ],
+                            });
+                            if (!toolTrust.ok) {
+                                localTrustFailure = toolTrust.error;
+                                break;
                             }
                         }
-                        options.signal?.throwIfAborted();
-                        const steeringKey = `${shared.runId}:${stageCallPath ?? `${stage.id}#${attempt}`}:${randomUUID().slice(0, 8)}`;
-                        this.activeAgentRunCount += 1;
-                        this.activeSteeringTarget =
-                            this.activeParallelCount === 0 && this.activeAgentRunCount === 1
-                                ? { key: steeringKey, stageId: stage.id }
-                                : undefined;
-                        try {
-                            runtimeResponse = await this.runtime.executeStage({
-                                signal: options.signal,
-                                workflowId: workflow.id,
-                                stageId: stage.id,
-                                attempt,
-                                callPath: stageCallPath,
-                                rootWorkflowId: rootState.workflowId,
-                                prompt,
-                                captureSections: stage.outputs.find((out) => out.mode === "capture")?.required_sections,
-                                verdictSpec: stageVerdictSpec,
-                                askUser: stage.ask_user || undefined,
-                                onUserInputRequest,
-                                steeringKey,
-                                ...(effectiveMaxToolTurns !== undefined ? { maxToolTurns: effectiveMaxToolTurns } : {}),
-                                ...(options.infiniteSessions ? { infiniteSessions: options.infiniteSessions } : {}),
-                                resumeSessionId,
-                                agent: { ...primaryAgent, reasoning_effort: reasoningEffort },
-                                subagents: loadedSubagents,
-                                requiredSkills,
-                                optionalSkillIds: stage.optional_skills,
-                                skillProvider,
-                                customTools: loadedCustomTools.length > 0 ? loadedCustomTools : undefined,
-                                customToolScriptRoots: Object.keys(customToolScriptRoots).length > 0 ? customToolScriptRoots : undefined,
-                                mcpServers: Object.keys(loadedMcpServers).length > 0 ? loadedMcpServers : undefined,
-                                projectContext: shared.projectContext,
-                                scriptExecutor: this.scriptExecutor,
-                                sandbox: sandboxCtx,
-                                model: effectiveModel,
-                                reasoningEffort,
-                                emit: (event) => {
-                                    if (event.type === "usage.recorded") {
-                                        if (event.usageId) {
-                                            const key = JSON.stringify([event.sourceSessionId, event.usageId]);
-                                            if (seenUsageIds.has(key))
-                                                return;
-                                            seenUsageIds.add(key);
-                                        }
-                                        rootState.usage = accumulateUsage(rootState.usage ?? createEmptyUsageMetrics(), event);
-                                    }
-                                    const scoped = isRoot ? event : { ...event, ...stageScope };
-                                    this.emit(scoped);
+                        if (!localTrustFailure) {
+                            for (const [serverId, serverDef] of Object.entries(loadedMcpServers)) {
+                                const detail = "url" in serverDef
+                                    ? `URL: ${sanitizePermissionText(serverDef.url, secrets.redact)}`
+                                    : `Comando: ${sanitizePermissionText([serverDef.command, ...serverDef.args].join(" "), secrets.redact)}`;
+                                const mcpTrust = await checkLocalTrust({
+                                    category: "mcp",
+                                    source: "devx",
+                                    target: serverId,
+                                    matchCandidates: [serverId, `${serverId}/*`],
+                                    summary: `Conectar servidor MCP "${serverId}"`,
+                                    sessionRuleKey: JSON.stringify(["mcp", serverId, serverDef]),
+                                    sessionRuleLabel: `servidor MCP "${serverId}"`,
+                                    details: [detail],
+                                });
+                                if (!mcpTrust.ok) {
+                                    localTrustFailure = mcpTrust.error;
+                                    break;
+                                }
+                            }
+                        }
+                        if (localTrustFailure) {
+                            runtimeResponse = { status: "failed", output: "", invokedSkills: [], error: localTrustFailure };
+                        }
+                        else {
+                            const effectiveMaxToolTurns = stage.max_tool_turns ?? primaryAgent.max_tool_turns;
+                            let resumeSessionId;
+                            if (stage.reuse_session) {
+                                reusableSessionKey = checkpointKey;
+                                reusableSessionFingerprint = sha256Hex(JSON.stringify({
+                                    workingDirectory: path.resolve(sandboxCtx.workingDirectory),
+                                    workflowId: workflow.id,
+                                    stageId: stage.id,
+                                    agentId: primaryAgent.id,
+                                    item: frame.itemBudget?.fingerprint,
+                                    model: effectiveModel ?? null,
+                                    reasoningEffort: reasoningEffort ?? null,
+                                    maxToolTurns: effectiveMaxToolTurns ?? null,
+                                    agent: primaryAgent,
+                                    subagents: loadedSubagents,
+                                    requiredSkills,
+                                    optionalSkills: [...stage.optional_skills].sort(),
+                                    customTools: loadedCustomTools,
+                                    mcpServers: loadedMcpServers,
+                                    askUser: Boolean(stage.ask_user),
+                                    tools: primaryAgent.tools ?? null,
+                                    permissions: shared.permissionPolicy,
+                                    sandboxConfig: shared.sandboxConfig,
+                                }));
+                                if (existingHandle?.stageKey === reusableSessionKey &&
+                                    existingHandle.fingerprint === reusableSessionFingerprint) {
+                                    resumeSessionId = existingHandle.sessionId;
+                                }
+                            }
+                            const sdkPermissionHandler = createSdkPermissionHandler({
+                                policy: shared.permissionPolicy,
+                                memory: shared.permissionMemory,
+                                context: {
+                                    workflowId: workflow.id,
+                                    stageId: stage.id,
+                                    stageTitle: displayTitle,
+                                    agentId: stageAgentLabel,
+                                    attempt,
+                                    scope: stageScope,
+                                },
+                                interactive: shared.interactivePermissions,
+                                handler: options.permissionHandler,
+                                signal: stageSignal,
+                                redact: secrets.redact,
+                                onPromptRequested: (request) => {
+                                    this.emit({
+                                        type: "permission.requested",
+                                        timestamp: new Date().toISOString(),
+                                        ...stageScope,
+                                        request,
+                                    });
+                                },
+                                onDecisionRecorded: recordPermissionDecision,
+                                onAbortRequested: () => {
+                                    permissionAborted = true;
+                                    permissionController.abort();
                                 },
                             });
-                        }
-                        finally {
-                            if (this.activeSteeringTarget?.key === steeringKey) {
-                                const target = this.activeSteeringTarget;
-                                this.activeSteeringTarget = undefined;
-                                target.cancel?.();
-                                await target.tail;
+                            const onShellAuthenticationRequest = async (runtimeReq) => {
+                                if (options.autoApprove || !options.shellAuthHandler) {
+                                    return { action: "cancel" };
+                                }
+                                const signal = runtimeReq.signal ? AbortSignal.any([runtimeReq.signal, stageSignal]) : stageSignal;
+                                if (signal?.aborted) {
+                                    return { action: "cancel" };
+                                }
+                                const shellReq = {
+                                    id: `auth-${randomUUID().slice(0, 8)}`,
+                                    requestId: runtimeReq.requestId,
+                                    workflowId: workflow.id,
+                                    stageId: stage.id,
+                                    stageTitle: displayTitle,
+                                    agentId: stageAgentLabel,
+                                    attempt,
+                                    ...stageScope,
+                                    program: sanitizePermissionText(runtimeReq.program, secrets.redact),
+                                    prompt: sanitizePermissionText(runtimeReq.prompt, secrets.redact),
+                                    inputKind: runtimeReq.inputKind,
+                                    command: sanitizePermissionText(runtimeReq.command, secrets.redact),
+                                    cwd: sanitizePermissionText(runtimeReq.cwd, secrets.redact),
+                                };
+                                try {
+                                    const res = await options.shellAuthHandler(shellReq, signal);
+                                    if (signal?.aborted)
+                                        return { action: "cancel" };
+                                    if (res.action === "accept" && runtimeReq.inputKind !== "confirm")
+                                        secrets.add(res.value);
+                                    return res;
+                                }
+                                catch {
+                                    return { action: "cancel" };
+                                }
+                            };
+                            options.signal?.throwIfAborted();
+                            const steeringKey = `${shared.runId}:${stageCallPath ?? `${stage.id}#${attempt}`}:${randomUUID().slice(0, 8)}`;
+                            this.activeAgentRunCount += 1;
+                            this.activeSteeringTarget =
+                                this.activeParallelCount === 0 && this.activeAgentRunCount === 1
+                                    ? { key: steeringKey, stageId: stage.id }
+                                    : undefined;
+                            try {
+                                runtimeResponse = await this.runtime.executeStage({
+                                    signal: stageSignal,
+                                    workflowId: workflow.id,
+                                    stageId: stage.id,
+                                    attempt,
+                                    callPath: stageCallPath,
+                                    rootWorkflowId: rootState.workflowId,
+                                    prompt,
+                                    captureSections: stage.outputs.find((out) => out.mode === "capture")?.required_sections,
+                                    verdictSpec: stageVerdictSpec,
+                                    askUser: stage.ask_user || undefined,
+                                    onUserInputRequest,
+                                    onShellAuthenticationRequest,
+                                    permissionHandler: sdkPermissionHandler,
+                                    permissionPolicy: options.permissions,
+                                    sandboxConfig: shared.sandboxConfig,
+                                    interactiveHumanWait: shared.interactivePermissions || Boolean(options.shellAuthHandler && !options.autoApprove),
+                                    steeringKey,
+                                    ...(effectiveMaxToolTurns !== undefined ? { maxToolTurns: effectiveMaxToolTurns } : {}),
+                                    ...(options.infiniteSessions ? { infiniteSessions: options.infiniteSessions } : {}),
+                                    resumeSessionId,
+                                    agent: { ...primaryAgent, reasoning_effort: reasoningEffort },
+                                    subagents: loadedSubagents,
+                                    requiredSkills,
+                                    optionalSkillIds: stage.optional_skills,
+                                    skillProvider,
+                                    customTools: loadedCustomTools.length > 0 ? loadedCustomTools : undefined,
+                                    customToolScriptRoots: Object.keys(customToolScriptRoots).length > 0 ? customToolScriptRoots : undefined,
+                                    mcpServers: Object.keys(loadedMcpServers).length > 0 ? loadedMcpServers : undefined,
+                                    projectContext: shared.projectContext,
+                                    scriptExecutor: this.scriptExecutor,
+                                    sandbox: sandboxCtx,
+                                    model: effectiveModel,
+                                    reasoningEffort,
+                                    emit: (event) => {
+                                        if (event.type === "usage.recorded") {
+                                            if (event.usageId) {
+                                                const key = JSON.stringify([event.sourceSessionId, event.usageId]);
+                                                if (seenUsageIds.has(key))
+                                                    return;
+                                                seenUsageIds.add(key);
+                                            }
+                                            rootState.usage = accumulateUsage(rootState.usage ?? createEmptyUsageMetrics(), event);
+                                        }
+                                        const scoped = isRoot ? event : { ...event, ...stageScope };
+                                        this.emit(secrets.payload(scoped));
+                                    },
+                                });
+                                runtimeResponse = secrets.payload(runtimeResponse);
                             }
-                            this.activeAgentRunCount = Math.max(0, this.activeAgentRunCount - 1);
-                        }
-                        if (runtimeResponse.userInputs?.length && stageUserInputs.length === 0) {
-                            for (const rec of runtimeResponse.userInputs) {
-                                stageUserInputs.push(rec);
-                                rootState.userInputs ??= [];
-                                rootState.userInputs.push(rec);
+                            catch (error) {
+                                if (!permissionAborted) {
+                                    if (secrets.active)
+                                        throw new Error(secrets.redact(error instanceof Error ? error.message : String(error)));
+                                    throw error;
+                                }
+                                runtimeResponse = { status: "failed", output: "", invokedSkills: [], error: "Execução abortada pelo usuário." };
                             }
-                        }
-                        if (stageUserInputs.length > 0 && !runtimeResponse.userInputs) {
-                            runtimeResponse = { ...runtimeResponse, userInputs: [...stageUserInputs] };
+                            finally {
+                                permissionController.abort();
+                                if (this.activeSteeringTarget?.key === steeringKey) {
+                                    const target = this.activeSteeringTarget;
+                                    this.activeSteeringTarget = undefined;
+                                    target.cancel?.();
+                                    await target.tail;
+                                }
+                                this.activeAgentRunCount = Math.max(0, this.activeAgentRunCount - 1);
+                            }
+                            if (runtimeResponse.userInputs?.length && stageUserInputs.length === 0) {
+                                for (const rec of runtimeResponse.userInputs) {
+                                    stageUserInputs.push(rec);
+                                    rootState.userInputs ??= [];
+                                    rootState.userInputs.push(rec);
+                                }
+                            }
+                            if (stageUserInputs.length > 0 && !runtimeResponse.userInputs) {
+                                runtimeResponse = { ...runtimeResponse, userInputs: [...stageUserInputs] };
+                            }
                         }
                     }
+                }
+                if (permissionAborted) {
+                    childAborted = true;
+                    terminalFailure = true;
                 }
                 if (runtimeResponse.userInputFailure === "cancelled")
                     childAborted = true;
@@ -3127,6 +3426,15 @@ export class WorkflowEngine {
                         effectiveError = stageResult.error = error instanceof Error ? error.message : String(error);
                         delete stageResult.producedArtifacts;
                     }
+                }
+                if (permissionAborted) {
+                    terminalFailure = true;
+                    frameStatus = "aborted";
+                    stageStatuses[stage.id] = "failed";
+                    stageResult.status = "aborted";
+                    stageResults.push(stageResult);
+                    this.emit({ type: "stage.completed", timestamp: new Date().toISOString(), ...stageScope, result: stageResult });
+                    break;
                 }
                 // Handle failure transitions (on_fail jump or retry)
                 if (effectiveStatus === "failed") {

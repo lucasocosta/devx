@@ -25,7 +25,7 @@ export function enterFullScreen(stdout = process.stdout) {
     process.on("exit", restore);
     return restore;
 }
-export async function renderTui(view, fullScreen) {
+export async function renderTui(view, fullScreen, exitOnCtrlC = true) {
     const restore = fullScreen ? enterFullScreen() : () => { };
     let instance;
     let timer;
@@ -41,7 +41,7 @@ export async function renderTui(view, fullScreen) {
         instance?.unmount();
     };
     try {
-        instance = render(view(finish));
+        instance = render(view(finish), { exitOnCtrlC });
         process.on("SIGINT", interrupt);
         process.on("SIGTERM", terminate);
         await instance.waitUntilExit();
@@ -70,7 +70,7 @@ export async function runHarnessTui(options) {
             failure = err;
             if (!stayOpen)
                 finish();
-        } }), useFullScreen);
+        } }), useFullScreen, false);
     if (failure)
         throw failure;
     return resolvedState;

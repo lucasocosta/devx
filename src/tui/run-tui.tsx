@@ -32,7 +32,7 @@ export function enterFullScreen(stdout: NodeJS.WriteStream = process.stdout): ()
   return restore;
 }
 
-export async function renderTui(view: (finish: () => void) => React.ReactElement, fullScreen: boolean) {
+export async function renderTui(view: (finish: () => void) => React.ReactElement, fullScreen: boolean, exitOnCtrlC = true) {
   const restore = fullScreen ? enterFullScreen() : () => {};
   let instance: ReturnType<typeof render> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -48,7 +48,7 @@ export async function renderTui(view: (finish: () => void) => React.ReactElement
     instance?.unmount();
   };
   try {
-    instance = render(view(finish));
+    instance = render(view(finish), { exitOnCtrlC });
     process.on("SIGINT", interrupt);
     process.on("SIGTERM", terminate);
     await instance.waitUntilExit();
@@ -108,6 +108,7 @@ export async function runHarnessTui(options: {
       }}
     />,
     useFullScreen,
+    false, // HarnessApp handles Ctrl+C so a credential prompt can cancel independently.
   );
   if (failure) throw failure;
   return resolvedState;

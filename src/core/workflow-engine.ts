@@ -44,6 +44,17 @@ import type {
 import type { McpRegistry } from "./mcp-registry.js";
 import type { SkillRegistry } from "./skill-registry.js";
 import type { ToolRegistry } from "./tool-registry.js";
+import {
+  createSdkPermissionHandler,
+  evaluatePermissionRequest,
+  PermissionSessionMemory,
+  SecretFilter,
+  resolvePermissionPolicy,
+  resolveSandboxConfig,
+  sanitizePermissionText,
+  type PermissionEvaluationDescriptor,
+  type ResolvedPermissionPolicy,
+} from "./permissions.js";
 import type {
   ArtifactRecord,
   EventScopeMeta,
@@ -57,10 +68,16 @@ import type {
   InfiniteSessionsConfig,
   InterventionDelivery,
   LoadedResourceEvent,
+  PermissionDecisionRecord,
+  PermissionPolicyConfig,
+  PermissionPromptHandler,
   ProducedArtifactRef,
   ReusableSessionEntry,
   RunBudget,
+  RuntimeSandboxConfig,
   SessionReuseMode,
+  ShellAuthHandler,
+  ShellAuthRequest,
   StageExecutionResult,
   StageStatus,
   TaskComplexity,
@@ -143,6 +160,10 @@ export interface WorkflowRunOptions {
   skipSatisfiedStages?: boolean;
   approvalHandler?: HumanApprovalHandler;
   userInputHandler?: UserInputHandler;
+  permissionHandler?: PermissionPromptHandler;
+  shellAuthHandler?: ShellAuthHandler;
+  permissions?: PermissionPolicyConfig;
+  sandboxConfig?: RuntimeSandboxConfig;
   autoApprove?: boolean;
   maxTotalSteps?: number;
   /** Orçamento agregado máximo de AI credits para esta execução (precedência sobre config.toml e workflow.toml). */
@@ -679,6 +700,39 @@ export class WorkflowEngine {
     }
 
     const sandboxCtx = await this.sandbox.prepare(options.workingDirectory);
+    const isSimulatedRuntime = (this.runtime.scriptMode === "mock" && this.scriptExecutor instanceof MockScriptExecutor) ||
+      this.runtime.scriptMode === "blocked";
+    const permissionPolicy = resolvePermissionPolicy(options.permissions, sandboxCtx.workingDirectory);
+    // All surfaces share one FIFO, including concurrent requests of different kinds.
+    let tail = Promise.resolve();
+    function enqueue<T>(signal: AbortSignal | undefined, action: () => Promise<T> | T): Promise<T> {
+      const result = tail.then(async () => {
+        if (!signal) return action();
+        signal.throwIfAborted();
+        let cancel!: () => void;
+        const cancelled = new Promise<never>((_, reject) => {
+          cancel = () => reject(signal.reason);
+          signal.addEventListener("abort", cancel, { once: true });
+        });
+        try {
+          return await Promise.race([action(), cancelled]);
+        } finally {
+          signal.removeEventListener("abort", cancel);
+        }
+      });
+      tail = result.then(() => {}, () => {});
+      return result;
+    }
+    const { permissionHandler, userInputHandler, shellAuthHandler } = options;
+    options = {
+      ...options,
+      permissionHandler: permissionHandler && ((req, signal) => enqueue(signal, () => permissionHandler(req, signal))),
+      userInputHandler: userInputHandler && ((req, signal) => enqueue(signal, () => userInputHandler(req, signal))),
+      shellAuthHandler: shellAuthHandler && ((req, signal) => enqueue(signal, () => shellAuthHandler(req, signal))),
+    };
+    const sandboxConfig = options.sandboxConfig ?? resolveSandboxConfig(options.permissions);
+    const interactivePermissions = Boolean(options.permissionHandler && !options.autoApprove);
+    const enforceLocalTrust = !isSimulatedRuntime || Boolean(options.permissions?.mode);
     let preparing = true;
     const shared: SharedRunContext = {
       runId,
@@ -687,6 +741,12 @@ export class WorkflowEngine {
       complexity: selection.complexity,
       options,
       sandboxCtx,
+      permissionPolicy,
+      permissionMemory: new PermissionSessionMemory(),
+      secrets: new SecretFilter(),
+      sandboxConfig,
+      interactivePermissions,
+      enforceLocalTrust,
       approvalHandler:
         options.approvalHandler ??
         (options.autoApprove
@@ -1500,6 +1560,74 @@ export class WorkflowEngine {
           }
         }
         const missingInputs = Array.from(missingInputsSet);
+        let permissionAborted = false;
+        const { secrets } = shared;
+        const permissionController = new AbortController();
+        const stageSignal = options.signal
+          ? AbortSignal.any([options.signal, permissionController.signal])
+          : permissionController.signal;
+
+        const recordPermissionDecision = (record: PermissionDecisionRecord) => {
+          rootState.permissionDecisions ??= [];
+          rootState.permissionDecisions.push(record);
+          this.emit({
+            type: "permission.resolved",
+            timestamp: record.timestamp,
+            ...stageScope,
+            stageId: stage.id,
+            record,
+          });
+        };
+
+        const checkLocalTrust = async (
+          descriptor: PermissionEvaluationDescriptor,
+        ): Promise<{ ok: true } | { ok: false; aborted: boolean; error: string }> => {
+          if (!shared.enforceLocalTrust) {
+            return { ok: true };
+          }
+          options.signal?.throwIfAborted();
+          const evaluated = await evaluatePermissionRequest({
+            policy: shared.permissionPolicy,
+            memory: shared.permissionMemory,
+            descriptor,
+            context: {
+              workflowId: workflow.id,
+              stageId: stage.id,
+              stageTitle: displayTitle,
+              agentId: stageAgentLabel,
+              attempt,
+              scope: stageScope,
+            },
+            interactive: shared.interactivePermissions,
+            handler: options.permissionHandler,
+            signal: options.signal,
+            onPromptRequested: (request) => {
+              this.emit({
+                type: "permission.requested",
+                timestamp: new Date().toISOString(),
+                ...stageScope,
+                request,
+              });
+            },
+            onDecisionRecorded: recordPermissionDecision,
+          });
+          if (evaluated.aborted) {
+            permissionAborted = true;
+            return {
+              ok: false,
+              aborted: true,
+              error: evaluated.reason ?? "Execução abortada ao avaliar permissão.",
+            };
+          }
+          if (!evaluated.approved) {
+            return {
+              ok: false,
+              aborted: false,
+              error: evaluated.reason ?? `Permissão negada para "${descriptor.summary}".`,
+            };
+          }
+          return { ok: true };
+        };
 
         const runHooks = async (
           phase: "before" | "after",
@@ -1521,6 +1649,30 @@ export class WorkflowEngine {
             const displayCmd = hook.script
               ? [hook.script, ...hook.args].join(" ")
               : [...(hook.command ?? []), ...hook.args].join(" ");
+            secrets.collect({}, hook.env);
+            const safeDisplayCmd = sanitizePermissionText(displayCmd, secrets.redact);
+            const trust = await checkLocalTrust({
+              category: "hook",
+              source: "devx",
+              target: `${phase}:${hook.name} (${safeDisplayCmd})`,
+              matchCandidates: [
+                hook.name,
+                `hook:${hook.name}`,
+                `${phase}:${hook.name}`,
+                ...(hook.script ? [hook.script] : []),
+                ...(hook.command?.[0] ? [hook.command[0]] : []),
+                displayCmd,
+              ],
+              summary: `Executar hook ${phase} "${hook.name}": ${safeDisplayCmd}`,
+              sessionRuleKey: JSON.stringify(["hook", phase, hook]),
+              sessionRuleLabel: `hook ${phase} "${hook.name}"`,
+              details: [
+                ...(hook.env.length > 0 ? [`Variáveis permitidas (nomes): ${hook.env.join(", ")}`] : []),
+              ],
+            });
+            if (!trust.ok) {
+              return { ok: false, error: trust.error };
+            }
             const callPrefixToken = stageCallPath ?? `${stage.id}-${attempt}`;
             const toolCallId = `hook-${phase}-${callPrefixToken}-${i + 1}${hookContext.suffix ? `-${hookContext.suffix}` : ""}`;
             const label = `hook:${phase}:${stage.id}:${hook.name}#${attempt}`;
@@ -1533,7 +1685,7 @@ export class WorkflowEngine {
               toolCallId,
               toolName: "hook",
               toolTitle: `${phase}: ${hook.name}`,
-              displayCommand: displayCmd,
+              displayCommand: safeDisplayCmd,
             });
 
             const stdinPayload = JSON.stringify({
@@ -1558,7 +1710,7 @@ export class WorkflowEngine {
             });
 
             options.signal?.throwIfAborted();
-            const execRes = await this.scriptExecutor.execute({
+            const execRes = secrets.payload(await this.scriptExecutor.execute({
               label,
               command: hook.command,
               script: hook.script,
@@ -1577,7 +1729,7 @@ export class WorkflowEngine {
                 ...(frameRelativeArtifactsDir ? { DEVX_ARTIFACTS_DIR: frameRelativeArtifactsDir } : {}),
               },
               signal: options.signal,
-            });
+            }));
             options.signal?.throwIfAborted();
 
             const ok = execRes.exitCode === 0 && !execRes.timedOut && !execRes.aborted && !execRes.error;
@@ -2151,6 +2303,29 @@ export class WorkflowEngine {
             const displayCmd = stage.script
               ? [stage.script, ...stage.args].join(" ")
               : [...(stage.command ?? []), ...stage.args].join(" ");
+            secrets.collect({}, stage.env);
+            const safeDisplayCmd = sanitizePermissionText(displayCmd, secrets.redact);
+            const scriptTrust = await checkLocalTrust({
+              category: "script",
+              source: "devx",
+              target: `${stage.id} (${safeDisplayCmd})`,
+              matchCandidates: [
+                stage.id,
+                `script:${stage.id}`,
+                ...(stage.script ? [stage.script] : []),
+                ...(stage.command?.[0] ? [stage.command[0]] : []),
+                displayCmd,
+              ],
+              summary: `Executar script da etapa "${stage.id}": ${safeDisplayCmd}`,
+              sessionRuleKey: `devx:script:${workflow.id}:${stage.id}`,
+              sessionRuleLabel: `script da etapa "${stage.id}"`,
+              details: [
+                ...(stage.env.length > 0 ? [`Variáveis permitidas (nomes): ${stage.env.join(", ")}`] : []),
+              ],
+            });
+            if (!scriptTrust.ok) {
+              runtimeResponse = { status: "failed", output: "", invokedSkills: [], error: scriptTrust.error };
+            } else {
             const toolCallId = `script-${stageCallPath ?? `${stage.id}-${attempt}`}`;
             this.emit({
               type: "tool.started",
@@ -2160,11 +2335,11 @@ export class WorkflowEngine {
               agentId: "script",
               toolCallId,
               toolName: "script",
-              displayCommand: displayCmd,
+              displayCommand: safeDisplayCmd,
             });
 
             options.signal?.throwIfAborted();
-            const execRes = await this.scriptExecutor.execute({
+            const execRes = secrets.payload(await this.scriptExecutor.execute({
               label: `${stage.id}#${attempt}`,
               command: stage.command,
               script: stage.script,
@@ -2185,7 +2360,7 @@ export class WorkflowEngine {
                 ? { field: stageVerdictSpec.field, defaultValue: stageVerdictSpec.defaultValue }
                 : undefined,
               signal: options.signal,
-            });
+            }));
             options.signal?.throwIfAborted();
             scriptTruncated = Boolean(execRes.truncated);
 
@@ -2214,6 +2389,7 @@ export class WorkflowEngine {
               invokedSkills: [],
               error: ok ? undefined : (execRes.error ?? `Script falhou (exit ${execRes.exitCode ?? "null"}).`),
             };
+            }
           }
         } else if (stage.kind === "parallel") {
           this.emit({
@@ -2470,6 +2646,8 @@ export class WorkflowEngine {
                     prompt: branchPrompt,
                     captureSections: branchOut.required_sections,
                     readOnlyStrict: true,
+                    permissionPolicy: options.permissions,
+                    sandboxConfig: shared.sandboxConfig,
                     ...(branchMaxToolTurns !== undefined ? { maxToolTurns: branchMaxToolTurns } : {}),
                     ...(options.infiniteSessions ? { infiniteSessions: options.infiniteSessions } : {}),
                     agent: { ...branchAgent, reasoning_effort: branchEffort },
@@ -2868,7 +3046,7 @@ export class WorkflowEngine {
                   signal?: AbortSignal;
                 }) => {
                   options.signal?.throwIfAborted();
-                  const signal = runtimeReq.signal ?? options.signal;
+                  const signal = runtimeReq.signal ? AbortSignal.any([runtimeReq.signal, stageSignal]) : stageSignal;
                   signal?.throwIfAborted();
                   if (options.autoApprove || !options.userInputHandler) {
                     throw new Error(
@@ -2952,6 +3130,62 @@ export class WorkflowEngine {
                 }
               : undefined;
 
+            // Validação de confiança para custom_tools e mcp_servers locais antes de iniciar a sessão do agente.
+            secrets.collect(loadedMcpServers, loadedCustomTools.flatMap(tool => tool.env));
+            let localTrustFailure: string | undefined;
+            for (const tool of loadedCustomTools) {
+              const displayToolCmd = tool.script
+                ? [tool.script, ...tool.args].join(" ")
+                : [...(tool.command ?? []), ...tool.args].join(" ");
+              const safeToolCmd = sanitizePermissionText(displayToolCmd, secrets.redact);
+              const toolTrust = await checkLocalTrust({
+                category: "custom-tool",
+                source: "devx",
+                target: tool.id,
+                matchCandidates: [
+                  tool.id,
+                  `tool:${tool.id}`,
+                  ...(tool.script ? [tool.script] : []),
+                  ...(tool.command?.[0] ? [tool.command[0]] : []),
+                  displayToolCmd,
+                ],
+                summary: `Autorizar ferramenta customizada "${tool.id}" (${safeToolCmd})`,
+                sessionRuleKey: JSON.stringify(["custom-tool", tool, customToolScriptRoots[tool.id]]),
+                sessionRuleLabel: `ferramenta customizada "${tool.id}"`,
+                details: [
+                  ...(tool.env.length > 0 ? [`Variáveis permitidas (nomes): ${tool.env.join(", ")}`] : []),
+                ],
+              });
+              if (!toolTrust.ok) {
+                localTrustFailure = toolTrust.error;
+                break;
+              }
+            }
+            if (!localTrustFailure) {
+              for (const [serverId, serverDef] of Object.entries(loadedMcpServers)) {
+                const detail = "url" in serverDef
+                  ? `URL: ${sanitizePermissionText(serverDef.url, secrets.redact)}`
+                  : `Comando: ${sanitizePermissionText([serverDef.command, ...serverDef.args].join(" "), secrets.redact)}`;
+                const mcpTrust = await checkLocalTrust({
+                  category: "mcp",
+                  source: "devx",
+                  target: serverId,
+                  matchCandidates: [serverId, `${serverId}/*`],
+                  summary: `Conectar servidor MCP "${serverId}"`,
+                  sessionRuleKey: JSON.stringify(["mcp", serverId, serverDef]),
+                  sessionRuleLabel: `servidor MCP "${serverId}"`,
+                  details: [detail],
+                });
+                if (!mcpTrust.ok) {
+                  localTrustFailure = mcpTrust.error;
+                  break;
+                }
+              }
+            }
+
+            if (localTrustFailure) {
+              runtimeResponse = { status: "failed", output: "", invokedSkills: [], error: localTrustFailure };
+            } else {
             const effectiveMaxToolTurns = stage.max_tool_turns ?? primaryAgent.max_tool_turns;
             let resumeSessionId: string | undefined;
             if (stage.reuse_session) {
@@ -2974,6 +3208,8 @@ export class WorkflowEngine {
                   mcpServers: loadedMcpServers,
                   askUser: Boolean(stage.ask_user),
                   tools: primaryAgent.tools ?? null,
+                  permissions: shared.permissionPolicy,
+                  sandboxConfig: shared.sandboxConfig,
                 }),
               );
               if (existingHandle?.stageKey === reusableSessionKey &&
@@ -2981,6 +3217,77 @@ export class WorkflowEngine {
                 resumeSessionId = existingHandle.sessionId;
               }
             }
+
+            const sdkPermissionHandler = createSdkPermissionHandler({
+              policy: shared.permissionPolicy,
+              memory: shared.permissionMemory,
+              context: {
+                workflowId: workflow.id,
+                stageId: stage.id,
+                stageTitle: displayTitle,
+                agentId: stageAgentLabel,
+                attempt,
+                scope: stageScope,
+              },
+              interactive: shared.interactivePermissions,
+              handler: options.permissionHandler,
+              signal: stageSignal,
+              redact: secrets.redact,
+              onPromptRequested: (request) => {
+                this.emit({
+                  type: "permission.requested",
+                  timestamp: new Date().toISOString(),
+                  ...stageScope,
+                  request,
+                });
+              },
+              onDecisionRecorded: recordPermissionDecision,
+              onAbortRequested: () => {
+                permissionAborted = true;
+                permissionController.abort();
+              },
+            });
+
+            const onShellAuthenticationRequest = async (runtimeReq: {
+              requestId: string;
+              program: string;
+              prompt: string;
+              inputKind: "secret" | "text" | "confirm";
+              command: string;
+              cwd: string;
+              signal?: AbortSignal;
+            }) => {
+              if (options.autoApprove || !options.shellAuthHandler) {
+                return { action: "cancel" as const };
+              }
+              const signal = runtimeReq.signal ? AbortSignal.any([runtimeReq.signal, stageSignal]) : stageSignal;
+              if (signal?.aborted) {
+                return { action: "cancel" as const };
+              }
+              const shellReq: ShellAuthRequest = {
+                id: `auth-${randomUUID().slice(0, 8)}`,
+                requestId: runtimeReq.requestId,
+                workflowId: workflow.id,
+                stageId: stage.id,
+                stageTitle: displayTitle,
+                agentId: stageAgentLabel,
+                attempt,
+                ...stageScope,
+                program: sanitizePermissionText(runtimeReq.program, secrets.redact),
+                prompt: sanitizePermissionText(runtimeReq.prompt, secrets.redact),
+                inputKind: runtimeReq.inputKind,
+                command: sanitizePermissionText(runtimeReq.command, secrets.redact),
+                cwd: sanitizePermissionText(runtimeReq.cwd, secrets.redact),
+              };
+              try {
+                const res = await options.shellAuthHandler(shellReq, signal);
+                if (signal?.aborted) return { action: "cancel" as const };
+                if (res.action === "accept" && runtimeReq.inputKind !== "confirm") secrets.add(res.value);
+                return res;
+              } catch {
+                return { action: "cancel" as const };
+              }
+            };
 
             options.signal?.throwIfAborted();
             const steeringKey = `${shared.runId}:${stageCallPath ?? `${stage.id}#${attempt}`}:${randomUUID().slice(0, 8)}`;
@@ -2991,7 +3298,7 @@ export class WorkflowEngine {
                 : undefined;
             try {
               runtimeResponse = await this.runtime.executeStage({
-                signal: options.signal,
+                signal: stageSignal,
                 workflowId: workflow.id,
                 stageId: stage.id,
                 attempt,
@@ -3002,6 +3309,12 @@ export class WorkflowEngine {
                 verdictSpec: stageVerdictSpec,
                 askUser: stage.ask_user || undefined,
                 onUserInputRequest,
+                onShellAuthenticationRequest,
+                permissionHandler: sdkPermissionHandler,
+                permissionPolicy: options.permissions,
+                sandboxConfig: shared.sandboxConfig,
+                interactiveHumanWait:
+                  shared.interactivePermissions || Boolean(options.shellAuthHandler && !options.autoApprove),
                 steeringKey,
                 ...(effectiveMaxToolTurns !== undefined ? { maxToolTurns: effectiveMaxToolTurns } : {}),
                 ...(options.infiniteSessions ? { infiniteSessions: options.infiniteSessions } : {}),
@@ -3029,10 +3342,18 @@ export class WorkflowEngine {
                     rootState.usage = accumulateUsage(rootState.usage ?? createEmptyUsageMetrics(), event);
                   }
                   const scoped = isRoot ? event : ({ ...event, ...stageScope } as HarnessEvent);
-                  this.emit(scoped);
+                  this.emit(secrets.payload(scoped));
                 },
               });
+              runtimeResponse = secrets.payload(runtimeResponse);
+            } catch (error) {
+              if (!permissionAborted) {
+                if (secrets.active) throw new Error(secrets.redact(error instanceof Error ? error.message : String(error)));
+                throw error;
+              }
+              runtimeResponse = { status: "failed", output: "", invokedSkills: [], error: "Execução abortada pelo usuário." };
             } finally {
+              permissionController.abort();
               if (this.activeSteeringTarget?.key === steeringKey) {
                 const target = this.activeSteeringTarget;
                 this.activeSteeringTarget = undefined;
@@ -3051,9 +3372,14 @@ export class WorkflowEngine {
             if (stageUserInputs.length > 0 && !runtimeResponse.userInputs) {
               runtimeResponse = { ...runtimeResponse, userInputs: [...stageUserInputs] };
             }
+            }
           }
         }
 
+        if (permissionAborted) {
+          childAborted = true;
+          terminalFailure = true;
+        }
         if (runtimeResponse.userInputFailure === "cancelled") childAborted = true;
         if (runtimeResponse.userInputFailure) terminalFailure = true;
         if (!childAborted) options.signal?.throwIfAborted();
@@ -3595,6 +3921,16 @@ export class WorkflowEngine {
           }
         }
 
+        if (permissionAborted) {
+          terminalFailure = true;
+          frameStatus = "aborted";
+          stageStatuses[stage.id] = "failed";
+          stageResult.status = "aborted";
+          stageResults.push(stageResult);
+          this.emit({ type: "stage.completed", timestamp: new Date().toISOString(), ...stageScope, result: stageResult });
+          break;
+        }
+
         // Handle failure transitions (on_fail jump or retry)
         if (effectiveStatus === "failed") {
           const limit = checkBudgetExceeded(shared);
@@ -3890,6 +4226,12 @@ interface SharedRunContext {
   options: WorkflowRunOptions;
   sandboxCtx: SandboxContext;
   approvalHandler: HumanApprovalHandler;
+  permissionPolicy: ResolvedPermissionPolicy;
+  permissionMemory: PermissionSessionMemory;
+  secrets: SecretFilter;
+  sandboxConfig: RuntimeSandboxConfig;
+  interactivePermissions: boolean;
+  enforceLocalTrust: boolean;
   seenUsageIds: Set<string>;
   forEachCheckpoints: Map<string, ForEachStageCheckpoint>;
   reusableSessions: Map<string, ReusableSessionEntry>;

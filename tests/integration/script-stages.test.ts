@@ -102,6 +102,7 @@ inject = "path"
         });
 
         const state = await engine.run({
+          permissions: { mode: "approve-all" },
           task: "Rodar pipeline determinístico",
           workflowId: "script-only",
           workingDirectory: tmpDir,
@@ -115,7 +116,7 @@ inject = "path"
         expect(runtime.calls).toHaveLength(0);
 
         const ctxOnDisk = await readFile(path.join(state.artifactsDir!, "ctx.md"), "utf8");
-        expect(ctxOnDisk).toContain("Token: ok-token");
+        expect(ctxOnDisk).toContain("Token: [oculto]");
         expect(ctxOnDisk).toContain("Secret: not-leaked");
         // Stage `verify` had no outputs/artifact_key -> does NOT pollute state.artifacts!
         expect(state.artifacts["verify"]).toBeUndefined();
@@ -193,6 +194,7 @@ max_attempts = 3
       });
 
       const state = await engine.run({
+        permissions: { mode: "approve-all" },
         task: "Criar marcador",
         workflowId: "hybrid",
         workingDirectory: tmpDir,

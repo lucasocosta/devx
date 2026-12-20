@@ -1,6 +1,5 @@
 import {
   CopilotClient,
-  approveAll,
   defineTool,
   type CopilotClientOptions,
   type CreateSessionOptions,
@@ -8,18 +7,27 @@ import {
   type MCPServerConfig,
   type PermissionHandler,
   type ResumeSessionOptions,
+  type SandboxConfig,
   type SessionEvent,
+  type ShellAuthenticationHandler as SdkShellAuthenticationHandler,
   type Tool,
   type ToolExposure,
+  type ToolInvocation,
   type ToolResultObject,
   type UserInputHandler as SdkUserInputHandler,
 } from "@microsoft/copilot-sdk";
 import {
-  MCP_ENV_PLACEHOLDER,
   READ_ONLY_BUILTIN_TOOLS,
   type AgentDefinition,
   type ToolDefinition,
 } from "../core/schemas.js";
+import {
+  createSdkPermissionHandler,
+  PermissionSessionMemory,
+  SecretFilter,
+  describeSdkPermissionRequest,
+  resolvePermissionPolicy,
+} from "../core/permissions.js";
 import { extractLegacyStatus } from "../core/verdict.js";
 import { resolveMcpServerForSdk } from "../core/mcp-registry.js";
 import { LocalScriptExecutor, type ScriptExecutor } from "../core/script-executor.js";
@@ -91,6 +99,7 @@ export interface CopilotScriptToolContext {
   agentId: string;
   exposure: ToolExposure;
   scriptExecutor: ScriptExecutor;
+  authorize?: (invocation: ToolInvocation) => Promise<boolean>;
   signal?: AbortSignal;
 }
 
@@ -122,6 +131,10 @@ export function createCopilotScriptTool(
       }
 
       const signal = combineAbortSignals(ctx.signal, invocation?.signal);
+      if (!signal?.aborted && ctx.authorize && !await ctx.authorize(invocation)) {
+        const message = `Permissão negada para a ferramenta "${tool.id}".`;
+        return { resultType: "failure", textResultForLlm: message, error: message };
+      }
       if (signal?.aborted) {
         return {
           resultType: "failure",
@@ -151,8 +164,10 @@ export function createCopilotScriptTool(
       });
 
       reportProgress(`Executando tool "${tool.id}"...`);
+      const secrets = new SecretFilter();
+      secrets.collect({}, tool.env);
       try {
-        const res = await ctx.scriptExecutor.execute({
+        const res = secrets.payload(await ctx.scriptExecutor.execute({
           label: `tool:${tool.id}`,
           command: tool.command,
           script: tool.script,
@@ -169,7 +184,7 @@ export function createCopilotScriptTool(
             DEVX_AGENT_ID: effectiveAgentId,
           },
           signal,
-        });
+        }));
 
         if (res.timedOut) {
           reportProgress(`Tool "${tool.id}" excedeu o tempo limite.`);
@@ -209,7 +224,7 @@ export function createCopilotScriptTool(
         return out || "ok";
       } catch (err) {
         reportProgress(`Tool "${tool.id}" falhou.`);
-        const message = err instanceof Error ? err.message : String(err);
+        const message = secrets.redact(err instanceof Error ? err.message : String(err));
         return {
           resultType: "failure",
           textResultForLlm: `Erro ao executar tool "${tool.id}": ${message}`,
@@ -268,6 +283,9 @@ export function buildCopilotSessionOptions(
     }
   }
 
+  // The SDK may invoke a tool without a prior permission callback. Consume
+  // approvals only for the matching call, otherwise authorize at execution.
+  const approvedToolCalls = new Map<string, string>();
   let toolDefs: Tool<unknown>[] | undefined;
   if (customTools.length > 0) {
     const customToolIds = customTools.map((t) => t.id);
@@ -286,6 +304,17 @@ export function buildCopilotSessionOptions(
         agentId: request.agent.id,
         exposure,
         scriptExecutor: executor,
+        authorize: async invocation => {
+          const id = invocation?.toolCallId;
+          if (id && approvedToolCalls.get(id) === tool.id) {
+            approvedToolCalls.delete(id);
+            return true;
+          }
+          const decision = await effectivePermissionHandler({
+            kind: "custom-tool", toolName: tool.id, toolDescription: tool.description,
+          }, { sessionId: invocation?.sessionId ?? "" });
+          return (decision.kind === "attributed" ? decision.result : decision).kind === "approved";
+        },
         signal: request.signal,
       }),
     );
@@ -348,14 +377,68 @@ export function buildCopilotSessionOptions(
     };
   }
 
+  let sdkShellAuthHandler: SdkShellAuthenticationHandler | undefined;
+  if (!readOnlyStrict && request.onShellAuthenticationRequest) {
+    const callback = request.onShellAuthenticationRequest;
+    sdkShellAuthHandler = async (sdkReq, invocation) => {
+      if (invocation.signal.aborted || request.signal?.aborted) return { action: "cancel" };
+      try {
+        const answer = await callback({
+          requestId: sdkReq.requestId,
+          program: sdkReq.program,
+          prompt: sdkReq.prompt,
+          inputKind: sdkReq.inputKind,
+          command: sdkReq.command,
+          cwd: sdkReq.cwd,
+          signal: combineAbortSignals(invocation.signal, request.signal),
+        });
+        if (invocation.signal.aborted || request.signal?.aborted ||
+            (sdkReq.inputKind === "confirm" && answer.action === "accept" && answer.value !== "yes")) {
+          return { action: "cancel" };
+        }
+        return answer;
+      } catch {
+        return { action: "cancel" };
+      }
+    };
+  }
+
+  const fallbackPolicyHandler = createSdkPermissionHandler({
+    policy: resolvePermissionPolicy(
+      request.permissionPolicy,
+      request.sandbox.workingDirectory,
+      "ask",
+    ),
+    memory: new PermissionSessionMemory(),
+    context: {
+      workflowId: request.workflowId,
+      stageId: request.stageId,
+      stageTitle: request.stageId,
+      agentId: request.agent.id,
+      attempt: request.attempt,
+    },
+    interactive: false,
+  });
+
   const effectivePermissionHandler: PermissionHandler = readOnlyStrict
-    ? (permReq) => {
-        if (permReq.kind === "read") {
-          return { kind: "approved" };
+    ? (permReq, invocation) => {
+        if (permReq.kind !== "read" || !permReq.path) return { kind: "denied-by-rules", rules: [] };
+        const descriptor = describeSdkPermissionRequest(permReq, invocation, request.sandbox.workingDirectory);
+        if (descriptor.withinWorkspaceRead && !descriptor.managedApprovalRequired) {
+          return fallbackPolicyHandler(permReq, invocation);
         }
         return { kind: "denied-by-rules", rules: [] };
       }
-    : (options.permissionHandler ?? approveAll);
+    : (request.permissionHandler ?? options.permissionHandler ?? fallbackPolicyHandler);
+
+  const sdkSandboxConfig: SandboxConfig | undefined =
+    request.sandboxConfig && request.sandboxConfig.mode !== "off"
+      ? {
+          enabled: true,
+          addCurrentWorkingDirectory: true,
+          sandboxMcpServers: request.sandboxConfig.sandboxMcpServers,
+        }
+      : undefined;
 
   const readOnlyToolSet = readOnlyAllowedTools
     ? new Set([...readOnlyAllowedTools, ...(request.optionalSkillIds.length > 0 ? ["skill"] : [])])
@@ -415,7 +498,18 @@ export function buildCopilotSessionOptions(
       provider: request.skillProvider,
     },
     permissions: {
-      onRequest: effectivePermissionHandler,
+      mode: "manual",
+      onRequest: async (permission, invocation) => {
+        const decision = await effectivePermissionHandler(permission, invocation);
+        if (permission.kind === "custom-tool" && permission.toolCallId) {
+          approvedToolCalls.delete(permission.toolCallId);
+          if ((decision.kind === "attributed" ? decision.result : decision).kind === "approved") {
+            approvedToolCalls.set(permission.toolCallId, permission.toolName);
+          }
+        }
+        return decision;
+      },
+      ...(sdkSandboxConfig ? { sandbox: sdkSandboxConfig } : {}),
     },
     ...(readOnlyToolSet
       ? {
@@ -429,23 +523,36 @@ export function buildCopilotSessionOptions(
             },
           },
         }
-      : sdkUserInputHandler
-        ? {
-            hooks: {
-              handlers: {
-                onPreToolUse(input, invocation) {
-                  if (input.toolName === "ask_user" && (input.agentId || input.parentAgentId || input.sessionId !== invocation.sessionId)) {
-                    return { permissionDecision: "deny" };
-                  }
+      : {
+          ...(sdkUserInputHandler
+            ? {
+                hooks: {
+                  handlers: {
+                    onPreToolUse(input, invocation) {
+                      if (input.toolName === "ask_user" && (input.agentId || input.parentAgentId || input.sessionId !== invocation.sessionId)) {
+                        return { permissionDecision: "deny" };
+                      }
+                    },
+                  },
                 },
-              },
-            },
-            interaction: {
-              askUserVariant: "legacy" as const,
-              onUserInputRequest: sdkUserInputHandler,
-            },
-          }
-        : {}),
+              }
+            : {}),
+          ...(sdkUserInputHandler || sdkShellAuthHandler
+            ? {
+                interaction: {
+                  ...(sdkUserInputHandler
+                    ? {
+                        askUserVariant: "legacy" as const,
+                        onUserInputRequest: sdkUserInputHandler,
+                      }
+                    : {}),
+                  ...(sdkShellAuthHandler
+                    ? { onShellAuthenticationRequest: sdkShellAuthHandler }
+                    : {}),
+                },
+              }
+            : {}),
+        }),
     systemMessage: {
       mode: "append",
       content: [
@@ -650,6 +757,11 @@ export class CopilotSdkRuntime implements AgentRuntime {
       }
     };
 
+    // O SDK pode repetir URLs, argumentos ou cabeçalhos em diagnósticos.
+    const secrets = new SecretFilter();
+    secrets.collect(request.mcpServers, request.customTools?.flatMap(tool => tool.env));
+    const { redact } = secrets;
+
     const wrappedUserInput = request.askUser && request.onUserInputRequest
       ? async (userReq: Parameters<NonNullable<StageRunRequest["onUserInputRequest"]>>[0]) => {
           const signal = toolsController.signal;
@@ -681,24 +793,97 @@ export class CopilotSdkRuntime implements AgentRuntime {
         }
       : request.onUserInputRequest;
 
+    const wrappedShellAuth = !request.readOnlyStrict && request.onShellAuthenticationRequest
+      ? async (shellReq: Parameters<NonNullable<StageRunRequest["onShellAuthenticationRequest"]>>[0]) => {
+          const signal = combineAbortSignals(toolsController.signal, shellReq.signal)!;
+          if (signal?.aborted) {
+            return { action: "cancel" as const };
+          }
+          if (++waiting === 1) pauseActiveForHuman();
+          let cancel!: () => void;
+          const cancelled = new Promise<{ action: "cancel" }>(resolve => {
+            cancel = () => resolve({ action: "cancel" });
+            signal.addEventListener("abort", cancel, { once: true });
+          });
+          try {
+            const response = await Promise.race([
+              cancelled,
+              request.onShellAuthenticationRequest!({
+                ...shellReq,
+                program: redact(shellReq.program),
+                cwd: redact(shellReq.cwd),
+                prompt: redact(shellReq.prompt),
+                command: redact(shellReq.command),
+                signal,
+              }),
+              interrupted,
+            ]);
+            if (signal?.aborted) {
+              return { action: "cancel" as const };
+            }
+            if (response.action === "accept" && shellReq.inputKind !== "confirm") secrets.add(response.value);
+            return response;
+          } catch {
+            return { action: "cancel" as const };
+          } finally {
+            signal.removeEventListener("abort", cancel);
+            if (--waiting === 0 && !toolsController.signal.aborted) resumeActiveAfterHuman();
+          }
+        }
+      : undefined;
+
+    const wrappedPermissionHandler: PermissionHandler | undefined =
+      !request.readOnlyStrict && request.permissionHandler
+        ? async (permReq, invocation) => {
+            const signal = toolsController.signal;
+            if (signal.aborted) {
+              return { kind: "denied-no-approval-rule-and-could-not-request-from-user" };
+            }
+            if (++waiting === 1) pauseActiveForHuman();
+            try {
+              return await Promise.race([
+                Promise.resolve(request.permissionHandler!(permReq, invocation)),
+                interrupted,
+              ]);
+            } catch {
+              return { kind: "denied-interactively-by-user" };
+            } finally {
+              if (--waiting === 0 && !signal.aborted) resumeActiveAfterHuman();
+            }
+          }
+        : undefined;
+
     const sessionOptions = buildCopilotSessionOptions({
       ...request,
       onUserInputRequest: wrappedUserInput,
+      onShellAuthenticationRequest: wrappedShellAuth,
+      permissionHandler: wrappedPermissionHandler ?? request.permissionHandler,
       signal: combineAbortSignals(request.signal, toolsController.signal),
     }, {
       defaultModel: this.options.defaultModel,
       permissionHandler: this.options.permissionHandler,
     });
 
-    // O SDK pode repetir URLs, argumentos ou cabeçalhos em diagnósticos.
-    const secrets = new Set<string>();
-    for (const match of JSON.stringify(request.mcpServers ?? {}).matchAll(MCP_ENV_PLACEHOLDER)) {
-      const value = process.env[match[1]!];
-      if (value) secrets.add(value);
-    }
-    const values = [...secrets].sort((a, b) => b.length - a.length);
-    const redact = (message: string) =>
-      values.reduce((text, secret) => text.replaceAll(secret, "[oculto]"), message);
+    const sandboxMode = request.sandboxConfig?.mode ?? "off";
+    const isSandboxError = (err: unknown): boolean => {
+      const msg = err instanceof Error ? err.message : String(err);
+      return /\b(sandbox(?:Config)?|seatbelt|bubblewrap|bwrap|appcontainer)\b/i.test(msg);
+    };
+    const isTransportOrAuthError = (msg: string) =>
+      /auth|credential|token|network|timeout|timed out|econn|enotfound|eai_again|proxy|tls|certificate|https?:|\b(?:401|403|5\d\d)\b/i.test(msg);
+    const sandboxUnavailable = (msg: string) => {
+      if (isTransportOrAuthError(msg)) return false;
+      return /\b(?:sandbox(?:Config)?|seatbelt|bubblewrap|bwrap|appcontainer)\b(?: (?:is|currently|native|bubblewrap|bwrap|seatbelt|appcontainer))* (?:unsupported|unavailable|not (?:supported|available|installed|found)|missing)\b/i.test(msg);
+    };
+    const stripSandbox = (opts: CreateSessionOptions): CreateSessionOptions => {
+      if (!opts.permissions?.sandbox) return opts;
+      const { sandbox: _omitSandbox, ...restPermissions } = opts.permissions;
+      return {
+        ...opts,
+        permissions: restPermissions,
+      };
+    };
+
     let sessionMode: StageRunResponse["sessionMode"] = "fresh";
     let sessionFallbackReason: string | undefined;
 
@@ -719,19 +904,53 @@ export class CopilotSdkRuntime implements AgentRuntime {
         activeSession = await client.resumeSession(request.resumeSessionId, resumeOptions);
         sessionMode = "resumed";
       } catch (resumeErr: unknown) {
-        sessionMode = "resumed_fallback";
         const rawReason = resumeErr instanceof Error ? resumeErr.message : String(resumeErr);
-        sessionFallbackReason = redact(rawReason).replaceAll(request.resumeSessionId, "[sessão]");
+        const safeReason = redact(rawReason).replaceAll(request.resumeSessionId, "[sessão]");
+        if (isTransportOrAuthError(rawReason) ||
+            (sandboxMode === "auto" && isSandboxError(resumeErr) && !sandboxUnavailable(rawReason))) {
+          throw new Error(safeReason);
+        }
+        if (sandboxMode === "required" && isSandboxError(resumeErr)) {
+          throw new Error(
+            `Sandbox obrigatório (--sandbox required) rejeitado ao retomar sessão: ${safeReason}`,
+          );
+        }
+        sessionMode = "resumed_fallback";
+        sessionFallbackReason = safeReason;
       }
     }
 
     if (!activeSession) request.signal?.throwIfAborted();
-    const session =
-      activeSession ??
-      (await client.createSession(sessionOptions).catch((error: unknown) => {
-        if (!values.length) throw error;
-        throw new Error(redact(error instanceof Error ? error.message : String(error)));
-      }));
+    const createWithSandboxHandling = async () => {
+      try {
+        return await client.createSession(sessionOptions);
+      } catch (error: unknown) {
+        const rawMsg = error instanceof Error ? error.message : String(error);
+        const safeMsg = secrets.active ? redact(rawMsg) : rawMsg;
+        if (sandboxMode === "required" && isSandboxError(error) && !isTransportOrAuthError(rawMsg)) {
+          throw new Error(
+            `Sandbox obrigatório (--sandbox required) indisponível ou rejeitado pela política: ${safeMsg}`,
+          );
+        }
+        if (sandboxMode === "auto" && sessionOptions.permissions?.sandbox && sandboxUnavailable(rawMsg)) {
+          request.emit({
+            type: "runtime.warning",
+            timestamp: new Date().toISOString(),
+            stageId: request.stageId,
+            code: "sandbox_fallback",
+            message: `Sandbox nativo indisponível nesta plataforma/runtime (${safeMsg}); prosseguindo sem sandbox (--sandbox auto).`,
+          });
+          request.signal?.throwIfAborted();
+          return await client.createSession(stripSandbox(sessionOptions)).catch((fallbackErr: unknown) => {
+            if (!secrets.active) throw fallbackErr;
+            throw new Error(redact(fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)));
+          });
+        }
+        if (!secrets.active) throw error;
+        throw new Error(safeMsg);
+      }
+    };
+    const session = activeSession ?? (await createWithSandboxHandling());
     activeSession = session;
     const invokedSkills = new Set<string>(request.requiredSkills.map((s) => s.metadata.name));
     const toolStarts = new Map<string, { name: string; startedAtMs: number }>();
@@ -741,6 +960,12 @@ export class CopilotSdkRuntime implements AgentRuntime {
 
     const onEvent = (event: SessionEvent) => {
       if (toolsController.signal.aborted) return;
+      // Deltas may split a secret across chunks. Only publish complete messages in this case.
+      if (secrets.active && event.type === "assistant.message_delta") {
+        if (!event.agentId) streamedOutput += event.data.deltaContent;
+        return;
+      }
+      event = secrets.payload(event);
       const now = event.timestamp || new Date().toISOString();
       switch (event.type) {
         case "assistant.message_delta": {
@@ -948,8 +1173,12 @@ export class CopilotSdkRuntime implements AgentRuntime {
       }
     };
 
+    const hasHumanWait = Boolean(
+      (request.askUser && request.onUserInputRequest) ||
+      (request.interactiveHumanWait ?? Boolean(request.onShellAuthenticationRequest || request.permissionHandler)),
+    );
     const timeoutMs = activeTimeoutMs;
-    const sdkTimeoutMs = request.askUser && request.onUserInputRequest
+    const sdkTimeoutMs = hasHumanWait
       ? Math.min(2_147_483_647, activeTimeoutMs + humanWaitBudgetMs)
       : activeTimeoutMs;
     let unsubscribe: (() => void) | undefined;
@@ -958,9 +1187,12 @@ export class CopilotSdkRuntime implements AgentRuntime {
     let result: StageRunResponse;
     let sessionDetached = false;
     try {
+      if (session.permissionModeResult && session.permissionModeResult.mode !== "manual") {
+        throw new Error("O SDK não aplicou o modo manual de permissões. Execução bloqueada.");
+      }
       unsubscribe = session.on(onEvent);
       request.signal?.throwIfAborted();
-      if (request.askUser && request.onUserInputRequest) {
+      if (hasHumanWait) {
         startActiveTimer();
       }
       if (request.steeringKey) {
@@ -977,7 +1209,7 @@ export class CopilotSdkRuntime implements AgentRuntime {
         throw new Error("Sessão encerrada durante ask_user.");
       }
       toolsController.signal.throwIfAborted();
-      const finalContent = response?.data.content ?? streamedOutput;
+      const finalContent = redact(response?.data.content ?? streamedOutput);
 
       if (sessionError || !finalContent.trim()) {
         result = {
@@ -1001,7 +1233,7 @@ export class CopilotSdkRuntime implements AgentRuntime {
       if (timedOut || waiting) interrupt(err);
       result = {
         status: "failed",
-        output: streamedOutput,
+        output: redact(streamedOutput),
         invokedSkills: Array.from(invokedSkills),
         ...(inputFailure ? { userInputFailure: inputFailure } : {}),
         error: humanTimedOut

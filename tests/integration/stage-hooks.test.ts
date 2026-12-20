@@ -83,6 +83,7 @@ script = ".devx/scripts/validate-spec.mjs"
       });
 
       const state = await engine.run({
+        permissions: { mode: "approve-all" },
         task: "Testar hook after",
         workflowId: "validated-spec",
         workingDirectory: tmpDir,
@@ -155,6 +156,7 @@ script = ".devx/scripts/precheck.mjs"
       });
 
       const state = await engine.run({
+        permissions: { mode: "approve-all" },
         task: "Testar before",
         modelOverride: "test",
         reasoningEffortOverride: "high",
