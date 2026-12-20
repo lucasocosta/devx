@@ -10,6 +10,7 @@ import type { WorkflowEngine, WorkflowRunOptions } from "../core/workflow-engine
 import {
   buildResumePlan,
   computeResumePoint,
+  normalizeWorkingDirectory,
   type SessionRecord,
   type SessionStore,
 } from "../core/session-store.js";
@@ -1302,7 +1303,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
 
   const resumeHistoricalSession = useCallback(
     async (session: SessionRecord) => {
-      if (path.resolve(session.workingDirectory) !== path.resolve(runOptions.workingDirectory)) {
+      if (normalizeWorkingDirectory(session.workingDirectory) !== normalizeWorkingDirectory(runOptions.workingDirectory)) {
         throw new Error(`Outro projeto. Use devx resume ${session.runId} no terminal.`);
       }
       const plan = await buildResumePlan(session, { workingDirectory: runOptions.workingDirectory, homeDir: sessionStore?.homeDir });

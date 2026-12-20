@@ -1,12 +1,11 @@
 import { jsxs as _jsxs, jsx as _jsx, Fragment as _Fragment } from "react/jsx-runtime";
 import { GitWorktreeSandbox, sanitizeTerminalDiffText } from "../sandbox/git-worktree-sandbox.js";
-import path from "node:path";
 import { statusLabels, decisionLabels, optionalDecisionLabels } from "../core/labels.js";
 import { accumulateUsage, createEmptyUsageMetrics, formatAiCreditsBadge } from "../core/usage.js";
 import { useCallback, useEffect, useMemo, useLayoutEffect, useRef, useState } from "react";
 import stringWidth from "string-width";
 import { Box, Text, useApp, useInput, useStdout } from "ink";
-import { buildResumePlan, computeResumePoint, } from "../core/session-store.js";
+import { buildResumePlan, computeResumePoint, normalizeWorkingDirectory, } from "../core/session-store.js";
 import { classifyTaskComplexity } from "../core/workflow-registry.js";
 import { FALLBACK_COPILOT_MODELS } from "../runtime/copilot-runtime.js";
 import { feedLayout, frameHeight, eraseLast, useTerminalSize } from "./input.js";
@@ -1030,7 +1029,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         setMode("finished");
     }, []);
     const resumeHistoricalSession = useCallback(async (session) => {
-        if (path.resolve(session.workingDirectory) !== path.resolve(runOptions.workingDirectory)) {
+        if (normalizeWorkingDirectory(session.workingDirectory) !== normalizeWorkingDirectory(runOptions.workingDirectory)) {
             throw new Error(`Outro projeto. Use devx resume ${session.runId} no terminal.`);
         }
         const plan = await buildResumePlan(session, { workingDirectory: runOptions.workingDirectory, homeDir: sessionStore?.homeDir });

@@ -1,5 +1,6 @@
 import { redactSecrets, redactSecretsInPayload } from "./redact.js";
 import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { constants, lstat, mkdir, open, readdir, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -542,8 +543,13 @@ export function isSimulatedRuntime(runtimeName: string): boolean {
   );
 }
 
-function normalizeWorkingDirectory(dir: string): string {
-  return path.resolve(dir);
+export function normalizeWorkingDirectory(dir: string): string {
+  const resolved = path.resolve(dir);
+  try {
+    return realpathSync.native(resolved);
+  } catch {
+    return resolved;
+  }
 }
 
 function parseTimestampMs(iso?: string): number {
@@ -673,7 +679,9 @@ export async function buildResumePlan(
   let artifactBaseDir = cwd;
 
   if (session.worktree?.enabled) {
-    if (cwd !== session.worktree.originalRoot || session.workingDirectory !== session.worktree.originalRoot) {
+    const sessionDir = normalizeWorkingDirectory(session.workingDirectory);
+    const originalRoot = normalizeWorkingDirectory(session.worktree.originalRoot);
+    if (cwd !== originalRoot || sessionDir !== originalRoot) {
       throw new Error("Retome a sessão na raiz do repositório original.");
     }
     const validator = new GitWorktreeSandbox({

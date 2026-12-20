@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -344,7 +344,7 @@ prompt_template = "Passo 2"
     // Retoma via buildResumePlan (valida worktree existente!)
     const saved = await store.get(run1.runId);
     expect(saved?.worktree?.status).toBe("active");
-    expect(saved?.workingDirectory).toBe(repo);
+    expect(saved?.workingDirectory).toBe(await realpath(repo));
     expect(saved?.worktree?.pendingTree).toBeTruthy();
     await writeFile(path.join(wtPath, "s2.txt"), "externo");
     await expect(buildResumePlan(saved!, { homeDir })).rejects.toThrow(/inesperadas/);

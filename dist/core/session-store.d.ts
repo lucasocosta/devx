@@ -295,6 +295,7 @@ export interface SessionStoreOptions {
     sessionsDir?: string;
 }
 export declare function isSimulatedRuntime(runtimeName: string): boolean;
+export declare function normalizeWorkingDirectory(dir: string): string;
 export declare function resolveSessionsDir(homeDir?: string): string;
 export declare function computeResumePoint(record: Pick<SessionRecord, "status" | "stages" | "artifactRecords" | "artifacts" | "worktree">): SessionResumePoint | undefined;
 export declare function summarizeSessionRecord(record: SessionRecord): SessionSummary;

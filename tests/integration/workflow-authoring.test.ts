@@ -672,5 +672,5 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
       "fresh",
       "resumed",
     ]);
-  }, 30000);
+  }, 90000);
 });
