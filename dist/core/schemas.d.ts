@@ -406,6 +406,11 @@ export declare const WorkflowStageSchema: z.ZodObject<{
     verdict_field: z.ZodOptional<z.ZodString>;
     on: z.ZodOptional<z.ZodPipe<z.ZodUnknown, z.ZodRecord<z.ZodString, z.ZodString>>>;
     ask_user: z.ZodDefault<z.ZodBoolean>;
+    isolated: z.ZodOptional<z.ZodBoolean>;
+    ask_user_mode: z.ZodOptional<z.ZodEnum<{
+        legacy: "legacy";
+        elicitation: "elicitation";
+    }>>;
     optional: z.ZodDefault<z.ZodBoolean>;
     optional_default: z.ZodOptional<z.ZodEnum<{
         skip: "skip";
@@ -524,6 +529,8 @@ export declare function artifactProducers(stages: WorkflowStageDefinition[], key
     gate_message?: string | undefined;
     verdict_field?: string | undefined;
     on?: Record<string, string> | undefined;
+    isolated?: boolean | undefined;
+    ask_user_mode?: "legacy" | "elicitation" | undefined;
     optional_default?: "skip" | "run" | undefined;
     optional_message?: string | undefined;
     on_fail?: string | undefined;
@@ -687,6 +694,11 @@ export declare const WorkflowDefinitionSchema: z.ZodObject<{
         verdict_field: z.ZodOptional<z.ZodString>;
         on: z.ZodOptional<z.ZodPipe<z.ZodUnknown, z.ZodRecord<z.ZodString, z.ZodString>>>;
         ask_user: z.ZodDefault<z.ZodBoolean>;
+        isolated: z.ZodOptional<z.ZodBoolean>;
+        ask_user_mode: z.ZodOptional<z.ZodEnum<{
+            legacy: "legacy";
+            elicitation: "elicitation";
+        }>>;
         optional: z.ZodDefault<z.ZodBoolean>;
         optional_default: z.ZodOptional<z.ZodEnum<{
             skip: "skip";

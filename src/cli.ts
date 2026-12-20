@@ -9,6 +9,10 @@ import {
   createHarness,
   formatBudgetLimit,
   formatUsageDetails,
+  getArrayEnumOptions,
+  getFieldEnumOptions,
+  resolveRunAttachments,
+  validateElicitationResponse,
   AgentIdSchema,
   ArtifactKeySchema,
   ModelIdSchema,
@@ -36,6 +40,9 @@ import {
   CopilotSdkRuntime,
   MockAgentRuntime,
   type AgentRuntime,
+  type ElicitationFieldValue,
+  type ElicitationRequest,
+  type ElicitationResponse,
   type GateDecision,
   type HumanApprovalRequest,
   type InitialArtifactInput,
@@ -43,6 +50,7 @@ import {
   type PermissionPolicyMode,
   type PermissionPromptRequest,
   type PermissionPromptResponse,
+  type RunAttachment,
   type RuntimeModelInfo,
   type SandboxMode,
   type ShellAuthRequest,
@@ -68,6 +76,7 @@ export interface ParsedCliArgs {
   explicitCwd?: boolean;
   mock: boolean;
   headless: boolean;
+  nonInteractive?: boolean;
   autoApprove: boolean;
   force: boolean;
   all: boolean;
@@ -80,6 +89,7 @@ export interface ParsedCliArgs {
   olderThanDays?: number;
   statusFilter?: WorkflowRunState["status"];
   initialArtifacts?: Record<string, string>;
+  attachSpecs?: string[];
   fromStage?: string;
   includeOptionalStages?: string[];
   skipOptionalStages?: string[];
@@ -154,7 +164,7 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
       break;
     }
     if (token.startsWith("-")) {
-      if (flags.has(token) && !["-a", "--artifact", "--run-optional", "--skip-optional"].includes(token)) {
+      if (flags.has(token) && !["-a", "--artifact", "--attach", "--run-optional", "--skip-optional"].includes(token)) {
         throw new Error(`Opção duplicada: ${token}.`);
       }
       flags.add(token);
@@ -184,6 +194,9 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
       result.explicitCwd = true;
     } else if (token === "--mock") {
       result.mock = true;
+    } else if (token === "--non-interactive") {
+      result.headless = true;
+      result.nonInteractive = true;
     } else if (token === "--headless") {
       result.headless = true;
     } else if (token === "--auto-approve" || token === "-y") {
@@ -228,6 +241,13 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
       result.initialArtifacts ??= {};
       if (Object.hasOwn(result.initialArtifacts, key)) throw new Error(`--artifact duplicado: "${key}".`);
       result.initialArtifacts[key] = filePath;
+    } else if (token === "--attach") {
+      const spec = valueFor().trim();
+      if (!spec) {
+        throw new Error("Valor vazio para --attach. Use --attach <caminho[:inicio-fim]>.");
+      }
+      result.attachSpecs ??= [];
+      result.attachSpecs.push(spec);
     } else if (token === "--from-stage") {
       result.fromStage = valueFor();
       if (!/^[a-z0-9-]+$/.test(result.fromStage)) throw new Error("ID inválido para --from-stage.");
@@ -323,7 +343,7 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
     if (positionals.length > 1) throw new Error(`Uso: devx ${command}`);
   } else {
     for (const flag of ["--workflow", "-w", "--complexity", "-c", "--model", "-m", "--effort", "-e",
-      "--mock", "--headless", "--auto-approve", "-y", "--artifact", "-a", "--from-stage",
+      "--mock", "--headless", "--non-interactive", "--auto-approve", "-y", "--artifact", "-a", "--attach", "--from-stage",
       "--run-optional", "--skip-optional", "--max-credits", "--max-calls",
       "--permissions", "--allow-all", "--sandbox",
       "--no-project-context", "--record", "--replay"]) allowed.add(flag);
@@ -422,10 +442,12 @@ Opções:
   -m, --model <modelo>                 Modelo explícito para a execução atual
       --cwd <dir>                      Diretório alvo do repositório
       --mock                           Usa runtime mock determinístico (sem chamadas LLM)
+      --non-interactive                Executa sem TUI e sem solicitar respostas humanas
       --headless                       Executa sem TUI (saída estruturada em texto)
   -y, --auto-approve                   Aprova etapas automaticamente (CI / scripts)
   -f, --force                          Sobrescreve origem ao instalar workflow com o mesmo ID
   -a, --artifact <chave>=<caminho>     Pré-carrega artefato existente (repetível; ex: -a spec=spec.md)
+      --attach <especificação>         Anexa arquivo, diretório, imagem ou trecho (caminho[:inicio-fim]; repetível)
       --from-stage <etapa>             Inicia o workflow diretamente a partir desta etapa
       --run-optional <etapa>           Executa etapa opcional da raiz sem pré-gate (repetível)
       --skip-optional <etapa>          Pula etapa opcional da raiz (repetível)
@@ -451,7 +473,7 @@ Opções:
 `);
 }
 
-function createApprovalPrompt() {
+export function createApprovalPrompt() {
   let rl: ReturnType<typeof createInterface> | undefined;
   let lines: AsyncIterator<string> | undefined;
   async function read(prompt: string) {
@@ -515,6 +537,205 @@ function createApprovalPrompt() {
       signal?.addEventListener("abort", close, { once: true });
       try {
         return await askUser(request);
+      } finally {
+        signal?.removeEventListener("abort", close);
+      }
+    },
+    async askElicitation(request: ElicitationRequest, signal?: AbortSignal): Promise<ElicitationResponse> {
+      const close = () => rl?.close();
+      signal?.throwIfAborted();
+      signal?.addEventListener("abort", close, { once: true });
+      try {
+        console.log(`\n=== Formulário do agente: ${request.stageTitle} (${request.agentId}) ===`);
+        console.log(request.message);
+        console.log('(Digite "cancel" para cancelar ou "decline" para recusar o formulário)');
+        const requiredSet = new Set(request.requestedSchema.required ?? []);
+        const content: Record<string, ElicitationFieldValue | undefined> = {};
+
+        for (const [key, field] of Object.entries(request.requestedSchema.properties)) {
+          const label = field.title || key;
+          const isRequired = requiredSet.has(key);
+          const enumOpts = getFieldEnumOptions(field);
+          const arrayOpts = getArrayEnumOptions(field);
+
+          if (enumOpts) {
+            console.log(`\n${label}${isRequired ? " *" : ""}${field.description ? ` — ${field.description}` : ""}:`);
+            enumOpts.forEach((opt, idx) => console.log(`  [${idx + 1}] ${opt.label} (${opt.value})`));
+          } else if (arrayOpts) {
+            console.log(`\n${label}${isRequired ? " *" : ""}${field.description ? ` — ${field.description}` : ""} (separe por vírgula):`);
+            arrayOpts.forEach((opt, idx) => console.log(`  [${idx + 1}] ${opt.label} (${opt.value})`));
+          }
+
+          while (true) {
+            const defaultHint =
+              field.type === "boolean"
+                ? typeof field.default === "boolean" ? ` [padrão: ${field.default ? "s" : "n"}]` : " [s/n]"
+                : "default" in field && field.default !== undefined && !Array.isArray(field.default)
+                  ? ` [padrão: ${String(field.default)}]`
+                  : "";
+            const promptLabel = enumOpts
+              ? `Escolha para ${label}${defaultHint}: `
+              : arrayOpts
+                ? `Opções para ${label} (vírgula)${field.default ? ` [padrão: ${field.default}]` : ""}: `
+                : `${label}${isRequired ? " *" : ""}${defaultHint}: `;
+
+            const raw = await read(promptLabel);
+            signal?.throwIfAborted();
+            if (raw === undefined) {
+              throw new Error("Formulário interrompido por fim da entrada ou Ctrl+C.");
+            }
+            const lower = raw.toLowerCase();
+            if (lower === "cancel" || lower === "cancelar") {
+              return { action: "cancel" };
+            }
+            if (lower === "decline" || lower === "recusar") {
+              return { action: "decline" };
+            }
+
+            if (!raw && field.default === undefined && !isRequired) break;
+            const valid = (value: ElicitationFieldValue) => {
+              const result = validateElicitationResponse(
+                { type: "object", properties: { [key]: field }, required: isRequired ? [key] : [] },
+                { action: "accept", content: { [key]: value } },
+              );
+              if (!result.ok) console.log(result.error);
+              return result.ok;
+            };
+            if (field.type === "boolean") {
+              if (!raw && typeof field.default === "boolean") {
+                content[key] = field.default;
+                break;
+              }
+              if (["s", "sim", "y", "yes", "true", "1"].includes(lower)) {
+                content[key] = true;
+                break;
+              }
+              if (["n", "nao", "não", "no", "false", "0"].includes(lower)) {
+                content[key] = false;
+                break;
+              }
+              console.log('Resposta inválida. Informe "s" (sim) ou "n" (não).');
+              continue;
+            }
+
+            if (field.type === "number" || field.type === "integer") {
+              if (!raw) {
+                if (typeof field.default === "number") {
+                  content[key] = field.default;
+                  break;
+                }
+                if (!isRequired) {
+                  content[key] = undefined;
+                  break;
+                }
+                console.log(`O campo "${label}" é obrigatório.`);
+                continue;
+              }
+              const parsedNum = Number(raw.replace(",", "."));
+              if (!Number.isFinite(parsedNum) || (field.type === "integer" && !Number.isInteger(parsedNum))) {
+                console.log(`Valor inválido para "${label}". Informe um número${field.type === "integer" ? " inteiro" : ""}.`);
+                continue;
+              }
+              if (field.minimum !== undefined && parsedNum < field.minimum) {
+                console.log(`O valor deve ser >= ${field.minimum}.`);
+                continue;
+              }
+              if (field.maximum !== undefined && parsedNum > field.maximum) {
+                console.log(`O valor deve ser <= ${field.maximum}.`);
+                continue;
+              }
+              content[key] = parsedNum;
+              break;
+            }
+
+            if (enumOpts) {
+              if (!raw && typeof field.default === "string" && enumOpts.some((o) => o.value === field.default)) {
+                content[key] = field.default;
+                break;
+              }
+              if (!raw && !isRequired) {
+                content[key] = undefined;
+                break;
+              }
+              const num = Number(raw);
+              if (Number.isInteger(num) && num >= 1 && num <= enumOpts.length) {
+                content[key] = enumOpts[num - 1]!.value;
+                break;
+              }
+              const exact = enumOpts.find((o) => o.value === raw || o.label === raw);
+              if (exact) {
+                content[key] = exact.value;
+                break;
+              }
+              console.log(`Opção inválida. Informe um número de 1 a ${enumOpts.length} ou um dos valores listados.`);
+              continue;
+            }
+
+            if (field.type === "array" && arrayOpts) {
+              if (!raw) {
+                if (field.default) {
+                  content[key] = field.default;
+                  break;
+                }
+                console.log(`O campo "${label}" exige ao menos uma opção.`);
+                continue;
+              }
+              const parts = raw.split(",").map((p) => p.trim()).filter(Boolean);
+              const selected: string[] = [];
+              let invalid = false;
+              for (const part of parts) {
+                const num = Number(part);
+                if (Number.isInteger(num) && num >= 1 && num <= arrayOpts.length) {
+                  selected.push(arrayOpts[num - 1]!.value);
+                } else {
+                  const exact = arrayOpts.find((o) => o.value === part || o.label === part);
+                  if (exact) selected.push(exact.value);
+                  else {
+                    invalid = true;
+                    break;
+                  }
+                }
+              }
+              if (invalid) {
+                console.log("Uma ou mais opções são inválidas.");
+                continue;
+              }
+              if (!valid(selected)) continue;
+              content[key] = selected;
+              break;
+            }
+
+            // Plain string
+            if (!raw) {
+              if (typeof field.default === "string" && field.default) {
+                content[key] = field.default;
+                break;
+              }
+              if (!isRequired) {
+                content[key] = undefined;
+                break;
+              }
+              console.log(`O campo obrigatório "${label}" não pode ficar vazio.`);
+              continue;
+            }
+            if (!valid(raw)) continue;
+            content[key] = raw;
+            break;
+          }
+        }
+
+        const validation = validateElicitationResponse(request.requestedSchema, {
+          action: "accept",
+          content,
+        });
+        if (!validation.ok) {
+          console.log(`Formulário inválido: ${validation.error}`);
+          return { action: "cancel" };
+        }
+        return {
+          action: "accept",
+          content: validation.action === "accept" ? validation.content : undefined,
+        };
       } finally {
         signal?.removeEventListener("abort", close);
       }
@@ -958,6 +1179,9 @@ export async function runCli(argv: string[]): Promise<number> {
       );
       return 1;
     }
+    if (session.attachments?.length) {
+      console.log("[retomada] Anexos anteriores não são reenviados. Apenas os novos --attach serão usados.");
+    }
     effectiveCwd = plan.workingDirectory;
     effectiveTask = plan.task;
     effectiveWorkflowId = parsed.workflowId ?? plan.workflowId;
@@ -1244,6 +1468,11 @@ export async function runCli(argv: string[]): Promise<number> {
     return hasErrors ? 1 : 0;
   }
 
+  const resolvedAttachments: RunAttachment[] | undefined = parsed.attachSpecs?.length
+    ? await resolveRunAttachments(parsed.attachSpecs, effectiveCwd)
+    : undefined;
+
+  const inCI = !!process.env.CI && !["0", "false"].includes(process.env.CI);
   if (parsed.command === "tui") {
     await Promise.all([
       harness.workflowRegistry.discover(),
@@ -1253,7 +1482,7 @@ export async function runCli(argv: string[]): Promise<number> {
       harness.mcpRegistry.discover(),
     ]);
 
-    if (parsed.headless || !process.stdout.isTTY || !process.stdin.isTTY) {
+    if (parsed.headless || inCI || !process.stdout.isTTY || !process.stdin.isTTY) {
       printHelp();
       return 0;
     }
@@ -1268,6 +1497,7 @@ export async function runCli(argv: string[]): Promise<number> {
         ...modelOptions,
         ...executionBudgetAndContext,
         initialArtifacts: effectiveInitialArtifacts,
+        ...(resolvedAttachments ? { attachments: resolvedAttachments } : {}),
         fromStage: effectiveFromStage,
         includeOptionalStages: parsed.includeOptionalStages,
         skipOptionalStages: parsed.skipOptionalStages,
@@ -1319,7 +1549,9 @@ export async function runCli(argv: string[]): Promise<number> {
     return 1;
   }
 
-  const useHeadless = parsed.headless || !process.stdout.isTTY || !process.stdin.isTTY;
+  const noForms = parsed.nonInteractive || parsed.autoApprove || !inputStream.isTTY || !outputStream.isTTY ||
+    inCI;
+  const useHeadless = parsed.headless || inCI || !process.stdout.isTTY || !process.stdin.isTTY;
 
   if (useHeadless) {
     if (resumeBanner) {
@@ -1412,6 +1644,7 @@ export async function runCli(argv: string[]): Promise<number> {
       ...modelOptions,
       ...executionBudgetAndContext,
       initialArtifacts: effectiveInitialArtifacts,
+      ...(resolvedAttachments ? { attachments: resolvedAttachments } : {}),
       fromStage: effectiveFromStage,
       includeOptionalStages: parsed.includeOptionalStages,
       skipOptionalStages: parsed.skipOptionalStages,
@@ -1421,11 +1654,12 @@ export async function runCli(argv: string[]): Promise<number> {
       ...resumeContext,
       automaticResume,
       autoApprove: parsed.autoApprove,
-      approvalHandler: parsed.autoApprove ? undefined : approval.ask,
-      userInputHandler: parsed.autoApprove ? undefined : approval.askUser,
-      permissionHandler: parsed.autoApprove || !inputStream.isTTY || !outputStream.isTTY ? undefined : approval.askPermission,
+      approvalHandler: parsed.nonInteractive || parsed.autoApprove ? undefined : approval.ask,
+      userInputHandler: parsed.nonInteractive || parsed.autoApprove ? undefined : approval.askUser,
+      elicitationHandler: noForms ? undefined : approval.askElicitation,
+      permissionHandler: parsed.nonInteractive || parsed.autoApprove || !inputStream.isTTY || !outputStream.isTTY ? undefined : approval.askPermission,
       shellAuthHandler:
-        parsed.autoApprove || !inputStream.isTTY || !outputStream.isTTY
+        parsed.nonInteractive || parsed.autoApprove || !inputStream.isTTY || !outputStream.isTTY
           ? undefined
           : approval.askShellAuth,
     }).finally(() => {
@@ -1447,6 +1681,7 @@ export async function runCli(argv: string[]): Promise<number> {
       ...modelOptions,
       ...executionBudgetAndContext,
       initialArtifacts: effectiveInitialArtifacts,
+      ...(resolvedAttachments ? { attachments: resolvedAttachments } : {}),
       fromStage: effectiveFromStage,
       includeOptionalStages: parsed.includeOptionalStages,
       skipOptionalStages: parsed.skipOptionalStages,

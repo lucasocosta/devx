@@ -1,3 +1,4 @@
+import { formatAttachmentBadge } from "../../core/attachments.js";
 import { complexityLabels } from "../../core/labels.js";
 import { formatAiCreditsBadgeWithBudget } from "../../core/usage.js";
 import React from "react";
@@ -17,6 +18,7 @@ export interface HeaderProps {
   elapsedSeconds?: number;
   usage?: UsageMetrics;
   budget?: RunBudget;
+  attachmentsCount?: number;
 }
 
 export function formatDuration(seconds: number): string {
@@ -56,10 +58,12 @@ export const Header: React.FC<HeaderProps> = ({
   elapsedSeconds,
   usage,
   budget,
+  attachmentsCount = 0,
 }) => {
   const badge = statusDisplay(status);
   const showTimer = typeof elapsedSeconds === "number" && status !== "idle";
   const creditsLabel = usage ? formatAiCreditsBadgeWithBudget(usage, budget) : undefined;
+  const attachmentBadge = formatAttachmentBadge(attachmentsCount);
 
   return (
     <Box flexDirection="column" flexShrink={0} width="100%">
@@ -93,6 +97,11 @@ export const Header: React.FC<HeaderProps> = ({
           </Text>
         </Box>
         <Box flexShrink={0} gap={2}>
+          {attachmentBadge ? (
+            <Text color="cyan" bold>
+              {attachmentBadge}
+            </Text>
+          ) : null}
           {creditsLabel ? (
             <Text color="yellow" bold>
               ⚡ {creditsLabel}

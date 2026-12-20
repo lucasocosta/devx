@@ -1,3 +1,4 @@
+import type { ElicitationSchema } from "../core/types.js";
 import type { AgentRuntime, RuntimeModelInfo, StageRunRequest, StageRunResponse } from "./agent-runtime.js";
 export interface ScriptedStageBehavior {
     output?: string;
@@ -37,6 +38,14 @@ export interface ScriptedStageBehavior {
         question: string;
         choices?: string[];
         allowFreeform?: boolean;
+    }>;
+    /**
+     * Simulates the agent calling `ask_user` in `elicitation` mode with a structured form.
+     */
+    elicitation?: Array<{
+        message: string;
+        requestedSchema: ElicitationSchema;
+        elicitationSource?: string;
     }>;
     /**
      * Optional simulated context window usage emitted during the stage.

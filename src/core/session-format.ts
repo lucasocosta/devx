@@ -1,4 +1,6 @@
 import path from "node:path";
+import { formatAttachmentSummary } from "./attachments.js";
+import { formatElicitationActionLabel } from "./elicitation.js";
 import { complexityLabels, decisionLabels, optionalDecisionLabels, statusLabels } from "./labels.js";
 import { permissionCategoryLabel, permissionDecisionLabel } from "./permissions.js";
 import type { SessionRecord, SessionStats, SessionSummary } from "./session-store.js";
@@ -124,6 +126,10 @@ export function formatSessionDetailCli(session: SessionRecord): string {
     `  Período:    ${formatSessionFullDate(session.startedAt)} → ${formatSessionFullDate(session.finishedAt)} (${formatSessionDuration(session.durationMs)})`,
   );
   lines.push(`  Tarefa:     ${truncateSingleLine(session.task, 240)}`);
+  if (session.attachments && session.attachments.length > 0) {
+    const attText = session.attachments.map((a) => formatAttachmentSummary(a)).join(", ");
+    lines.push(`  Anexos:     ${attText}`);
+  }
   if (session.projectContextSources && session.projectContextSources.length > 0) {
     const ctxText = session.projectContextSources
       .map((s) => `${s.relativePath} (${s.chars} chars${s.truncated ? ", truncado" : ""})`)
@@ -251,8 +257,11 @@ export function formatSessionDetailCli(session: SessionRecord): string {
   if (session.userInputs && session.userInputs.length > 0) {
     lines.push(`\nPerguntas ao usuário (${session.userInputs.length}):`);
     for (const qa of session.userInputs) {
+      const modeTag = qa.mode === "elicitation"
+        ? ` [formulário${qa.action ? ` · ${formatElicitationActionLabel(qa.action)}` : ""}]`
+        : "";
       lines.push(
-        `  - [${qa.callPath ?? qa.stageId}] ${truncateSingleLine(qa.question, 90)} -> ${truncateSingleLine(qa.answer, 90)}`,
+        `  - [${qa.callPath ?? qa.stageId}]${modeTag} ${truncateSingleLine(qa.question, 90)} -> ${truncateSingleLine(qa.answer, 90)}`,
       );
     }
   }

@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { toAttachmentMetadata } from "../core/attachments.js";
+import { formatElicitationAnswerSummary, normalizeElicitationSchema, validateElicitationResponse } from "../core/elicitation.js";
 import { SecretFilter } from "../core/permissions.js";
 // Mantém a identidade relativa das origens de uso sem persistir handles do SDK.
 function sanitizeInteraction(item, previousId) {
@@ -131,7 +133,52 @@ export class RecordReplayRuntime {
                         return answer;
                     }
                     : undefined;
+                const wrappedOnElicitation = request.onElicitationRequest
+                    ? async (elReq) => {
+                        if (elReq.mode === "url" || elReq.url !== undefined)
+                            return { action: "decline" };
+                        const requestedSchema = normalizeElicitationSchema(elReq.requestedSchema, secrets.redact);
+                        const answer = await request.onElicitationRequest({ ...elReq, requestedSchema });
+                        const cleanFields = answer.action === "accept" && answer.content
+                            ? Object.fromEntries(Object.entries(answer.content).filter(([, v]) => v !== undefined))
+                            : undefined;
+                        const record = answer.record ?? {
+                            id: elReq.requestId ?? `${request.stageId}-el${capturedUserInputs.length + 1}`,
+                            timestamp: new Date().toISOString(),
+                            workflowId: request.workflowId,
+                            stageId: request.stageId,
+                            attempt: request.attempt,
+                            ...(request.callPath ? { callPath: request.callPath } : {}),
+                            question: elReq.message,
+                            answer: formatElicitationAnswerSummary(answer.action, cleanFields),
+                            wasFreeform: true,
+                            mode: "elicitation",
+                            action: answer.action,
+                            ...(cleanFields ? { fields: cleanFields } : {}),
+                        };
+                        capturedEvents.push({
+                            type: "elicitation.requested",
+                            timestamp: record.timestamp,
+                            request: {
+                                id: record.id, workflowId: request.workflowId, stageId: request.stageId,
+                                stageTitle: request.stageId, agentId: request.agent.id, attempt: request.attempt,
+                                message: record.question, requestedSchema,
+                            },
+                        });
+                        capturedUserInputs.push(record);
+                        capturedEvents.push({
+                            type: "user_input.resolved",
+                            timestamp: record.timestamp,
+                            stageId: request.stageId,
+                            record,
+                        });
+                        return answer;
+                    }
+                    : undefined;
                 const secrets = new SecretFilter();
+                for (const item of request.attachments ?? [])
+                    if (item.kind === "blob")
+                        secrets.add(item.data);
                 secrets.collect(request.mcpServers, request.customTools?.flatMap(tool => tool.env));
                 const response = secrets.payload(await this.innerRuntime.executeStage({
                     ...request,
@@ -142,6 +189,7 @@ export class RecordReplayRuntime {
                         return response;
                     }),
                     onUserInputRequest: wrappedOnUserInput,
+                    onElicitationRequest: wrappedOnElicitation,
                     emit: (event) => {
                         const safe = secrets.payload(event);
                         capturedEvents.push(safe);
@@ -159,8 +207,9 @@ export class RecordReplayRuntime {
                     attempt: request.attempt,
                     agentId: request.agent.id,
                     requiredSkills: request.requiredSkills.map((s) => s.metadata.name),
-                    events: capturedEvents,
-                    response: recordedResponse,
+                    ...(request.attachments?.length ? { attachments: request.attachments.map(toAttachmentMetadata) } : {}),
+                    events: secrets.payload(capturedEvents),
+                    response: secrets.payload(recordedResponse),
                 }, request.resumeSessionId));
                 return response;
             }
@@ -181,6 +230,27 @@ export class RecordReplayRuntime {
         }
         if (!recorded) {
             throw new Error(`Gravação ausente para "${key}" em ${this.cassettePath}. Chaves disponíveis: ${Array.from(this.replayMap.keys()).join(", ")}`);
+        }
+        // Valide o conjunto inteiro antes de publicar qualquer decisão do replay.
+        const forms = recorded.events.flatMap(event => event.type === "elicitation.requested" ? [event.request] : []);
+        const decisions = recorded.events.flatMap(event => event.type === "user_input.resolved" && event.record.mode === "elicitation" ? [event.record] : []);
+        const answers = recorded.response.userInputs?.filter(input => input.mode === "elicitation") ?? [];
+        const mismatch = () => new Error(`Cassette incompatível: pedido ou resposta de formulário ausente ou inválido em "${key}".`);
+        if (forms.length !== answers.length || forms.length !== decisions.length ||
+            new Set(forms.map(form => form.id)).size !== forms.length ||
+            (forms.length && (this.replayVersion !== 3 || !request.askUser || request.readOnlyStrict || request.askUserMode !== "elicitation"))) {
+            throw mismatch();
+        }
+        for (const [index, form] of forms.entries()) {
+            const answer = answers[index];
+            if (answer.id !== form.id || answer.question !== form.message || !answer.action ||
+                JSON.stringify(answer) !== JSON.stringify(decisions[index]) ||
+                answer.answer !== formatElicitationAnswerSummary(answer.action, answer.fields) ||
+                (answer.action !== "accept" && answer.fields !== undefined))
+                throw mismatch();
+            const result = validateElicitationResponse(normalizeElicitationSchema(form.requestedSchema), { action: answer.action, content: answer.fields });
+            if (!result.ok || (result.action === "accept" && JSON.stringify(result.content) !== JSON.stringify(answer.fields)))
+                throw mismatch();
         }
         const inputs = new Map();
         for (const event of recorded.events) {
@@ -211,6 +281,7 @@ export class RecordReplayRuntime {
             this.loaded = false;
             await mkdir(path.dirname(this.cassettePath), { recursive: true });
             const hasV3Features = this.recordedInteractions.some((i) => (i.response.userInputs?.length ?? 0) > 0 ||
+                (i.attachments?.length ?? 0) > 0 ||
                 (i.response.sessionMode && i.response.sessionMode !== "fresh") ||
                 i.events.some((e) => e.type === "user_input.resolved"));
             const hasScoped = this.recordedInteractions.some((i) => Boolean(i.callPath));

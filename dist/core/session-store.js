@@ -76,6 +76,18 @@ const recordSchema = sessionMetadata.extend({
     timeline: z.array(z.object({ kind: z.enum(["stage", "event"]) })),
     loadedSkills: z.array(z.string()),
     loadedAgents: z.array(z.string()),
+    attachments: z.array(z.strictObject({
+        kind: z.enum(["file", "directory", "selection", "blob"]),
+        sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+        displayName: z.string(),
+        relativePath: z.string().optional(),
+        mimeType: z.enum(["image/png", "image/jpeg", "image/webp", "image/gif"]).optional(),
+        bytes: z.number().int().nonnegative().optional(),
+        lineRange: z.strictObject({
+            start: z.number().int().positive(),
+            end: z.number().int().positive(),
+        }).optional(),
+    })).optional(),
     projectContextSources: z.array(z.strictObject({
         relativePath: z.string().refine(value => normalizeContextPath(value) === value),
         chars: z.number().int().nonnegative(),
@@ -105,6 +117,9 @@ const recordSchema = sessionMetadata.extend({
         choices: z.array(z.string()).optional(),
         answer: z.string(),
         wasFreeform: z.boolean(),
+        mode: z.enum(["legacy", "elicitation"]).optional(),
+        action: z.enum(["accept", "decline", "cancel"]).optional(),
+        fields: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.array(z.string())])).optional(),
     })).optional(),
     permissionDecisions: z.array(z.object({
         id: z.string(),
@@ -494,6 +509,9 @@ export class SessionRecorder {
                 timeline: [],
                 artifacts: Object.create(null),
                 artifactRecords: Object.create(null),
+                ...(event.attachments && event.attachments.length > 0
+                    ? { attachments: event.attachments.map((a) => ({ ...a, ...(a.lineRange ? { lineRange: { ...a.lineRange } } : {}) })) }
+                    : {}),
                 ...(event.projectContextSources && event.projectContextSources.length > 0
                     ? { projectContextSources: event.projectContextSources }
                     : {}),
@@ -503,6 +521,10 @@ export class SessionRecorder {
                 decisions: [],
             };
             this.scheduleCheckpoint();
+            if (event.attachments && event.attachments.length > 0) {
+                const names = event.attachments.map((a) => a.displayName).join(", ");
+                this.pushTimelineEvent("info", "anexos", names, event.timestamp, `${event.attachments.length}`);
+            }
             if (event.projectContextSources && event.projectContextSources.length > 0) {
                 const names = event.projectContextSources
                     .map((s) => `${s.relativePath}${s.truncated ? " (truncado)" : ""}`)
@@ -807,15 +829,20 @@ export class SessionRecorder {
                 this.scheduleCheckpoint();
                 break;
             }
-            case "user_input.requested": {
+            case "user_input.requested":
+            case "elicitation.requested": {
                 this.scheduleCheckpoint();
                 break;
             }
             case "user_input.resolved": {
                 rec.userInputs ??= [];
-                rec.userInputs.push({ ...event.record });
+                rec.userInputs.push({
+                    ...event.record,
+                    ...(event.record.fields ? { fields: structuredClone(event.record.fields) } : {}),
+                });
                 const stageTitle = (event.callPath ? undefined : this.stageTitles.get(event.stageId)) ?? event.stageId;
-                this.pushTimelineEvent("decision", "pergunta", `${stageTitle}: ${truncateText(event.record.question, 80)} -> ${truncateText(event.record.answer, 80)}`, event.timestamp);
+                const label = event.record.mode === "elicitation" ? "formulário" : "pergunta";
+                this.pushTimelineEvent("decision", label, `${stageTitle}: ${truncateText(event.record.question, 80)} -> ${truncateText(event.record.answer, 80)}`, event.timestamp);
                 this.scheduleCheckpoint();
                 break;
             }
@@ -1073,6 +1100,36 @@ export class SessionRecorder {
             this.scheduleCheckpoint();
         }
         await this.flush();
+    }
+    async persistForm(event, signal) {
+        const rec = this.record;
+        if (!rec)
+            throw new Error("Sessão indisponível para persistir o formulário.");
+        signal.throwIfAborted();
+        this.onEvent(event);
+        const decision = rec.timeline.at(-1);
+        const rollback = () => {
+            rec.userInputs = rec.userInputs?.filter(input => input.id !== event.record.id);
+            rec.timeline = rec.timeline.filter(item => item !== decision);
+            this.scheduleCheckpoint();
+        };
+        if (signal.aborted)
+            rollback();
+        else
+            signal.addEventListener("abort", rollback, { once: true });
+        try {
+            await this.flush(true);
+            signal.throwIfAborted();
+        }
+        catch (error) {
+            if (!signal.aborted)
+                rollback();
+            await this.flush(true);
+            throw error;
+        }
+        finally {
+            signal.removeEventListener("abort", rollback);
+        }
     }
     async flush(required = false) {
         await this.pendingFlush;

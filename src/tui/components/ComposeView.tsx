@@ -1,8 +1,9 @@
+import { formatAttachmentBadge } from "../../core/attachments.js";
 import { selectAutomaticWorkflow } from "../../core/workflow-registry.js";
 import { complexityLabels } from "../../core/labels.js";
 import React from "react";
 import { Box, Text } from "ink";
-import type { GateMode, TaskComplexity } from "../../core/types.js";
+import type { GateMode, RunAttachmentMetadata, TaskComplexity } from "../../core/types.js";
 
 export interface TuiWorkflowStagePreview {
   id: string;
@@ -36,6 +37,8 @@ export interface ComposeViewProps {
   availableAgentsCount: number;
   availableSkillsCount: number;
   initialArtifacts?: Record<string, string | { path?: string; content?: string }>;
+  attachments?: RunAttachmentMetadata[];
+  attachmentNote?: { text: string; isError?: boolean } | null;
   fromStage?: string;
   workingDirectory?: string;
   hasHistory?: boolean;
@@ -56,6 +59,8 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   availableAgentsCount,
   availableSkillsCount,
   initialArtifacts,
+  attachments = [],
+  attachmentNote,
   fromStage,
   workingDirectory,
   hasHistory = false,
@@ -142,6 +147,25 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
             {modelStatusNote ? <Text color="green"> · {modelStatusNote}</Text> : null}
           </Text>
           <Box flexShrink={0}><Text dimColor>[Ctrl+P] escolher modelo</Text></Box>
+        </Box>
+
+        <Box justifyContent="space-between" gap={2}>
+          <Text wrap="truncate-end">
+            {attachments.length > 0 ? (
+              <>
+                <Text color="cyan" bold>{formatAttachmentBadge(attachments.length)}</Text>
+                <Text dimColor>: {attachments.map((a) => a.displayName).join(", ")}</Text>
+              </>
+            ) : (
+              <Text dimColor>Anexos: nenhum (use /attach caminho[:inicio-fim])</Text>
+            )}
+            {attachmentNote ? (
+              <Text color={attachmentNote.isError ? "red" : "green"}> · {attachmentNote.text}</Text>
+            ) : null}
+          </Text>
+          {attachments.length > 0 ? (
+            <Box flexShrink={0}><Text dimColor>/detach</Text></Box>
+          ) : null}
         </Box>
       </Box>
 

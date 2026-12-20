@@ -17,6 +17,8 @@ import type { ExecutionSandbox } from "./sandbox/sandbox.js";
 import type { IntegrationProvider } from "./integrations/provider.js";
 
 export * from "./core/types.js";
+export * from "./core/attachments.js";
+export * from "./core/elicitation.js";
 export * from "./core/permissions.js";
 export * from "./core/verdict.js";
 export * from "./core/for-each.js";

@@ -46,6 +46,136 @@ export interface HumanApprovalRequest extends EventScopeMeta {
     producedArtifacts?: ProducedArtifactRef[];
 }
 export type HumanApprovalHandler = (request: HumanApprovalRequest) => Promise<GateDecision> | GateDecision;
+export type AskUserMode = "legacy" | "elicitation";
+export type ElicitationAction = "accept" | "decline" | "cancel";
+export type ElicitationFieldValue = string | number | boolean | string[];
+export type ElicitationSchemaField = {
+    type: "string";
+    title?: string;
+    description?: string;
+    enum: string[];
+    enumNames?: string[];
+    default?: string;
+} | {
+    type: "string";
+    title?: string;
+    description?: string;
+    oneOf: Array<{
+        const: string;
+        title: string;
+    }>;
+    default?: string;
+} | {
+    type: "array";
+    title?: string;
+    description?: string;
+    minItems?: number;
+    maxItems?: number;
+    items: {
+        type: "string";
+        enum: string[];
+    };
+    default?: string[];
+} | {
+    type: "array";
+    title?: string;
+    description?: string;
+    minItems?: number;
+    maxItems?: number;
+    items: {
+        anyOf: Array<{
+            const: string;
+            title: string;
+        }>;
+    };
+    default?: string[];
+} | {
+    type: "boolean";
+    title?: string;
+    description?: string;
+    default?: boolean;
+} | {
+    type: "string";
+    title?: string;
+    description?: string;
+    minLength?: number;
+    maxLength?: number;
+    format?: "email" | "uri" | "date" | "date-time";
+    default?: string;
+} | {
+    type: "number" | "integer";
+    title?: string;
+    description?: string;
+    minimum?: number;
+    maximum?: number;
+    default?: number;
+};
+export interface ElicitationSchema {
+    type: "object";
+    properties: Record<string, ElicitationSchemaField>;
+    required?: string[];
+}
+export interface ElicitationRequest extends EventScopeMeta {
+    id: string;
+    workflowId: string;
+    stageId: string;
+    stageTitle: string;
+    agentId: string;
+    attempt: number;
+    message: string;
+    requestedSchema: ElicitationSchema;
+    elicitationSource?: string;
+}
+export interface ElicitationResponse {
+    action: ElicitationAction;
+    content?: Record<string, ElicitationFieldValue | undefined>;
+}
+export type ElicitationHandler = (request: ElicitationRequest, signal?: AbortSignal) => Promise<ElicitationResponse> | ElicitationResponse;
+export type ImageMimeType = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+export type RunAttachmentKind = "file" | "directory" | "selection" | "blob";
+export interface RunAttachmentLineRange {
+    start: number;
+    end: number;
+}
+export interface RunAttachmentMetadata {
+    kind: RunAttachmentKind;
+    sha256?: string;
+    displayName: string;
+    relativePath?: string;
+    mimeType?: ImageMimeType;
+    bytes?: number;
+    lineRange?: RunAttachmentLineRange;
+}
+export type RunAttachment = {
+    sha256?: string;
+} & ({
+    kind: "file";
+    path: string;
+    displayName: string;
+    relativePath?: string;
+    bytes: number;
+} | {
+    kind: "directory";
+    bytes?: number;
+    path: string;
+    displayName: string;
+    relativePath?: string;
+} | {
+    kind: "selection";
+    filePath: string;
+    displayName: string;
+    relativePath?: string;
+    lineRange: RunAttachmentLineRange;
+    text: string;
+    bytes: number;
+} | {
+    kind: "blob";
+    data: string;
+    mimeType: ImageMimeType;
+    displayName: string;
+    relativePath?: string;
+    bytes: number;
+});
 export interface UserInputRequest extends EventScopeMeta {
     id: string;
     workflowId: string;
@@ -72,6 +202,9 @@ export interface UserInputRecord extends EventScopeMeta {
     choices?: string[];
     answer: string;
     wasFreeform: boolean;
+    mode?: AskUserMode;
+    action?: ElicitationAction;
+    fields?: Record<string, ElicitationFieldValue>;
 }
 export type UserInputHandler = (request: UserInputRequest, signal?: AbortSignal) => Promise<UserInputResponse> | UserInputResponse;
 export type PermissionPolicyMode = "ask" | "rules" | "approve-all";
@@ -279,6 +412,7 @@ export interface WorkflowRunState {
     artifacts: Record<string, string>;
     artifactRecords?: Record<string, ArtifactRecord>;
     artifactsDir?: string;
+    attachments?: RunAttachmentMetadata[];
     projectContextSources?: ProjectContextSourceRef[];
     userInputs?: UserInputRecord[];
     permissionDecisions?: PermissionDecisionRecord[];
@@ -311,6 +445,7 @@ export type HarnessEvent = {
     complexity: TaskComplexity;
     task: string;
     budget?: RunBudget;
+    attachments?: RunAttachmentMetadata[];
     projectContextSources?: ProjectContextSourceRef[];
     stages: Array<{
         id: string;
@@ -437,6 +572,10 @@ export type HarnessEvent = {
     type: "user_input.requested";
     timestamp: string;
     request: UserInputRequest;
+} & EventScopeMeta) | ({
+    type: "elicitation.requested";
+    timestamp: string;
+    request: ElicitationRequest;
 } & EventScopeMeta) | ({
     type: "user_input.resolved";
     timestamp: string;

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { ArtifactRecord, ContextWindowUsage, ForEachStageCheckpoint, GateAction, GateKind, GateMode, OptionalStageDefault, HarnessEvent, InterventionDelivery, ProducedArtifactRef, ProjectContextSourceRef, ReusableSessionEntry, RunBudget, SessionReuseMode, StageExecutionKind, StageExecutionResult, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, PermissionDecisionRecord, UserInputRecord, WorkflowRunState } from "./types.js";
+import type { ArtifactRecord, ContextWindowUsage, ForEachStageCheckpoint, GateAction, GateKind, GateMode, OptionalStageDefault, HarnessEvent, InterventionDelivery, ProducedArtifactRef, ProjectContextSourceRef, ReusableSessionEntry, RunAttachmentMetadata, RunBudget, SessionReuseMode, StageExecutionKind, StageExecutionResult, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, PermissionDecisionRecord, UserInputRecord, WorkflowRunState } from "./types.js";
 export declare const SESSION_RECORD_VERSION = 1;
 export declare const SessionIdSchema: z.ZodString;
 export interface SessionStageSummary {
@@ -148,6 +148,7 @@ export interface SessionRecord {
     artifacts: Record<string, string>;
     artifactRecords: Record<string, ArtifactRecord>;
     artifactsDir?: string;
+    attachments?: RunAttachmentMetadata[];
     projectContextSources?: ProjectContextSourceRef[];
     loadedAgents: string[];
     loadedSkills: string[];
@@ -323,6 +324,9 @@ export declare class SessionRecorder {
     private trackModel;
     onEvent(event: HarnessEvent): void;
     finalizeOnError(error: unknown, aborted?: boolean): Promise<void>;
+    persistForm(event: Extract<HarnessEvent, {
+        type: "user_input.resolved";
+    }>, signal: AbortSignal): Promise<void>;
     flush(required?: boolean): Promise<void>;
 }
 export declare class SessionStore {

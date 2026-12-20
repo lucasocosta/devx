@@ -2,7 +2,7 @@ import type { PermissionHandler, SkillProvider } from "@microsoft/copilot-sdk";
 import type { AgentDefinition, LoadedSkill, McpServerDefinition, ReasoningEffort, ToolDefinition } from "../core/schemas.js";
 import type { ScriptExecutor } from "../core/script-executor.js";
 import type { LoadedProjectContext } from "../core/project-context.js";
-import type { HarnessEvent, InfiniteSessionsConfig, PermissionPolicyConfig, RuntimeSandboxConfig, SessionReuseMode, ShellAuthResponse, UserInputRecord, UserInputResponse } from "../core/types.js";
+import type { AskUserMode, ElicitationResponse, ElicitationSchema, HarnessEvent, InfiniteSessionsConfig, PermissionPolicyConfig, RunAttachment, RuntimeSandboxConfig, SessionReuseMode, ShellAuthResponse, UserInputRecord, UserInputResponse } from "../core/types.js";
 import type { SandboxContext } from "../sandbox/sandbox.js";
 export interface RuntimeUserInputRequest {
     question: string;
@@ -12,6 +12,18 @@ export interface RuntimeUserInputRequest {
     signal?: AbortSignal;
 }
 export type RuntimeUserInputCallback = (request: RuntimeUserInputRequest) => Promise<UserInputResponse & {
+    record?: UserInputRecord;
+}>;
+export interface RuntimeElicitationRequest {
+    message: string;
+    requestedSchema?: ElicitationSchema;
+    mode?: "form" | "url";
+    elicitationSource?: string;
+    url?: string;
+    requestId?: string;
+    signal?: AbortSignal;
+}
+export type RuntimeElicitationCallback = (request: RuntimeElicitationRequest) => Promise<ElicitationResponse & {
     record?: UserInputRecord;
 }>;
 export interface RuntimeShellAuthRequest {
@@ -44,8 +56,14 @@ export interface StageRunRequest {
     verdictSpec?: StageVerdictSpec;
     /** Habilita a tool nativa `ask_user` do Copilot SDK para esta etapa. */
     askUser?: boolean;
-    /** Callback acionado quando o agente invoca `ask_user`. */
+    /** Modo de `ask_user`: `"legacy"` (padrão) ou `"elicitation"` (formulário estruturado). */
+    askUserMode?: AskUserMode;
+    /** Callback acionado quando o agente invoca `ask_user` no modo legacy. */
     onUserInputRequest?: RuntimeUserInputCallback;
+    /** Callback acionado quando o agente invoca `ask_user` no modo `elicitation`. */
+    onElicitationRequest?: RuntimeElicitationCallback;
+    /** Anexos nativos (file, directory, selection, blob) enviados na mensagem inicial da etapa. */
+    attachments?: RunAttachment[];
     /** Callback acionado quando um comando de shell exige autenticação (sudo/ssh/git). */
     onShellAuthenticationRequest?: RuntimeShellAuthCallback;
     /** Handler de permissões do SDK construído a partir da política unificada (nunca sobrepõe readOnlyStrict). */

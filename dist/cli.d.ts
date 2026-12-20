@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { type ReasoningEffort, type PermissionPolicyMode, type SandboxMode, type TaskComplexity, type WorkflowRunState } from "./index.js";
+import { type ReasoningEffort, type ElicitationRequest, type ElicitationResponse, type GateDecision, type HumanApprovalRequest, type PermissionPolicyMode, type PermissionPromptRequest, type PermissionPromptResponse, type SandboxMode, type ShellAuthRequest, type ShellAuthResponse, type TaskComplexity, type UserInputRequest, type UserInputResponse, type WorkflowRunState } from "./index.js";
 export interface ParsedCliArgs {
     command: "tui" | "run" | "list" | "validate" | "doctor" | "models" | "workflow" | "history" | "resume" | "help";
     subArgs?: string[];
@@ -13,6 +13,7 @@ export interface ParsedCliArgs {
     explicitCwd?: boolean;
     mock: boolean;
     headless: boolean;
+    nonInteractive?: boolean;
     autoApprove: boolean;
     force: boolean;
     all: boolean;
@@ -25,6 +26,7 @@ export interface ParsedCliArgs {
     olderThanDays?: number;
     statusFilter?: WorkflowRunState["status"];
     initialArtifacts?: Record<string, string>;
+    attachSpecs?: string[];
     fromStage?: string;
     includeOptionalStages?: string[];
     skipOptionalStages?: string[];
@@ -39,4 +41,12 @@ export interface ParsedCliArgs {
     replayPath?: string;
 }
 export declare function parseCliArgs(argv: string[], defaultCwd?: string): ParsedCliArgs;
+export declare function createApprovalPrompt(): {
+    close: () => void | undefined;
+    ask(request: HumanApprovalRequest): Promise<GateDecision>;
+    askUser(request: UserInputRequest, signal?: AbortSignal): Promise<UserInputResponse>;
+    askElicitation(request: ElicitationRequest, signal?: AbortSignal): Promise<ElicitationResponse>;
+    askPermission(request: PermissionPromptRequest, signal?: AbortSignal): Promise<PermissionPromptResponse>;
+    askShellAuth(request: ShellAuthRequest, signal?: AbortSignal): Promise<ShellAuthResponse>;
+};
 export declare function runCli(argv: string[]): Promise<number>;

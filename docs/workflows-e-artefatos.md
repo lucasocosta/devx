@@ -118,7 +118,9 @@ O pré-gate vale para agentes, scripts e sub-workflows. A TUI aceita **E** ou **
 | `reasoning_effort` | `"low" \| "medium" \| "high" \| "xhigh"` | Override de raciocínio para esta etapa |
 | `max_tool_turns` | inteiro (1–200) | Limite de turnos de ferramentas do agente principal. O intervalo de 1 a 200 vale para agente, etapa e ramo paralelo (`execution.maxToolTurns` no Copilot SDK). Precedência: `stage.max_tool_turns` > `agent.max_tool_turns` |
 | `ask_user` | boolean | Padrão `false`. Quando `true`, libera a ferramenta nativa `ask_user` do Copilot SDK para perguntas interativas na mesma sessão, com pausa do relógio ativo, persistência no histórico e exposição em `{{user_inputs}}` e hooks |
-| `reuse_session` | boolean | Padrão `false`. Quando `true`, tenta retomar a sessão anterior do Copilot SDK na mesma etapa (e mesmo item em `for_each`) em loops de correção, validando fingerprint (projeto, agente, modelo, esforço, skills, tools, MCP) e caindo para sessão nova caso o `resumeSession` falhe antes do envio |
+| `isolated` | booleano | Em etapas `agent`, omite anexos, contexto automático e respostas anteriores do prompt e inicia uma sessão nova. Não restringe ferramentas, entradas explícitas ou acesso ao disco. |
+| `ask_user_mode` | `"legacy" \| "elicitation"` | Padrão `"legacy"`. Só aceito quando `ask_user = true` em etapas `kind = "agent"`. Em `"elicitation"`, ativa formulários estruturados tipados (`interaction.askUserVariant = "elicitation"` + `onElicitationRequest`) com campos `string`, `enum`, `boolean`, `number`/`integer` |
+| `reuse_session` | boolean | Padrão `false`. Quando `true`, tenta retomar a sessão anterior do Copilot SDK na mesma etapa (e mesmo item em `for_each`) em loops de correção, validando fingerprint (projeto, agente, modelo, esforço, skills, tools, MCP, `ask_user_mode`) e caindo para sessão nova caso o `resumeSession` falhe antes do envio |
 
 ### Roteamento por veredito (`[stages.on]`) e gate obrigatório (`gate_allow_skip = false`)
 
@@ -159,13 +161,35 @@ id = "clarify"
 title = "Esclarecer"
 agent = "architect"
 ask_user = true
+ask_user_mode = "elicitation" # opcional: "legacy" (padrão) ou "elicitation" (formulário estruturado)
 prompt_template = "Esclareça ambiguidades antes do plano: {{task}}"
 ```
 
+- **Modo `legacy` (padrão) vs. `elicitation`**: omitir `ask_user_mode` (ou usar `"legacy"`) mantém 100% do comportamento de pergunta única/opções; definir `ask_user_mode = "elicitation"` habilita formulários estruturados (`string`, `enum`/`oneOf`, `boolean`, `number`/`integer`, `array`, campos `required`) na TUI (`ElicitationPrompt`, compatível com 80×24) e na CLI `--headless` com terminal interativo. Digite `cancelar` ou `recusar` para responder ao agente. EOF interrompe a etapa.
+- O formulário aceita até 32 campos e 100 opções por campo, listas de opções com `enum` ou `anyOf`, limites numéricos e de comprimento e formatos `email`, `uri`, `date` e `date-time`. Pedidos de redirecionamento por URL são recusados.
+- O devx desativa a coleta de formulários em CI, com `--non-interactive`, com `-y` ou sem terminal interativo. Não solicite credenciais nos formulários. As respostas ficam no histórico e nas gravações.
 - **Permissões mínimas**: em agentes somente leitura (ex.: `tools = ["view", "grep", "glob"]`), apenas `ask_user` é acrescentada ao agente principal — sem abrir shell/escrita nem alterar subagentes.
-- **Tempo ativo pausável**: o relógio de timeout da etapa pausa enquanto aguarda a resposta humana na TUI ou na CLI `--headless`.
-- **Sem resposta inventada**: em `-y`/`--auto-approve` ou execução não interativa sem handler, uma chamada a `ask_user` falha explicitamente em vez de aprovar por omissão.
-- **Persistência e reuso**: cada pergunta e resposta é gravada no histórico da sessão antes de retornar ao agente, fica disponível às etapas seguintes via `{{user_inputs}}` e no JSON de entrada de scripts/hooks (`userInputs`), e é reproduzida sem reabrir prompts em cassettes `--record`/`--replay` (versão 3).
+- **Tempo ativo pausável**: o relógio de timeout da etapa pausa enquanto aguarda a resposta humana na TUI ou na CLI `--headless`. O SDK tem um orçamento de espera humana de 30 minutos por etapa por padrão.
+- **Sem resposta inventada**: em `-y`/`--auto-approve` ou execução não interativa sem handler, uma chamada a `ask_user` (tanto `legacy` quanto `elicitation`) falha explicitamente em vez de aprovar por omissão.
+- **Persistência e reuso**: cada pergunta ou formulário respondido (incluindo ação `accept`/`decline`/`cancel` e campos validados) é gravado no histórico da sessão antes de retornar ao agente, fica disponível às etapas seguintes via `{{user_inputs}}` e no JSON de entrada de scripts/hooks (`userInputs`), e é reproduzido sem reabrir prompts em cassettes `--record`/`--replay` (versão 3). Alterar `ask_user_mode` invalida automaticamente o fingerprint de `reuse_session`.
+
+### Anexos nativos (`--attach` e `/attach`)
+
+Você pode enviar arquivos, diretórios, trechos específicos de linhas e imagens diretamente às etapas `kind = "agent"` usando anexos nativos (`MessageOptions.attachments` do Copilot SDK):
+
+```bash
+devx run "Corrigir layout do modal" --attach ./print.png --attach src/tui/App.tsx:10-42
+devx tui --attach ./docs
+devx resume run-abc123 --attach ./log-erro.txt
+```
+
+- **Tipos suportados**: arquivo (`file`), diretório (`directory`), seleção de intervalo de linhas (`caminho:inicio-fim`, validando `inicio >= 1`, `fim >= inicio` e limites reais do arquivo) e imagens (`image/png`, `image/jpeg`, `image/webp`, `image/gif`) validadas por extensão **e** magic bytes.
+- As linhas da CLI começam em 1 e incluem os dois extremos. O devx converte as posições para a base zero do SDK.
+- Cada execução aceita até 10 anexos e 20 MiB no total. Cada arquivo pode ter até 5 MiB. Cada trecho precisa ser texto UTF-8 com até 256 KiB.
+- Escolha caminhos dentro do projeto. A raiz, caminhos externos, arquivos especiais, arquivos avulsos vazios, links físicos e nomes sensíveis como `.env`, `.pem` e chaves SSH são bloqueados. O devx inspeciona até 2.000 entradas por diretório, com profundidade máxima de 32 níveis, e rejeita links internos. Confira o conteúdo antes de anexar. A verificação de nomes não detecta todos os segredos.
+- Na retomada, o devx restaura as respostas e não relê nem reenvia anexos anteriores. Use `--attach` para escolher os arquivos atuais, mesmo se tiverem mudado. A mudança dos metadados dos anexos invalida `reuse_session`. O replay dispensa os originais.
+- **Na TUI**: o cabeçalho exibe o contador de anexos ativos (`📎 N anexos`) e o composer inicial aceita `/attach <caminho[:inicio-fim]>` e `/detach` (ou `/detach all`).
+- **Isolamento e histórico**: anexos de tarefa são entregues às etapas `kind = "agent"`, mas **não** são repassados implicitamente a branches de `kind = "parallel"` ou a agentes com `isolated = true`. No histórico de sessões (`SessionRecord`), eventos e cassettes, são salvos apenas metadados enxutos (`kind`, `displayName`, `relativePath`/`mimeType`, `bytes`, `lineRange`, `sha256` do conteúdo enviado ou do manifesto de metadados do diretório) — nunca blobs base64 brutos.
 
 ### Campos exclusivos de `kind = "script"`
 | Campo | Tipo | Descrição |

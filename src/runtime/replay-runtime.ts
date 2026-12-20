@@ -1,10 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { toAttachmentMetadata } from "../core/attachments.js";
+import { formatElicitationAnswerSummary, normalizeElicitationSchema, validateElicitationResponse } from "../core/elicitation.js";
 import { SecretFilter } from "../core/permissions.js";
-import type { HarnessEvent, UserInputRecord } from "../core/types.js";
+import type { ElicitationFieldValue, HarnessEvent, RunAttachmentMetadata, UserInputRecord } from "../core/types.js";
 import type {
   AgentRuntime,
+  RuntimeElicitationRequest,
   RuntimeModelInfo,
   RuntimeUserInputRequest,
   StageRunRequest,
@@ -19,6 +22,7 @@ export interface RecordedStageInteraction {
   attempt: number;
   agentId: string;
   requiredSkills: string[];
+  attachments?: RunAttachmentMetadata[];
   events: HarnessEvent[];
   response: StageRunResponse;
 }
@@ -169,7 +173,51 @@ export class RecordReplayRuntime implements AgentRuntime {
               return answer;
             }
           : undefined;
+        const wrappedOnElicitation = request.onElicitationRequest
+          ? async (elReq: RuntimeElicitationRequest) => {
+              if (elReq.mode === "url" || elReq.url !== undefined) return { action: "decline" as const };
+              const requestedSchema = normalizeElicitationSchema(elReq.requestedSchema, secrets.redact);
+              const answer = await request.onElicitationRequest!({ ...elReq, requestedSchema });
+              const cleanFields = answer.action === "accept" && answer.content
+                ? (Object.fromEntries(
+                    Object.entries(answer.content).filter(([, v]) => v !== undefined),
+                  ) as Record<string, ElicitationFieldValue>)
+                : undefined;
+              const record: UserInputRecord = answer.record ?? {
+                id: elReq.requestId ?? `${request.stageId}-el${capturedUserInputs.length + 1}`,
+                timestamp: new Date().toISOString(),
+                workflowId: request.workflowId,
+                stageId: request.stageId,
+                attempt: request.attempt,
+                ...(request.callPath ? { callPath: request.callPath } : {}),
+                question: elReq.message,
+                answer: formatElicitationAnswerSummary(answer.action, cleanFields),
+                wasFreeform: true,
+                mode: "elicitation",
+                action: answer.action,
+                ...(cleanFields ? { fields: cleanFields } : {}),
+              };
+              capturedEvents.push({
+                type: "elicitation.requested",
+                timestamp: record.timestamp,
+                request: {
+                  id: record.id, workflowId: request.workflowId, stageId: request.stageId,
+                  stageTitle: request.stageId, agentId: request.agent.id, attempt: request.attempt,
+                  message: record.question, requestedSchema,
+                },
+              });
+              capturedUserInputs.push(record);
+              capturedEvents.push({
+                type: "user_input.resolved",
+                timestamp: record.timestamp,
+                stageId: request.stageId,
+                record,
+              });
+              return answer;
+            }
+          : undefined;
         const secrets = new SecretFilter();
+        for (const item of request.attachments ?? []) if (item.kind === "blob") secrets.add(item.data);
         secrets.collect(request.mcpServers, request.customTools?.flatMap(tool => tool.env));
         const response = secrets.payload(await this.innerRuntime!.executeStage({
           ...request,
@@ -179,6 +227,7 @@ export class RecordReplayRuntime implements AgentRuntime {
             return response;
           }),
           onUserInputRequest: wrappedOnUserInput,
+          onElicitationRequest: wrappedOnElicitation,
           emit: (event) => {
             const safe = secrets.payload(event);
             capturedEvents.push(safe);
@@ -197,8 +246,9 @@ export class RecordReplayRuntime implements AgentRuntime {
           attempt: request.attempt,
           agentId: request.agent.id,
           requiredSkills: request.requiredSkills.map((s) => s.metadata.name),
-          events: capturedEvents,
-          response: recordedResponse,
+          ...(request.attachments?.length ? { attachments: request.attachments.map(toAttachmentMetadata) } : {}),
+          events: secrets.payload(capturedEvents),
+          response: secrets.payload(recordedResponse),
         }, request.resumeSessionId));
 
         return response;
@@ -224,6 +274,27 @@ export class RecordReplayRuntime implements AgentRuntime {
       );
     }
 
+    // Valide o conjunto inteiro antes de publicar qualquer decisão do replay.
+    const forms = recorded.events.flatMap(event => event.type === "elicitation.requested" ? [event.request] : []);
+    const decisions = recorded.events.flatMap(event =>
+      event.type === "user_input.resolved" && event.record.mode === "elicitation" ? [event.record] : []);
+    const answers = recorded.response.userInputs?.filter(input => input.mode === "elicitation") ?? [];
+    const mismatch = () => new Error(`Cassette incompatível: pedido ou resposta de formulário ausente ou inválido em "${key}".`);
+    if (forms.length !== answers.length || forms.length !== decisions.length ||
+        new Set(forms.map(form => form.id)).size !== forms.length ||
+        (forms.length && (this.replayVersion !== 3 || !request.askUser || request.readOnlyStrict || request.askUserMode !== "elicitation"))) {
+      throw mismatch();
+    }
+    for (const [index, form] of forms.entries()) {
+      const answer = answers[index]!;
+      if (answer.id !== form.id || answer.question !== form.message || !answer.action ||
+          JSON.stringify(answer) !== JSON.stringify(decisions[index]) ||
+          answer.answer !== formatElicitationAnswerSummary(answer.action, answer.fields) ||
+          (answer.action !== "accept" && answer.fields !== undefined)) throw mismatch();
+      const result = validateElicitationResponse(normalizeElicitationSchema(form.requestedSchema),
+        { action: answer.action, content: answer.fields });
+      if (!result.ok || (result.action === "accept" && JSON.stringify(result.content) !== JSON.stringify(answer.fields))) throw mismatch();
+    }
     const inputs = new Map<string, UserInputRecord>();
     for (const event of recorded.events) {
       if (event.type === "user_input.resolved") inputs.set(event.record.id, event.record);
@@ -254,6 +325,7 @@ export class RecordReplayRuntime implements AgentRuntime {
       const hasV3Features = this.recordedInteractions.some(
         (i) =>
           (i.response.userInputs?.length ?? 0) > 0 ||
+          (i.attachments?.length ?? 0) > 0 ||
           (i.response.sessionMode && i.response.sessionMode !== "fresh") ||
           i.events.some((e) => e.type === "user_input.resolved"),
       );

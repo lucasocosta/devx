@@ -1,5 +1,5 @@
 import React from "react";
-import type { GateMode, TaskComplexity } from "../../core/types.js";
+import type { GateMode, RunAttachmentMetadata, TaskComplexity } from "../../core/types.js";
 export interface TuiWorkflowStagePreview {
     id: string;
     title: string;
@@ -33,6 +33,11 @@ export interface ComposeViewProps {
         path?: string;
         content?: string;
     }>;
+    attachments?: RunAttachmentMetadata[];
+    attachmentNote?: {
+        text: string;
+        isError?: boolean;
+    } | null;
     fromStage?: string;
     workingDirectory?: string;
     hasHistory?: boolean;

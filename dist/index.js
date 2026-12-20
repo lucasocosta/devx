@@ -13,6 +13,8 @@ import { MockAgentRuntime } from "./runtime/mock-runtime.js";
 import { MockScriptExecutor } from "./core/script-executor.js";
 import { LocalSandbox } from "./sandbox/local-sandbox.js";
 export * from "./core/types.js";
+export * from "./core/attachments.js";
+export * from "./core/elicitation.js";
 export * from "./core/permissions.js";
 export * from "./core/verdict.js";
 export * from "./core/for-each.js";

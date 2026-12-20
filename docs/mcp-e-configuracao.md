@@ -224,3 +224,8 @@ O suporte a `permissions.sandbox` do Copilot SDK é **experimental** e **opt-in*
 - `auto`: tenta ativar o sandbox (`addCurrentWorkingDirectory: true` e `sandboxMcpServers` conforme `sandbox_mcp_servers`). Se o runtime/plataforma não suportar sandbox, faz fallback controlado sem sandbox registrando um aviso claro.
 - `required`: exige sandbox ativo em `createSession` e `resumeSession`. Se a plataforma ou política rejeitar o sandbox, a execução **falha explicitamente** em vez de prosseguir sem isolamento.
 - Alterar `--sandbox` ou o modo de permissão invalida o fingerprint de `reuse_session`, garantindo que sessões criadas sem sandbox não sejam reaproveitadas sob `--sandbox required` (e vice-versa).
+
+### Anexos nativos (`--attach`) e formulários `elicitation`
+
+- **Anexos nativos (`--attach`):** disponíveis em `run`, `tui` e `resume` (e via `/attach` no composer inicial da TUI) para até 10 anexos internos ao projeto (20 MiB no total, 5 MiB por arquivo, 256 KiB por trecho), incluindo arquivos, diretórios, trechos `caminho:inicio-fim` e imagens (`png`, `jpeg`, `webp`, `gif` conferidos por magic bytes). Arquivos sensíveis (`.env`, `.pem`, `.key`, chaves privadas), arquivos vazios, symlinks inválidos e dispositivos especiais são bloqueados; o histórico registra somente metadados enxutos sem base64.
+- **Formulários `elicitation` (`ask_user_mode = "elicitation"`):** validam todos os campos tipados contra o `requestedSchema` antes de devolver ao SDK, pausam o relógio ativo durante espera humana, recusam o modo URL, falham explicitamente em `-y`, `--non-interactive`, CI ou sem terminal interativo e persistem respostas com `flush` imediato em `SessionRecord`.

@@ -1,4 +1,4 @@
-import type { HarnessEvent } from "../core/types.js";
+import type { HarnessEvent, RunAttachmentMetadata } from "../core/types.js";
 import type { AgentRuntime, RuntimeModelInfo, StageRunRequest, StageRunResponse } from "./agent-runtime.js";
 export interface RecordedStageInteraction {
     key: string;
@@ -8,6 +8,7 @@ export interface RecordedStageInteraction {
     attempt: number;
     agentId: string;
     requiredSkills: string[];
+    attachments?: RunAttachmentMetadata[];
     events: HarnessEvent[];
     response: StageRunResponse;
 }

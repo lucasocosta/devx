@@ -2,6 +2,13 @@ import { lstat, mkdir } from "node:fs/promises";
 import { stripVTControlCharacters } from "node:util";
 import path from "node:path";
 import { statusLabels, complexityLabels } from "./labels.js";
+import { MAX_ATTACHMENTS_PER_RUN, toAttachmentMetadata, verifyAttachments } from "./attachments.js";
+import {
+  formatElicitationActionLabel,
+  formatElicitationAnswerSummary,
+  normalizeElicitationSchema,
+  validateElicitationResponse,
+} from "./elicitation.js";
 import { budgetUsage, accumulateUsage, createEmptyUsageMetrics, formatPtBrNumber } from "./usage.js";
 import {
   findMissingRequiredSections,
@@ -57,12 +64,15 @@ import {
 } from "./permissions.js";
 import type {
   ArtifactRecord,
+  ElicitationHandler,
+  ElicitationRequest,
   EventScopeMeta,
   ForEachCompletedItemCheckpoint,
   ForEachStageCheckpoint,
   GateDecision,
   HarnessEvent,
   HarnessEventListener,
+  RunAttachment,
   HumanApprovalHandler,
   HumanApprovalRequest,
   InfiniteSessionsConfig,
@@ -160,8 +170,11 @@ export interface WorkflowRunOptions {
   skipSatisfiedStages?: boolean;
   approvalHandler?: HumanApprovalHandler;
   userInputHandler?: UserInputHandler;
+  elicitationHandler?: ElicitationHandler;
   permissionHandler?: PermissionPromptHandler;
   shellAuthHandler?: ShellAuthHandler;
+  /** Anexos nativos (arquivo, diretório, seleção de linhas ou imagem) enviados às etapas agent. */
+  attachments?: RunAttachment[];
   permissions?: PermissionPolicyConfig;
   sandboxConfig?: RuntimeSandboxConfig;
   autoApprove?: boolean;
@@ -241,10 +254,15 @@ export function renderPromptTemplate(
     verdictHint?: { field: string; values: string[] };
   },
 ): string {
+  const cleanInput = (value: string) => stripVTControlCharacters(value).replace(/[\p{Cc}\p{Cf}\s]+/gu, " ");
   const formattedUserInputs = (context.userInputs ?? [])
     .map((entry, idx) => {
-      const origin = entry.wasFreeform ? "resposta livre" : "opção selecionada";
-      return `${idx + 1}. [${entry.stageId}] ${entry.question.replace(/\s+/g, " ")} -> ${entry.answer.replace(/\s+/g, " ")} (${origin})`;
+      const origin = entry.mode === "elicitation"
+        ? `formulário · ${entry.action ? formatElicitationActionLabel(entry.action) : "respondido"}`
+        : entry.wasFreeform
+          ? "resposta livre"
+          : "opção selecionada";
+      return `${idx + 1}. [${entry.stageId}] ${cleanInput(entry.question)} -> ${cleanInput(entry.answer)} (${origin})`;
     })
     .join("\n");
   const fields = {
@@ -535,6 +553,18 @@ export class WorkflowEngine {
       );
     }
 
+    if (options.attachments && options.attachments.length > MAX_ATTACHMENTS_PER_RUN) {
+      throw new Error(
+        `Limite máximo de ${MAX_ATTACHMENTS_PER_RUN} anexos por execução excedido (recebidos: ${options.attachments.length}).`,
+      );
+    }
+    if (options.attachments?.length) {
+      options = { ...options, attachments: await verifyAttachments(options.attachments, options.workingDirectory) };
+    }
+    const attachmentMetadata = options.attachments?.length
+      ? options.attachments.map(toAttachmentMetadata)
+      : undefined;
+
     const stageStatuses: Record<string, StageStatus> = {};
     for (const stage of workflow.stages) {
       stageStatuses[stage.id] = "pending";
@@ -543,6 +573,7 @@ export class WorkflowEngine {
     const state: WorkflowRunState = {
       runId,
       ...(options.initialUserInputs?.length ? { userInputs: [...options.initialUserInputs] } : {}),
+      ...(attachmentMetadata ? { attachments: attachmentMetadata } : {}),
       ...(options.initialForEachCheckpoints && Object.keys(options.initialForEachCheckpoints).length > 0
         ? { forEachCheckpoints: structuredClone(options.initialForEachCheckpoints) }
         : {}),
@@ -721,7 +752,14 @@ export class WorkflowEngine {
         }
       });
       tail = result.then(() => {}, () => {});
-      return result;
+      if (!signal) return result;
+      // Uma solicitação ainda na fila também precisa encerrar no instante do aborto.
+      return new Promise<T>((resolve, reject) => {
+        const abort = () => reject(signal.reason);
+        if (signal.aborted) abort();
+        else signal.addEventListener("abort", abort, { once: true });
+        result.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+      });
     }
     const { permissionHandler, userInputHandler, shellAuthHandler } = options;
     options = {
@@ -735,6 +773,7 @@ export class WorkflowEngine {
     const enforceLocalTrust = !isSimulatedRuntime || Boolean(options.permissions?.mode);
     let preparing = true;
     const shared: SharedRunContext = {
+      enqueue,
       runId,
       runSlug: slugifyTask(options.task, runId),
       enrichedTask,
@@ -877,6 +916,7 @@ export class WorkflowEngine {
         complexity: selection.complexity,
         task: enrichedTask,
         ...(resolvedBudget ? { budget: resolvedBudget } : {}),
+        ...(state.attachments ? { attachments: state.attachments } : {}),
         ...(state.projectContextSources ? { projectContextSources: state.projectContextSources } : {}),
         stages: workflow.stages.map((s) => ({
           id: s.id,
@@ -3031,13 +3071,15 @@ export class WorkflowEngine {
               })),
               feedback,
               interventions: interventionsSnapshot,
-              userInputs: rootState.userInputs,
+              userInputs: stage.isolated ? [] : rootState.userInputs,
               verdictHint: stageVerdictSpec
                 ? { field: stageVerdictSpec.field, values: stageVerdictSpec.values }
                 : undefined,
             });
 
-            const onUserInputRequest = stage.ask_user
+            const askUserMode = stage.ask_user ? (stage.ask_user_mode ?? "legacy") : undefined;
+
+            const onUserInputRequest = stage.ask_user && askUserMode === "legacy"
               ? async (runtimeReq: {
                   question: string;
                   choices?: string[];
@@ -3130,6 +3172,104 @@ export class WorkflowEngine {
                 }
               : undefined;
 
+            const onElicitationRequest = stage.ask_user && askUserMode === "elicitation"
+              ? async (runtimeReq: {
+                  message: string;
+                  requestedSchema?: import("./types.js").ElicitationSchema;
+                  mode?: "form" | "url";
+                  elicitationSource?: string;
+                  url?: string;
+                  requestId?: string;
+                  signal?: AbortSignal;
+                }) => {
+                  options.signal?.throwIfAborted();
+                  const signal = runtimeReq.signal ? AbortSignal.any([runtimeReq.signal, stageSignal]) : stageSignal;
+                  signal?.throwIfAborted();
+                  if (runtimeReq.url !== undefined || (runtimeReq.mode && runtimeReq.mode !== "form")) {
+                    return { action: "decline" as const };
+                  }
+                  if (options.autoApprove || !options.elicitationHandler) {
+                    throw new Error(
+                      `A etapa "${stage.id}" solicitou preenchimento de formulário via ask_user (elicitation), mas o modo atual não possui entrada interativa (ex.: -y ou sem handler).`,
+                    );
+                  }
+                  const handler = options.elicitationHandler;
+                  return shared.enqueue(signal, async () => {
+                    const clean = (text: string) => stripVTControlCharacters(text)
+                      .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/gu, "").trim();
+                    const message = clean(runtimeReq.message).slice(0, 4096);
+                    if (!message) {
+                      throw new Error("Mensagem vazia no pedido de formulário (elicitation).");
+                    }
+                    const requestedSchema = normalizeElicitationSchema(runtimeReq.requestedSchema);
+                    const reqId = `el-${randomUUID().slice(0, 8)}`;
+                    const elicitationRequest: ElicitationRequest = {
+                      id: reqId,
+                      workflowId: workflow.id,
+                      stageId: stage.id,
+                      stageTitle: displayTitle,
+                      agentId: stageAgentLabel,
+                      attempt,
+                      ...stageScope,
+                      message,
+                      requestedSchema,
+                      ...(runtimeReq.elicitationSource ? { elicitationSource: clean(runtimeReq.elicitationSource) } : {}),
+                    };
+                    this.emit({
+                      type: "elicitation.requested",
+                      timestamp: new Date().toISOString(),
+                      ...stageScope,
+                      request: elicitationRequest,
+                    });
+
+                    const response = await handler(elicitationRequest, signal);
+                    signal?.throwIfAborted();
+                    options.signal?.throwIfAborted();
+                    const validation = validateElicitationResponse(requestedSchema, response);
+                    if (!validation.ok) {
+                      throw new Error(
+                        `Resposta inválida no formulário da etapa "${stage.id}": ${validation.error}`,
+                      );
+                    }
+                    const record: UserInputRecord = {
+                      id: reqId,
+                      timestamp: new Date().toISOString(),
+                      workflowId: workflow.id,
+                      stageId: stage.id,
+                      attempt,
+                      ...stageScope,
+                      question: elicitationRequest.message,
+                      answer: formatElicitationAnswerSummary(
+                        validation.action,
+                        validation.action === "accept" ? validation.content : undefined,
+                      ),
+                      wasFreeform: true,
+                      mode: "elicitation",
+                      action: validation.action,
+                      ...(validation.action === "accept" ? { fields: validation.content } : {}),
+                    };
+                    const event = {
+                      type: "user_input.resolved" as const,
+                      timestamp: record.timestamp,
+                      ...stageScope,
+                      stageId: stage.id,
+                      record,
+                    };
+                    if (this.activeRecorder) await this.activeRecorder.persistForm(event, signal);
+                    signal.throwIfAborted();
+                    stageUserInputs.push(record);
+                    rootState.userInputs ??= [];
+                    rootState.userInputs.push(record);
+                    for (const listener of this.listeners) listener(event);
+                    return {
+                      action: validation.action,
+                      ...(validation.action === "accept" ? { content: validation.content } : {}),
+                      record,
+                    };
+                  });
+                }
+              : undefined;
+
             // Validação de confiança para custom_tools e mcp_servers locais antes de iniciar a sessão do agente.
             secrets.collect(loadedMcpServers, loadedCustomTools.flatMap(tool => tool.env));
             let localTrustFailure: string | undefined;
@@ -3188,7 +3328,7 @@ export class WorkflowEngine {
             } else {
             const effectiveMaxToolTurns = stage.max_tool_turns ?? primaryAgent.max_tool_turns;
             let resumeSessionId: string | undefined;
-            if (stage.reuse_session) {
+            if (stage.reuse_session && !stage.isolated) {
               reusableSessionKey = checkpointKey;
               reusableSessionFingerprint = sha256Hex(
                 JSON.stringify({
@@ -3207,6 +3347,8 @@ export class WorkflowEngine {
                   customTools: loadedCustomTools,
                   mcpServers: loadedMcpServers,
                   askUser: Boolean(stage.ask_user),
+                  askUserMode: askUserMode ?? null,
+                  attachments: rootState.attachments,
                   tools: primaryAgent.tools ?? null,
                   permissions: shared.permissionPolicy,
                   sandboxConfig: shared.sandboxConfig,
@@ -3308,13 +3450,18 @@ export class WorkflowEngine {
                 captureSections: stage.outputs.find((out) => out.mode === "capture")?.required_sections,
                 verdictSpec: stageVerdictSpec,
                 askUser: stage.ask_user || undefined,
+                askUserMode,
                 onUserInputRequest,
+                onElicitationRequest,
+                ...(!stage.isolated && options.attachments?.length ? { attachments: await verifyAttachments(options.attachments, options.workingDirectory) } : {}),
                 onShellAuthenticationRequest,
                 permissionHandler: sdkPermissionHandler,
                 permissionPolicy: options.permissions,
                 sandboxConfig: shared.sandboxConfig,
                 interactiveHumanWait:
-                  shared.interactivePermissions || Boolean(options.shellAuthHandler && !options.autoApprove),
+                  shared.interactivePermissions ||
+                  Boolean(options.shellAuthHandler && !options.autoApprove) ||
+                  Boolean(onElicitationRequest),
                 steeringKey,
                 ...(effectiveMaxToolTurns !== undefined ? { maxToolTurns: effectiveMaxToolTurns } : {}),
                 ...(options.infiniteSessions ? { infiniteSessions: options.infiniteSessions } : {}),
@@ -3327,7 +3474,7 @@ export class WorkflowEngine {
                 customTools: loadedCustomTools.length > 0 ? loadedCustomTools : undefined,
                 customToolScriptRoots: Object.keys(customToolScriptRoots).length > 0 ? customToolScriptRoots : undefined,
                 mcpServers: Object.keys(loadedMcpServers).length > 0 ? loadedMcpServers : undefined,
-                projectContext: shared.projectContext,
+                projectContext: stage.isolated ? undefined : shared.projectContext,
                 scriptExecutor: this.scriptExecutor,
                 sandbox: sandboxCtx,
                 model: effectiveModel,
@@ -4219,6 +4366,7 @@ function checkBudgetExceeded(shared: SharedRunContext): string | undefined {
 }
 
 interface SharedRunContext {
+  enqueue<T>(signal: AbortSignal, action: () => Promise<T>): Promise<T>;
   runId: string;
   runSlug: string;
   enrichedTask: string;

@@ -13,6 +13,7 @@ export interface HeaderProps {
     elapsedSeconds?: number;
     usage?: UsageMetrics;
     budget?: RunBudget;
+    attachmentsCount?: number;
 }
 export declare function formatDuration(seconds: number): string;
 export declare const Header: React.FC<HeaderProps>;

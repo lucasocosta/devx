@@ -3,7 +3,7 @@ import type { ReasoningEffort, StageArtifactInput, StageArtifactOutput } from ".
 import type { McpRegistry } from "./mcp-registry.js";
 import type { SkillRegistry } from "./skill-registry.js";
 import type { ToolRegistry } from "./tool-registry.js";
-import type { ArtifactRecord, ForEachStageCheckpoint, HarnessEventListener, HumanApprovalHandler, InfiniteSessionsConfig, InterventionDelivery, PermissionPolicyConfig, PermissionPromptHandler, ReusableSessionEntry, RuntimeSandboxConfig, ShellAuthHandler, TaskComplexity, UserInputHandler, UserInputRecord, WorkflowRunState } from "./types.js";
+import type { ArtifactRecord, ElicitationHandler, ForEachStageCheckpoint, HarnessEventListener, RunAttachment, HumanApprovalHandler, InfiniteSessionsConfig, InterventionDelivery, PermissionPolicyConfig, PermissionPromptHandler, ReusableSessionEntry, RuntimeSandboxConfig, ShellAuthHandler, TaskComplexity, UserInputHandler, UserInputRecord, WorkflowRunState } from "./types.js";
 import { type WorkflowRegistry } from "./workflow-registry.js";
 import type { AgentRuntime } from "../runtime/agent-runtime.js";
 import { type ScriptExecutor } from "./script-executor.js";
@@ -65,8 +65,11 @@ export interface WorkflowRunOptions {
     skipSatisfiedStages?: boolean;
     approvalHandler?: HumanApprovalHandler;
     userInputHandler?: UserInputHandler;
+    elicitationHandler?: ElicitationHandler;
     permissionHandler?: PermissionPromptHandler;
     shellAuthHandler?: ShellAuthHandler;
+    /** Anexos nativos (arquivo, diretório, seleção de linhas ou imagem) enviados às etapas agent. */
+    attachments?: RunAttachment[];
     permissions?: PermissionPolicyConfig;
     sandboxConfig?: RuntimeSandboxConfig;
     autoApprove?: boolean;

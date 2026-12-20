@@ -4,6 +4,7 @@ import {
   type CopilotClientOptions,
   type CreateSessionOptions,
   type CustomAgentConfig,
+  type ElicitationHandler as SdkElicitationHandler,
   type MCPServerConfig,
   type PermissionHandler,
   type ResumeSessionOptions,
@@ -16,6 +17,8 @@ import {
   type ToolResultObject,
   type UserInputHandler as SdkUserInputHandler,
 } from "@microsoft/copilot-sdk";
+import { toSdkAttachments } from "../core/attachments.js";
+import { normalizeElicitationSchema, validateElicitationResponse } from "../core/elicitation.js";
 import {
   READ_ONLY_BUILTIN_TOOLS,
   type AgentDefinition,
@@ -277,6 +280,7 @@ export function buildCopilotSessionOptions(
   const customTools: ToolDefinition[] = [];
   if (!readOnlyStrict) {
     for (const tool of request.customTools ?? []) {
+      if (tool.id === "ask_user") throw new Error("O nome ask_user é reservado à ferramenta nativa.");
       if (seenToolIds.has(tool.id)) continue;
       seenToolIds.add(tool.id);
       customTools.push(tool);
@@ -340,8 +344,12 @@ export function buildCopilotSessionOptions(
   }
 
   for (const agent of [primaryAgentConfig, ...effectiveSubagentConfigs]) {
-    if (agent.tools) agent.tools = agent.tools.filter(name => name !== "ask_user");
+    if (agent.tools) agent.tools = agent.tools.filter(name => name !== "ask_user" && name !== "builtin:ask_user");
   }
+
+  const askUserMode = request.askUserMode ?? "legacy";
+  const hasLegacyAskUser = !readOnlyStrict && Boolean(request.askUser && askUserMode === "legacy" && request.onUserInputRequest);
+  const hasElicitationAskUser = !readOnlyStrict && Boolean(request.askUser && askUserMode === "elicitation" && request.onElicitationRequest);
 
   let readOnlyAllowedTools: string[] | undefined;
   if (readOnlyStrict) {
@@ -349,12 +357,12 @@ export function buildCopilotSessionOptions(
     if (!baseAllowed.length) throw new Error("Branch somente leitura exige ferramentas de leitura explícitas.");
     readOnlyAllowedTools = Array.from(new Set(baseAllowed));
     primaryAgentConfig.tools = [...readOnlyAllowedTools];
-  } else if (request.askUser && request.onUserInputRequest && Array.isArray(primaryAgentConfig.tools)) {
+  } else if ((hasLegacyAskUser || hasElicitationAskUser) && Array.isArray(primaryAgentConfig.tools)) {
     primaryAgentConfig.tools = Array.from(new Set([...primaryAgentConfig.tools, "ask_user"]));
   }
 
   let sdkUserInputHandler: SdkUserInputHandler | undefined;
-  if (!readOnlyStrict && request.askUser && request.onUserInputRequest) {
+  if (hasLegacyAskUser && request.onUserInputRequest) {
     const callback = request.onUserInputRequest;
     sdkUserInputHandler = async (sdkReq) => {
       const choices = Array.isArray(sdkReq.choices) && sdkReq.choices.length > 0
@@ -374,6 +382,24 @@ export function buildCopilotSessionOptions(
         answer: res.answer,
         wasFreeform: res.wasFreeform,
       };
+    };
+  }
+
+  let sdkElicitationHandler: SdkElicitationHandler | undefined;
+  if (hasElicitationAskUser && request.onElicitationRequest) {
+    const callback = request.onElicitationRequest;
+    sdkElicitationHandler = async (context) => {
+      if (context.url !== undefined || (context.mode && context.mode !== "form")) return { action: "decline" };
+      const res = await callback({
+        message: context.message,
+        requestedSchema: context.requestedSchema,
+        mode: context.mode,
+        elicitationSource: context.elicitationSource,
+        requestId: context.requestId,
+      });
+      const checked = validateElicitationResponse(normalizeElicitationSchema(context.requestedSchema), res);
+      if (!checked.ok) throw new Error(checked.error);
+      return checked.action === "accept" ? { action: checked.action, content: checked.content } : { action: checked.action };
     };
   }
 
@@ -491,7 +517,10 @@ export function buildCopilotSessionOptions(
       selected: request.agent.id,
       includedBuiltinAgents: [],
     },
-    ...(sessionTools ? { tools: sessionTools } : {}),
+    tools: {
+      ...sessionTools,
+      ...(!readOnlyStrict && !hasLegacyAskUser && !hasElicitationAskUser ? { excludedTools: ["builtin:ask_user"] } : {}),
+    },
     skills: {
       enabled: true,
       includedBuiltinSkills: [],
@@ -524,12 +553,12 @@ export function buildCopilotSessionOptions(
           },
         }
       : {
-          ...(sdkUserInputHandler
+          ...(sdkUserInputHandler || sdkElicitationHandler
             ? {
                 hooks: {
                   handlers: {
                     onPreToolUse(input, invocation) {
-                      if (input.toolName === "ask_user" && (input.agentId || input.parentAgentId || input.sessionId !== invocation.sessionId)) {
+                      if ((input.toolName === "ask_user" || input.toolName === "builtin:ask_user") && (input.agentId || input.parentAgentId || input.sessionId !== invocation.sessionId)) {
                         return { permissionDecision: "deny" };
                       }
                     },
@@ -537,15 +566,21 @@ export function buildCopilotSessionOptions(
                 },
               }
             : {}),
-          ...(sdkUserInputHandler || sdkShellAuthHandler
+          ...(sdkUserInputHandler || sdkElicitationHandler || sdkShellAuthHandler
             ? {
                 interaction: {
-                  ...(sdkUserInputHandler
+                  ...(sdkElicitationHandler
                     ? {
-                        askUserVariant: "legacy" as const,
-                        onUserInputRequest: sdkUserInputHandler,
+                        askUserVariant: "elicitation" as const,
+                        onElicitationRequest: sdkElicitationHandler,
+                        ...(sdkUserInputHandler ? { onUserInputRequest: sdkUserInputHandler } : {}),
                       }
-                    : {}),
+                    : sdkUserInputHandler
+                      ? {
+                          askUserVariant: "legacy" as const,
+                          onUserInputRequest: sdkUserInputHandler,
+                        }
+                      : {}),
                   ...(sdkShellAuthHandler
                     ? { onShellAuthenticationRequest: sdkShellAuthHandler }
                     : {}),
@@ -567,7 +602,7 @@ export function buildCopilotSessionOptions(
         customTools.length > 0
           ? `Tools customizadas disponíveis nesta etapa: ${customTools.map((t) => t.id).join(", ")}.`
           : "",
-        sdkUserInputHandler
+        sdkUserInputHandler || sdkElicitationHandler
           ? "A ferramenta nativa `ask_user` está disponível nesta etapa para esclarecer dúvidas reais ou solicitar decisões/dispensas ao usuário sem inventar respostas."
           : "",
         mcpEntries.length > 0
@@ -760,6 +795,7 @@ export class CopilotSdkRuntime implements AgentRuntime {
     // O SDK pode repetir URLs, argumentos ou cabeçalhos em diagnósticos.
     const secrets = new SecretFilter();
     secrets.collect(request.mcpServers, request.customTools?.flatMap(tool => tool.env));
+    for (const item of request.attachments ?? []) if (item.kind === "blob") secrets.add(item.data);
     const { redact } = secrets;
 
     const wrappedUserInput = request.askUser && request.onUserInputRequest
@@ -792,6 +828,43 @@ export class CopilotSdkRuntime implements AgentRuntime {
           }
         }
       : request.onUserInputRequest;
+
+    const wrappedElicitation =
+      !request.readOnlyStrict &&
+      request.askUser &&
+      (request.askUserMode ?? "legacy") === "elicitation" &&
+      request.onElicitationRequest
+        ? async (elReq: Parameters<NonNullable<StageRunRequest["onElicitationRequest"]>>[0]) => {
+            const signal = toolsController.signal;
+            signal.throwIfAborted();
+            if (++waiting === 1) pauseActiveForHuman();
+            try {
+              const sanitizedSchema = elReq.requestedSchema
+                ? normalizeElicitationSchema(elReq.requestedSchema, redact)
+                : undefined;
+              const answer = await Promise.race([
+                request.onElicitationRequest!({
+                  ...elReq,
+                  signal,
+                  message: redact(elReq.message),
+                  ...(elReq.elicitationSource ? { elicitationSource: redact(elReq.elicitationSource) } : {}),
+                  ...(sanitizedSchema ? { requestedSchema: sanitizedSchema } : {}),
+                }),
+                interrupted,
+              ]);
+              signal.throwIfAborted();
+              return answer;
+            } catch (error) {
+              if (!signal.aborted) {
+                inputFailure ??= "failed";
+                interrupt(error);
+              }
+              throw error;
+            } finally {
+              if (--waiting === 0 && !signal.aborted) resumeActiveAfterHuman();
+            }
+          }
+        : undefined;
 
     const wrappedShellAuth = !request.readOnlyStrict && request.onShellAuthenticationRequest
       ? async (shellReq: Parameters<NonNullable<StageRunRequest["onShellAuthenticationRequest"]>>[0]) => {
@@ -856,6 +929,7 @@ export class CopilotSdkRuntime implements AgentRuntime {
     const sessionOptions = buildCopilotSessionOptions({
       ...request,
       onUserInputRequest: wrappedUserInput,
+      onElicitationRequest: wrappedElicitation,
       onShellAuthenticationRequest: wrappedShellAuth,
       permissionHandler: wrappedPermissionHandler ?? request.permissionHandler,
       signal: combineAbortSignals(request.signal, toolsController.signal),
@@ -1175,6 +1249,7 @@ export class CopilotSdkRuntime implements AgentRuntime {
 
     const hasHumanWait = Boolean(
       (request.askUser && request.onUserInputRequest) ||
+      wrappedElicitation ||
       (request.interactiveHumanWait ?? Boolean(request.onShellAuthenticationRequest || request.permissionHandler)),
     );
     const timeoutMs = activeTimeoutMs;
@@ -1199,9 +1274,13 @@ export class CopilotSdkRuntime implements AgentRuntime {
         activeSteeringEntry = { session, lifetime: new AbortController() };
         this.activeSessions.set(request.steeringKey, activeSteeringEntry);
       }
+      const sdkAttachments = !request.readOnlyStrict && request.attachments?.length ? toSdkAttachments(request.attachments) : undefined;
       const response = await Promise.race([
         interrupted,
-        session.sendAndWait({ prompt: request.prompt }, sdkTimeoutMs),
+        session.sendAndWait(
+          { prompt: request.prompt, ...(sdkAttachments ? { attachments: sdkAttachments } : {}) },
+          sdkTimeoutMs,
+        ),
       ]);
       deactivateSteering();
       if (waiting) {

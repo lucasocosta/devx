@@ -1,3 +1,4 @@
+import { formatElicitationAnswerSummary } from "../core/elicitation.js";
 import { extractLegacyStatus } from "../core/verdict.js";
 import { FALLBACK_COPILOT_MODELS } from "./copilot-runtime.js";
 export class MockAgentRuntime {
@@ -157,7 +158,7 @@ export class MockAgentRuntime {
             const askUserAnswers = [];
             for (const q of behavior.askUser ?? []) {
                 request.signal?.throwIfAborted();
-                if (!request.askUser || !request.onUserInputRequest) {
+                if (request.readOnlyStrict || !request.askUser || !request.onUserInputRequest) {
                     return {
                         status: "failed",
                         output: "",
@@ -192,12 +193,48 @@ export class MockAgentRuntime {
                     };
                 }
             }
+            const elicitationAnswers = [];
+            for (const form of behavior.elicitation ?? []) {
+                request.signal?.throwIfAborted();
+                if (request.readOnlyStrict || !request.askUser || (request.askUserMode ?? "legacy") !== "elicitation" || !request.onElicitationRequest) {
+                    return {
+                        status: "failed",
+                        output: "",
+                        invokedSkills: Array.from(invokedSkills),
+                        error: `A etapa "${request.stageId}" tentou usar ask_user (elicitation), mas ask_user_mode="elicitation" não está habilitado.`,
+                    };
+                }
+                try {
+                    const res = await request.onElicitationRequest({
+                        message: form.message,
+                        requestedSchema: form.requestedSchema,
+                        mode: "form",
+                        ...(form.elicitationSource ? { elicitationSource: form.elicitationSource } : {}),
+                    });
+                    const cleanFields = res.action === "accept" && res.content
+                        ? Object.fromEntries(Object.entries(res.content).filter(([, v]) => v !== undefined))
+                        : undefined;
+                    elicitationAnswers.push(formatElicitationAnswerSummary(res.action, cleanFields));
+                }
+                catch (err) {
+                    return {
+                        status: "failed",
+                        output: "",
+                        invokedSkills: Array.from(invokedSkills),
+                        userInputFailure: "failed",
+                        error: err instanceof Error ? err.message : String(err),
+                    };
+                }
+            }
             const chunks = behavior.chunks ?? (behavior.output ? [behavior.output] : []);
             let output = "";
             for (const chunk of chunks) {
                 let rendered = askUserAnswers.length > 0
                     ? chunk.replaceAll("{{ask_user_answers}}", () => askUserAnswers.join(" | "))
                     : chunk;
+                if (elicitationAnswers.length > 0 && rendered.includes("{{elicitation_answers}}")) {
+                    rendered = rendered.replaceAll("{{elicitation_answers}}", () => elicitationAnswers.join(" | "));
+                }
                 if (activeEntry && rendered.includes("{{live_steering}}")) {
                     rendered = rendered.replaceAll("{{live_steering}}", () => activeEntry.messages.join(" | "));
                 }

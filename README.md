@@ -33,7 +33,7 @@ Para instalar uma versão específica, atualizar ou remover:
 
 ```bash
 # Fixar uma versão específica:
-npm install -g https://github.com/lucasocosta/devx/releases/download/v0.11.0/devx.tgz
+npm install -g https://github.com/lucasocosta/devx/releases/download/v0.12.0/devx.tgz
 
 # Atualizar para a versão mais recente:
 npm install -g https://github.com/lucasocosta/devx/releases/latest/download/devx.tgz
@@ -93,7 +93,8 @@ npm link                 # opcional: aponta o comando global `devx` para este re
   - Stepper horizontal em 1 linha com spinner e tempo por etapa, drawer expansível de detalhes (`[Ctrl+D]`), streaming ao vivo, abas `[Tab]` (`Atividade` / `Artefatos`) com scroll real (`↑/↓`, `PgUp/PgDn`).
   - **Canal interativo fixo** na base para enviar ajustes/orientações durante a execução (`Enter`), com **steering imediato no meio do turno** quando há uma etapa `agent` ativa (e fallback automático para fila quando em `parallel`, `script`, gate ou fim de turno), indicando claramente `ao vivo` vs `enfileirado`.
   - **Controle de Orçamento e Turnos**: teto agregado por execução via `[budget]` (`max_ai_credits` / `max_calls`) em `workflow.toml`, `config.toml` ou flags `--max-credits` / `--max-calls` (precedência CLI > config > workflow), limite de turnos de ferramentas por etapa/agente (`max_tool_turns`), progresso em custom script tools e configuração opcional de compactação (`[context]`).
-  - **Gates HITL, Roteamento por Veredito (`[stages.on]`) e Perguntas Interativas (`ask_user`)**: aprovação pós-etapa com leitura completa com scroll, revisão inline (`[r]`), aprovação (`[a/Enter]`), pular (`[s]`, bloqueável via `gate_allow_skip = false`) e abortar (`[q]`); roteamento condicional simples por veredito de domínio (`[stages.on]` com `next`, `gate`, `fail`, `complete` ou `<stage-id>`); perguntas interativas nativas na própria sessão do agente (`ask_user = true`) com persistência no histórico e `{{user_inputs}}`; além de **pré-gate para etapas opcionais (`optional = true`)** (`[e/Enter]` executar, `[n]` com orientação, `[s]` pular com custo zero, `--run-optional` / `--skip-optional` em CI).
+  - **Anexos Nativos (`--attach` e `/attach`)**: anexe arquivos, diretórios, trechos de linhas (`src/app.ts:10-42`) e imagens (`png`/`jpeg`/`webp`/`gif` validadas por magic bytes) diretamente nas etapas `agent` via CLI (`run`, `tui`, `resume`) ou na tela inicial da TUI (`/attach`), com badge `📎` no cabeçalho e apenas metadados enxutos no histórico (sem base64).
+  - **Gates HITL, Roteamento por Veredito (`[stages.on]`) e Perguntas/Formulários Interativos (`ask_user`)**: aprovação pós-etapa com leitura completa com scroll, revisão inline (`[r]`), aprovação (`[a/Enter]`), pular (`[s]`, bloqueável via `gate_allow_skip = false`) e abortar (`[q]`); roteamento condicional simples por veredito de domínio (`[stages.on]` com `next`, `gate`, `fail`, `complete` ou `<stage-id>`); perguntas interativas (`ask_user = true`) e formulários estruturados tipados (`ask_user_mode = "elicitation"`) na mesma sessão do agente com persistência no histórico e `{{user_inputs}}`; além de **pré-gate para etapas opcionais (`optional = true`)** (`[e/Enter]` executar, `[n]` com orientação, `[s]` pular com custo zero, `--run-optional` / `--skip-optional` em CI).
   - **Seletor de Modelo interativo** (`[Ctrl+P]`) na tela inicial com persistência em `.devx/config.toml` e suporte a modelos por papel (`[agent_models]`).
   - **Histórico de Sessões e Métricas (`[Ctrl+L]`, `devx history`, `devx resume`)**: salva automaticamente cada execução em `~/.devx/sessions/` com passos, ferramentas, artefatos, janela de contexto e métricas de gastos por etapa/modelo, permite reabrir sessões passadas na TUI e retomar execuções que falharam ou foram abortadas.
   - **Contexto automático do projeto**. Em workflows com agentes, o devx lê `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md` e `.devx/instructions.md` uma vez por execução. [Configure o limite e os arquivos extras](docs/mcp-e-configuracao.md#contexto-automático-do-projeto-project_context) ou use `--no-project-context` em `run`, `tui` e `resume`.
@@ -152,6 +153,11 @@ devx run "Adicionar exportação CSV nos relatórios" --mock
 
 # Modo headless para CI / scripts
 devx run "Corrigir typo no README" --mock --headless --auto-approve
+
+# Até 10 anexos do projeto, 20 MiB no total, 5 MiB por arquivo e 256 KiB por trecho
+# Na retomada, informe novamente os anexos desejados com --attach
+devx run "Corrigir bug visual" --attach ./print.png --attach src/app.ts:10-42
+devx tui --attach ./docs
 
 # Permissões explícitas e sandbox nativo opcional (experimental)
 devx run "Refatorar módulo de pagamentos" --permissions ask

@@ -339,6 +339,8 @@ export const WorkflowStageSchema = z
     verdict_field: VerdictFieldSchema.optional(),
     on: safeStringRecordSchema(VerdictKeySchema, "on").optional(),
     ask_user: z.boolean({ error: "ask_user deve ser true ou false." }).default(false),
+    isolated: z.boolean({ error: "isolated deve ser true ou false." }).optional(),
+    ask_user_mode: z.enum(["legacy", "elicitation"], { error: 'ask_user_mode deve ser "legacy" ou "elicitation".' }).optional(),
     optional: z.boolean({ error: "optional deve ser true ou false." }).default(false),
     optional_default: z.enum(["run", "skip"], { error: 'optional_default deve ser "run" ou "skip".' }).optional(),
     optional_message: z.string({ error: "optional_message deve ser texto." }).trim().min(1, "optional_message não pode ficar vazio.").optional(),
@@ -411,6 +413,16 @@ export const WorkflowStageSchema = z
         code: z.ZodIssueCode.custom,
         path: ["ask_user"],
         message: `ask_user = true só é aceito em etapas kind="agent" (etapa "${stage.id}").`,
+      });
+    }
+    if (stage.isolated !== undefined && stage.kind !== "agent") {
+      ctx.addIssue({ code: "custom", path: ["isolated"], message: 'isolated só é aceito em etapas kind="agent".' });
+    }
+    if (stage.ask_user_mode !== undefined && (!stage.ask_user || stage.kind !== "agent")) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["ask_user_mode"],
+        message: `ask_user_mode só é aceito quando ask_user = true em etapas kind="agent" (etapa "${stage.id}").`,
       });
     }
     if (stage.kind !== "agent" && stage.reuse_session) {
