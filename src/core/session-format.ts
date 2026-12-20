@@ -1,3 +1,4 @@
+import { sanitizeTerminalDiffText } from "../sandbox/git-worktree-sandbox.js";
 import path from "node:path";
 import { formatAttachmentSummary } from "./attachments.js";
 import { formatElicitationActionLabel } from "./elicitation.js";
@@ -95,6 +96,15 @@ export function formatSessionListCli(
     const cost = formatAiCreditsBadgeWithBudget(s.usage, s.budget);
     const tags: string[] = [];
     if (s.simulated) tags.push(s.runtimeName.startsWith("mock") ? "mock" : "replay");
+    if (s.worktree) {
+      const wtStatusMap: Record<string, string> = {
+        active: "ativa",
+        applied: "aplicada",
+        kept: "mantida",
+        discarded: "descartada",
+      };
+      tags.push(`wt:${sanitizeTerminalDiffText(s.worktree.branch)} (${wtStatusMap[s.worktree.status] ?? s.worktree.status})`);
+    }
     if (s.resumableFromStage) tags.push(`retomável:${s.resumableFromStage}`);
     if (s.resumedFromRunId) tags.push(`de:${s.resumedFromRunId}`);
     const tagStr = tags.length > 0 ? ` [${tags.join(" · ")}]` : "";
@@ -119,6 +129,25 @@ export function formatSessionDetailCli(session: SessionRecord): string {
   lines.push(
     `  Runtime:    ${session.runtimeName}/${session.sandboxKind}${session.simulated ? " (simulado)" : ""}`,
   );
+  if (session.worktree?.enabled) {
+    const wtStatusMap: Record<string, string> = {
+      active: "ativa",
+      applied: "aplicada",
+      kept: "mantida",
+      discarded: "descartada",
+    };
+    lines.push(
+      `  Worktree:   ${sanitizeTerminalDiffText(session.worktree.branch)} (${wtStatusMap[session.worktree.status] ?? session.worktree.status}) · base ${session.worktree.baseCommit.slice(0, 8)} → ${session.worktree.headCommit.slice(0, 8)}`,
+    );
+    lines.push(`  Caminho WT: ${sanitizeTerminalDiffText(session.worktree.worktreePath)}`);
+    if (session.worktree.checkpoints.length > 0) {
+      lines.push(`  Checkpoints: ${session.worktree.checkpoints.length} etapa(s)`);
+    }
+    if (session.worktree.finalDiffSummary) {
+      const d = session.worktree.finalDiffSummary;
+      lines.push(`  Diff final: ${d.filesChanged} arquivo(s), +${d.insertions} -${d.deletions}`);
+    }
+  }
   if (session.resumedFromRunId) {
     lines.push(`  Retomada:   a partir de ${session.resumedFromRunId}`);
   }

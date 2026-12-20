@@ -33,7 +33,7 @@ Para instalar uma versão específica, atualizar ou remover:
 
 ```bash
 # Fixar uma versão específica:
-npm install -g https://github.com/lucasocosta/devx/releases/download/v0.12.0/devx.tgz
+npm install -g https://github.com/lucasocosta/devx/releases/download/v0.13.0/devx.tgz
 
 # Atualizar para a versão mais recente:
 npm install -g https://github.com/lucasocosta/devx/releases/latest/download/devx.tgz
@@ -179,6 +179,29 @@ devx run "Corrigir typo no README" --replay .devx/cassettes/quick-fix.json
 ```
 
 A política de permissões é configurada em `~/.devx/config.toml`. O projeto não pode alterar essa política em seu próprio arquivo. Em CI, `-y` aprova os gates do workflow e recusa pedidos de permissão sem regra. Reserve `--allow-all` para projetos confiáveis. Veja [permissões e sandbox](docs/mcp-e-configuracao.md#permissões-confiança-e-sandbox-permissions).
+
+### Worktree isolada, checkpoints e reversão (`--worktree`)
+
+Execute na **raiz de um repositório Git limpo**, com pelo menos um commit. Confira os pré-requisitos com `devx doctor --worktree --mock`. A worktree separa os arquivos de trabalho, mas compartilha o repositório Git e as permissões do processo. Mantenha segredos fora do projeto ou cobertos pelo `.gitignore`.
+
+```bash
+# Cria 1 worktree isolada + branch dedicada (exige árvore Git limpa)
+devx run "Refatorar módulo de pagamentos" --worktree
+
+# Em CI / headless, define a disposição final (padrão seguro: keep)
+devx run "Refatorar módulo de pagamentos" --worktree --headless -y --worktree-finalize keep
+
+# Gerenciamento de worktrees salvas no histórico
+devx worktree list
+devx worktree diff <runId>
+devx worktree apply <runId>
+devx worktree discard <runId> --yes
+```
+
+- **Checkpoints por etapa:** cada etapa raiz aprovada ou concluída sem aprovação registra um checkpoint. Se nada mudou, o checkpoint reutiliza o commit anterior. Na TUI, **d** mostra os diffs e **x** rejeita e reverte a etapa atual.
+- **Preservação em falhas/abortos:** se a execução falhar, atingir orçamento ou for abortada, a worktree permanece preservada no disco para inspeção ou retomada via `devx resume <runId>`.
+- **Disposição final segura:** ao concluir com sucesso, você escolhe entre **Aplicar no repositório original** (com validação de conflitos antes de alterar qualquer arquivo), **Manter branch/worktree** ou **Descartar**.
+- **Rastreamento experimental sem `--worktree`:** use `--track-changes` para ativar `filesystem.trackFileChanges` do Copilot SDK 2.0.14 com indicação de `git-unstaged-fallback` quando a prévia usa apenas as alterações de arquivos rastreados fora da área de preparação.
 
 ### Histórico e retomada
 

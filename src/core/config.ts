@@ -86,6 +86,14 @@ export function resolveInfiniteSessionsConfig(
 
 export const PermissionPolicyModeSchema = z.enum(["ask", "rules", "approve-all"]);
 export const SandboxModeSchema = z.enum(["off", "auto", "required"]);
+export const WorktreeFinalizeSchema = z.enum(["keep", "apply", "discard"]);
+
+export const SandboxSectionConfigSchema = z.strictObject({
+  worktree_finalize: WorktreeFinalizeSchema.optional(),
+  track_file_changes: z.boolean().optional(),
+});
+
+export type SandboxSectionConfig = z.infer<typeof SandboxSectionConfigSchema>;
 
 const PermissionRuleListSchema = z.array(z.string().trim().min(1, "Regra de permissão não pode ser vazia.")).max(200);
 
@@ -114,6 +122,7 @@ export const DevxConfigSchema = z.strictObject({
   budget: BudgetConfigSchema.optional(),
   context: ContextCompactionConfigSchema.optional(),
   permissions: PermissionsConfigSchema.optional(),
+  sandbox: SandboxSectionConfigSchema.optional(),
 });
 
 export type DevxConfig = z.infer<typeof DevxConfigSchema>;
@@ -210,6 +219,20 @@ export async function loadDevxConfig(
         : {}),
       // Only the user's file may grant trust or change sandbox policy.
       permissions: cfgPath === userConfigPath ? parsed.permissions : merged.permissions,
+      // Only ~/.devx/config.toml may define worktree_finalize (project config cannot force apply/discard).
+      ...(parsed.sandbox || merged.sandbox
+        ? {
+            sandbox:
+              cfgPath === userConfigPath
+                ? { ...merged.sandbox, ...parsed.sandbox }
+                : {
+                    ...merged.sandbox,
+                    ...(parsed.sandbox?.track_file_changes !== undefined
+                      ? { track_file_changes: parsed.sandbox.track_file_changes }
+                      : {}),
+                  },
+          }
+        : {}),
     };
   }
 

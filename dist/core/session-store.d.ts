@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { ArtifactRecord, ContextWindowUsage, ForEachStageCheckpoint, GateAction, GateKind, GateMode, OptionalStageDefault, HarnessEvent, InterventionDelivery, ProducedArtifactRef, ProjectContextSourceRef, ReusableSessionEntry, RunAttachmentMetadata, RunBudget, SessionReuseMode, StageExecutionKind, StageExecutionResult, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, PermissionDecisionRecord, UserInputRecord, WorkflowRunState } from "./types.js";
+import type { ArtifactRecord, ContextWindowUsage, ForEachStageCheckpoint, GateAction, GateKind, GateMode, OptionalStageDefault, HarnessEvent, InterventionDelivery, ProducedArtifactRef, ProjectContextSourceRef, ReusableSessionEntry, RunAttachmentMetadata, RunBudget, SessionReuseMode, SessionWorktreeState, StageExecutionKind, StageExecutionResult, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, PermissionDecisionRecord, UserInputRecord, WorkflowRunState, WorktreeStatus } from "./types.js";
 export declare const SESSION_RECORD_VERSION = 1;
 export declare const SessionIdSchema: z.ZodString;
 export interface SessionStageSummary {
@@ -114,6 +114,7 @@ export type SessionTimelineItem = {
 export interface SessionResumePoint {
     fromStage: string;
     fromStageTitle?: string;
+    worktree?: SessionWorktreeState;
     reason: string;
     availableArtifacts: string[];
 }
@@ -173,6 +174,13 @@ export interface SessionRecord {
     }>;
     error?: string;
     resumePoint?: SessionResumePoint;
+    worktree?: SessionWorktreeState;
+}
+export interface SessionSummaryWorktree {
+    branch: string;
+    status: WorktreeStatus;
+    worktreePath: string;
+    originalRoot: string;
 }
 export interface SessionSummary {
     version: typeof SESSION_RECORD_VERSION;
@@ -201,6 +209,7 @@ export interface SessionSummary {
     failedToolCalls: number;
     artifactsCount: number;
     resumableFromStage?: string;
+    worktree?: SessionSummaryWorktree;
     error?: string;
 }
 export interface ListSessionsOptions {
@@ -269,6 +278,7 @@ export interface ResumePlan {
     complexityOverride: TaskComplexity;
     fromStage: string;
     fromStageTitle?: string;
+    worktree?: SessionWorktreeState;
     initialArtifacts: Record<string, {
         path?: string;
         content?: string;
@@ -286,12 +296,14 @@ export interface SessionStoreOptions {
 }
 export declare function isSimulatedRuntime(runtimeName: string): boolean;
 export declare function resolveSessionsDir(homeDir?: string): string;
-export declare function computeResumePoint(record: Pick<SessionRecord, "status" | "stages" | "artifactRecords" | "artifacts">): SessionResumePoint | undefined;
+export declare function computeResumePoint(record: Pick<SessionRecord, "status" | "stages" | "artifactRecords" | "artifacts" | "worktree">): SessionResumePoint | undefined;
 export declare function summarizeSessionRecord(record: SessionRecord): SessionSummary;
 export declare function buildResumePlan(session: SessionRecord, options?: {
     fromStage?: string;
     workingDirectory?: string;
     overrideKeys?: string[];
+    homeDir?: string;
+    worktreesRoot?: string;
 }): Promise<ResumePlan>;
 export declare class SessionRecorder {
     private readonly store;
@@ -331,6 +343,7 @@ export declare class SessionRecorder {
 }
 export declare class SessionStore {
     readonly sessionsDir: string;
+    readonly homeDir?: string;
     private readonly indexPath;
     private writeQueue;
     constructor(options?: SessionStoreOptions);

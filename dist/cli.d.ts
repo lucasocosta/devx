@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-import { type ReasoningEffort, type ElicitationRequest, type ElicitationResponse, type GateDecision, type HumanApprovalRequest, type PermissionPolicyMode, type PermissionPromptRequest, type PermissionPromptResponse, type SandboxMode, type ShellAuthRequest, type ShellAuthResponse, type TaskComplexity, type UserInputRequest, type UserInputResponse, type WorkflowRunState } from "./index.js";
+import { type ReasoningEffort, type ElicitationRequest, type ElicitationResponse, type GateDecision, type HumanApprovalRequest, type PermissionPolicyMode, type PermissionPromptRequest, type PermissionPromptResponse, type SandboxMode, type ShellAuthRequest, type ShellAuthResponse, type TaskComplexity, type UserInputRequest, type UserInputResponse, type WorkflowRunState, type WorktreeFinalizeAction, type WorktreeFinalizeDecision, type WorktreeFinalizeRequest } from "./index.js";
 export interface ParsedCliArgs {
-    command: "tui" | "run" | "list" | "validate" | "doctor" | "models" | "workflow" | "history" | "resume" | "help";
+    command: "tui" | "run" | "list" | "validate" | "doctor" | "models" | "workflow" | "history" | "resume" | "worktree" | "help";
     subArgs?: string[];
     task?: string;
     resumeTarget?: string;
@@ -35,6 +35,9 @@ export interface ParsedCliArgs {
     permissionsMode?: PermissionPolicyMode;
     allowAll?: boolean;
     sandboxMode?: SandboxMode;
+    worktree?: boolean;
+    worktreeFinalize?: WorktreeFinalizeAction;
+    trackChanges?: boolean;
     noProjectContext?: boolean;
     checkNetwork?: boolean;
     recordPath?: string;
@@ -44,6 +47,7 @@ export declare function parseCliArgs(argv: string[], defaultCwd?: string): Parse
 export declare function createApprovalPrompt(): {
     close: () => void | undefined;
     ask(request: HumanApprovalRequest): Promise<GateDecision>;
+    askWorktreeFinalize(request: WorktreeFinalizeRequest): Promise<WorktreeFinalizeDecision>;
     askUser(request: UserInputRequest, signal?: AbortSignal): Promise<UserInputResponse>;
     askElicitation(request: ElicitationRequest, signal?: AbortSignal): Promise<ElicitationResponse>;
     askPermission(request: PermissionPromptRequest, signal?: AbortSignal): Promise<PermissionPromptResponse>;

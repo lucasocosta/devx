@@ -229,3 +229,22 @@ O suporte a `permissions.sandbox` do Copilot SDK é **experimental** e **opt-in*
 
 - **Anexos nativos (`--attach`):** disponíveis em `run`, `tui` e `resume` (e via `/attach` no composer inicial da TUI) para até 10 anexos internos ao projeto (20 MiB no total, 5 MiB por arquivo, 256 KiB por trecho), incluindo arquivos, diretórios, trechos `caminho:inicio-fim` e imagens (`png`, `jpeg`, `webp`, `gif` conferidos por magic bytes). Arquivos sensíveis (`.env`, `.pem`, `.key`, chaves privadas), arquivos vazios, symlinks inválidos e dispositivos especiais são bloqueados; o histórico registra somente metadados enxutos sem base64.
 - **Formulários `elicitation` (`ask_user_mode = "elicitation"`):** validam todos os campos tipados contra o `requestedSchema` antes de devolver ao SDK, pausam o relógio ativo durante espera humana, recusam o modo URL, falham explicitamente em `-y`, `--non-interactive`, CI ou sem terminal interativo e persistem respostas com `flush` imediato em `SessionRecord`.
+
+### Worktree Git isolada (`--worktree`, `--worktree-finalize` e `[sandbox]`)
+
+A flag `--worktree` isola a execução em uma worktree gerenciada sob `~/.devx/worktrees/<hash-projeto>/<execução>` (respeitando `DEVX_HOME`/`HOME`), exigindo execução na raiz de um repositório Git com `HEAD` e árvore limpa, inclusive sem arquivos novos não ignorados. Se `DEVX_HOME` estiver definido, as worktrees ficam em `$DEVX_HOME/worktrees`. A configuração global e as sessões continuam em `~/.devx`.
+
+```toml
+# Em ~/.devx/config.toml (apenas o arquivo do usuário pode definir worktree_finalize)
+[sandbox]
+worktree_finalize = "keep"     # "keep" (padrão seguro) | "apply" | "discard"
+track_file_changes = false     # ativa --track-changes por padrão fora de --worktree
+```
+
+- **Segurança de configuração:** `.devx/config.toml` dentro de um repositório **não pode** definir `worktree_finalize`, impedindo que um projeto force `apply` ou `discard` silenciosamente.
+- **Comandos de gerenciamento:**
+  - `devx worktree list [--all] [--json]`: lista worktrees vinculadas às sessões do histórico.
+  - `devx worktree diff <runId> [--json]`: exibe o diff acumulado de uma worktree preservada.
+  - `devx worktree apply <runId>`: valida árvore limpa e faz um checkpoint das alterações pendentes e verifica o patch binário com `git apply --check`. Em conflito, preserva a worktree e os arquivos originais. Em caso de sucesso, deixa as alterações sem commit no projeto e remove a worktree e a branch.
+  - `devx worktree discard <runId> [--yes]`: remove a worktree e a branch isolada mediante confirmação explícita. Sem terminal interativo, exige `--yes` ou `-y`. Copie antes os arquivos ignorados que deseja guardar, pois a remoção da worktree também exclui esses arquivos.
+- **Diagnóstico (`devx doctor --worktree`):** verifica a instalação do `git`, validade do repositório, existência de `HEAD` e se a árvore está limpa para executar com `--worktree`.

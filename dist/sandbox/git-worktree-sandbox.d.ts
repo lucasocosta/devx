@@ -1,0 +1,58 @@
+import type { SessionWorktreeState, WorktreeApplyResult, WorktreeCheckpoint, WorktreeDiffStats, WorktreeDiffSummary } from "../core/types.js";
+import type { CheckpointableSandbox, CheckpointMeta, SandboxContext, WorktreeValidationResult } from "./sandbox.js";
+export interface GitWorktreeSandboxOptions {
+    homeDir?: string;
+    worktreesRoot?: string;
+    runSlug?: string;
+    runId?: string;
+    maxPatchBytes?: number;
+    existingWorktree?: SessionWorktreeState;
+}
+export interface GitWorktreeReadiness {
+    gitInstalled: boolean;
+    gitVersion?: string;
+    isGitRepo: boolean;
+    repoRoot?: string;
+    hasHeadCommit: boolean;
+    headCommit?: string;
+    isClean: boolean;
+    dirtyCount: number;
+    error?: string;
+}
+export declare function resolveWorktreesRoot(homeDir?: string): string;
+export declare function sanitizeTerminalDiffText(text: string): string;
+export declare function stripDiffForStorage(diff: WorktreeDiffSummary): WorktreeDiffStats;
+export declare function checkGitWorktreeReadiness(workingDirectory: string): Promise<GitWorktreeReadiness>;
+export declare class GitWorktreeSandbox implements CheckpointableSandbox {
+    readonly kind: "git-worktree";
+    private readonly worktreesRoot;
+    private readonly runSlug;
+    private readonly runId;
+    private readonly maxPatchBytes;
+    private readonly existingWorktree?;
+    constructor(options?: GitWorktreeSandboxOptions);
+    withRunLock<T>(operation: () => Promise<T>, originalRoot?: string): Promise<T>;
+    prepare(workingDirectory: string): Promise<SandboxContext>;
+    /**
+     * Em modo worktree, dispose() NUNCA apaga uma worktree ativa ou mantida —
+     * falhas, abortos e suspensões preservam o trabalho para inspeção ou `devx resume`.
+     */
+    dispose(_context: SandboxContext): Promise<void>;
+    private assertSafeWorktree;
+    getHeadCommit(context: SandboxContext): Promise<string>;
+    createCheckpoint(context: SandboxContext, meta: CheckpointMeta): Promise<WorktreeCheckpoint | null>;
+    getStageDiff(context: SandboxContext, fromCommit: string, toCommit?: string): Promise<WorktreeDiffSummary>;
+    getCumulativeDiff(context: SandboxContext): Promise<WorktreeDiffSummary>;
+    private computeDiff;
+    restoreCheckpoint(context: SandboxContext, commit: string): Promise<void>;
+    applyToOriginal(context: SandboxContext): Promise<WorktreeApplyResult>;
+    private applyLocked;
+    keepBranch(context: SandboxContext, options?: {
+        removeWorktreeDir?: boolean;
+    }): Promise<void>;
+    discard(context: SandboxContext): Promise<void>;
+    private removeWorktreeAndBranch;
+    recordPendingChanges(context: SandboxContext): Promise<void>;
+    validateExisting(context: SandboxContext): Promise<WorktreeValidationResult>;
+}
+export declare function createExistingWorktreeContext(worktree: SessionWorktreeState): SandboxContext;

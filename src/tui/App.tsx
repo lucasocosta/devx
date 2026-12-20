@@ -1,3 +1,4 @@
+import { GitWorktreeSandbox, sanitizeTerminalDiffText } from "../sandbox/git-worktree-sandbox.js";
 import path from "node:path";
 import { statusLabels, decisionLabels, optionalDecisionLabels } from "../core/labels.js";
 import { accumulateUsage, createEmptyUsageMetrics, formatAiCreditsBadge } from "../core/usage.js";
@@ -32,6 +33,8 @@ import type {
   UserInputRequest,
   UserInputResponse,
   WorkflowRunState,
+  WorktreeFinalizeDecision,
+  WorktreeFinalizeRequest,
 } from "../core/types.js";
 import { classifyTaskComplexity } from "../core/workflow-registry.js";
 import type { RuntimeModelInfo } from "../runtime/agent-runtime.js";
@@ -59,6 +62,7 @@ import {
   type ModalMouseHandler,
 } from "./components/AgentModal.js";
 import { ApprovalPrompt } from "./components/ApprovalPrompt.js";
+import { WorktreeFinalizePrompt } from "./components/WorktreeFinalizePrompt.js";
 import { UserInputPrompt } from "./components/UserInputPrompt.js";
 import { ElicitationPrompt } from "./components/ElicitationPrompt.js";
 import { PermissionPrompt } from "./components/PermissionPrompt.js";
@@ -228,6 +232,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [loadingModels, setLoadingModels] = useState(false);
   const [modelStatusNote, setModelStatusNote] = useState<string | null>(null);
   const [pendingGate, setPendingGate] = useState<HumanApprovalRequest | null>(null);
+  const [pendingWorktreeFinalize, setPendingWorktreeFinalize] = useState<WorktreeFinalizeRequest | null>(null);
+  const [worktreeBranch, setWorktreeBranch] = useState<string | undefined>(undefined);
   const [pendingUserInput, setPendingUserInput] = useState<UserInputRequest | null>(null);
   const [pendingElicitation, setPendingElicitation] = useState<ElicitationRequest | null>(null);
   const [pendingPermission, setPendingPermission] = useState<PermissionPromptRequest | null>(null);
@@ -243,6 +249,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [spinnerIdx, setSpinnerIdx] = useState(0);
 
   const gateResolverRef = useRef<((decision: GateDecision) => void) | null>(null);
+  const worktreeFinalizeResolverRef = useRef<((decision: WorktreeFinalizeDecision) => void) | null>(null);
+  const pendingWorktreeFinalizeRef = useRef(pendingWorktreeFinalize);
+  pendingWorktreeFinalizeRef.current = pendingWorktreeFinalize;
   const userInputQueueRef = useRef<Array<{
     request: UserInputRequest;
     resolve: (response: UserInputResponse) => void;
@@ -375,6 +384,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     () => () => {
       saveVersion.current++;
       runController.current?.abort();
+      worktreeFinalizeResolverRef.current?.({ action: "keep" });
+      worktreeFinalizeResolverRef.current = null;
       gateResolverRef.current?.({ action: "abort" });
       gateResolverRef.current = null;
       const cancelResponse: UserInputResponse = { answer: "", wasFreeform: true, cancelled: true };
@@ -595,7 +606,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const handleMouseEvent = useCallback(
     (ev: MouseEvent) => {
       if (!tracking.current || modelPickerOpenRef.current) return;
-      if (pendingShellAuthRef.current || pendingPermissionRef.current || pendingElicitationRef.current || pendingUserInputRef.current || pendingGateRef.current || historyOpenRef.current || inspectedAgentRef.current) {
+      if (pendingWorktreeFinalizeRef.current || pendingShellAuthRef.current || pendingPermissionRef.current || pendingElicitationRef.current || pendingUserInputRef.current || pendingGateRef.current || historyOpenRef.current || inspectedAgentRef.current) {
         modalMouse.current?.(ev);
         return;
       }
@@ -738,6 +749,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         complexityOverride?: TaskComplexity;
         resumedFromRunId?: string;
         workingDirectory?: string;
+        sandboxOverride?: WorkflowRunOptions["sandboxOverride"];
       },
     ) => {
       const trimmed = taskText.trim();
@@ -792,6 +804,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       engine
         .run({
           ...runOptions,
+          sandboxOverride: extra?.sandboxOverride ?? (firstRun ? runOptions.sandboxOverride :
+            sandboxKind === "git-worktree" ? new GitWorktreeSandbox({ homeDir: sessionStore?.homeDir }) : undefined),
           workingDirectory: extra?.workingDirectory ?? runOptions.workingDirectory,
           complexityOverride: extra?.complexityOverride ?? runOptions.complexityOverride,
           initialFeedback: extra?.initialFeedback ?? (firstRun ? runOptions.initialFeedback : undefined),
@@ -817,6 +831,15 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           defaultReasoningEffort: defaultEffort,
           reasoningEffortOverride: effortOverride,
           attachments: attachmentsRef.current.length ? attachmentsRef.current : undefined,
+          worktreeFinalizeHandler: runOptions.autoApprove
+            ? undefined
+            : async (request, signal) => {
+                if (controller.signal.aborted || signal?.aborted) return { action: "keep" };
+                return new Promise<WorktreeFinalizeDecision>((resolve) => {
+                  worktreeFinalizeResolverRef.current = resolve;
+                  setPendingWorktreeFinalize(request);
+                });
+              },
           approvalHandler: async (request) => {
             if (controller.signal.aborted) return { action: "abort" };
             if (runOptions.autoApprove) {
@@ -1034,6 +1057,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     },
     [
       engine,
+      sandboxKind,
       onComplete,
       onError,
       runOptions,
@@ -1182,7 +1206,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       if (path.resolve(session.workingDirectory) !== path.resolve(runOptions.workingDirectory)) {
         throw new Error(`Outro projeto. Use devx resume ${session.runId} no terminal.`);
       }
-      const plan = await buildResumePlan(session, { workingDirectory: runOptions.workingDirectory });
+      const plan = await buildResumePlan(session, { workingDirectory: runOptions.workingDirectory, homeDir: sessionStore?.homeDir });
       if (!historyOpenRef.current && viewingHistorySessionRef.current !== session) return;
       if (modeRef.current === "running") return;
       attachmentsRef.current = [];
@@ -1200,9 +1224,10 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         complexityOverride: plan.complexityOverride,
         resumedFromRunId: plan.resumedFromRunId,
         workingDirectory: plan.workingDirectory,
+        ...(plan.worktree ? { sandboxOverride: new GitWorktreeSandbox({ homeDir: sessionStore?.homeDir, existingWorktree: plan.worktree }) } : {}),
       });
     },
-    [runOptions.workingDirectory],
+    [runOptions.workingDirectory, sessionStore],
   );
   const resumeHistoricalSessionRef = useRef(resumeHistoricalSession);
   resumeHistoricalSessionRef.current = resumeHistoricalSession;
@@ -1226,7 +1251,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         setMouseEnabled((prev) => !prev);
         return;
       }
-      if (pendingUserInputRef.current || pendingGateRef.current || modelPickerOpenRef.current || historyOpenRef.current || inspectedAgentRef.current) {
+      if (pendingWorktreeFinalizeRef.current || pendingUserInputRef.current || pendingGateRef.current || modelPickerOpenRef.current || historyOpenRef.current || inspectedAgentRef.current) {
         modalInput.current?.(input, key);
         return;
       }
@@ -1599,6 +1624,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           setWorkflowName(event.workflowName);
           setComplexity(event.complexity);
           setLiveBudget(event.budget);
+          setWorktreeBranch(event.worktree?.branch);
           setStatus("running");
           setProjectContextSources(event.projectContextSources ?? []);
           stageTitlesRef.current = Object.fromEntries(event.stages.map((s) => [s.id, s.title]));
@@ -2112,6 +2138,36 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           break;
         }
 
+        case "worktree.checkpoint": {
+          pushTimelineEvent(
+            "info",
+            "checkpoint",
+            `${event.checkpoint.stageId} (${event.checkpoint.filesChanged} arq, +${event.checkpoint.insertions} -${event.checkpoint.deletions})`,
+            event.headCommit.slice(0, 8),
+          );
+          break;
+        }
+
+        case "worktree.reverted": {
+          pushTimelineEvent(
+            "decision",
+            "reversão",
+            `${event.stageId} → ${event.targetCommit.slice(0, 8)}`,
+          );
+          break;
+        }
+
+        case "worktree.finalized": {
+          const actionLabel =
+            event.action === "apply"
+              ? "aplicada"
+              : event.action === "discard"
+                ? "descartada"
+                : "mantida";
+          pushTimelineEvent("decision", "worktree", `Worktree ${actionLabel}`, event.reason);
+          break;
+        }
+
         case "stage.completed": {
           const isChild = Boolean(event.parentStageKey ?? event.result.parentStageKey);
           const nextStatus =
@@ -2516,9 +2572,47 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           <ApprovalPrompt
             modalMouse={modalMouse}
             modalInput={modalInput}
-            maxPreviewLines={Math.max(1, gateRows - (pendingGate.verdict ? 1 : 0))}
+            maxPreviewLines={Math.max(1, gateRows - (pendingGate.diffSummary || pendingGate.changePreview ? 1 : 0) - (pendingGate.verdict ? 1 : 0))}
             request={pendingGate}
             onResolve={handleResolveGate}
+          />
+        </Box>
+      </Box>
+    );
+  }
+
+  if (pendingWorktreeFinalize) {
+    const wtRows = Math.max(1, (termRows || 24) - (pendingWorktreeFinalize.lastApplyError ? 13 : 10));
+    return (
+      <Box flexDirection="column" {...rootBoxProps}>
+        <Box justifyContent="space-between" gap={2}>
+          <Box flexShrink={1}>
+            <Text bold color="green" wrap="truncate-end">
+              {workflowName} · worktree:{sanitizeTerminalDiffText(pendingWorktreeFinalize.branch)}
+            </Text>
+          </Box>
+          <Box flexShrink={0}>
+            <Text color="yellow" bold>
+              ⚡ {formatAiCreditsBadge(sessionUsage)}
+            </Text>
+          </Box>
+        </Box>
+        <Box
+          flexDirection="column"
+          flexGrow={isFullScreen ? 1 : 0}
+          flexBasis={isFullScreen ? 0 : undefined}
+          overflow="hidden"
+        >
+          <WorktreeFinalizePrompt
+            modalInput={modalInput}
+            maxPreviewLines={Math.max(1, wtRows)}
+            request={pendingWorktreeFinalize}
+            onResolve={(decision) => {
+              const resolver = worktreeFinalizeResolverRef.current;
+              worktreeFinalizeResolverRef.current = null;
+              setPendingWorktreeFinalize(null);
+              resolver?.(decision);
+            }}
           />
         </Box>
       </Box>
@@ -2530,7 +2624,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     ? computeResumePoint(viewingHistorySession)
     : undefined;
   const displayedRuntimeName = viewingHistorySession ? viewingHistorySession.runtimeName : runtimeName;
-  const displayedSandboxKind = viewingHistorySession ? viewingHistorySession.sandboxKind : sandboxKind;
+  const displayedSandboxKind = viewingHistorySession ? viewingHistorySession.sandboxKind : worktreeBranch ? "git-worktree" : sandboxKind;
 
   return (
     <Box flexDirection="column" {...rootBoxProps}>
@@ -2548,6 +2642,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         usage={sessionUsage}
         budget={sessionBudget}
         attachmentsCount={viewingHistorySession ? (viewingHistorySession.attachments?.length ?? 0) : attachments.length}
+        worktreeBranch={viewingHistorySession ? viewingHistorySession.worktree?.branch : worktreeBranch}
       />
 
       {historyOpen && sessionStore ? (

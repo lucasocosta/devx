@@ -2,6 +2,32 @@ import { CopilotClient, type CopilotClientOptions, type CreateSessionOptions, ty
 import { type AgentDefinition, type ToolDefinition } from "../core/schemas.js";
 import { type ScriptExecutor } from "../core/script-executor.js";
 import type { AgentRuntime, RuntimeModelInfo, StageRunRequest, StageRunResponse } from "./agent-runtime.js";
+export interface ExperimentalRewindPreview {
+    warning: string;
+    eventId: string;
+    fileCount: number;
+    files: Array<{
+        path: string;
+        action?: string;
+    }>;
+}
+export interface ExperimentalRewindOptions {
+    sessionId: string;
+    workingDirectory: string;
+    eventId?: string;
+    mode?: "conversation-only" | "conversation-and-files";
+    confirmed?: boolean;
+    nonInteractive?: boolean;
+    autoApprove?: boolean;
+    confirmRewind?: (preview: ExperimentalRewindPreview) => Promise<boolean> | boolean;
+}
+export interface ExperimentalRewindOutcome {
+    rewound: boolean;
+    outcome?: string;
+    eventsRemoved?: number;
+    restoredFiles?: string[];
+    reason?: string;
+}
 export declare const FALLBACK_COPILOT_MODELS: RuntimeModelInfo[];
 export interface CopilotSdkRuntimeOptions {
     clientOptions?: CopilotClientOptions;
@@ -57,6 +83,11 @@ export declare class CopilotSdkRuntime implements AgentRuntime {
     listModels(): Promise<RuntimeModelInfo[]>;
     executeStage(request: StageRunRequest): Promise<StageRunResponse>;
     private runSession;
+    /**
+     * Suporte opcional e experimental ao rewind do Copilot SDK 2.0.14.
+     * Exige confirmação explícita do usuário e é sempre bloqueado em modo -y/não-interativo.
+     */
+    experimentalRewindSession(options: ExperimentalRewindOptions): Promise<ExperimentalRewindOutcome>;
     stop(): Promise<void>;
     private closeClient;
 }

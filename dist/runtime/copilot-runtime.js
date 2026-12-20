@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { CopilotClient, defineTool, } from "@microsoft/copilot-sdk";
 import { toSdkAttachments } from "../core/attachments.js";
 import { normalizeElicitationSchema, validateElicitationResponse } from "../core/elicitation.js";
@@ -7,6 +9,104 @@ import { extractLegacyStatus } from "../core/verdict.js";
 import { resolveMcpServerForSdk } from "../core/mcp-registry.js";
 import { LocalScriptExecutor } from "../core/script-executor.js";
 import { buildToolJsonSchema, toolIdError, validateToolArguments } from "../core/tool-registry.js";
+const execFileAsync = promisify(execFile);
+function countUnifiedDiffLines(diffText) {
+    let insertions = 0;
+    let deletions = 0;
+    for (const line of diffText.split(/\r?\n/)) {
+        if (line.startsWith("+++") || line.startsWith("---"))
+            continue;
+        if (line.startsWith("+"))
+            insertions += 1;
+        else if (line.startsWith("-"))
+            deletions += 1;
+    }
+    return { insertions, deletions };
+}
+async function collectGitUnstagedFallback(workingDirectory, unavailableReason) {
+    try {
+        const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+        const [numstatRes, statRes] = await Promise.all([
+            execFileAsync("git", ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--numstat"], { cwd: workingDirectory, env, timeout: 4_000, encoding: "utf8" }),
+            execFileAsync("git", ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--stat"], { cwd: workingDirectory, env, timeout: 4_000, encoding: "utf8" }),
+        ]);
+        const files = [];
+        let insertions = 0;
+        let deletions = 0;
+        for (const line of numstatRes.stdout.split(/\r?\n/)) {
+            if (!line.trim())
+                continue;
+            const parts = line.split("\t");
+            if (parts.length < 3)
+                continue;
+            const ins = parts[0] === "-" ? 0 : Number.parseInt(parts[0], 10) || 0;
+            const del = parts[1] === "-" ? 0 : Number.parseInt(parts[1], 10) || 0;
+            insertions += ins;
+            deletions += del;
+            files.push({ path: parts[2], changeType: parts[0] === "-" ? "binary" : "modified" });
+        }
+        const statText = statRes.stdout.trim() ||
+            (files.length === 0
+                ? "Nenhuma alteração unstaged detectada."
+                : `${files.length} arquivo(s), +${insertions} -${deletions}`);
+        return {
+            source: "git-unstaged-fallback",
+            filesChanged: files.length,
+            insertions,
+            deletions,
+            statText,
+            files,
+            ...(unavailableReason ? { unavailableReason } : {}),
+        };
+    }
+    catch {
+        return undefined;
+    }
+}
+async function collectSessionChangePreview(session, workingDirectory) {
+    let timer;
+    try {
+        const workspaces = session.rpc?.workspaces;
+        if (typeof workspaces?.diff === "function") {
+            const sdkResult = await Promise.race([
+                workspaces.diff({ mode: "session" }),
+                new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(new Error("Tempo esgotado ao consultar workspaces.diff")), 4_000);
+                }),
+            ]);
+            if (sdkResult && !sdkResult.isFallback && sdkResult.mode === "session") {
+                const changes = Array.isArray(sdkResult.changes) ? sdkResult.changes : [];
+                let insertions = 0;
+                let deletions = 0;
+                const files = changes.map((c) => {
+                    const counts = countUnifiedDiffLines(c.diff ?? "");
+                    insertions += counts.insertions;
+                    deletions += counts.deletions;
+                    return { path: c.path, changeType: c.changeType ?? "modified" };
+                });
+                const statText = files.length === 0
+                    ? "Nenhuma alteração rastreada pelo SDK nesta sessão."
+                    : `${files.length} ${files.length === 1 ? "arquivo alterado" : "arquivos alterados"}, +${insertions} -${deletions} (SDK experimental)`;
+                return {
+                    source: "sdk-experimental",
+                    filesChanged: files.length,
+                    insertions,
+                    deletions,
+                    statText,
+                    files,
+                };
+            }
+            return await collectGitUnstagedFallback(workingDirectory, sdkResult?.unavailableReason ?? "sdk-diff-fallback");
+        }
+    }
+    catch {
+        return await collectGitUnstagedFallback(workingDirectory, "sdk-diff-indisponível");
+    }
+    finally {
+        clearTimeout(timer);
+    }
+    return await collectGitUnstagedFallback(workingDirectory, "sdk-workspaces-diff-indisponivel");
+}
 const standardEfforts = {
     supportsReasoningEffort: true,
     supportedReasoningEfforts: ["low", "medium", "high"],
@@ -408,6 +508,7 @@ export function buildCopilotSessionOptions(request, options = {}) {
         ...(reasoningEffort && { reasoningEffort }),
         ...(effectiveMaxToolTurns !== undefined ? { execution: { maxToolTurns: effectiveMaxToolTurns } } : {}),
         ...(hasInfiniteSessions ? { state: { infiniteSessions } } : {}),
+        ...(request.trackFileChanges ? { filesystem: { trackFileChanges: true } } : {}),
         workingDirectory: request.sandbox.workingDirectory,
         enableConfigDiscovery: false,
         agents: {
@@ -864,9 +965,19 @@ export class CopilotSdkRuntime {
         let sessionFallbackReason;
         if (request.resumeSessionId && !request.readOnlyStrict && typeof client.resumeSession === "function") {
             try {
-                const { sessionId: _omitId, name: _omitName, cloud: _omitCloud, filesystem: _omitFs, instructions: _omitInst, ...baseOptions } = sessionOptions;
+                const { sessionId: _omitId, name: _omitName, cloud: _omitCloud, filesystem: rawFs, instructions: _omitInst, ...baseOptions } = sessionOptions;
+                const resumeFilesystem = rawFs
+                    ? {
+                        ...(rawFs.trackFileChanges !== undefined ? { trackFileChanges: rawFs.trackFileChanges } : {}),
+                        ...(rawFs.additionalDirectories ? { additionalDirectories: rawFs.additionalDirectories } : {}),
+                        ...(rawFs.trustWorkingDirectory === "session" ? { trustWorkingDirectory: "session" } : {}),
+                    }
+                    : undefined;
                 const resumeOptions = {
                     ...baseOptions,
+                    ...(resumeFilesystem && Object.keys(resumeFilesystem).length > 0
+                        ? { filesystem: resumeFilesystem }
+                        : {}),
                     continuePendingWork: false,
                 };
                 activeSession = await client.resumeSession(request.resumeSessionId, resumeOptions);
@@ -1147,6 +1258,7 @@ export class CopilotSdkRuntime {
         request.signal?.addEventListener("abort", abort, { once: true });
         let result;
         let sessionDetached = false;
+        let changePreview;
         try {
             if (session.permissionModeResult && session.permissionModeResult.mode !== "manual") {
                 throw new Error("O SDK não aplicou o modo manual de permissões. Execução bloqueada.");
@@ -1218,6 +1330,14 @@ export class CopilotSdkRuntime {
                 unsubscribe?.();
             }
             finally {
+                if (request.trackFileChanges && !request.signal?.aborted) {
+                    try {
+                        changePreview = await collectSessionChangePreview(session, request.sandbox.workingDirectory);
+                    }
+                    catch {
+                        // Never fail a stage due to experimental SDK diff preview errors.
+                    }
+                }
                 try {
                     await session.disconnect();
                     sessionDetached = true;
@@ -1233,7 +1353,93 @@ export class CopilotSdkRuntime {
             sessionMode,
             ...(sessionFallbackReason ? { sessionFallbackReason } : {}),
             sessionDetached,
+            ...(changePreview ? { changePreview } : {}),
         };
+    }
+    /**
+     * Suporte opcional e experimental ao rewind do Copilot SDK 2.0.14.
+     * Exige confirmação explícita do usuário e é sempre bloqueado em modo -y/não-interativo.
+     */
+    async experimentalRewindSession(options) {
+        if (options.nonInteractive || options.autoApprove || options.confirmed !== true || !options.confirmRewind) {
+            return {
+                rewound: false,
+                reason: "Rewind experimental do SDK é desabilitado automaticamente em modo não-interativo (-y/--headless) e exige confirmação explícita do usuário.",
+            };
+        }
+        return this.withClient(async (client) => {
+            if (typeof client.resumeSession !== "function") {
+                return {
+                    rewound: false,
+                    reason: "O cliente Copilot atual não suporta retomada de sessão para rewind experimental.",
+                };
+            }
+            const session = await client.resumeSession(options.sessionId, {
+                workingDirectory: options.workingDirectory,
+                continuePendingWork: false,
+                filesystem: { trackFileChanges: true },
+            });
+            try {
+                const historyRpc = session.rpc?.history;
+                if (!historyRpc?.listRewindPoints ||
+                    !historyRpc?.previewRewind ||
+                    !historyRpc?.rewind) {
+                    return {
+                        rewound: false,
+                        reason: "A API experimental session.rpc.history.rewind não está disponível nesta versão do runtime.",
+                    };
+                }
+                const listed = await historyRpc.listRewindPoints();
+                if (listed.unavailableReason || listed.points.length === 0) {
+                    return {
+                        rewound: false,
+                        reason: listed.unavailableReason
+                            ? `Pontos de rewind indisponíveis (${listed.unavailableReason}).`
+                            : "Nenhum ponto de rewind disponível para esta sessão.",
+                    };
+                }
+                const targetEventId = options.eventId ?? listed.points[listed.points.length - 1].eventId;
+                const preview = await historyRpc.previewRewind({ eventId: targetEventId });
+                if (!preview.available && options.mode !== "conversation-only") {
+                    return {
+                        rewound: false,
+                        reason: `Restauração de arquivos indisponível para rewind (${preview.reason ?? "motivo desconhecido"}).`,
+                    };
+                }
+                const warning = "AVISO: o rewind do Copilot SDK é EXPERIMENTAL e NÃO ATÔMICO (restauração de arquivos e truncamento de conversa ocorrem em etapas separadas). " +
+                    "Para reversão determinística e isolada, prefira --worktree.";
+                const confirmed = await options.confirmRewind({
+                    warning,
+                    eventId: targetEventId,
+                    fileCount: preview.fileCount,
+                    files: preview.files.map((f) => ({ path: f.path, action: f.changeType })),
+                });
+                if (confirmed !== true) {
+                    return {
+                        rewound: false,
+                        reason: "Rewind experimental cancelado pelo usuário.",
+                    };
+                }
+                const mode = options.mode === "conversation-only" ? "conversation" : "conversation-and-files";
+                const res = await historyRpc.rewind({ eventId: targetEventId, mode });
+                if (res.outcome !== "success") {
+                    return {
+                        rewound: false,
+                        outcome: res.outcome,
+                        reason: res.error ?? `Rewind experimental finalizado com status "${res.outcome}".`,
+                    };
+                }
+                return {
+                    rewound: true,
+                    outcome: res.outcome,
+                    eventsRemoved: res.eventsRemoved,
+                    restoredFiles: res.restoredFiles ?? [],
+                };
+            }
+            finally {
+                await session.disconnect().catch(() => { });
+            }
+        });
     }
     async stop() {
         if (this.stopping)

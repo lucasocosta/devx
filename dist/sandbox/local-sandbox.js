@@ -14,6 +14,7 @@ export class LocalSandbox {
             kind: "local",
             sandboxId: `local-${randomUUID().slice(0, 8)}`,
             workingDirectory: resolved,
+            originalWorkingDirectory: resolved,
             readonly: this.readonlyMode,
             metadata: {
                 platform: process.platform,

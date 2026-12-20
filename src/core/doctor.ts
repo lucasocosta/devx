@@ -17,6 +17,7 @@ import type { WorkflowStore } from "./workflow-store.js";
 import type { AgentRegistry } from "./agent-registry.js";
 import type { SkillRegistry } from "./skill-registry.js";
 import type { ToolRegistry } from "./tool-registry.js";
+import { checkGitWorktreeReadiness } from "../sandbox/git-worktree-sandbox.js";
 import type { AgentRuntime } from "../runtime/agent-runtime.js";
 
 export type DoctorCheckStatus = "ok" | "warn" | "error";
@@ -61,6 +62,7 @@ export interface RunDoctorDependencies {
   sessionStore?: SessionStore;
   runtime: AgentRuntime;
   mock?: boolean;
+  worktree?: boolean;
   checkNetwork?: boolean;
   sourceEnv?: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
@@ -314,12 +316,61 @@ export async function runDoctor(deps: RunDoctorDependencies): Promise<DoctorRepo
     category: "environment",
     id: "env.git",
     label: "Git",
-    status: gitVer ? "ok" : "warn",
+    status: gitVer ? "ok" : deps.worktree ? "error" : "warn",
     message: gitVer ?? "Executável `git` não encontrado no PATH",
     ...(!gitVer
-      ? { hint: "Instale o Git caso utilize `devx workflow add` com repositórios remotos." }
+      ? {
+          hint: deps.worktree
+            ? "Instale o Git para executar workflows com --worktree."
+            : "Instale o Git caso utilize `devx workflow add` ou `--worktree`.",
+        }
       : {}),
   });
+
+  if (gitVer || deps.worktree) {
+    const wtReadiness = await checkGitWorktreeReadiness(cwd).catch(() => undefined);
+    if (!wtReadiness && deps.worktree) {
+      checks.push({ category: "environment", id: "env.worktree", label: "Worktree Git (--worktree)",
+        status: "error", message: "Não foi possível verificar o estado da árvore Git." });
+    }
+    if (wtReadiness) {
+      if (wtReadiness.isGitRepo && wtReadiness.hasHeadCommit && wtReadiness.isClean) {
+        checks.push({
+          category: "environment",
+          id: "env.worktree",
+          label: "Worktree Git (--worktree)",
+          status: "ok",
+          message: `Repositório Git limpo (HEAD ${wtReadiness.headCommit?.slice(0, 8)}) — pronto para --worktree`,
+        });
+      } else if (deps.worktree) {
+        checks.push({
+          category: "environment",
+          id: "env.worktree",
+          label: "Worktree Git (--worktree)",
+          status: "error",
+          message: wtReadiness.error ?? "Ambiente Git não está pronto para --worktree.",
+          hint: !wtReadiness.isGitRepo
+            ? "Inicialize um repositório Git (`git init`) ou execute sem `--worktree`."
+            : !wtReadiness.hasHeadCommit
+              ? "Crie um commit inicial (`git commit`) antes de usar `--worktree`."
+              : wtReadiness.dirtyCount === 0 ? "Execute o comando na raiz do repositório."
+              : "Faça `git commit` ou `git stash -u` para limpar a árvore antes de usar `--worktree`.",
+        });
+      } else if (wtReadiness.isGitRepo) {
+        checks.push({
+          category: "environment",
+          id: "env.worktree",
+          label: "Worktree Git (--worktree)",
+          status: "warn",
+          message: !wtReadiness.hasHeadCommit
+            ? "Repositório Git sem commit inicial (necessário para --worktree)"
+            : !wtReadiness.dirtyCount ? wtReadiness.error ?? "Execute na raiz do repositório."
+            : `Árvore Git com ${wtReadiness.dirtyCount} alteração(ões) pendente(s) (necessita árvore limpa para --worktree)`,
+          hint: "Para usar `--worktree`, limpe a árvore com `git commit` ou `git stash -u`.",
+        });
+      }
+    }
+  }
 
   // 2. Config files (~/.devx/config.toml & <cwd>/.devx/config.toml)
   let loadedConfig: DevxConfig | undefined;

@@ -42,6 +42,7 @@ export interface RunDoctorDependencies {
     sessionStore?: SessionStore;
     runtime: AgentRuntime;
     mock?: boolean;
+    worktree?: boolean;
     checkNetwork?: boolean;
     sourceEnv?: NodeJS.ProcessEnv;
     fetchImpl?: typeof fetch;

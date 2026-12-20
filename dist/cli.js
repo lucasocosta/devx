@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { stdin as inputStream, stdout as outputStream } from "node:process";
-import { budgetUsage, createHarness, formatBudgetLimit, formatUsageDetails, getArrayEnumOptions, getFieldEnumOptions, resolveRunAttachments, validateElicitationResponse, AgentIdSchema, ArtifactKeySchema, ModelIdSchema, PermissionPolicyModeSchema, ReasoningEffortSchema, SandboxModeSchema, loadDevxConfig, resolveInfiniteSessionsConfig, resolveSandboxConfig, saveDevxConfig, permissionCategoryLabel, permissionDecisionLabel, WorkflowStore, SessionStore, buildResumePlan, formatSessionListCli, formatSessionDetailCli, formatSessionStatsCli, runDoctor, formatDoctorReportCli, WorkflowIdSchema, FALLBACK_COPILOT_MODELS, RecordReplayRuntime, CopilotSdkRuntime, MockAgentRuntime, } from "./index.js";
+import { budgetUsage, createHarness, formatBudgetLimit, formatUsageDetails, getArrayEnumOptions, getFieldEnumOptions, resolveRunAttachments, validateElicitationResponse, AgentIdSchema, ArtifactKeySchema, ModelIdSchema, PermissionPolicyModeSchema, ReasoningEffortSchema, SandboxModeSchema, loadDevxConfig, resolveInfiniteSessionsConfig, resolveSandboxConfig, saveDevxConfig, permissionCategoryLabel, permissionDecisionLabel, WorkflowStore, SessionStore, buildResumePlan, formatSessionListCli, formatSessionDetailCli, formatSessionStatsCli, runDoctor, formatDoctorReportCli, WorkflowIdSchema, FALLBACK_COPILOT_MODELS, RecordReplayRuntime, CopilotSdkRuntime, MockAgentRuntime, GitWorktreeSandbox, sanitizeTerminalDiffText, SessionIdSchema, createExistingWorktreeContext, WorktreeFinalizeSchema, } from "./index.js";
 import { statusLabels, complexityLabels, triggerLabel } from "./core/labels.js";
 import { runHarnessTui } from "./tui/run-tui.js";
 const VALID_STATUS_FILTERS = new Set([
@@ -108,7 +108,7 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
         else if (token === "--headless") {
             result.headless = true;
         }
-        else if (token === "--auto-approve" || token === "-y") {
+        else if (token === "--auto-approve" || token === "-y" || token === "--yes") {
             result.autoApprove = true;
         }
         else if (token === "--force" || token === "-f") {
@@ -215,6 +215,20 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
             }
             result.sandboxMode = parsedSandbox.data;
         }
+        else if (token === "--worktree") {
+            result.worktree = true;
+        }
+        else if (token === "--worktree-finalize") {
+            const value = valueFor();
+            const parsedFinalize = WorktreeFinalizeSchema.safeParse(value);
+            if (!parsedFinalize.success) {
+                throw new Error(`Valor inválido para --worktree-finalize: "${value}". Use keep, apply ou discard.`);
+            }
+            result.worktreeFinalize = parsedFinalize.data;
+        }
+        else if (token === "--track-changes") {
+            result.trackChanges = true;
+        }
         else if (token === "--no-project-context") {
             result.noProjectContext = true;
         }
@@ -287,9 +301,23 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
         if (flags.has("-w") && flags.has("--workflow"))
             throw new Error("Opção duplicada: --workflow.");
         if (positionals.length > 1)
-            throw new Error("Uso: devx doctor [--workflow <id>] [--check-network] [--mock] [--json]");
-        for (const flag of ["--workflow", "-w", "--check-network", "--mock", "--json"])
+            throw new Error("Uso: devx doctor [--workflow <id>] [--worktree] [--check-network] [--mock] [--json]");
+        for (const flag of ["--workflow", "-w", "--worktree", "--check-network", "--mock", "--json"])
             allowed.add(flag);
+    }
+    else if (command === "worktree") {
+        if (action === "list") {
+            if (positionals.length > 2)
+                throw new Error("Uso: devx worktree list [--all] [--json]");
+            allowed.add("--all");
+            allowed.add("--json");
+        }
+        else if (action === "diff")
+            allowed.add("--json");
+        else if (action === "discard") {
+            allowed.add("--yes");
+            allowed.add("-y");
+        }
     }
     else if (command === "list" || command === "validate" || command === "help") {
         if (positionals.length > 1)
@@ -297,9 +325,9 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
     }
     else {
         for (const flag of ["--workflow", "-w", "--complexity", "-c", "--model", "-m", "--effort", "-e",
-            "--mock", "--headless", "--non-interactive", "--auto-approve", "-y", "--artifact", "-a", "--attach", "--from-stage",
+            "--mock", "--headless", "--non-interactive", "--auto-approve", "-y", "--yes", "--artifact", "-a", "--attach", "--from-stage",
             "--run-optional", "--skip-optional", "--max-credits", "--max-calls",
-            "--permissions", "--allow-all", "--sandbox",
+            "--permissions", "--allow-all", "--sandbox", "--worktree", "--worktree-finalize", "--track-changes",
             "--no-project-context", "--record", "--replay"])
             allowed.add(flag);
     }
@@ -344,6 +372,11 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
         result.subArgs = positionals.slice(1);
         return result;
     }
+    if (first === "worktree") {
+        result.command = "worktree";
+        result.subArgs = positionals.slice(1);
+        return result;
+    }
     if (first === "tui" && positionals.length === 1)
         return result;
     if (first === "run") {
@@ -379,9 +412,13 @@ Uso:
   devx history delete <runId>          Remove uma sessão específica do histórico
   devx history prune [opções]          Sem --keep ou --older-than, apaga todo o escopo
   devx resume <runId> [opções]         Retoma a etapa pendente ou reexecuta com --from-stage
+  devx worktree list [--all] [--json]  Lista worktrees isoladas gerenciadas pelo devx
+  devx worktree diff <runId> [--json]  Exibe o diff acumulado da worktree de uma sessão
+  devx worktree apply <runId>          Aplica alterações da worktree no repositório original
+  devx worktree discard <runId> [--yes] Descarta worktree e branch isolada de uma sessão
   devx list [--cwd <dir>]              Lista workflows, agentes, skills, ferramentas e servidores MCP
   devx validate [--cwd <dir>]          Valida workflows TOML e referências cruzadas
-  devx doctor [-w <id>] [--mock] [--json] [--check-network]  Diagnóstico de ambiente, contexto, MCP e scripts
+  devx doctor [-w <id>] [--worktree] [--mock] [--json] [--check-network]  Diagnóstico de ambiente, contexto, MCP e scripts
 
 Opções:
   -w, --workflow <id>                  Workflow TOML explícito (padrão: roteamento adaptativo)
@@ -405,6 +442,9 @@ Opções:
       --permissions <modo>             Política de permissões: ask | rules | approve-all (padrão: ask)
       --allow-all                      Atalho explícito para --permissions approve-all (CI / confiança total)
       --sandbox <modo>                 Sandbox nativo experimental do SDK: off | auto | required (padrão: off)
+      --worktree                       Isola em worktree Git com checkpoints (execute na raiz limpa do repositório)
+      --worktree-finalize <ação>       Ação final em --headless/-y: keep | apply | discard (padrão: keep)
+      --track-changes                  Rastreia alterações via API experimental do SDK (fora de --worktree)
       --no-project-context             Desativa o contexto automático em run, tui e resume
       --check-network                  No \`devx doctor\`, testa conectividade HTTP dos MCPs remotos
       --all                            No histórico/métricas, inclui todos os projetos
@@ -440,7 +480,7 @@ export function createApprovalPrompt() {
                 console.log(`\n=== Etapa opcional: ${request.stageTitle} ===`);
                 console.log(request.summary);
                 if (request.output)
-                    console.log(request.output);
+                    console.log(sanitizeTerminalDiffText(request.output));
                 const answer = (await read("[e] Executar / [n] Executar com orientação / [s] Pular / [q] Abortar: "))?.toLowerCase();
                 if (answer === "e" || answer === "executar" || answer === "run" || answer === "a") {
                     return { action: "approve" };
@@ -460,11 +500,27 @@ export function createApprovalPrompt() {
             if (request.verdict) {
                 console.log(`Veredito: ${request.verdict.field}=${request.verdict.value} -> ${request.verdict.target}`);
             }
-            console.log(request.output);
+            if (request.diffSummary) {
+                console.log(`Diff da etapa: ${request.diffSummary.filesChanged} arquivo(s) (+${request.diffSummary.insertions} -${request.diffSummary.deletions})`);
+                if (request.cumulativeDiffSummary) {
+                    console.log(`Diff acumulado: ${request.cumulativeDiffSummary.filesChanged} arquivo(s) (+${request.cumulativeDiffSummary.insertions} -${request.cumulativeDiffSummary.deletions})`);
+                }
+                if (request.diffSummary.statText) {
+                    console.log(request.diffSummary.statText);
+                }
+            }
+            else if (request.changePreview) {
+                const src = request.changePreview.source === "sdk-experimental"
+                    ? "SDK experimental"
+                    : "Git sem preparação (alternativa)";
+                console.log(`Alterações (${src}): ${sanitizeTerminalDiffText(request.changePreview.statText)}`);
+            }
+            console.log(sanitizeTerminalDiffText(request.output));
             const allowSkip = request.allowSkip !== false;
+            const revertOpt = request.canRevertStage ? " / [x] Revisar e reverter etapa" : "";
             const promptText = allowSkip
-                ? "[a] Aprovar / [r] Revisar / [s] Pular / [q] Abortar: "
-                : "[a] Aprovar / [r] Revisar / [q] Abortar (aprovação obrigatória): ";
+                ? `[a] Aprovar / [r] Revisar${revertOpt} / [s] Pular / [q] Abortar: `
+                : `[a] Aprovar / [r] Revisar${revertOpt} / [q] Abortar (aprovação obrigatória): `;
             while (true) {
                 const answer = (await read(promptText))?.toLowerCase();
                 if (answer === "a" || answer === "aprovar" || answer === "approve")
@@ -475,6 +531,12 @@ export function createApprovalPrompt() {
                         return { action: "revise", feedback };
                     return { action: "abort", feedback: "Execução encerrada sem aprovação." };
                 }
+                if (request.canRevertStage && (answer === "x" || answer === "reverter" || answer === "revert")) {
+                    const feedback = await read("Ajustes após reverter a etapa: ");
+                    if (feedback !== undefined)
+                        return { action: "revise", feedback, revertChanges: true };
+                    return { action: "abort", feedback: "Execução encerrada sem aprovação." };
+                }
                 if (answer === "s" || answer === "pular" || answer === "skip") {
                     if (allowSkip)
                         return { action: "skip" };
@@ -482,6 +544,35 @@ export function createApprovalPrompt() {
                     continue;
                 }
                 return { action: "abort", feedback: "Execução encerrada sem aprovação." };
+            }
+        },
+        async askWorktreeFinalize(request) {
+            console.log(`\n=== Finalização da Worktree (${sanitizeTerminalDiffText(request.branch)}) ===`);
+            console.log(`Diff acumulado: ${request.diffSummary.filesChanged} arquivo(s), +${request.diffSummary.insertions} -${request.diffSummary.deletions}`);
+            if (request.diffSummary.statText) {
+                console.log(request.diffSummary.statText);
+            }
+            if (request.lastApplyError?.reason) {
+                console.error(`Não foi possível aplicar: ${sanitizeTerminalDiffText(request.lastApplyError.reason)}`);
+                if (request.lastApplyError.conflicts?.length) {
+                    console.error(`Conflitos: ${sanitizeTerminalDiffText(request.lastApplyError.conflicts.join(", "))}`);
+                }
+            }
+            while (true) {
+                const answer = (await read("[a] Aplicar no repositório original / [k] Manter branch e worktree / [d] Descartar: "))?.toLowerCase();
+                if (answer === "a" || answer === "aplicar" || answer === "apply" || answer === "1") {
+                    return { action: "apply" };
+                }
+                if (!answer || answer === "k" || answer === "manter" || answer === "keep" || answer === "2") {
+                    return { action: "keep" };
+                }
+                if (answer === "d" || answer === "descartar" || answer === "discard" || answer === "3") {
+                    const confirm = (await read("Confirmar descarte da worktree e da branch isolada? [s/N]: "))?.toLowerCase();
+                    if (confirm === "s" || confirm === "sim" || confirm === "y" || confirm === "yes") {
+                        return { action: "discard" };
+                    }
+                    continue;
+                }
             }
         },
         async askUser(request, signal) {
@@ -1051,6 +1142,138 @@ export async function runCli(argv) {
         console.error("Uso: devx history <list | show <runId> | stats | delete <runId> | prune | resume <runId>>");
         return 1;
     }
+    if (parsed.command === "worktree") {
+        const sub = parsed.subArgs ?? [];
+        const action = sub[0] ?? "list";
+        const sessionStore = new SessionStore();
+        if (action === "list") {
+            const sessions = await sessionStore.list({
+                workingDirectory: parsed.cwd,
+                all: parsed.all,
+            });
+            const withWorktree = sessions.filter((s) => Boolean(s.worktree));
+            if (parsed.json) {
+                console.log(JSON.stringify(withWorktree, null, 2));
+                return 0;
+            }
+            const statusMap = {
+                active: "ativa",
+                applied: "aplicada",
+                kept: "mantida",
+                discarded: "descartada",
+            };
+            console.log(`Worktrees gerenciadas pelo devx (${parsed.all ? "todos os projetos" : sanitizeTerminalDiffText(parsed.cwd)}):`);
+            if (withWorktree.length === 0) {
+                console.log("  (nenhuma worktree registrada)");
+                return 0;
+            }
+            for (const s of withWorktree) {
+                const wt = s.worktree;
+                console.log(`  • ${s.runId}  ${sanitizeTerminalDiffText(wt.branch)}  [${statusMap[wt.status] ?? wt.status}]  ${sanitizeTerminalDiffText(wt.worktreePath)}`);
+            }
+            return 0;
+        }
+        const targetId = sub[1]?.trim();
+        if (sub.length !== 2 || !SessionIdSchema.safeParse(targetId).success || !targetId || !["diff", "apply", "discard"].includes(action)) {
+            console.error("Uso: devx worktree <list [--all] [--json] | diff <runId> | apply <runId> | discard <runId> [-y]>");
+            return 1;
+        }
+        const session = await sessionStore.get(targetId);
+        if (!session) {
+            console.error(`Sessão "${targetId}" não encontrada no histórico.`);
+            return 1;
+        }
+        if (!session.worktree?.enabled) {
+            console.error(`A sessão "${targetId}" não foi executada com --worktree.`);
+            return 1;
+        }
+        const wtSandbox = new GitWorktreeSandbox({ existingWorktree: session.worktree });
+        return wtSandbox.withRunLock(async () => {
+            const latest = await sessionStore.get(session.runId);
+            if (!latest?.worktree || latest.worktree.worktreePath !== session.worktree?.worktreePath ||
+                latest.worktree.branch !== session.worktree.branch) {
+                throw new Error("A worktree da sessão mudou. Consulte o histórico novamente.");
+            }
+            const wtCtx = createExistingWorktreeContext(latest.worktree);
+            if (action === "diff") {
+                if (latest.worktree.status === "applied" || latest.worktree.status === "discarded") {
+                    console.error(`A worktree da sessão "${targetId}" já foi ${latest.worktree.status === "applied" ? "aplicada" : "descartada"} e não possui mais pasta no disco.`);
+                    return 1;
+                }
+                const diff = await wtSandbox.getCumulativeDiff(wtCtx);
+                if (parsed.json) {
+                    console.log(JSON.stringify(diff, null, 2));
+                    return 0;
+                }
+                console.log(`Worktree ${sanitizeTerminalDiffText(latest.worktree.branch)} (${latest.runId}):`);
+                console.log(`  Arquivos alterados: ${diff.filesChanged} (+${diff.insertions} -${diff.deletions})`);
+                if (diff.statText)
+                    console.log(`\n${diff.statText}`);
+                if (diff.patch)
+                    console.log(`\n${diff.patch}`);
+                return 0;
+            }
+            if (action === "apply") {
+                if (latest.worktree.status === "applied") {
+                    console.log(`A worktree da sessão "${targetId}" já foi aplicada anteriormente.`);
+                    return 0;
+                }
+                if (latest.worktree.status === "discarded") {
+                    console.error(`A worktree da sessão "${targetId}" já foi descartada.`);
+                    return 1;
+                }
+                const res = await wtSandbox.applyToOriginal(wtCtx);
+                if (!res.applied) {
+                    if (wtCtx.worktree.headCommit !== latest.worktree.headCommit) {
+                        latest.worktree = wtCtx.worktree;
+                        await sessionStore.save(latest);
+                    }
+                    console.error(res.reason ?? "Não foi possível aplicar a worktree no repositório original.");
+                    if (res.conflicts?.length) {
+                        console.error(`Arquivos em conflito: ${sanitizeTerminalDiffText(res.conflicts.join(", "))}`);
+                    }
+                    return 1;
+                }
+                latest.worktree = wtCtx.worktree;
+                await sessionStore.save(latest);
+                console.log(`✓ Alterações da worktree "${sanitizeTerminalDiffText(latest.worktree.branch)}" aplicadas em ${sanitizeTerminalDiffText(latest.worktree.originalRoot)}.`);
+                return 0;
+            }
+            if (action === "discard") {
+                if (latest.worktree.status === "discarded") {
+                    console.log(`A worktree da sessão "${targetId}" já foi descartada.`);
+                    return 0;
+                }
+                if (latest.worktree.status === "applied") {
+                    console.error("Esta worktree já foi aplicada.");
+                    return 1;
+                }
+                if (!parsed.autoApprove) {
+                    if (!inputStream.isTTY || !outputStream.isTTY) {
+                        console.error("Confirmação necessária para descartar worktree em modo não-interativo. Informe --yes ou -y.");
+                        return 1;
+                    }
+                    const rl = createInterface({ input: inputStream, output: outputStream });
+                    try {
+                        const answer = (await rl.question(`Descartar worktree e branch "${sanitizeTerminalDiffText(latest.worktree.branch)}"? [s/N]: `)).trim().toLowerCase();
+                        if (answer !== "s" && answer !== "sim" && answer !== "y" && answer !== "yes") {
+                            console.log("Descarte cancelado.");
+                            return 0;
+                        }
+                    }
+                    finally {
+                        rl.close();
+                    }
+                }
+                await wtSandbox.discard(wtCtx);
+                latest.worktree = wtCtx.worktree;
+                await sessionStore.save(latest);
+                console.log(`✓ Worktree e branch "${sanitizeTerminalDiffText(latest.worktree.branch)}" descartadas.`);
+                return 0;
+            }
+            return 1;
+        });
+    }
     // Handle preflight diagnostics BEFORE loading project config so broken config.toml is diagnosed cleanly.
     if (parsed.command === "doctor") {
         const doctorRuntime = parsed.mock
@@ -1072,6 +1295,7 @@ export async function runCli(argv) {
             sessionStore: doctorHarness.sessionStore,
             runtime: doctorHarness.runtime,
             mock: parsed.mock,
+            worktree: parsed.worktree,
             checkNetwork: parsed.checkNetwork,
         });
         if (parsed.json) {
@@ -1091,6 +1315,7 @@ export async function runCli(argv) {
     let resumeContext = {};
     let effectiveInitialArtifacts = parsed.initialArtifacts;
     let resumedFromRunId;
+    let resumedWorktree;
     let resumeBanner;
     if (parsed.command === "resume") {
         const targetId = parsed.resumeTarget?.trim();
@@ -1136,10 +1361,12 @@ export async function runCli(argv) {
             ...(parsed.initialArtifacts ?? {}),
         };
         resumedFromRunId = plan.resumedFromRunId;
+        resumedWorktree = plan.worktree;
         const artNote = plan.loadedArtifacts.length > 0
             ? ` | artefatos=${plan.loadedArtifacts.map((a) => `${a.key}(${a.source === "disk" ? "disco" : "histórico"})`).join(", ")}`
             : "";
-        resumeBanner = `[retomada] sessão ${plan.sourceRunId} → etapa "${plan.fromStage}"${artNote}`;
+        const wtNote = resumedWorktree ? ` | worktree=${resumedWorktree.branch}` : "";
+        resumeBanner = `[retomada] sessão ${plan.sourceRunId} → etapa "${plan.fromStage}"${artNote}${wtNote}`;
     }
     const loadedConfig = await loadDevxConfig(effectiveCwd);
     const devxConfig = loadedConfig.config;
@@ -1299,9 +1526,24 @@ export async function runCli(argv) {
         console.log('\nDicas: use `devx models set <id>`, `devx models set planner=<id>`, `devx --model <id>` ou `[Ctrl+P]` na TUI.');
         return 0;
     }
+    const useWorktree = Boolean(resumedWorktree?.enabled || parsed.worktree);
+    if (parsed.worktreeFinalize && !useWorktree) {
+        throw new Error("Use --worktree-finalize com --worktree ou ao retomar uma worktree ativa.");
+    }
+    if (useWorktree && parsed.trackChanges) {
+        console.warn("[aviso] --track-changes combinado com --worktree: --worktree já fornece diffs determinísticos via Git.");
+    }
+    const effectiveWorktreeFinalize = parsed.worktreeFinalize ?? devxConfig.sandbox?.worktree_finalize ?? "keep";
+    const effectiveTrackChanges = Boolean((parsed.trackChanges ?? devxConfig.sandbox?.track_file_changes) && !useWorktree);
+    const selectedSandbox = resumedWorktree?.enabled
+        ? new GitWorktreeSandbox({ existingWorktree: resumedWorktree })
+        : parsed.worktree
+            ? new GitWorktreeSandbox({ runSlug: effectiveWorkflowId ?? "run" })
+            : undefined;
     const harness = createHarness({
         workingDirectory: effectiveCwd,
         runtime,
+        ...(selectedSandbox ? { sandbox: selectedSandbox } : {}),
     });
     if (parsed.command === "list") {
         await Promise.all([
@@ -1400,6 +1642,8 @@ export async function runCli(argv) {
                 projectContext: devxConfig.project_context ?? {},
                 disableProjectContext: parsed.noProjectContext,
                 autoApprove: parsed.autoApprove,
+                worktreeFinalize: effectiveWorktreeFinalize,
+                trackFileChanges: effectiveTrackChanges,
             },
             runtimeName: harness.runtime.name,
             sandboxKind: harness.sandbox.kind,
@@ -1500,6 +1744,15 @@ export async function runCli(argv) {
                 case "runtime.warning":
                     console.warn(`${indent}  [aviso] ${event.message}`);
                     break;
+                case "worktree.checkpoint":
+                    console.log(`${indent}  [checkpoint] ${event.checkpoint.stageId} -> ${event.headCommit.slice(0, 8)} (${event.checkpoint.filesChanged} arq, +${event.checkpoint.insertions} -${event.checkpoint.deletions})`);
+                    break;
+                case "worktree.reverted":
+                    console.log(`${indent}  [reversão] ${event.stageId} revertida para ${event.targetCommit.slice(0, 8)}${event.reason ? ` (${event.reason})` : ""}`);
+                    break;
+                case "worktree.finalized":
+                    console.log(`[worktree] ${event.action === "apply" ? "aplicada" : event.action === "discard" ? "descartada" : "mantida"}${event.reason ? ` · ${sanitizeTerminalDiffText(event.reason)}` : ""}`);
+                    break;
                 case "stage.completed":
                     console.log(`${indent}[etapa:${event.result.stageId}] ${statusLabels[event.result.status]} (${event.result.durationMs}ms)`);
                     if (event.result.error)
@@ -1535,6 +1788,11 @@ export async function runCli(argv) {
             ...resumeContext,
             automaticResume,
             autoApprove: parsed.autoApprove,
+            worktreeFinalize: effectiveWorktreeFinalize,
+            trackFileChanges: effectiveTrackChanges,
+            worktreeFinalizeHandler: parsed.nonInteractive || parsed.autoApprove || !inputStream.isTTY || !outputStream.isTTY
+                ? undefined
+                : approval.askWorktreeFinalize,
             approvalHandler: parsed.nonInteractive || parsed.autoApprove ? undefined : approval.ask,
             userInputHandler: parsed.nonInteractive || parsed.autoApprove ? undefined : approval.askUser,
             elicitationHandler: noForms ? undefined : approval.askElicitation,
@@ -1569,6 +1827,8 @@ export async function runCli(argv) {
             ...resumeContext,
             automaticResume,
             autoApprove: parsed.autoApprove,
+            worktreeFinalize: effectiveWorktreeFinalize,
+            trackFileChanges: effectiveTrackChanges,
         },
         runtimeName: harness.runtime.name,
         sandboxKind: harness.sandbox.kind,
@@ -1584,7 +1844,7 @@ if (isDirectExecution) {
         process.exitCode ??= code;
     })
         .catch((err) => {
-        console.error(err instanceof Error ? err.message : String(err));
+        console.error(sanitizeTerminalDiffText(err instanceof Error ? err.message : String(err)));
         process.exitCode = 1;
     });
 }

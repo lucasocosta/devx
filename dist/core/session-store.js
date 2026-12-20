@@ -7,6 +7,7 @@ import { readArtifactFileIfExists } from "./artifacts.js";
 import { normalizeContextPath } from "./workspace-text.js";
 import { withFileLock } from "./file-lock.js";
 import { decisionLabels, optionalDecisionLabels, statusLabels } from "./labels.js";
+import { createExistingWorktreeContext, GitWorktreeSandbox, } from "../sandbox/git-worktree-sandbox.js";
 import { accumulateUsage, createEmptyUsageMetrics, mergeUsageMetrics } from "./usage.js";
 export const SESSION_RECORD_VERSION = 1;
 const MAX_STAGE_TOOLS = 200;
@@ -152,6 +153,42 @@ const recordSchema = sessionMetadata.extend({
         fingerprint: z.string(),
         updatedAt: z.string(),
     })).optional(),
+    worktree: z.object({
+        enabled: z.boolean(),
+        originalRoot: z.string(),
+        worktreePath: z.string(),
+        branch: z.string(),
+        baseCommit: z.string(),
+        headCommit: z.string(),
+        pendingTree: z.string().optional(),
+        status: z.enum(["active", "applied", "kept", "discarded"]),
+        checkpoints: z.array(z.object({
+            stageId: z.string(),
+            stageName: z.string(),
+            callPath: z.string().optional(),
+            attempt: z.number().int().positive(),
+            beforeCommit: z.string(),
+            afterCommit: z.string(),
+            filesChanged: z.number().int().nonnegative(),
+            insertions: z.number().int().nonnegative(),
+            deletions: z.number().int().nonnegative(),
+            createdAt: z.string(),
+            reverted: z.boolean().optional(),
+        })),
+        finalDiffSummary: z.object({
+            filesChanged: z.number().int().nonnegative(),
+            insertions: z.number().int().nonnegative(),
+            deletions: z.number().int().nonnegative(),
+            statText: z.string(),
+            files: z.array(z.object({
+                path: z.string(),
+                status: z.enum(["added", "modified", "deleted", "renamed", "untracked", "binary"]),
+                oldPath: z.string().optional(),
+                insertions: z.number().int().nonnegative(),
+                deletions: z.number().int().nonnegative(),
+            })),
+        }).optional(),
+    }).optional(),
 });
 function truncateText(value, maxChars) {
     if (value === undefined)
@@ -188,7 +225,7 @@ export function resolveSessionsDir(homeDir = os.homedir()) {
     return path.join(path.resolve(homeDir), ".devx", "sessions");
 }
 export function computeResumePoint(record) {
-    if (record.status === "completed")
+    if (record.status === "completed" || (record.worktree && record.worktree.status !== "active"))
         return undefined;
     if (record.stages.length === 0)
         return undefined;
@@ -259,11 +296,38 @@ export function summarizeSessionRecord(record) {
         failedToolCalls,
         artifactsCount: Object.keys(record.artifactRecords ?? record.artifacts ?? {}).length,
         ...(resumePoint ? { resumableFromStage: resumePoint.fromStage } : {}),
+        ...(record.worktree?.enabled
+            ? {
+                worktree: {
+                    branch: record.worktree.branch,
+                    status: record.worktree.status,
+                    worktreePath: record.worktree.worktreePath,
+                    originalRoot: record.worktree.originalRoot,
+                },
+            }
+            : {}),
         ...(record.error ? { error: record.error } : {}),
     };
 }
 export async function buildResumePlan(session, options = {}) {
     const cwd = normalizeWorkingDirectory(options.workingDirectory ?? session.workingDirectory);
+    let artifactBaseDir = cwd;
+    if (session.worktree?.enabled) {
+        if (cwd !== session.worktree.originalRoot || session.workingDirectory !== session.worktree.originalRoot) {
+            throw new Error("Retome a sessão na raiz do repositório original.");
+        }
+        const validator = new GitWorktreeSandbox({
+            homeDir: options.homeDir,
+            worktreesRoot: options.worktreesRoot,
+            existingWorktree: session.worktree,
+        });
+        const check = await validator.validateExisting(createExistingWorktreeContext(session.worktree));
+        if (!check.ok) {
+            throw new Error(check.reason ??
+                `A worktree da sessão "${session.runId}" não está válida para retomada.`);
+        }
+        artifactBaseDir = session.worktree.worktreePath;
+    }
     const autoPoint = computeResumePoint(session);
     let fromStage = options.fromStage;
     let fromStageTitle;
@@ -309,15 +373,15 @@ export async function buildResumePlan(session, options = {}) {
         if (!eligible || overridden.has(key))
             continue;
         const candidatePath = artifact.relativePath
-            ? path.resolve(cwd, artifact.relativePath)
+            ? path.resolve(artifactBaseDir, artifact.relativePath)
             : artifact.path
                 ? path.resolve(artifact.path)
                 : undefined;
         if (candidatePath) {
             // Apply the same containment, symlink and hardlink checks as the engine before reading.
-            const disk = await readArtifactFileIfExists(candidatePath, cwd).catch(() => undefined);
+            const disk = await readArtifactFileIfExists(candidatePath, artifactBaseDir).catch(() => undefined);
             if (disk?.trim()) {
-                const rel = path.relative(cwd, candidatePath);
+                const rel = path.relative(artifactBaseDir, candidatePath);
                 initialArtifacts[key] = { path: rel };
                 loadedArtifacts.push({ key, source: "disk", path: rel });
                 continue;
@@ -356,6 +420,7 @@ export async function buildResumePlan(session, options = {}) {
         complexityOverride: session.complexity,
         fromStage,
         fromStageTitle,
+        ...(session.worktree?.enabled ? { worktree: structuredClone(session.worktree) } : {}),
         initialArtifacts,
         resumedFromRunId: session.runId,
         loadedArtifacts,
@@ -519,6 +584,7 @@ export class SessionRecorder {
                 loadedSkills: [],
                 interventions: [],
                 decisions: [],
+                ...(event.worktree ? { worktree: structuredClone(event.worktree) } : {}),
             };
             this.scheduleCheckpoint();
             if (event.attachments && event.attachments.length > 0) {
@@ -1048,9 +1114,51 @@ export class SessionRecorder {
                 this.scheduleCheckpoint();
                 break;
             }
+            case "worktree.checkpoint": {
+                if (rec.worktree) {
+                    rec.worktree.headCommit = event.headCommit;
+                    rec.worktree.checkpoints.push(structuredClone(event.checkpoint));
+                }
+                this.pushTimelineEvent("info", "checkpoint", `${event.checkpoint.stageId}: ${event.checkpoint.filesChanged} arq (+${event.checkpoint.insertions} -${event.checkpoint.deletions})`, event.timestamp, event.headCommit.slice(0, 8));
+                this.scheduleCheckpoint();
+                break;
+            }
+            case "worktree.reverted": {
+                if (rec.worktree) {
+                    rec.worktree.headCommit = event.targetCommit;
+                    for (const [key, record] of Object.entries(rec.artifactRecords)) {
+                        if (record.stageId !== event.stageId || record.source === "preloaded")
+                            continue;
+                        delete rec.artifactRecords[key];
+                        delete rec.artifacts[key];
+                    }
+                }
+                this.pushTimelineEvent("decision", "reversão", `${event.stageId} revertida para ${event.targetCommit.slice(0, 8)}${event.reason ? ` (${event.reason})` : ""}`, event.timestamp);
+                this.scheduleCheckpoint();
+                break;
+            }
+            case "worktree.finalized": {
+                if (rec.worktree) {
+                    rec.worktree.status = event.status;
+                    if (event.diffSummary) {
+                        rec.worktree.finalDiffSummary = structuredClone(event.diffSummary);
+                    }
+                }
+                const actionLabel = event.action === "apply"
+                    ? "aplicada no repositório original"
+                    : event.action === "discard"
+                        ? "descartada"
+                        : "mantida";
+                this.pushTimelineEvent("decision", "worktree", `Worktree ${actionLabel}${event.reason ? ` (${event.reason})` : ""}`, event.timestamp);
+                this.scheduleCheckpoint();
+                break;
+            }
             case "workflow.completed": {
                 rec.status = event.state.status;
                 rec.finishedAt = event.state.finishedAt ?? event.timestamp;
+                if (event.state.worktree) {
+                    rec.worktree = structuredClone(event.state.worktree);
+                }
                 if (event.state.artifactsDir)
                     rec.artifactsDir = event.state.artifactsDir;
                 if (event.state.usage && event.state.usage.calls > rec.usage.calls) {
@@ -1139,9 +1247,11 @@ export class SessionRecorder {
 }
 export class SessionStore {
     sessionsDir;
+    homeDir;
     indexPath;
     writeQueue = Promise.resolve();
     constructor(options = {}) {
+        this.homeDir = options.homeDir;
         this.sessionsDir = path.resolve(options.sessionsDir ?? resolveSessionsDir(options.homeDir));
         this.indexPath = path.join(this.sessionsDir, "index.json");
     }

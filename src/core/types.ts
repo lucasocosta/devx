@@ -11,6 +11,99 @@ export type GateAction = "approve" | "revise" | "skip" | "abort";
 export interface GateDecision {
   action: GateAction;
   feedback?: string;
+  /** Quando true em modo worktree, reverte mudanças da etapa atual para o checkpoint anterior. */
+  revertChanges?: boolean;
+}
+
+export type WorktreeStatus = "active" | "applied" | "kept" | "discarded";
+
+export type WorktreeFinalizeAction = "apply" | "keep" | "discard";
+
+export interface WorktreeDiffFile {
+  path: string;
+  status: "added" | "modified" | "deleted" | "renamed" | "untracked" | "binary";
+  oldPath?: string;
+  insertions: number;
+  deletions: number;
+}
+
+export interface WorktreeDiffStats {
+  filesChanged: number;
+  insertions: number;
+  deletions: number;
+  statText: string;
+  files: WorktreeDiffFile[];
+}
+
+export interface WorktreeDiffSummary extends WorktreeDiffStats {
+  patch?: string;
+  patchTruncated?: boolean;
+}
+
+export interface WorktreeCheckpoint {
+  stageId: string;
+  stageName: string;
+  callPath?: string;
+  attempt: number;
+  beforeCommit: string;
+  afterCommit: string;
+  filesChanged: number;
+  insertions: number;
+  deletions: number;
+  createdAt: string;
+  reverted?: boolean;
+}
+
+export interface SessionWorktreeState {
+  enabled: boolean;
+  originalRoot: string;
+  worktreePath: string;
+  branch: string;
+  baseCommit: string;
+  headCommit: string;
+  pendingTree?: string;
+  status: WorktreeStatus;
+  checkpoints: WorktreeCheckpoint[];
+  finalDiffSummary?: WorktreeDiffStats;
+}
+
+export interface WorktreeApplyResult {
+  applied: boolean;
+  reason?: string;
+  conflicts?: string[];
+}
+
+export interface WorktreeFinalizeRequest {
+  runId: string;
+  workflowId: string;
+  workflowName: string;
+  originalRoot: string;
+  worktreePath: string;
+  branch: string;
+  baseCommit: string;
+  headCommit: string;
+  diffSummary: WorktreeDiffSummary;
+  lastApplyError?: WorktreeApplyResult;
+}
+
+export interface WorktreeFinalizeDecision {
+  action: WorktreeFinalizeAction;
+  removeWorktreeDir?: boolean;
+}
+
+export type WorktreeFinalizeHandler = (
+  request: WorktreeFinalizeRequest,
+  signal?: AbortSignal,
+) => Promise<WorktreeFinalizeDecision> | WorktreeFinalizeDecision;
+
+export interface ChangePreviewSummary {
+  source: "sdk-experimental" | "git-unstaged-fallback";
+  filesChanged: number;
+  insertions: number;
+  deletions: number;
+  statText: string;
+  files: Array<{ path: string; changeType: string }>;
+  unavailableReason?: string;
 }
 
 export interface ArtifactRecord {
@@ -53,6 +146,11 @@ export interface HumanApprovalRequest extends EventScopeMeta {
   output: string;
   loadedSkills: string[];
   producedArtifacts?: ProducedArtifactRef[];
+  diffSummary?: WorktreeDiffSummary;
+  cumulativeDiffSummary?: WorktreeDiffSummary;
+  changePreview?: ChangePreviewSummary;
+  worktreeBranch?: string;
+  canRevertStage?: boolean;
 }
 
 export type HumanApprovalHandler = (
@@ -432,6 +530,8 @@ export interface StageExecutionResult extends EventScopeMeta {
     deliveredInputs?: string[];
     error?: string;
   }>;
+  changePreview?: ChangePreviewSummary;
+  worktreeCheckpoint?: WorktreeCheckpoint;
   error?: string;
 }
 
@@ -511,6 +611,7 @@ export interface WorkflowRunState {
   loadHistory: LoadedResourceEvent[];
   usage?: UsageMetrics;
   budget?: RunBudget;
+  worktree?: SessionWorktreeState;
   startedAt: string;
   finishedAt?: string;
 }
@@ -529,6 +630,7 @@ export type HarnessEvent =
       workingDirectory?: string;
       runtimeName?: string;
       sandboxKind?: string;
+      worktree?: SessionWorktreeState;
       workflowId: string;
       workflowName: string;
       complexity: TaskComplexity;
@@ -757,6 +859,27 @@ export type HarnessEvent =
       timestamp: string;
       result: StageExecutionResult;
     } & EventScopeMeta)
+  | ({
+      type: "worktree.checkpoint";
+      timestamp: string;
+      checkpoint: WorktreeCheckpoint;
+      headCommit: string;
+    } & EventScopeMeta)
+  | ({
+      type: "worktree.reverted";
+      timestamp: string;
+      stageId: string;
+      targetCommit: string;
+      reason?: string;
+    } & EventScopeMeta)
+  | {
+      type: "worktree.finalized";
+      timestamp: string;
+      action: WorktreeFinalizeAction;
+      status: WorktreeStatus;
+      diffSummary?: WorktreeDiffStats;
+      reason?: string;
+    }
   | {
       type: "workflow.completed";
       timestamp: string;

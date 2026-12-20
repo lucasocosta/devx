@@ -1,4 +1,5 @@
 import { jsxs as _jsxs, jsx as _jsx, Fragment as _Fragment } from "react/jsx-runtime";
+import { GitWorktreeSandbox, sanitizeTerminalDiffText } from "../sandbox/git-worktree-sandbox.js";
 import path from "node:path";
 import { statusLabels, decisionLabels, optionalDecisionLabels } from "../core/labels.js";
 import { accumulateUsage, createEmptyUsageMetrics, formatAiCreditsBadge } from "../core/usage.js";
@@ -16,6 +17,7 @@ import { StagePipeline, pipelineDetails } from "./components/StagePipeline.js";
 import { ActivityFeed, feedTabLabels, } from "./components/ActivityFeed.js";
 import { AgentModal, } from "./components/AgentModal.js";
 import { ApprovalPrompt } from "./components/ApprovalPrompt.js";
+import { WorktreeFinalizePrompt } from "./components/WorktreeFinalizePrompt.js";
 import { UserInputPrompt } from "./components/UserInputPrompt.js";
 import { ElicitationPrompt } from "./components/ElicitationPrompt.js";
 import { PermissionPrompt } from "./components/PermissionPrompt.js";
@@ -106,6 +108,8 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const [loadingModels, setLoadingModels] = useState(false);
     const [modelStatusNote, setModelStatusNote] = useState(null);
     const [pendingGate, setPendingGate] = useState(null);
+    const [pendingWorktreeFinalize, setPendingWorktreeFinalize] = useState(null);
+    const [worktreeBranch, setWorktreeBranch] = useState(undefined);
     const [pendingUserInput, setPendingUserInput] = useState(null);
     const [pendingElicitation, setPendingElicitation] = useState(null);
     const [pendingPermission, setPendingPermission] = useState(null);
@@ -118,6 +122,9 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const [nowMs, setNowMs] = useState(() => Date.now());
     const [spinnerIdx, setSpinnerIdx] = useState(0);
     const gateResolverRef = useRef(null);
+    const worktreeFinalizeResolverRef = useRef(null);
+    const pendingWorktreeFinalizeRef = useRef(pendingWorktreeFinalize);
+    pendingWorktreeFinalizeRef.current = pendingWorktreeFinalize;
     const userInputQueueRef = useRef([]);
     const activeUserInputEntryRef = useRef(null);
     const elicitationQueueRef = useRef([]);
@@ -193,6 +200,8 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     useEffect(() => () => {
         saveVersion.current++;
         runController.current?.abort();
+        worktreeFinalizeResolverRef.current?.({ action: "keep" });
+        worktreeFinalizeResolverRef.current = null;
         gateResolverRef.current?.({ action: "abort" });
         gateResolverRef.current = null;
         const cancelResponse = { answer: "", wasFreeform: true, cancelled: true };
@@ -396,7 +405,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const handleMouseEvent = useCallback((ev) => {
         if (!tracking.current || modelPickerOpenRef.current)
             return;
-        if (pendingShellAuthRef.current || pendingPermissionRef.current || pendingElicitationRef.current || pendingUserInputRef.current || pendingGateRef.current || historyOpenRef.current || inspectedAgentRef.current) {
+        if (pendingWorktreeFinalizeRef.current || pendingShellAuthRef.current || pendingPermissionRef.current || pendingElicitationRef.current || pendingUserInputRef.current || pendingGateRef.current || historyOpenRef.current || inspectedAgentRef.current) {
             modalMouse.current?.(ev);
             return;
         }
@@ -562,6 +571,8 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         engine
             .run({
             ...runOptions,
+            sandboxOverride: extra?.sandboxOverride ?? (firstRun ? runOptions.sandboxOverride :
+                sandboxKind === "git-worktree" ? new GitWorktreeSandbox({ homeDir: sessionStore?.homeDir }) : undefined),
             workingDirectory: extra?.workingDirectory ?? runOptions.workingDirectory,
             complexityOverride: extra?.complexityOverride ?? runOptions.complexityOverride,
             initialFeedback: extra?.initialFeedback ?? (firstRun ? runOptions.initialFeedback : undefined),
@@ -585,6 +596,16 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             defaultReasoningEffort: defaultEffort,
             reasoningEffortOverride: effortOverride,
             attachments: attachmentsRef.current.length ? attachmentsRef.current : undefined,
+            worktreeFinalizeHandler: runOptions.autoApprove
+                ? undefined
+                : async (request, signal) => {
+                    if (controller.signal.aborted || signal?.aborted)
+                        return { action: "keep" };
+                    return new Promise((resolve) => {
+                        worktreeFinalizeResolverRef.current = resolve;
+                        setPendingWorktreeFinalize(request);
+                    });
+                },
             approvalHandler: async (request) => {
                 if (controller.signal.aborted)
                     return { action: "abort" };
@@ -800,6 +821,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         });
     }, [
         engine,
+        sandboxKind,
         onComplete,
         onError,
         runOptions,
@@ -934,7 +956,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         if (path.resolve(session.workingDirectory) !== path.resolve(runOptions.workingDirectory)) {
             throw new Error(`Outro projeto. Use devx resume ${session.runId} no terminal.`);
         }
-        const plan = await buildResumePlan(session, { workingDirectory: runOptions.workingDirectory });
+        const plan = await buildResumePlan(session, { workingDirectory: runOptions.workingDirectory, homeDir: sessionStore?.homeDir });
         if (!historyOpenRef.current && viewingHistorySessionRef.current !== session)
             return;
         if (modeRef.current === "running")
@@ -954,8 +976,9 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             complexityOverride: plan.complexityOverride,
             resumedFromRunId: plan.resumedFromRunId,
             workingDirectory: plan.workingDirectory,
+            ...(plan.worktree ? { sandboxOverride: new GitWorktreeSandbox({ homeDir: sessionStore?.homeDir, existingWorktree: plan.worktree }) } : {}),
         });
-    }, [runOptions.workingDirectory]);
+    }, [runOptions.workingDirectory, sessionStore]);
     const resumeHistoricalSessionRef = useRef(resumeHistoricalSession);
     resumeHistoricalSessionRef.current = resumeHistoricalSession;
     const handleGlobalInput = useCallback((input, key) => {
@@ -975,7 +998,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             setMouseEnabled((prev) => !prev);
             return;
         }
-        if (pendingUserInputRef.current || pendingGateRef.current || modelPickerOpenRef.current || historyOpenRef.current || inspectedAgentRef.current) {
+        if (pendingWorktreeFinalizeRef.current || pendingUserInputRef.current || pendingGateRef.current || modelPickerOpenRef.current || historyOpenRef.current || inspectedAgentRef.current) {
             modalInput.current?.(input, key);
             return;
         }
@@ -1337,6 +1360,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                     setWorkflowName(event.workflowName);
                     setComplexity(event.complexity);
                     setLiveBudget(event.budget);
+                    setWorktreeBranch(event.worktree?.branch);
                     setStatus("running");
                     setProjectContextSources(event.projectContextSources ?? []);
                     stageTitlesRef.current = Object.fromEntries(event.stages.map((s) => [s.id, s.title]));
@@ -1808,6 +1832,23 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                     pushTimelineEvent("info", "aviso", event.message, event.code);
                     break;
                 }
+                case "worktree.checkpoint": {
+                    pushTimelineEvent("info", "checkpoint", `${event.checkpoint.stageId} (${event.checkpoint.filesChanged} arq, +${event.checkpoint.insertions} -${event.checkpoint.deletions})`, event.headCommit.slice(0, 8));
+                    break;
+                }
+                case "worktree.reverted": {
+                    pushTimelineEvent("decision", "reversão", `${event.stageId} → ${event.targetCommit.slice(0, 8)}`);
+                    break;
+                }
+                case "worktree.finalized": {
+                    const actionLabel = event.action === "apply"
+                        ? "aplicada"
+                        : event.action === "discard"
+                            ? "descartada"
+                            : "mantida";
+                    pushTimelineEvent("decision", "worktree", `Worktree ${actionLabel}`, event.reason);
+                    break;
+                }
                 case "stage.completed": {
                     const isChild = Boolean(event.parentStageKey ?? event.result.parentStageKey);
                     const nextStatus = event.result.status === "passed"
@@ -2035,15 +2076,24 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     if (pendingGate) {
         return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: pendingGate.kind === "optional_stage"
                         ? "Etapa opcional (custo zero se pulada — nenhum agente/skill carregado)"
-                        : `Sob demanda: ${pendingGate.loadedSkills.join(", ")}` }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ApprovalPrompt, { modalMouse: modalMouse, modalInput: modalInput, maxPreviewLines: Math.max(1, gateRows - (pendingGate.verdict ? 1 : 0)), request: pendingGate, onResolve: handleResolveGate }) })] }));
+                        : `Sob demanda: ${pendingGate.loadedSkills.join(", ")}` }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ApprovalPrompt, { modalMouse: modalMouse, modalInput: modalInput, maxPreviewLines: Math.max(1, gateRows - (pendingGate.diffSummary || pendingGate.changePreview ? 1 : 0) - (pendingGate.verdict ? 1 : 0)), request: pendingGate, onResolve: handleResolveGate }) })] }));
+    }
+    if (pendingWorktreeFinalize) {
+        const wtRows = Math.max(1, (termRows || 24) - (pendingWorktreeFinalize.lastApplyError ? 13 : 10));
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { bold: true, color: "green", wrap: "truncate-end", children: [workflowName, " \u00B7 worktree:", sanitizeTerminalDiffText(pendingWorktreeFinalize.branch)] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(WorktreeFinalizePrompt, { modalInput: modalInput, maxPreviewLines: Math.max(1, wtRows), request: pendingWorktreeFinalize, onResolve: (decision) => {
+                            const resolver = worktreeFinalizeResolverRef.current;
+                            worktreeFinalizeResolverRef.current = null;
+                            setPendingWorktreeFinalize(null);
+                            resolver?.(decision);
+                        } }) })] }));
     }
     const inspectedStageRun = inspectedAgent ? stageRuns[inspectedAgent.stageKey] : undefined;
     const activeHistoryResumePoint = viewingHistorySession
         ? computeResumePoint(viewingHistorySession)
         : undefined;
     const displayedRuntimeName = viewingHistorySession ? viewingHistorySession.runtimeName : runtimeName;
-    const displayedSandboxKind = viewingHistorySession ? viewingHistorySession.sandboxKind : sandboxKind;
-    return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsx(Header, { workflowName: workflowName, workflowId: mode === "compose" ? selectedWorkflowChoice : workflowId, complexity: mode === "compose" ? adaptivePreview?.complexity : complexity, runtimeName: displayedRuntimeName, modelName: displayedModel, reasoningEffort: mode === "compose" ? selectedEffort : activeEffort, sandboxKind: displayedSandboxKind, status: status, task: activeTask || taskDraft || "(aguardando tarefa do desenvolvedor)", elapsedSeconds: mode === "compose" ? undefined : elapsedSeconds, usage: sessionUsage, budget: sessionBudget, attachmentsCount: viewingHistorySession ? (viewingHistorySession.attachments?.length ?? 0) : attachments.length }), historyOpen && sessionStore ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(SessionHistoryModal, { sessionStore: sessionStore, workingDirectory: runOptions.workingDirectory, modalInput: modalInput, modalMouse: modalMouse, firstListRow: isFullScreen ? 7 : 8, maxContentLines: termRows ? frameHeight(termRows) - (isFullScreen ? 2 : 4) : 18, onOpenSession: openHistoricalSession, onResumeSession: resumeHistoricalSession, onClose: () => {
+    const displayedSandboxKind = viewingHistorySession ? viewingHistorySession.sandboxKind : worktreeBranch ? "git-worktree" : sandboxKind;
+    return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsx(Header, { workflowName: workflowName, workflowId: mode === "compose" ? selectedWorkflowChoice : workflowId, complexity: mode === "compose" ? adaptivePreview?.complexity : complexity, runtimeName: displayedRuntimeName, modelName: displayedModel, reasoningEffort: mode === "compose" ? selectedEffort : activeEffort, sandboxKind: displayedSandboxKind, status: status, task: activeTask || taskDraft || "(aguardando tarefa do desenvolvedor)", elapsedSeconds: mode === "compose" ? undefined : elapsedSeconds, usage: sessionUsage, budget: sessionBudget, attachmentsCount: viewingHistorySession ? (viewingHistorySession.attachments?.length ?? 0) : attachments.length, worktreeBranch: viewingHistorySession ? viewingHistorySession.worktree?.branch : worktreeBranch }), historyOpen && sessionStore ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(SessionHistoryModal, { sessionStore: sessionStore, workingDirectory: runOptions.workingDirectory, modalInput: modalInput, modalMouse: modalMouse, firstListRow: isFullScreen ? 7 : 8, maxContentLines: termRows ? frameHeight(termRows) - (isFullScreen ? 2 : 4) : 18, onOpenSession: openHistoricalSession, onResumeSession: resumeHistoricalSession, onClose: () => {
                         historyOpenRef.current = false;
                         setHistoryOpen(false);
                     } }) })) : mode === "compose" ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: modelPickerOpen ? (_jsx(ModelPicker, { models: modelsCatalog, modalInput: modalInput, currentEffort: selectedEffort, currentModel: selectedModel, loading: loadingModels, onSelect: handleSelectModel, onCancel: () => {

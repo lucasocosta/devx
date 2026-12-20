@@ -351,7 +351,20 @@ Regras importantes:
 
 ---
 
-## 7. Workflows Embutidos
+## 7. Worktree Isolada, Checkpoints por Etapa e Reversão (`--worktree`)
+
+Quando executado com `--worktree`, o motor usa `GitWorktreeSandbox` para criar uma worktree isolada e uma branch dedicada (`devx/<slug>-<id>`) a partir do `HEAD` limpo do repositório original. Inicie o comando na raiz do projeto.
+
+- **Checkpoints leves por etapa:** ao aprovar (ou concluir sem gate) uma etapa raiz, o motor registra as estatísticas da etapa e cria um commit se houver alterações. O Git usa identidade local do devx, sem assinatura GPG nem hooks. A prévia usa um índice temporário e inclui novos arquivos que o Git não ignora.
+- **Diff nos gates de aprovação:** antes de abrir um gate (`gate = "approval"`), o motor calcula o diff da etapa atual e o diff acumulado desde o commit base, exibindo os resumos na TUI (tecla **d**) e no modo `--headless` interativo. A TUI também inclui uma prévia limitada do patch da etapa.
+- **Reversão parcial de etapa:** ao rejeitar uma etapa no gate com a opção **Rejeitar e reverter** (tecla **x**), o motor restaura a worktree ao checkpoint anterior (`git clean -fd` seguido de `git reset --hard`, ambos restritos à worktree gerenciada), descartando apenas o trabalho da etapa rejeitada sem perder etapas anteriores já aprovadas. A tecla **r** mantém as edições para revisão incremental.
+- **Bloco `kind = "parallel"` como unidade única de reversão:** em caso de falha técnica ou rejeição com reversão de um bloco paralelo, o motor aguarda todos os ramos encerrarem (`Promise.allSettled`) antes de restaurar o checkpoint anterior da worktree compartilhada.
+- **Retomada (`devx resume`):** falhas, abortos e suspensões preservam a worktree no disco (`status = "active"`). Ao executar `devx resume <runId>`, o motor valida a integridade da worktree (caminho real, vínculo Git, branch, `HEAD` e conteúdo pendente registrado na interrupção) **antes** de ler artefatos do disco e reanexa a mesma worktree. Isso também vale para **r** no histórico da TUI. Apenas sessões com worktree ativa podem ser retomadas. Alterações externas impedem a retomada até a restauração do estado salvo.
+- **Modo complementar (`--track-changes`):** fora de `--worktree`, `--track-changes` habilita `filesystem.trackFileChanges` no Copilot SDK 2.0.14 para pré-visualizar alterações via `session.rpc.workspaces.diff` antes de `disconnect()`, com fallback sinalizado para `git diff` unstaged. O `rewind` experimental do SDK permanece desabilitado em `-y`/não-interativo e exige `confirmed: true` e confirmação pela função `confirmRewind` após a prévia. A operação pode restaurar arquivos e truncar a conversa em etapas distintas.
+
+---
+
+## 8. Workflows Embutidos
 
 | ID | Complexidade | Fluxo |
 | --- | --- | --- |

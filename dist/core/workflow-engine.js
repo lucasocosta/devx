@@ -13,6 +13,8 @@ import { aggregateForEachOutputs, computeForEachFingerprint, formatCompletedItem
 import { createSdkPermissionHandler, evaluatePermissionRequest, PermissionSessionMemory, SecretFilter, resolvePermissionPolicy, resolveSandboxConfig, sanitizePermissionText, } from "./permissions.js";
 import { MAX_WORKFLOW_DEPTH } from "./workflow-registry.js";
 import { BlockedScriptExecutor, LocalScriptExecutor, MockScriptExecutor } from "./script-executor.js";
+import { isCheckpointableSandbox } from "../sandbox/sandbox.js";
+import { GitWorktreeSandbox, stripDiffForStorage } from "../sandbox/git-worktree-sandbox.js";
 import { LocalSandbox } from "../sandbox/local-sandbox.js";
 import { loadDevxConfig } from "./config.js";
 import { discoverProjectContext } from "./project-context.js";
@@ -252,17 +254,19 @@ export class WorkflowEngine {
         if (this.running)
             throw new Error("Já existe uma execução em andamento.");
         this.running = true;
+        const sandbox = options.sandboxOverride ?? this.sandbox;
         const recorder = this.sessionStore && options.recordHistory !== false
             ? this.sessionStore.createRecorder({
                 workingDirectory: options.workingDirectory,
                 runtimeName: this.runtime.name,
-                sandboxKind: this.sandbox.kind,
+                sandboxKind: sandbox.kind,
             })
             : undefined;
         this.activeRecorder = recorder;
         try {
-            const state = await this.runWorkflow(options);
-            return state;
+            return sandbox instanceof GitWorktreeSandbox
+                ? await sandbox.withRunLock(() => this.runWorkflow(options), path.resolve(options.workingDirectory))
+                : await this.runWorkflow(options);
         }
         catch (error) {
             await recorder?.finalizeOnError(error, options.signal?.aborted);
@@ -460,7 +464,15 @@ export class WorkflowEngine {
         if (resolvedBudget) {
             state.budget = resolvedBudget;
         }
-        const sandboxCtx = await this.sandbox.prepare(options.workingDirectory);
+        const sandbox = options.sandboxOverride ?? this.sandbox;
+        const sandboxCtx = await sandbox.prepare(options.workingDirectory);
+        const originalWorkingDirectory = sandboxCtx.originalWorkingDirectory ?? path.resolve(options.workingDirectory);
+        const checkpointSandbox = isCheckpointableSandbox(sandbox) && sandboxCtx.worktree?.enabled
+            ? sandbox
+            : undefined;
+        if (sandboxCtx.worktree) {
+            state.worktree = structuredClone(sandboxCtx.worktree);
+        }
         const isSimulatedRuntime = (this.runtime.scriptMode === "mock" && this.scriptExecutor instanceof MockScriptExecutor) ||
             this.runtime.scriptMode === "blocked";
         const permissionPolicy = resolvePermissionPolicy(options.permissions, sandboxCtx.workingDirectory);
@@ -635,9 +647,10 @@ export class WorkflowEngine {
                 ...(state.forEachCheckpoints ? { forEachCheckpoints: structuredClone(state.forEachCheckpoints) } : {}),
                 ...(state.reusableSessions ? { reusableSessions: structuredClone(state.reusableSessions) } : {}),
                 ...(options.initialFeedback && options.fromStage ? { pendingJump: { target: options.fromStage, feedback: options.initialFeedback } } : {}),
-                workingDirectory: sandboxCtx.workingDirectory,
+                workingDirectory: originalWorkingDirectory,
                 runtimeName: this.runtime.name,
-                sandboxKind: this.sandbox.kind,
+                sandboxKind: sandbox.kind,
+                ...(sandboxCtx.worktree ? { worktree: structuredClone(sandboxCtx.worktree) } : {}),
                 workflowId: workflow.id,
                 workflowName: workflow.name,
                 complexity: selection.complexity,
@@ -687,6 +700,115 @@ export class WorkflowEngine {
                 skipInternalGates: false,
             });
             state.status = rootResult.status;
+            // Finalização explícita da worktree apenas quando o workflow concluir com sucesso.
+            // Em falha, aborto ou exceção, a worktree permanece intacta ("active") para inspeção ou `devx resume`.
+            if (state.status === "completed" && checkpointSandbox && sandboxCtx.worktree) {
+                options.signal?.throwIfAborted();
+                const finalDiff = await checkpointSandbox.getCumulativeDiff(sandboxCtx);
+                const finalDiffStats = stripDiffForStorage(finalDiff);
+                sandboxCtx.worktree.finalDiffSummary = finalDiffStats;
+                const finalizeWithAction = async (action, removeWorktreeDir) => {
+                    options.signal?.throwIfAborted();
+                    if (action === "apply") {
+                        const applyRes = await checkpointSandbox.applyToOriginal(sandboxCtx);
+                        if (!applyRes.applied) {
+                            return { done: false, applyError: applyRes };
+                        }
+                        this.emit({
+                            type: "worktree.finalized",
+                            timestamp: new Date().toISOString(),
+                            action: "apply",
+                            status: "applied",
+                            diffSummary: finalDiffStats,
+                        });
+                        return { done: true };
+                    }
+                    if (action === "discard") {
+                        await checkpointSandbox.discard(sandboxCtx);
+                        this.emit({
+                            type: "worktree.finalized",
+                            timestamp: new Date().toISOString(),
+                            action: "discard",
+                            status: "discarded",
+                            diffSummary: finalDiffStats,
+                        });
+                        return { done: true };
+                    }
+                    await checkpointSandbox.keepBranch(sandboxCtx, { removeWorktreeDir });
+                    this.emit({
+                        type: "worktree.finalized",
+                        timestamp: new Date().toISOString(),
+                        action: "keep",
+                        status: "kept",
+                        diffSummary: finalDiffStats,
+                    });
+                    return { done: true };
+                };
+                if (options.worktreeFinalizeHandler && !options.autoApprove) {
+                    let lastApplyError;
+                    let finalized = false;
+                    for (let tries = 0; tries < 5 && !finalized; tries += 1) {
+                        const req = {
+                            runId,
+                            workflowId: workflow.id,
+                            workflowName: workflow.name,
+                            originalRoot: sandboxCtx.worktree.originalRoot,
+                            worktreePath: sandboxCtx.worktree.worktreePath,
+                            branch: sandboxCtx.worktree.branch,
+                            baseCommit: sandboxCtx.worktree.baseCommit,
+                            headCommit: sandboxCtx.worktree.headCommit,
+                            diffSummary: finalDiff,
+                            ...(lastApplyError ? { lastApplyError } : {}),
+                        };
+                        const decision = await options.worktreeFinalizeHandler(req, options.signal);
+                        options.signal?.throwIfAborted();
+                        const outcome = await finalizeWithAction(decision.action, decision.removeWorktreeDir);
+                        if (outcome.done) {
+                            finalized = true;
+                        }
+                        else {
+                            lastApplyError = outcome.applyError;
+                        }
+                    }
+                    if (!finalized) {
+                        await finalizeWithAction("keep");
+                    }
+                }
+                else {
+                    const action = options.worktreeFinalize ?? "keep";
+                    const outcome = await finalizeWithAction(action);
+                    if (!outcome.done && outcome.applyError) {
+                        this.emit({
+                            type: "runtime.warning",
+                            timestamp: new Date().toISOString(),
+                            code: "worktree_apply_conflict",
+                            message: outcome.applyError.reason ?? "Conflito ao aplicar worktree; branch preservada.",
+                        });
+                        await checkpointSandbox.keepBranch(sandboxCtx);
+                        this.emit({
+                            type: "worktree.finalized",
+                            timestamp: new Date().toISOString(),
+                            action: "keep",
+                            status: "kept",
+                            diffSummary: finalDiffStats,
+                            reason: outcome.applyError.reason,
+                        });
+                    }
+                }
+                state.worktree = structuredClone(sandboxCtx.worktree);
+            }
+            else if (sandboxCtx.worktree) {
+                await checkpointSandbox?.recordPendingChanges?.(sandboxCtx);
+                state.worktree = structuredClone(sandboxCtx.worktree);
+            }
+        }
+        catch (error) {
+            const record = this.activeRecorder?.currentRecord;
+            if (record && checkpointSandbox && sandboxCtx.worktree?.status === "active") {
+                await checkpointSandbox.recordPendingChanges?.(sandboxCtx).catch(() => { });
+                record.worktree = structuredClone(sandboxCtx.worktree);
+            }
+            throw error;
         }
         finally {
             this.activeStageId = undefined;
@@ -698,7 +820,7 @@ export class WorkflowEngine {
                 }
             }
             finally {
-                await this.sandbox.dispose(sandboxCtx);
+                await sandbox.dispose(sandboxCtx);
             }
         }
         const completedEvent = {
@@ -1227,6 +1349,14 @@ export class WorkflowEngine {
                     else {
                         resolvedOutputs.push({ output: out });
                     }
+                }
+                const sandbox = options.sandboxOverride ?? this.sandbox;
+                const checkpointSandbox = isRoot && isCheckpointableSandbox(sandbox) && sandboxCtx.worktree?.enabled
+                    ? sandbox
+                    : undefined;
+                let stageBeforeCommit;
+                if (checkpointSandbox) {
+                    stageBeforeCommit = await checkpointSandbox.getHeadCommit(sandboxCtx);
                 }
                 // Validate required declared inputs before invoking agent, script, parallel, or sub-workflow
                 const missingInputsSet = new Set(stage.inputs
@@ -2376,6 +2506,11 @@ export class WorkflowEngine {
                             throw error;
                         })));
                         const rejected = settled.find(result => result.status === "rejected");
+                        if ((rejected || options.signal?.aborted) && checkpointSandbox && stageBeforeCommit) {
+                            await checkpointSandbox.restoreCheckpoint(sandboxCtx, stageBeforeCommit);
+                            this.emit({ type: "worktree.reverted", timestamp: new Date().toISOString(), ...stageScope,
+                                stageId: stage.id, targetCommit: stageBeforeCommit, reason: "Bloco paralelo interrompido" });
+                        }
                         if (rejected)
                             throw rejected.reason;
                     }
@@ -2865,6 +3000,8 @@ export class WorkflowEngine {
                                     tools: primaryAgent.tools ?? null,
                                     permissions: shared.permissionPolicy,
                                     sandboxConfig: shared.sandboxConfig,
+                                    sandboxKind: sandboxCtx.kind,
+                                    trackFileChanges: Boolean(options.trackFileChanges && !sandboxCtx.worktree),
                                 }));
                                 if (existingHandle?.stageKey === reusableSessionKey &&
                                     existingHandle.fingerprint === reusableSessionFingerprint) {
@@ -2968,6 +3105,7 @@ export class WorkflowEngine {
                                     steeringKey,
                                     ...(effectiveMaxToolTurns !== undefined ? { maxToolTurns: effectiveMaxToolTurns } : {}),
                                     ...(options.infiniteSessions ? { infiniteSessions: options.infiniteSessions } : {}),
+                                    ...(options.trackFileChanges && !sandboxCtx.worktree ? { trackFileChanges: true } : {}),
                                     resumeSessionId,
                                     agent: { ...primaryAgent, reasoning_effort: reasoningEffort },
                                     subagents: loadedSubagents,
@@ -3373,6 +3511,7 @@ export class WorkflowEngine {
                     ...(runtimeResponse.sdkSessionId ? { sdkSessionId: runtimeResponse.sdkSessionId } : {}),
                     ...(stageForEachProgress ? { forEachProgress: stageForEachProgress } : {}),
                     ...(stageParallelBranches ? { parallelBranches: stageParallelBranches } : {}),
+                    ...(runtimeResponse.changePreview ? { changePreview: runtimeResponse.changePreview } : {}),
                     error: effectiveError,
                 };
                 // Handle Human-in-the-loop (HITL) approval gate BEFORE publishing artifacts into shared state
@@ -3389,6 +3528,19 @@ export class WorkflowEngine {
                     else {
                         stageStatuses[stage.id] = "awaiting_approval";
                         rootState.status = "awaiting_approval";
+                        let stageDiffSummary = undefined;
+                        let cumulativeDiffSummary = undefined;
+                        if (checkpointSandbox && stageBeforeCommit) {
+                            try {
+                                [stageDiffSummary, cumulativeDiffSummary] = await Promise.all([
+                                    checkpointSandbox.getStageDiff(sandboxCtx, stageBeforeCommit),
+                                    checkpointSandbox.getCumulativeDiff(sandboxCtx),
+                                ]);
+                            }
+                            catch {
+                                throw new Error("Não foi possível verificar o diff da etapa. A worktree foi preservada.");
+                            }
+                        }
                         const approvalRequest = {
                             workflowId: workflow.id,
                             stageId: stage.id,
@@ -3413,6 +3565,12 @@ export class WorkflowEngine {
                                 : runtimeResponse.output,
                             loadedSkills: stageLoadedSkills,
                             ...(producedArtifacts.length > 0 ? { producedArtifacts: [...producedArtifacts] } : {}),
+                            ...(stageDiffSummary ? { diffSummary: stageDiffSummary } : {}),
+                            ...(cumulativeDiffSummary ? { cumulativeDiffSummary } : {}),
+                            ...(runtimeResponse.changePreview ? { changePreview: runtimeResponse.changePreview } : {}),
+                            ...(checkpointSandbox && sandboxCtx.worktree
+                                ? { worktreeBranch: sandboxCtx.worktree.branch, canRevertStage: true }
+                                : {}),
                         };
                         this.emit({
                             type: "gate.requested",
@@ -3509,6 +3667,29 @@ export class WorkflowEngine {
                             }
                         }
                         if (decision.action === "revise") {
+                            if (decision.revertChanges && checkpointSandbox && stageBeforeCommit) {
+                                await checkpointSandbox.restoreCheckpoint(sandboxCtx, stageBeforeCommit);
+                                delete stageResult.producedArtifacts;
+                                delete stageResult.artifactContents;
+                                for (const [key, record] of Object.entries(artifactRecords)) {
+                                    if (record.stageId !== stage.id || record.source === "preloaded")
+                                        continue;
+                                    delete artifacts[key];
+                                    delete artifactRecords[key];
+                                    producedKeys.delete(key);
+                                }
+                                if (sandboxCtx.worktree) {
+                                    rootState.worktree = structuredClone(sandboxCtx.worktree);
+                                }
+                                this.emit({
+                                    type: "worktree.reverted",
+                                    timestamp: new Date().toISOString(),
+                                    ...stageScope,
+                                    stageId: stage.id,
+                                    targetCommit: stageBeforeCommit,
+                                    reason: decision.feedback?.trim() || "Rejeitado com reversão da etapa",
+                                });
+                            }
                             const limit = checkBudgetExceeded(shared);
                             if (limit) {
                                 terminalFailure = true;
@@ -3558,6 +3739,21 @@ export class WorkflowEngine {
                 }
                 // Handle failure transitions (on_fail jump or retry)
                 if (effectiveStatus === "failed") {
+                    // Bloco parallel é unidade única de reversão: após Promise.allSettled encerrar todos os ramos, restaura o checkpoint anterior.
+                    if (stage.kind === "parallel" && checkpointSandbox && stageBeforeCommit) {
+                        await checkpointSandbox.restoreCheckpoint(sandboxCtx, stageBeforeCommit);
+                        if (sandboxCtx.worktree) {
+                            rootState.worktree = structuredClone(sandboxCtx.worktree);
+                        }
+                        this.emit({
+                            type: "worktree.reverted",
+                            timestamp: new Date().toISOString(),
+                            ...stageScope,
+                            stageId: stage.id,
+                            targetCommit: stageBeforeCommit,
+                            reason: "Falha no bloco paralelo — revertido ao checkpoint anterior",
+                        });
+                    }
                     const limit = checkBudgetExceeded(shared);
                     if (limit && !terminalFailure) {
                         terminalFailure = true;
@@ -3658,6 +3854,30 @@ export class WorkflowEngine {
                 if (pendingPublish.length) {
                     stageResult.artifactContents = Object.fromEntries(pendingPublish.map(({ key, content }) => [key, content]));
                 }
+                const commitStageCheckpoint = async () => {
+                    if (!checkpointSandbox || !stageBeforeCommit)
+                        return;
+                    const cp = await checkpointSandbox.createCheckpoint(sandboxCtx, {
+                        stageId: stage.id,
+                        stageName: displayTitle,
+                        callPath: stageCallPath,
+                        attempt,
+                        beforeCommit: stageBeforeCommit,
+                    });
+                    if (cp) {
+                        stageResult.worktreeCheckpoint = cp;
+                        if (sandboxCtx.worktree) {
+                            rootState.worktree = structuredClone(sandboxCtx.worktree);
+                        }
+                        this.emit({
+                            type: "worktree.checkpoint",
+                            timestamp: cp.createdAt,
+                            ...stageScope,
+                            checkpoint: cp,
+                            headCommit: cp.afterCommit,
+                        });
+                    }
+                };
                 const saveCleanSession = () => {
                     // Salva handle de sessão reutilizável SOMENTE após êxito limpo e detach confirmado.
                     if (stage.reuse_session &&
@@ -3709,6 +3929,7 @@ export class WorkflowEngine {
                         break;
                     }
                     if (resolvedVerdictTarget === "complete") {
+                        await commitStageCheckpoint();
                         saveCleanSession();
                         stageStatuses[stage.id] = "completed";
                         stageResults.push(stageResult);
@@ -3747,6 +3968,7 @@ export class WorkflowEngine {
                             frameStatus = "failed";
                             break;
                         }
+                        await commitStageCheckpoint();
                         saveCleanSession();
                         stageStatuses[stage.id] = "completed";
                         const feedback = `A etapa "${stage.id}" retornou o veredito "${resolvedVerdict}" (${stageVerdictField}: ${resolvedVerdict}) na tentativa ${attempt}:\n${runtimeResponse.output}`;
@@ -3784,6 +4006,7 @@ export class WorkflowEngine {
                     }
                 }
                 // Stage passed & approved (or no gate / verdict "next" or "gate")
+                await commitStageCheckpoint();
                 saveCleanSession();
                 stageStatuses[stage.id] = "completed";
                 stageResults.push(stageResult);

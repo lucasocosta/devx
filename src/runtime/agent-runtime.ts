@@ -10,6 +10,7 @@ import type { ScriptExecutor } from "../core/script-executor.js";
 import type { LoadedProjectContext } from "../core/project-context.js";
 import type {
   AskUserMode,
+  ChangePreviewSummary,
   ElicitationResponse,
   ElicitationSchema,
   HarnessEvent,
@@ -115,6 +116,8 @@ export interface StageRunRequest {
   infiniteSessions?: InfiniteSessionsConfig;
   /** Quando definido, tenta retomar a sessão anterior do SDK (fallback para sessão nova se falhar antes do envio). */
   resumeSessionId?: string;
+  /** Ativa rastreamento experimental de alterações de arquivos do SDK 2.0.14 (`filesystem.trackFileChanges`). */
+  trackFileChanges?: boolean;
   agent: AgentDefinition;
   subagents: AgentDefinition[];
   /**
@@ -157,6 +160,8 @@ export interface StageRunResponse {
   sessionFallbackReason?: string;
   /** True apenas quando session.disconnect() completou de forma limpa e a sessão pode ser reutilizada. */
   sessionDetached?: boolean;
+  /** Resumo experimental de alterações de arquivos capturado antes de disconnect() quando --track-changes está ativo. */
+  changePreview?: ChangePreviewSummary;
   error?: string;
 }
 

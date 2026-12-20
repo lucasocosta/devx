@@ -24,6 +24,20 @@ export declare const SandboxModeSchema: z.ZodEnum<{
     auto: "auto";
     off: "off";
 }>;
+export declare const WorktreeFinalizeSchema: z.ZodEnum<{
+    apply: "apply";
+    keep: "keep";
+    discard: "discard";
+}>;
+export declare const SandboxSectionConfigSchema: z.ZodObject<{
+    worktree_finalize: z.ZodOptional<z.ZodEnum<{
+        apply: "apply";
+        keep: "keep";
+        discard: "discard";
+    }>>;
+    track_file_changes: z.ZodOptional<z.ZodBoolean>;
+}, z.core.$strict>;
+export type SandboxSectionConfig = z.infer<typeof SandboxSectionConfigSchema>;
 export declare const PermissionsConfigSchema: z.ZodObject<{
     mode: z.ZodOptional<z.ZodEnum<{
         ask: "ask";
@@ -122,6 +136,14 @@ export declare const DevxConfigSchema: z.ZodObject<{
             off: "off";
         }>>;
         sandbox_mcp_servers: z.ZodOptional<z.ZodBoolean>;
+    }, z.core.$strict>>;
+    sandbox: z.ZodOptional<z.ZodObject<{
+        worktree_finalize: z.ZodOptional<z.ZodEnum<{
+            apply: "apply";
+            keep: "keep";
+            discard: "discard";
+        }>>;
+        track_file_changes: z.ZodOptional<z.ZodBoolean>;
     }, z.core.$strict>>;
 }, z.core.$strict>;
 export type DevxConfig = z.infer<typeof DevxConfigSchema>;

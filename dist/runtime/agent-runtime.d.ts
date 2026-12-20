@@ -2,7 +2,7 @@ import type { PermissionHandler, SkillProvider } from "@microsoft/copilot-sdk";
 import type { AgentDefinition, LoadedSkill, McpServerDefinition, ReasoningEffort, ToolDefinition } from "../core/schemas.js";
 import type { ScriptExecutor } from "../core/script-executor.js";
 import type { LoadedProjectContext } from "../core/project-context.js";
-import type { AskUserMode, ElicitationResponse, ElicitationSchema, HarnessEvent, InfiniteSessionsConfig, PermissionPolicyConfig, RunAttachment, RuntimeSandboxConfig, SessionReuseMode, ShellAuthResponse, UserInputRecord, UserInputResponse } from "../core/types.js";
+import type { AskUserMode, ChangePreviewSummary, ElicitationResponse, ElicitationSchema, HarnessEvent, InfiniteSessionsConfig, PermissionPolicyConfig, RunAttachment, RuntimeSandboxConfig, SessionReuseMode, ShellAuthResponse, UserInputRecord, UserInputResponse } from "../core/types.js";
 import type { SandboxContext } from "../sandbox/sandbox.js";
 export interface RuntimeUserInputRequest {
     question: string;
@@ -86,6 +86,8 @@ export interface StageRunRequest {
     infiniteSessions?: InfiniteSessionsConfig;
     /** Quando definido, tenta retomar a sessão anterior do SDK (fallback para sessão nova se falhar antes do envio). */
     resumeSessionId?: string;
+    /** Ativa rastreamento experimental de alterações de arquivos do SDK 2.0.14 (`filesystem.trackFileChanges`). */
+    trackFileChanges?: boolean;
     agent: AgentDefinition;
     subagents: AgentDefinition[];
     /**
@@ -127,6 +129,8 @@ export interface StageRunResponse {
     sessionFallbackReason?: string;
     /** True apenas quando session.disconnect() completou de forma limpa e a sessão pode ser reutilizada. */
     sessionDetached?: boolean;
+    /** Resumo experimental de alterações de arquivos capturado antes de disconnect() quando --track-changes está ativo. */
+    changePreview?: ChangePreviewSummary;
     error?: string;
 }
 export interface RuntimeModelInfo {

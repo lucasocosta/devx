@@ -1,3 +1,4 @@
+import { sanitizeTerminalDiffText } from "../../sandbox/git-worktree-sandbox.js";
 import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Box, Text } from "ink";
 import wrapAnsi from "wrap-ansi";
@@ -32,16 +33,61 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
   allowSkipRef.current = allowSkip;
   const [feedbackMode, setFeedbackMode] = useState(initialFeedbackMode);
   const [feedbackText, setFeedbackText] = useState(initialFeedbackText);
+  const [revertOnSubmit, setRevertOnSubmit] = useState(false);
+  const [showDiff, setShowDiff] = useState(false);
   const [scrollOffset, setScrollOffset] = useState(0);
+
+  const hasDiff = Boolean(request.diffSummary || request.cumulativeDiffSummary || request.changePreview);
+  const hasDiffRef = useRef(hasDiff);
+  hasDiffRef.current = hasDiff;
+  const canRevert = Boolean(request.canRevertStage && !isOptionalStage);
+  const canRevertRef = useRef(canRevert);
+  canRevertRef.current = canRevert;
 
   const { columns } = useTerminalSize();
   const width = Math.max(1, (columns || 80) - 8);
   const allLines = useMemo(() => {
+    if (showDiff && hasDiff) {
+      const sections: string[] = [];
+      if (request.diffSummary) {
+        sections.push(
+          `# Diff da etapa (${request.diffSummary.filesChanged} arq, +${request.diffSummary.insertions} -${request.diffSummary.deletions})`,
+        );
+        if (request.diffSummary.statText) sections.push(request.diffSummary.statText);
+        if (request.diffSummary.patch) sections.push(request.diffSummary.patch);
+      }
+      if (request.cumulativeDiffSummary) {
+        sections.push(
+          `# Diff acumulado (${request.cumulativeDiffSummary.filesChanged} arq, +${request.cumulativeDiffSummary.insertions} -${request.cumulativeDiffSummary.deletions})`,
+        );
+        if (request.cumulativeDiffSummary.statText) sections.push(request.cumulativeDiffSummary.statText);
+      }
+      if (!request.diffSummary && request.changePreview) {
+        const src =
+          request.changePreview.source === "sdk-experimental"
+            ? "SDK experimental"
+            : "Git sem preparação (alternativa)";
+        sections.push(`# Alterações (${src})`);
+        sections.push(request.changePreview.statText);
+      }
+      const text = sections.join("\n") || "(sem alterações detectadas)";
+      return wrapAnsi(sanitizeTerminalDiffText(text).replaceAll("\t", "    "), width, { hard: true, trim: false }).split("\n");
+    }
     const paths = request.producedArtifacts?.map((a) => a.relativePath ?? a.path ?? a.key) ?? [];
     const fallback = request.kind === "optional_stage" ? "(sem detalhes adicionais)" : "(saída vazia)";
     const preview = [...paths.map((file) => `Salvo em: ${file}`), request.output || fallback].join("\n");
-    return wrapAnsi(preview.replaceAll("\t", "    "), width, { hard: true, trim: false }).split("\n");
-  }, [request.kind, request.output, request.producedArtifacts, width]);
+    return wrapAnsi(sanitizeTerminalDiffText(preview).replaceAll("\t", "    "), width, { hard: true, trim: false }).split("\n");
+  }, [
+    showDiff,
+    hasDiff,
+    request.diffSummary,
+    request.cumulativeDiffSummary,
+    request.changePreview,
+    request.kind,
+    request.output,
+    request.producedArtifacts,
+    width,
+  ]);
   const maxScroll = Math.max(0, allLines.length - maxPreviewLines);
 
   useLayoutEffect(() => { setScrollOffset((offset) => Math.min(offset, maxScroll)); }, [maxScroll]);
@@ -50,6 +96,8 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
   feedbackModeRef.current = feedbackMode;
   const feedbackTextRef = useRef(initialFeedbackText);
   feedbackTextRef.current = feedbackText;
+  const revertOnSubmitRef = useRef(false);
+  revertOnSubmitRef.current = revertOnSubmit;
   const maxScrollRef = useRef(maxScroll);
   maxScrollRef.current = maxScroll;
   const onResolveRef = useRef(onResolve);
@@ -57,10 +105,13 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
 
   useLayoutEffect(() => {
     setScrollOffset(0);
+    setShowDiff(false);
+    setRevertOnSubmit(false);
     setFeedbackMode(initialFeedbackMode);
     setFeedbackText(initialFeedbackText);
     feedbackModeRef.current = initialFeedbackMode;
     feedbackTextRef.current = initialFeedbackText;
+    revertOnSubmitRef.current = false;
   }, [request.kind, request.workflowId, request.callPath, request.stageId, request.attempt, initialFeedbackMode, initialFeedbackText]);
 
   const handleInput = useCallback(
@@ -101,16 +152,21 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
         if (key.escape) {
           feedbackModeRef.current = false;
           feedbackTextRef.current = "";
+          revertOnSubmitRef.current = false;
           setFeedbackMode(false);
           setFeedbackText("");
+          setRevertOnSubmit(false);
           return;
         }
         if (key.return) {
           const trimmed = feedbackTextRef.current.trim();
+          const shouldRevert = revertOnSubmitRef.current;
           feedbackModeRef.current = false;
           feedbackTextRef.current = "";
+          revertOnSubmitRef.current = false;
           setFeedbackMode(false);
           setFeedbackText("");
+          setRevertOnSubmit(false);
           if (isOptionalStageRef.current) {
             onResolveRef.current({
               action: "approve",
@@ -120,6 +176,7 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
             onResolveRef.current({
               action: "revise",
               feedback: trimmed || "Por favor, revise esta etapa.",
+              ...(shouldRevert ? { revertChanges: true } : {}),
             });
           }
           return;
@@ -154,8 +211,18 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
       if (key.return || lower === "a") {
         onResolveRef.current({ action: "approve" });
       } else if (lower === "r") {
+        revertOnSubmitRef.current = false;
+        setRevertOnSubmit(false);
         feedbackModeRef.current = true;
         setFeedbackMode(true);
+      } else if (lower === "x" && canRevertRef.current) {
+        revertOnSubmitRef.current = true;
+        setRevertOnSubmit(true);
+        feedbackModeRef.current = true;
+        setFeedbackMode(true);
+      } else if (lower === "d" && hasDiffRef.current) {
+        setShowDiff((prev) => !prev);
+        setScrollOffset(0);
       } else if (lower === "s" && allowSkipRef.current) {
         onResolveRef.current({ action: "skip" });
       } else if (lower === "q") {
@@ -202,11 +269,25 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
           </Text></Box>
         </Box>
         <Text dimColor wrap="truncate">
-          {request.summary.replace(/\s+/g, " ")}
+          {sanitizeTerminalDiffText(request.summary).replace(/\s+/g, " ")}
         </Text>
         {request.verdict ? (
           <Text color="magenta" bold wrap="truncate">
             Veredito: {request.verdict.field}={request.verdict.value} → {request.verdict.target}
+          </Text>
+        ) : null}
+        {request.diffSummary ? (
+          <Text color="green" wrap="truncate">
+            Diff etapa: +{request.diffSummary.insertions} -{request.diffSummary.deletions} em {request.diffSummary.filesChanged} arq
+            {request.cumulativeDiffSummary
+              ? ` · Acum: +${request.cumulativeDiffSummary.insertions} -${request.cumulativeDiffSummary.deletions} (${request.cumulativeDiffSummary.filesChanged} arq)`
+              : ""}
+            {showDiff ? " [vendo diff]" : " · [d] ver diff"}
+          </Text>
+        ) : request.changePreview ? (
+          <Text color="green" wrap="truncate">
+            Alterações ({request.changePreview.source === "sdk-experimental" ? "SDK" : "git"}): +{request.changePreview.insertions} -{request.changePreview.deletions} em {request.changePreview.filesChanged} arq
+            {showDiff ? " [vendo diff]" : " · [d] ver diff"}
           </Text>
         ) : null}
 
@@ -228,10 +309,12 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
 
         {feedbackMode ? (
           <>
-            <Text color="cyan" wrap="truncate">
+            <Text color={revertOnSubmit ? "yellow" : "cyan"} wrap="truncate">
               {isOptionalStage
                 ? `▸ Orientação para executar · ${request.stageTitle}`
-                : `▸ Feedback de revisão · ${request.stageTitle}`}
+                : revertOnSubmit
+                  ? `▸ Rejeitar e reverter etapa · ${request.stageTitle}`
+                  : `▸ Feedback de revisão · ${request.stageTitle}`}
             </Text>
             <Text wrap="truncate-start">❯ {feedbackText.replace(/[\r\n]/g, " ")}▌</Text>
             <Text>{isOptionalStage ? "Enter executa · Esc cancela" : "Enter envia · Esc cancela"}</Text>
@@ -248,16 +331,17 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
           </>
         ) : (
           <>
-            <Text>
+            <Text wrap="truncate">
               <Text bold color="black" backgroundColor="green"> [a/Enter] Aprovar </Text>
               <Text color="cyan"> [r] Revisar </Text>
-              {allowSkip ? <Text>[s] Pular </Text> : null}
+              {canRevert ? <Text color="yellow">[x] Rejeitar e reverter </Text> : null}
               <Text color="red">[q] Abortar</Text>
             </Text>
-            <Text dimColor>
+            <Text dimColor wrap="truncate">
+              {hasDiff ? (showDiff ? "[d] Saída · " : "[d] Diff · ") : ""}
               {allowSkip
-                ? "[↑/↓ / PgUp / PgDn] ler saída completa"
-                : "[↑/↓ / PgUp / PgDn] ler saída completa · aprovação obrigatória"}
+                ? "[s] Pular · [↑/↓ / PgUp / PgDn] rolar conteúdo"
+                : "[↑/↓ / PgUp / PgDn] rolar conteúdo · aprovação obrigatória"}
             </Text>
           </>
         )}

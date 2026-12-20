@@ -1,4 +1,6 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import React from "react";
@@ -6,6 +8,7 @@ import stringWidth from "string-width";
 import { render } from "ink-testing-library";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  GitWorktreeSandbox,
   MockAgentRuntime,
   SessionStore,
   createHarness,
@@ -258,7 +261,7 @@ describe("TUI Session History modal, inspection, metrics, and resume", () => {
     }
   });
 
-  it.each(["r", "Ctrl+R"])("retoma sessão interrompida com %s", async (key) => {
+  it.each(["r", "Ctrl+R", "worktree"])("retoma sessão interrompida com %s", async (key) => {
     const store = new SessionStore({ homeDir: tmpHome });
     const failedSession: SessionRecord = {
       version: 1,
@@ -315,6 +318,15 @@ describe("TUI Session History modal, inspection, metrics, and resume", () => {
       decisions: [],
       error: "Teste falhou",
     };
+    if (key === "worktree") {
+      const git = promisify(execFile);
+      await git("git", ["init"], { cwd: projectDir });
+      await git("git", ["-c", "user.name=Teste", "-c", "user.email=teste@local", "-c", "commit.gpgsign=false",
+        "commit", "--allow-empty", "-m", "base"], { cwd: projectDir });
+      const sandbox = new GitWorktreeSandbox({ homeDir: tmpHome });
+      failedSession.worktree = (await sandbox.prepare(projectDir)).worktree;
+      failedSession.sandboxKind = "git-worktree";
+    }
     await store.save(failedSession);
     await store.save({ ...failedSession, runId: "run-outro", workingDirectory: tmpHome,
       startedAt: "2026-12-18T16:00:00.000Z" });
@@ -342,7 +354,7 @@ describe("TUI Session History modal, inspection, metrics, and resume", () => {
       <HarnessApp
         engine={harness.engine}
         sessionStore={store}
-        runOptions={{ workingDirectory: projectDir, autoApprove: true }}
+        runOptions={{ workingDirectory: projectDir, autoApprove: key !== "worktree" }}
         runtimeName={harness.runtime.name}
         sandboxKind={harness.sandbox.kind}
         interactiveLoop={true}
@@ -362,7 +374,16 @@ describe("TUI Session History modal, inspection, metrics, and resume", () => {
         (f) => f.includes("run-resm0002") && f.includes('Retomável em "test"'),
       );
 
-      if (key === "r") {
+      if (key === "worktree") {
+        app.stdin.write("r");
+        await waitForFrame(() => app.lastFrame(), f => f.includes("APROVAÇÃO"), 6500);
+        app.stdin.write("a");
+        await waitForFrame(() => app.lastFrame(), f => f.includes("FINALIZAR WORKTREE"), 6500);
+        await writeFile(path.join(projectDir, "local.txt"), "alteração local");
+        app.stdin.write("a");
+        await waitForFrame(() => app.lastFrame(), f => f.includes("Conflitos: local.txt"));
+        app.stdin.write("k");
+      } else if (key === "r") {
         app.stdin.write("a");
         await waitForFrame(() => app.lastFrame(), (f) => f.includes("run-outro"));
         app.stdin.write("\x14");
@@ -388,6 +409,10 @@ describe("TUI Session History modal, inspection, metrics, and resume", () => {
       );
 
       expect(completedState?.status).toBe("completed");
+      if (key === "worktree") {
+        expect(completedState?.worktree?.worktreePath).toBe(failedSession.worktree?.worktreePath);
+        expect(completedState?.worktree?.status).toBe("kept");
+      }
       expect(completedState?.resumedFromRunId).toBe("run-resm0002");
       expect(executedStages).toEqual(["test", "review"]);
     } finally {

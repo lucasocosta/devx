@@ -1,3 +1,4 @@
+import { sanitizeTerminalDiffText } from "../../sandbox/git-worktree-sandbox.js";
 import { formatAttachmentBadge } from "../../core/attachments.js";
 import { complexityLabels } from "../../core/labels.js";
 import { formatAiCreditsBadgeWithBudget } from "../../core/usage.js";
@@ -19,6 +20,7 @@ export interface HeaderProps {
   usage?: UsageMetrics;
   budget?: RunBudget;
   attachmentsCount?: number;
+  worktreeBranch?: string;
 }
 
 export function formatDuration(seconds: number): string {
@@ -59,6 +61,7 @@ export const Header: React.FC<HeaderProps> = ({
   usage,
   budget,
   attachmentsCount = 0,
+  worktreeBranch,
 }) => {
   const badge = statusDisplay(status);
   const showTimer = typeof elapsedSeconds === "number" && status !== "idle";
@@ -93,7 +96,16 @@ export const Header: React.FC<HeaderProps> = ({
                 </Text>
               </>
             ) : null}
-            <Text dimColor>/{sandboxKind}</Text>
+            {worktreeBranch ? (
+              <>
+                <Text dimColor> · </Text>
+                <Text color="green" bold>
+                  wt:{sanitizeTerminalDiffText(worktreeBranch)}
+                </Text>
+              </>
+            ) : (
+              <Text dimColor>/{sandboxKind}</Text>
+            )}
           </Text>
         </Box>
         <Box flexShrink={0} gap={2}>

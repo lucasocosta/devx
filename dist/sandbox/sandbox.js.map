@@ -1,1 +1,1 @@
-{"version":3,"file":"sandbox.js","sourceRoot":"","sources":["../../src/sandbox/sandbox.ts"],"names":[],"mappings":""}
+{"version":3,"file":"sandbox.js","sourceRoot":"","sources":["../../src/sandbox/sandbox.ts"],"names":[],"mappings":"AAmEA,MAAM,UAAU,uBAAuB,CACrC,OAAyB;IAEzB,OAAO,CACL,OAAQ,OAA0C,CAAC,gBAAgB,KAAK,UAAU;QAClF,OAAQ,OAA0C,CAAC,iBAAiB,KAAK,UAAU;QACnF,OAAQ,OAA0C,CAAC,iBAAiB,KAAK,UAAU,CACpF,CAAC;AACJ,CAAC"}

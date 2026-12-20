@@ -3,11 +3,11 @@ import type { ReasoningEffort, StageArtifactInput, StageArtifactOutput } from ".
 import type { McpRegistry } from "./mcp-registry.js";
 import type { SkillRegistry } from "./skill-registry.js";
 import type { ToolRegistry } from "./tool-registry.js";
-import type { ArtifactRecord, ElicitationHandler, ForEachStageCheckpoint, HarnessEventListener, RunAttachment, HumanApprovalHandler, InfiniteSessionsConfig, InterventionDelivery, PermissionPolicyConfig, PermissionPromptHandler, ReusableSessionEntry, RuntimeSandboxConfig, ShellAuthHandler, TaskComplexity, UserInputHandler, UserInputRecord, WorkflowRunState } from "./types.js";
+import type { ArtifactRecord, ElicitationHandler, ForEachStageCheckpoint, HarnessEventListener, RunAttachment, HumanApprovalHandler, InfiniteSessionsConfig, InterventionDelivery, PermissionPolicyConfig, PermissionPromptHandler, ReusableSessionEntry, RuntimeSandboxConfig, ShellAuthHandler, TaskComplexity, UserInputHandler, UserInputRecord, WorkflowRunState, WorktreeFinalizeAction, WorktreeFinalizeHandler } from "./types.js";
 import { type WorkflowRegistry } from "./workflow-registry.js";
 import type { AgentRuntime } from "../runtime/agent-runtime.js";
 import { type ScriptExecutor } from "./script-executor.js";
-import type { ExecutionSandbox } from "../sandbox/sandbox.js";
+import { type ExecutionSandbox } from "../sandbox/sandbox.js";
 import type { IntegrationProvider } from "../integrations/provider.js";
 import { type ProjectContextConfig } from "./config.js";
 import type { SessionStore } from "./session-store.js";
@@ -29,6 +29,7 @@ export type InitialArtifactInput = string | {
     content?: string;
 };
 export interface WorkflowRunOptions {
+    sandboxOverride?: ExecutionSandbox;
     signal?: AbortSignal;
     task: string;
     workingDirectory: string;
@@ -103,6 +104,12 @@ export interface WorkflowRunOptions {
      * Set true to disable automatic project context discovery for this run.
      */
     disableProjectContext?: boolean;
+    /** Disposição final da worktree em modo não-interativo (`keep` | `apply` | `discard`; padrão seguro: `keep`). */
+    worktreeFinalize?: WorktreeFinalizeAction;
+    /** Callback interativo para escolher a disposição final da worktree ao concluir o workflow. */
+    worktreeFinalizeHandler?: WorktreeFinalizeHandler;
+    /** Ativa rastreamento experimental de alterações do Copilot SDK (`filesystem.trackFileChanges`) fora de `--worktree`. */
+    trackFileChanges?: boolean;
 }
 export declare function collectDeliveredInputKeys(template: string, stageInputs: StageArtifactInput[] | undefined, artifacts: Record<string, string>, artifactRecords?: Record<string, ArtifactRecord>): string[];
 export declare function renderPromptTemplate(template: string, context: {

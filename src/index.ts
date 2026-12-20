@@ -45,6 +45,7 @@ export * from "./runtime/mock-runtime.js";
 export * from "./runtime/replay-runtime.js";
 export * from "./sandbox/sandbox.js";
 export * from "./sandbox/local-sandbox.js";
+export * from "./sandbox/git-worktree-sandbox.js";
 export * from "./sandbox/kubernetes-sandbox.js";
 export * from "./integrations/provider.js";
 

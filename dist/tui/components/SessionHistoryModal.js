@@ -1,4 +1,5 @@
 import { jsx as _jsx, jsxs as _jsxs, Fragment as _Fragment } from "react/jsx-runtime";
+import { sanitizeTerminalDiffText } from "../../sandbox/git-worktree-sandbox.js";
 import path from "node:path";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Box, Text } from "ink";
@@ -259,6 +260,10 @@ export const SessionHistoryModal = ({ sessionStore, workingDirectory, modalInput
                 setStatusNote(`Outro projeto. Use devx resume ${selected.runId} no terminal.`);
                 return;
             }
+            if (resume && selected.worktree && selected.worktree.status !== "active") {
+                setStatusNote("A worktree já foi finalizada e não pode ser retomada.");
+                return;
+            }
             if (resume && !selected.resumableFromStage) {
                 setStatusNote("Não há etapa pendente para retomar nesta sessão.");
                 return;
@@ -327,6 +332,15 @@ export const SessionHistoryModal = ({ sessionStore, workingDirectory, modalInput
                             const tags = [];
                             if (s.simulated)
                                 tags.push(s.runtimeName.startsWith("mock") ? "mock" : "replay");
+                            if (s.worktree) {
+                                const wtLabels = {
+                                    active: "ativa",
+                                    applied: "aplicada",
+                                    kept: "mantida",
+                                    discarded: "descartada",
+                                };
+                                tags.push(`wt:${sanitizeTerminalDiffText(s.worktree.branch)} (${wtLabels[s.worktree.status] ?? s.worktree.status})`);
+                            }
                             if (s.resumableFromStage)
                                 tags.push("retomável");
                             const tagStr = tags.length > 0 ? ` [${tags.join(",")}]` : "";
