@@ -36,7 +36,7 @@ async function git(cwd: string, args: string[]): Promise<string> {
       GIT_COMMITTER_NAME: "Test",
       GIT_COMMITTER_EMAIL: "test@example.com",
       GIT_CONFIG_NOSYSTEM: "1",
-      GIT_CONFIG_GLOBAL: os.devNull,
+      GIT_CONFIG_GLOBAL: path.join(os.homedir(), "empty.gitconfig"),
     },
   });
   return stdout.trim();

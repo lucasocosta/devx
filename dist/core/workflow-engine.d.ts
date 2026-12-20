@@ -10,7 +10,7 @@ import { type ScriptExecutor } from "./script-executor.js";
 import { type ExecutionSandbox } from "../sandbox/sandbox.js";
 import type { IntegrationProvider } from "../integrations/provider.js";
 import { type ProjectContextConfig } from "./config.js";
-import type { SessionStore } from "./session-store.js";
+import { type SessionStore } from "./session-store.js";
 export interface WorkflowEngineDependencies {
     homeDir?: string;
     workflowRegistry: WorkflowRegistry;

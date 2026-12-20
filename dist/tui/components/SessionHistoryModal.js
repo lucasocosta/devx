@@ -5,6 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { Box, Text } from "ink";
 import { statusLabels } from "../../core/labels.js";
 import { formatSessionDuration, formatSessionShortDate, sessionStatusIcon, truncateSingleLine, } from "../../core/session-format.js";
+import { normalizeWorkingDirectory } from "../../core/session-store.js";
 import { formatAiCreditsBadge, formatCompactTokens, formatUsageDetails, } from "../../core/usage.js";
 import { useModalInput, useVisibleRows } from "../input.js";
 function statusColor(status) {
@@ -256,7 +257,7 @@ export const SessionHistoryModal = ({ sessionStore, workingDirectory, modalInput
             return;
         if (key.return || lower === "r") {
             const resume = !key.return;
-            if (resume && path.resolve(selected.workingDirectory) !== path.resolve(workingDirectory)) {
+            if (resume && normalizeWorkingDirectory(selected.workingDirectory) !== normalizeWorkingDirectory(workingDirectory)) {
                 setStatusNote(`Outro projeto. Use devx resume ${selected.runId} no terminal.`);
                 return;
             }

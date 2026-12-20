@@ -19,6 +19,7 @@ import { GitWorktreeSandbox, stripDiffForStorage } from "../sandbox/git-worktree
 import { LocalSandbox } from "../sandbox/local-sandbox.js";
 import { loadDevxConfig } from "./config.js";
 import { discoverProjectContext } from "./project-context.js";
+import { normalizeWorkingDirectory } from "./session-store.js";
 // Check freshness without deleting pre-existing workspace files or rejected drafts.
 async function fileVersion(file) {
     try {
@@ -2985,8 +2986,9 @@ export class WorkflowEngine {
                             let resumeSessionId;
                             if (stage.reuse_session && !stage.isolated) {
                                 reusableSessionKey = checkpointKey;
+                                const sessionDirectory = normalizeWorkingDirectory(sandboxCtx.workingDirectory);
                                 reusableSessionFingerprint = sha256Hex(JSON.stringify({
-                                    workingDirectory: path.resolve(sandboxCtx.workingDirectory),
+                                    workingDirectory: sessionDirectory,
                                     workflowId: workflow.id,
                                     stageId: stage.id,
                                     agentId: primaryAgent.id,
@@ -3004,7 +3006,7 @@ export class WorkflowEngine {
                                     askUserMode: askUserMode ?? null,
                                     attachments: rootState.attachments,
                                     tools: primaryAgent.tools ?? null,
-                                    permissions: shared.permissionPolicy,
+                                    permissions: { ...shared.permissionPolicy, workingDirectory: sessionDirectory },
                                     sandboxConfig: shared.sandboxConfig,
                                     sandboxKind: sandboxCtx.kind,
                                     trackFileChanges: Boolean(options.trackFileChanges && !sandboxCtx.worktree),

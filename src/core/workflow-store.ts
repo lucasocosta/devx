@@ -375,7 +375,7 @@ function buildSafeGitEnv(emptyHooksDir: string): Record<string, string> {
   env.GIT_SSH_COMMAND = "ssh -o BatchMode=yes";
   env.GIT_TERMINAL_PROMPT = "0";
   env.GIT_CONFIG_NOSYSTEM = "1";
-  env.GIT_CONFIG_GLOBAL = os.devNull;
+  env.GIT_CONFIG_GLOBAL = path.join(emptyHooksDir, "empty.gitconfig");
   env.GIT_ASKPASS = "";
   env.GIT_TEMPLATE_DIR = emptyHooksDir;
   return env;

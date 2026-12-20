@@ -9,6 +9,7 @@ import {
   sessionStatusIcon,
   truncateSingleLine,
 } from "../../core/session-format.js";
+import { normalizeWorkingDirectory } from "../../core/session-store.js";
 import type {
   SessionRecord,
   SessionStats,
@@ -308,7 +309,7 @@ export const SessionHistoryModal: React.FC<SessionHistoryModalProps> = ({
 
     if (key.return || lower === "r") {
       const resume = !key.return;
-      if (resume && path.resolve(selected.workingDirectory) !== path.resolve(workingDirectory)) {
+      if (resume && normalizeWorkingDirectory(selected.workingDirectory) !== normalizeWorkingDirectory(workingDirectory)) {
         setStatusNote(`Outro projeto. Use devx resume ${selected.runId} no terminal.`);
         return;
       }

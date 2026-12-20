@@ -110,7 +110,7 @@ import { LocalSandbox } from "../sandbox/local-sandbox.js";
 import type { IntegrationProvider } from "../integrations/provider.js";
 import { loadDevxConfig, type ProjectContextConfig } from "./config.js";
 import { discoverProjectContext, type LoadedProjectContext } from "./project-context.js";
-import type { SessionRecorder, SessionStore } from "./session-store.js";
+import { normalizeWorkingDirectory, type SessionRecorder, type SessionStore } from "./session-store.js";
 
 // Check freshness without deleting pre-existing workspace files or rejected drafts.
 async function fileVersion(file: string): Promise<string | undefined> {
@@ -3491,9 +3491,10 @@ export class WorkflowEngine {
             let resumeSessionId: string | undefined;
             if (stage.reuse_session && !stage.isolated) {
               reusableSessionKey = checkpointKey;
+              const sessionDirectory = normalizeWorkingDirectory(sandboxCtx.workingDirectory);
               reusableSessionFingerprint = sha256Hex(
                 JSON.stringify({
-                  workingDirectory: path.resolve(sandboxCtx.workingDirectory),
+                  workingDirectory: sessionDirectory,
                   workflowId: workflow.id,
                   stageId: stage.id,
                   agentId: primaryAgent.id,
@@ -3511,7 +3512,7 @@ export class WorkflowEngine {
                   askUserMode: askUserMode ?? null,
                   attachments: rootState.attachments,
                   tools: primaryAgent.tools ?? null,
-                  permissions: shared.permissionPolicy,
+                  permissions: { ...shared.permissionPolicy, workingDirectory: sessionDirectory },
                   sandboxConfig: shared.sandboxConfig,
                   sandboxKind: sandboxCtx.kind,
                   trackFileChanges: Boolean(options.trackFileChanges && !sandboxCtx.worktree),
