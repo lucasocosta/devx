@@ -330,6 +330,7 @@ export class MockScriptExecutor {
         const defaultStdout = [
             `[mock-script] ${request.label ?? request.script ?? request.command?.join(" ") ?? "ok"}`,
             ...(request.captureSections ?? []).map((titulo) => `${titulo}\nConteúdo simulado.`),
+            ...(request.verdictSpec ? [`${request.verdictSpec.field}: ${request.verdictSpec.defaultValue}`] : []),
         ].join("\n");
         const partial = handler
             ? typeof handler === "function"

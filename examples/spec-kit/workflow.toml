@@ -1,7 +1,7 @@
 id = "spec-kit-devx"
 name = "Spec Kit: desenvolvimento por especificação"
-description = "Especifica, planeja, decompõe, implementa, verifica e converge com revisões opcionais."
-version = "1.0.0"
+description = "Especifica com entrevista interativa, clarifica, planeja e audita por veredito, decompõe, implementa com reuso de sessão, verifica e converge."
+version = "2.0.0"
 
 [artifacts]
 dir = ".devx/specs/{{run_slug}}"
@@ -15,10 +15,12 @@ title = "Propor governança"
 max_attempts = 3
 agent = "architect"
 skills = ["sdd-spec"]
+ask_user = true
 prompt_template = """
-Proponha uma constituição com base na governança existente e no pedido. Separe princípios de intenções de produto. Não edite o projeto.
+Proponha uma constituição com base na governança existente e no pedido. Use `ask_user` se precisar confirmar princípios inegociáveis com o humano. Separe princípios de intenções de produto. Não edite o projeto.
 Tarefa: {{task}}
-Feedback recebido (trata também rascunhos rejeitados não publicados):
+Decisões coletadas: {{user_inputs}}
+Feedback recebido:
 {{feedback}}
 """
 optional = true
@@ -41,14 +43,17 @@ title = "Especificar a funcionalidade"
 max_attempts = 3
 agent = "planner"
 skills = ["sdd-spec"]
+ask_user = true
 prompt_template = """
-Produza especificação funcional e avaliação de qualidade. Dúvidas materiais devem ser respondidas por rejeição com respostas e nova captura, nunca presumidas como aceitas.
+Produza especificação funcional e avaliação de qualidade. Se houver até 3 dúvidas críticas de escopo ou comportamento, pergunte diretamente via `ask_user` (uma de cada vez) em vez de presumir respostas.
 Tarefa: {{task}}
-Feedback recebido (trata também rascunhos rejeitados não publicados):
+Decisões humanas já coletadas:
+{{user_inputs}}
+Feedback recebido:
 {{feedback}}
 """
 gate = "approval"
-gate_message = "Revise escopo, requisitos e qualidade; rejeite com respostas às dúvidas e ajustes para regenerar antes de aprovar."
+gate_message = "Revise escopo, requisitos e qualidade; aprove para seguir ou rejeite com ajustes."
 on_reject = "spec"
 
 [[stages.inputs]]
@@ -69,17 +74,20 @@ title = "Esclarecer ambiguidades"
 max_attempts = 3
 agent = "architect"
 skills = ["sdd-spec"]
+ask_user = true
 prompt_template = """
-Produza um delta de esclarecimentos e cobertura, até cinco perguntas de alto impacto. Integre respostas do feedback com referências exatas aos requisitos.
+Conduza até cinco perguntas sequenciais de alto impacto usando `ask_user` (uma por vez), integrando cada resposta recebida com referências exatas aos requisitos (FR/SC) da especificação. Produza o delta consolidado de esclarecimentos e cobertura.
 Tarefa: {{task}}
-Feedback recebido (trata também rascunhos rejeitados não publicados):
+Decisões já coletadas:
+{{user_inputs}}
+Feedback recebido:
 {{feedback}}
 """
 optional = true
 optional_default = "skip"
-optional_message = "Executar esclarecimento adicional antes de planejar?"
+optional_message = "Executar esclarecimento interativo de ambiguidades antes de planejar?"
 gate = "approval"
-gate_message = "Se houver perguntas, rejeite com respostas para regenerar o delta; só aprove decisões registradas."
+gate_message = "Revise os esclarecimentos registrados; aprove ou rejeite com ajustes."
 on_reject = "clarify"
 
 [[stages.inputs]]
@@ -102,18 +110,27 @@ required_sections = ["## Esclarecimentos", "## Cobertura", "## Pendências"]
 [[stages]]
 id = "plan"
 title = "Planejar solução e desenho"
-max_attempts = 3
+max_attempts = 4
 agent = "architect"
 skills = ["sdd-design"]
 prompt_template = """
-Consolide plano e documentos de desenho em seções de UMA captura. Consulte spec e delta, aplique governança existente/proposta. Inclua requisitos efetivos e regras normativas para verificação independente; não replique toda a spec. Termine STATUS: PASS apenas com questões bloqueantes e conformidade resolvidas; senão STATUS: FAIL.
+Consolide plano e documentos de desenho em seções de UMA captura. Consulte `spec`, `clarify` (se presente), `constitution` e `{{user_inputs}}`. Inclua requisitos efetivos e regras normativas para verificação independente; não replique toda a spec.
+Encerre com uma linha isolada:
+- `VERDICT: pass` apenas com questões bloqueantes e conformidade constitucional resolvidas;
+- `VERDICT: revisar` se a especificação contiver contradição que exige corrigir `spec`;
+- `VERDICT: bloqueio` se houver impedimento técnico/constitucional para decisão humana.
 Tarefa: {{task}}
-Feedback recebido (trata também rascunhos rejeitados não publicados):
+Feedback recebido:
 {{feedback}}
 """
 gate = "approval"
-gate_message = "Revise desenho e conformidade; rejeite com decisões para corrigir o plano. Aprove somente STATUS: PASS."
+gate_message = "Revise desenho e conformidade; aprove com VERDICT: pass ou rejeite com decisões para corrigir o plano."
 on_reject = "plan"
+
+[stages.on]
+pass = "next"
+revisar = "spec"
+bloqueio = "gate"
 
 [[stages.inputs]]
 key = "spec"
@@ -144,9 +161,9 @@ max_attempts = 3
 agent = "planner"
 skills = ["sdd-design"]
 prompt_template = """
-Gere tarefas completas por história, dependências, arquivos e critérios independentes. Referencie definições canônicas de campos no plano. Não altere o plano nem a especificação.
+Gere tarefas completas por história, dependências, arquivos e critérios independentes. Considere `spec`, `clarify` (se presente) e `plan`. Referencie definições canônicas de campos no plano. Não altere o plano nem a especificação.
 Tarefa: {{task}}
-Feedback recebido (trata também rascunhos rejeitados não publicados):
+Feedback recebido:
 {{feedback}}
 """
 
@@ -154,6 +171,11 @@ Feedback recebido (trata também rascunhos rejeitados não publicados):
 key = "spec"
 inject = "path"
 required = true
+
+[[stages.inputs]]
+key = "clarify"
+inject = "path"
+required = false
 
 [[stages.inputs]]
 key = "plan"
@@ -173,17 +195,20 @@ title = "Checklist de qualidade dos requisitos"
 max_attempts = 3
 agent = "reviewer"
 skills = ["sdd-review"]
+ask_user = true
 prompt_template = """
-Gere checklist de requisitos para revisão humana; todos os itens começam desmarcados. Só aplique avaliações ou dispensas individuais explícitas recebidas no feedback; não autoaprove itens. Mantenha IDs entre rejeições usando a cópia revisada enviada pelo revisor no feedback. Se faltar contexto para associar uma avaliação ao item original, solicite rejeição com checklist completo e decisões; não invente o item nem a avaliação.
+Gere checklist de qualidade dos requisitos com IDs únicos CHK001..CHK040; cada item usa `- [ ] CHK001 ...` ou `- [x] CHK001 ...`. Use `ask_user` para coletar avaliações individuais ou dispensas explícitas (`WAIVER: CHK001 | justificativa`) diretamente do humano; nunca autoaprove itens sem resposta humana.
 Tarefa: {{task}}
-Feedback recebido (trata também rascunhos rejeitados não publicados):
+Decisões humanas registradas:
+{{user_inputs}}
+Feedback recebido:
 {{feedback}}
 """
 optional = true
 optional_default = "skip"
 optional_message = "Adicionar checklist personalizado de qualidade dos requisitos?"
 gate = "approval"
-gate_message = "Avalie os itens: REJEITE incluindo a cópia do checklist revisado e decisões por ID (ou WAIVER: CHK001 | motivo); regenere e só então aprove. A captura rejeitada não está publicada. Aprovação genérica não libera itens abertos."
+gate_message = "Revise os itens avaliados e dispensas (ou edite o arquivo candidato antes de aprovar); itens abertos sem WAIVER bloqueiam a implementação."
 on_reject = "checklist"
 
 [[stages.inputs]]
@@ -201,6 +226,11 @@ key = "tasks"
 inject = "path"
 required = true
 
+[[stages.inputs]]
+key = "clarify"
+required = false
+inject = "path"
+
 [[stages.outputs]]
 key = "checklist"
 mode = "capture"
@@ -215,22 +245,37 @@ max_attempts = 3
 agent = "reviewer"
 skills = ["sdd-review"]
 prompt_template = """
-Analise consistência e cobertura incluindo campos restritos no plano. Não edite documentos. Termine STATUS: FAIL com CRITICAL/HIGH pendente, STATUS: PASS caso contrário. Não apague achados para atender aprovação. Correções normativas exigem nova execução com documentos corrigidos.
+Analise consistência e cobertura incluindo campos restritos no plano, `clarify` (se presente) e `tasks`. Não edite documentos.
+Encerre com uma linha isolada:
+- `VERDICT: pass` sem achados CRITICAL/HIGH pendentes;
+- `VERDICT: ajustar_plano` quando houver inconsistência corrigível no plano;
+- `VERDICT: bloqueio` quando houver violação constitucional ou conflito normativo que exija decisão humana obrigatória no gate.
 Tarefa: {{task}}
-Feedback recebido (trata também rascunhos rejeitados não publicados):
+Feedback recebido:
 {{feedback}}
 """
 optional = true
 optional_default = "skip"
 optional_message = "Auditar consistência e rastreabilidade antes de implementar?"
-gate = "approval"
-gate_message = "Revise achados. Com bloqueios, interrompa e corrija documentos; aprovação genérica não transforma FAIL em PASS."
-on_reject = "analysis"
+gate = "none"
+gate_allow_skip = false
+gate_message = "Rejeite com decisões para replanejar ou edite o candidato com resolução comprovada e VERDICT: pass. Aprovar bloqueio mantém o impedimento."
+on_reject = "plan"
+
+[stages.on]
+pass = "next"
+ajustar_plano = "plan"
+bloqueio = "gate"
 
 [[stages.inputs]]
 key = "spec"
 inject = "path"
 required = true
+
+[[stages.inputs]]
+key = "clarify"
+inject = "path"
+required = false
 
 [[stages.inputs]]
 key = "plan"
@@ -255,15 +300,30 @@ required = true
 required_sections = ["## Achados", "## Cobertura", "## Métricas"]
 
 [[stages]]
+id = "capturar-baseline"
+title = "Registrar baseline do repositório"
+kind = "script"
+script = "scripts/coletar-diff.mjs"
+args = ["baseline"]
+max_attempts = 2
+
+[[stages.outputs]]
+key = "baseline"
+mode = "capture"
+path = "{{artifacts_dir}}/baseline.md"
+required_sections = ["## Baseline"]
+
+[[stages]]
 id = "implementation"
 title = "Implementar tarefas aprovadas"
 max_attempts = 3
 agent = "developer"
 skills = []
+reuse_session = true
 prompt_template = """
-Leia entradas por caminho. Implemente na stack real, preservando o cwd; verifique arquivos de ignore aplicáveis sem substituir regras existentes. Execute tarefas em ordem e testes solicitados antes do código quando houver TDD. Nunca altere os documentos aprovados nem marcadores de checklist. Registre progresso T-ID e evidências em sua captura; remediações novas vindas do feedback são deltas cumulativos, preservando IDs e histórico já registrado. Em retorno de convergência, implemente o delta recebido no feedback; não procure um artefato rejeitado que ainda não foi publicado.
+Preserve alterações alheias da baseline. Leia entradas por caminho (incluindo `clarify` e delta publicado em `convergence`, se houver). Implemente na stack real, preservando o cwd. Execute tarefas em ordem e testes solicitados antes do código quando houver TDD. Nunca altere os documentos aprovados nem marcadores de checklist. Registre progresso T-ID e evidências em sua captura; remediações vindas de convergência são deltas cumulativos preservando IDs anteriores.
 Tarefa: {{task}}
-Feedback recebido (trata também rascunhos rejeitados não publicados):
+Feedback recebido:
 {{feedback}}
 """
 
@@ -271,6 +331,11 @@ Feedback recebido (trata também rascunhos rejeitados não publicados):
 key = "spec"
 inject = "path"
 required = true
+
+[[stages.inputs]]
+key = "clarify"
+inject = "path"
+required = false
 
 [[stages.inputs]]
 key = "plan"
@@ -293,7 +358,16 @@ inject = "path"
 required = false
 
 [[stages.inputs]]
+key = "baseline"
+inject = "path"
+
+[[stages.inputs]]
 key = "implementation"
+inject = "path"
+required = false
+
+[[stages.inputs]]
+key = "convergence"
 inject = "path"
 required = false
 
@@ -345,6 +419,30 @@ path = "{{artifacts_dir}}/test_report.md"
 required = true
 from = "test_report"
 
+[[stages.after]]
+name = "checar-testes"
+script = "scripts/guard.mjs"
+args = ["tests"]
+timeout_ms = 10000
+
+[[stages]]
+id = "coletar-diff"
+title = "Coletar diff verificável pós-testes"
+kind = "script"
+script = "scripts/coletar-diff.mjs"
+args = ["diff"]
+max_attempts = 3
+
+[[stages.inputs]]
+key = "baseline"
+inject = "path"
+
+[[stages.outputs]]
+key = "diff_evidencia"
+mode = "capture"
+path = "{{artifacts_dir}}/diff-evidencia.md"
+required_sections = ["## Resumo do Diff", "## Diff Completo", "## Arquivos Novos", "## Arquivos Omitidos"]
+
 [[stages]]
 id = "convergence"
 title = "Convergir e revisar entrega"
@@ -352,20 +450,34 @@ max_attempts = 3
 agent = "reviewer"
 skills = ["sdd-review"]
 prompt_template = """
-Confronte intenção e código atual, considerando progresso e remediações da implementação e relatório de testes. Não edite nada. Registre achados, métricas e delta de tarefas restantes com novos IDs cumulativos; termine STATUS: FAIL se houver trabalho restante e STATUS: PASS só quando convergido. O hook envia diagnóstico e delta ao implementador em falha, sem depender de publicação da captura rejeitada.
+Confronte intenção (`spec`, `clarify`, `plan`, `tasks`), o diff pós-testes (`diff_evidencia`), o progresso da implementação e `test_report`. Não edite nada. Registre achados, métricas e, se houver lacunas reais, proponha SOMENTE delta de tarefas novas com IDs cumulativos após o maior T-ID já visto.
+Encerre com uma linha isolada:
+- `VERDICT: convergido` somente sem lacunas e com testes comprovados;
+- `VERDICT: remediar` quando houver trabalho restante objetivo (os achados e o delta serão publicados e enviados ao implementador);
+- `VERDICT: escalonar` quando houver bloqueio ou desvio que exija decisão humana obrigatória no gate.
 Tarefa: {{task}}
-Feedback recebido (trata também rascunhos rejeitados não publicados):
+Feedback recebido:
 {{feedback}}
 """
-gate = "approval"
-gate_message = "Revise evidências de convergência. Rejeite com correções concretas para implementar e verificar novamente."
+gate = "none"
+gate_allow_skip = false
+gate_message = "A convergência escalonou bloqueio que exige decisão humana obrigatória."
 on_reject = "implementation"
-on_fail = "implementation"
+
+[stages.on]
+convergido = "next"
+remediar = "implementation"
+escalonar = "gate"
 
 [[stages.inputs]]
 key = "spec"
 inject = "path"
 required = true
+
+[[stages.inputs]]
+key = "clarify"
+inject = "path"
+required = false
 
 [[stages.inputs]]
 key = "plan"
@@ -387,6 +499,11 @@ key = "test_report"
 inject = "inline"
 required = true
 
+[[stages.inputs]]
+key = "diff_evidencia"
+inject = "path"
+required = true
+
 [[stages.outputs]]
 key = "convergence"
 mode = "capture"
@@ -398,10 +515,4 @@ required_sections = ["## Achados", "## Delta de Tarefas", "## Métricas"]
 name = "checar-verdict"
 script = "scripts/guard.mjs"
 args = ["verdict"]
-timeout_ms = 10000
-
-[[stages.before]]
-name = "checar-testes"
-script = "scripts/guard.mjs"
-args = ["tests"]
 timeout_ms = 10000

@@ -26,6 +26,8 @@ export interface ScriptExecutionRequest {
   extraEnv?: Record<string, string>;
   /** Seções de captura usadas pelo executor simulado para preservar o contrato em --mock. */
   captureSections?: readonly string[];
+  /** Veredito simulado emitido pelo executor mock quando a etapa usa [stages.on]. */
+  verdictSpec?: { field: string; defaultValue: string };
   signal?: AbortSignal;
 }
 
@@ -394,6 +396,7 @@ export class MockScriptExecutor implements ScriptExecutor {
     const defaultStdout = [
       `[mock-script] ${request.label ?? request.script ?? request.command?.join(" ") ?? "ok"}`,
       ...(request.captureSections ?? []).map((titulo) => `${titulo}\nConteúdo simulado.`),
+      ...(request.verdictSpec ? [`${request.verdictSpec.field}: ${request.verdictSpec.defaultValue}`] : []),
     ].join("\n");
 
     const partial = handler

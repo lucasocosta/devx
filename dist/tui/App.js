@@ -16,6 +16,7 @@ import { StagePipeline, pipelineDetails } from "./components/StagePipeline.js";
 import { ActivityFeed, feedTabLabels, } from "./components/ActivityFeed.js";
 import { AgentModal, } from "./components/AgentModal.js";
 import { ApprovalPrompt } from "./components/ApprovalPrompt.js";
+import { UserInputPrompt } from "./components/UserInputPrompt.js";
 import { ComposeView, } from "./components/ComposeView.js";
 import { InteractiveComposer } from "./components/InteractiveComposer.js";
 import { ModelPicker } from "./components/ModelPicker.js";
@@ -93,18 +94,22 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const [loadingModels, setLoadingModels] = useState(false);
     const [modelStatusNote, setModelStatusNote] = useState(null);
     const [pendingGate, setPendingGate] = useState(null);
+    const [pendingUserInput, setPendingUserInput] = useState(null);
     const [composerInput, setComposerInput] = useState("");
     const [lastSentNote, setLastSentNote] = useState(null);
     const [runStartedAtMs, setRunStartedAtMs] = useState(hasInitialTask ? Date.now() : null);
     const [nowMs, setNowMs] = useState(() => Date.now());
     const [spinnerIdx, setSpinnerIdx] = useState(0);
     const gateResolverRef = useRef(null);
+    const userInputQueueRef = useRef([]);
+    const activeUserInputEntryRef = useRef(null);
     const entryCounterRef = useRef(0);
     const initialStartedRef = useRef(false);
     const stageTitlesRef = useRef({});
     const stageGatesRef = useRef({});
     const latestStageKeyByIdRef = useRef({});
     const seenUsage = useRef(new Set());
+    const activeAgentKeys = useRef(new Set());
     const activeStageKeys = useRef(new Map());
     const pendingStageSkillsRef = useRef({});
     // The model catalogue may finish loading after the first usage event.
@@ -167,6 +172,15 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         runController.current?.abort();
         gateResolverRef.current?.({ action: "abort" });
         gateResolverRef.current = null;
+        const cancelResponse = { answer: "", wasFreeform: true, cancelled: true };
+        activeUserInputEntryRef.current?.cleanup?.();
+        activeUserInputEntryRef.current?.resolve(cancelResponse);
+        activeUserInputEntryRef.current = null;
+        while (userInputQueueRef.current.length > 0) {
+            const queued = userInputQueueRef.current.shift();
+            queued.cleanup?.();
+            queued.resolve(cancelResponse);
+        }
     }, []);
     // Refs for stable useInput handler (avoids Ink 5 listener detach/reattach races)
     const modeRef = useRef(mode);
@@ -179,6 +193,8 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     workflowChoicesRef.current = workflowChoices;
     const pendingGateRef = useRef(pendingGate);
     pendingGateRef.current = pendingGate;
+    const pendingUserInputRef = useRef(pendingUserInput);
+    pendingUserInputRef.current = pendingUserInput;
     const modelPickerOpenRef = useRef(modelPickerOpen);
     modelPickerOpenRef.current = modelPickerOpen;
     const historyOpenRef = useRef(historyOpen);
@@ -340,7 +356,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const handleMouseEvent = useCallback((ev) => {
         if (!tracking.current || modelPickerOpenRef.current)
             return;
-        if (pendingGateRef.current || historyOpenRef.current || inspectedAgentRef.current) {
+        if (pendingUserInputRef.current || pendingGateRef.current || historyOpenRef.current || inspectedAgentRef.current) {
             modalMouse.current?.(ev);
             return;
         }
@@ -508,6 +524,11 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             ...runOptions,
             workingDirectory: extra?.workingDirectory ?? runOptions.workingDirectory,
             complexityOverride: extra?.complexityOverride ?? runOptions.complexityOverride,
+            initialFeedback: extra?.initialFeedback ?? (firstRun ? runOptions.initialFeedback : undefined),
+            initialUserInputs: extra?.initialUserInputs ?? (firstRun ? runOptions.initialUserInputs : undefined),
+            initialForEachCheckpoints: extra?.initialForEachCheckpoints ?? (firstRun ? runOptions.initialForEachCheckpoints : undefined),
+            initialUsageKeys: extra?.initialUsageKeys ?? (firstRun ? runOptions.initialUsageKeys : undefined),
+            initialReusableSessions: extra?.initialReusableSessions ?? (firstRun ? runOptions.initialReusableSessions : undefined),
             initialArtifacts: extra?.initialArtifacts ?? (firstRun ? runOptions.initialArtifacts : undefined),
             fromStage: extra?.fromStage ?? (firstRun ? runOptions.fromStage : undefined),
             automaticResume: extra?.automaticResume ?? (firstRun && runOptions.automaticResume),
@@ -534,6 +555,42 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                     setPendingGate(request);
                 });
             },
+            userInputHandler: runOptions.autoApprove
+                ? undefined
+                : async (request, signal) => {
+                    if (controller.signal.aborted || signal?.aborted) {
+                        return { answer: "", wasFreeform: true, cancelled: true };
+                    }
+                    return new Promise((resolve) => {
+                        const entry = { request, resolve };
+                        const onAbort = () => {
+                            if (activeUserInputEntryRef.current === entry) {
+                                activeUserInputEntryRef.current = null;
+                                const next = userInputQueueRef.current.shift() ?? null;
+                                activeUserInputEntryRef.current = next;
+                                setPendingUserInput(next?.request ?? null);
+                            }
+                            else {
+                                const idx = userInputQueueRef.current.indexOf(entry);
+                                if (idx !== -1)
+                                    userInputQueueRef.current.splice(idx, 1);
+                            }
+                            resolve({ answer: "", wasFreeform: true, cancelled: true });
+                        };
+                        const combined = signal
+                            ? AbortSignal.any([controller.signal, signal])
+                            : controller.signal;
+                        combined.addEventListener("abort", onAbort, { once: true });
+                        entry.cleanup = () => combined.removeEventListener("abort", onAbort);
+                        if (!activeUserInputEntryRef.current) {
+                            activeUserInputEntryRef.current = entry;
+                            setPendingUserInput(request);
+                        }
+                        else {
+                            userInputQueueRef.current.push(entry);
+                        }
+                    });
+                },
         })
             .then((finalState) => {
             if (controller.signal.aborted)
@@ -549,6 +606,15 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             setActiveAgent(undefined);
             gateResolverRef.current = null;
             setPendingGate(null);
+            activeUserInputEntryRef.current?.cleanup?.();
+            activeUserInputEntryRef.current?.resolve({ answer: "", wasFreeform: true, cancelled: true });
+            activeUserInputEntryRef.current = null;
+            while (userInputQueueRef.current.length > 0) {
+                const queued = userInputQueueRef.current.shift();
+                queued.cleanup?.();
+                queued.resolve({ answer: "", wasFreeform: true, cancelled: true });
+            }
+            setPendingUserInput(null);
             const error = err instanceof Error ? err : new Error(String(err));
             setErrorMessage(error.message);
             setStatus("failed");
@@ -701,6 +767,11 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             fromStage: plan.fromStage,
             automaticResume: plan.automaticResume,
             initialArtifacts: plan.initialArtifacts,
+            initialUserInputs: plan.initialUserInputs,
+            initialForEachCheckpoints: plan.initialForEachCheckpoints,
+            initialUsageKeys: plan.initialUsageKeys,
+            initialReusableSessions: plan.initialReusableSessions,
+            initialFeedback: plan.initialFeedback,
             complexityOverride: plan.complexityOverride,
             resumedFromRunId: plan.resumedFromRunId,
             workingDirectory: plan.workingDirectory,
@@ -717,7 +788,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             setMouseEnabled((prev) => !prev);
             return;
         }
-        if (pendingGateRef.current || modelPickerOpenRef.current || historyOpenRef.current || inspectedAgentRef.current) {
+        if (pendingUserInputRef.current || pendingGateRef.current || modelPickerOpenRef.current || historyOpenRef.current || inspectedAgentRef.current) {
             modalInput.current?.(input, key);
             return;
         }
@@ -1008,6 +1079,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             switch (event.type) {
                 case "workflow.started":
                     seenUsage.current.clear();
+                    activeAgentKeys.current.clear();
                     activeStageKeys.current.clear();
                     setWorkflowId(event.workflowId);
                     setWorkflowName(event.workflowName);
@@ -1036,6 +1108,8 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                         latestStageKeyByIdRef.current[event.stageId] = stageKey;
                     }
                     activeStageKeys.current.set(bufferKey, stageKey);
+                    if ((event.stageKind ?? "agent") === "agent")
+                        activeAgentKeys.current.add(stageKey);
                     const bufferedSkills = pendingStageSkillsRef.current[bufferKey] ?? [];
                     delete pendingStageSkillsRef.current[bufferKey];
                     if (event.stageKind !== "workflow") {
@@ -1116,9 +1190,18 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                     }
                     break;
                 }
-                case "agent.delta":
-                    setStreamingText((prev) => (prev + event.content).slice(-500));
+                case "agent.delta": {
+                    // Oculta o painel de streaming global quando múltiplos branches paralelos correm juntos,
+                    // evitando embaralhar texto de sessões simultâneas.
+                    const runningAgents = activeAgentKeys.current.size;
+                    if (runningAgents > 1) {
+                        setStreamingText("");
+                    }
+                    else {
+                        setStreamingText((prev) => (prev + event.content).slice(-500));
+                    }
                     break;
+                }
                 case "agent.message": {
                     setStreamingText("");
                     const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
@@ -1365,6 +1448,15 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                 case "gate.resolved": {
                     gateResolverRef.current = null;
                     setPendingGate(null);
+                    activeUserInputEntryRef.current?.cleanup?.();
+                    activeUserInputEntryRef.current?.resolve({ answer: "", wasFreeform: true, cancelled: true });
+                    activeUserInputEntryRef.current = null;
+                    while (userInputQueueRef.current.length > 0) {
+                        const queued = userInputQueueRef.current.shift();
+                        queued.cleanup?.();
+                        queued.resolve({ answer: "", wasFreeform: true, cancelled: true });
+                    }
+                    setPendingUserInput(null);
                     setStatus("running");
                     const isOptional = event.kind === "optional_stage";
                     const rootId = event.rootStageId ?? event.stageId;
@@ -1438,6 +1530,11 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                     }
                     break;
                 }
+                case "user_input.resolved": {
+                    const stageTitle = (event.callPath ? undefined : stageTitlesRef.current[event.stageId]) ?? event.stageId;
+                    pushTimelineEvent("decision", "pergunta", `${stageTitle}: ${event.record.question} → ${event.record.answer}`);
+                    break;
+                }
                 case "stage.completed": {
                     const isChild = Boolean(event.parentStageKey ?? event.result.parentStageKey);
                     const nextStatus = event.result.status === "passed"
@@ -1449,11 +1546,11 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                         setStages((prev) => prev.map((s) => s.id === event.result.stageId
                             ? {
                                 ...s,
-                                status: nextStatus,
+                                status: event.transition?.statuses[s.id] ?? nextStatus,
                                 durationMs: event.result.durationMs,
                                 attempt: event.result.attempt,
                             }
-                            : s));
+                            : event.transition ? { ...s, status: event.transition.statuses[s.id] ?? s.status } : s));
                     }
                     if (event.result.attempt === 0 && nextStatus === "skipped") {
                         if (!isChild)
@@ -1464,6 +1561,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                     const lookupKey = event.callPath ?? event.result.callPath ?? event.result.stageId;
                     if (activeStageKeys.current.get(lookupKey) === stageKey) {
                         activeStageKeys.current.delete(lookupKey);
+                        activeAgentKeys.current.delete(stageKey);
                     }
                     setStageRuns((prev) => {
                         const current = prev[stageKey];
@@ -1478,6 +1576,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                                 invokedSkills: Array.from(new Set([...current.invokedSkills, ...event.result.invokedSkills])),
                                 output: event.result.output,
                                 outputSummary: summarizeMessageText(event.result.output) || current.outputSummary,
+                                ...(event.result.verdict ? { verdict: event.result.verdict, verdictTarget: event.result.verdictTarget } : {}),
                                 producedArtifacts: event.result.producedArtifacts ?? current.producedArtifacts,
                                 error: event.result.error,
                             },
@@ -1549,6 +1648,17 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         setPendingGate(null);
         resolver?.(decision);
     };
+    const handleResolveUserInput = (response) => {
+        const active = activeUserInputEntryRef.current;
+        if (!active || active.request.id !== pendingUserInput?.id)
+            return;
+        activeUserInputEntryRef.current = null;
+        active?.cleanup?.();
+        const next = userInputQueueRef.current.shift() ?? null;
+        activeUserInputEntryRef.current = next;
+        setPendingUserInput(next?.request ?? null);
+        active?.resolve(response);
+    };
     const handleSelectModel = (modelId, persist, effort) => {
         setEffortOverride(persist ? undefined : effort ?? "auto");
         const version = ++saveVersion.current;
@@ -1604,10 +1714,13 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             paddingY: 1,
             ...(bounded && mouseEnabled ? { height: frameHeight(termRows), overflow: "hidden" } : {}),
         };
+    if (pendingUserInput) {
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: "Pergunta interativa do agente (responda para continuar na mesma sess\u00E3o)" }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(UserInputPrompt, { modalInput: modalInput, request: pendingUserInput, onResolve: handleResolveUserInput }) })] }));
+    }
     if (pendingGate) {
         return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: pendingGate.kind === "optional_stage"
                         ? "Etapa opcional (custo zero se pulada — nenhum agente/skill carregado)"
-                        : `Sob demanda: ${pendingGate.loadedSkills.join(", ")}` }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ApprovalPrompt, { modalMouse: modalMouse, modalInput: modalInput, maxPreviewLines: gateRows, request: pendingGate, onResolve: handleResolveGate }) })] }));
+                        : `Sob demanda: ${pendingGate.loadedSkills.join(", ")}` }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ApprovalPrompt, { modalMouse: modalMouse, modalInput: modalInput, maxPreviewLines: Math.max(1, gateRows - (pendingGate.verdict ? 1 : 0)), request: pendingGate, onResolve: handleResolveGate }) })] }));
     }
     const inspectedStageRun = inspectedAgent ? stageRuns[inspectedAgent.stageKey] : undefined;
     const activeHistoryResumePoint = viewingHistorySession

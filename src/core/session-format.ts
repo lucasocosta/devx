@@ -155,6 +155,7 @@ export function formatSessionDetailCli(session: SessionRecord): string {
       if (st.stageKind && st.stageKind !== "agent") meta.push(st.stageKind);
       else meta.push(`agente=${st.agentId}`);
       if (st.model) meta.push(`modelo=${st.model}${st.reasoningEffort ? ` (${st.reasoningEffort})` : ""}`);
+      if (st.verdict) meta.push(`veredito=${st.verdict}${st.verdictTarget ? ` -> ${st.verdictTarget}` : ""}`);
       if (st.attempt > 1) meta.push(`tentativa ${st.attempt}`);
       if (st.usage.calls > 0) meta.push(formatAiCreditsBadge(st.usage));
       if (st.toolCounts.total > 0) {
@@ -179,6 +180,29 @@ export function formatSessionDetailCli(session: SessionRecord): string {
           new Set([...st.loadedSkills.map((s) => s.id), ...st.invokedSkills]),
         );
         lines.push(`${indent}    skills: ${skills.join(", ")}`);
+      }
+      if (st.sessionMode && st.sessionMode !== "fresh") {
+        const modeLabel =
+          st.sessionMode === "resumed"
+            ? "sessão retomada"
+            : `fallback para sessão nova${st.sessionFallbackReason ? ` (${truncateSingleLine(st.sessionFallbackReason, 80)})` : ""}`;
+        lines.push(`${indent}    sessão: ${modeLabel}`);
+      }
+      if (st.deliveredInputs && st.deliveredInputs.length > 0) {
+        lines.push(`${indent}    entradas entregues: ${st.deliveredInputs.join(", ")}`);
+      }
+      if (st.forEachProgress) {
+        lines.push(
+          `${indent}    itens for_each: ${st.forEachProgress.completed}/${st.forEachProgress.total}` +
+            (st.forEachProgress.reused > 0 ? ` (${st.forEachProgress.reused} reaproveitados)` : "") +
+            (st.forEachProgress.failedItemId ? ` · falhou em ${st.forEachProgress.failedItemId}` : ""),
+        );
+      }
+      if (st.parallelBranches && st.parallelBranches.length > 0) {
+        const summary = st.parallelBranches
+          .map((b) => `${b.id}:${b.status}${b.deliveredInputs?.length ? `[${b.deliveredInputs.join(",")}]` : ""}`)
+          .join(", ");
+        lines.push(`${indent}    branches paralelos: ${summary}`);
       }
       if (st.tools.length > 0) {
         const previewTools = st.tools.slice(0, 8);
@@ -212,6 +236,15 @@ export function formatSessionDetailCli(session: SessionRecord): string {
         : (decisionLabels[d.action] ?? d.action);
       lines.push(
         `  - ${d.callPath ?? d.stageId}${isOptional ? " [opcional]" : ""}: ${label}${d.feedback ? ` (${truncateSingleLine(d.feedback, 80)})` : ""}`,
+      );
+    }
+  }
+
+  if (session.userInputs && session.userInputs.length > 0) {
+    lines.push(`\nPerguntas ao usuário (${session.userInputs.length}):`);
+    for (const qa of session.userInputs) {
+      lines.push(
+        `  - [${qa.callPath ?? qa.stageId}] ${truncateSingleLine(qa.question, 90)} -> ${truncateSingleLine(qa.answer, 90)}`,
       );
     }
   }

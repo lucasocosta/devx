@@ -98,9 +98,9 @@ export declare class WorkflowRegistry {
     resolveChildWorkflowEntry(parentEntry: ResolvedWorkflowEntry | undefined, childWorkflowId: string): ResolvedWorkflowEntry | undefined;
     /**
      * Checks recursively whether a workflow (or any composed descendant) contains
-     * `kind = "script"` stages or `before`/`after` hooks.
+     * scripts or hooks. Auto-skip also checks interactive and routing stages.
      */
-    workflowTreeHasScriptsOrHooks(entry: ResolvedWorkflowEntry | undefined, visited?: Set<string>): boolean;
+    workflowTreeHasScriptsOrHooks(entry: ResolvedWorkflowEntry | undefined, visited?: Set<string>, includeDecisions?: boolean): boolean;
     /**
      * Returns resource registries scoped to a workflow bundle.
      * When the workflow has no private resource directories, returns the shared base registries
@@ -121,6 +121,7 @@ export declare class WorkflowRegistry {
         _validatedNodes?: Set<string>;
         _depth?: number;
         _pathPrefix?: string;
+        _inForEach?: boolean;
     }): Promise<WorkflowReferenceValidationResult>;
     /**
      * Adaptively picks the best TOML workflow for a task, or resolves an explicit workflow ID.

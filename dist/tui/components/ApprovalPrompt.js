@@ -7,6 +7,9 @@ export const ApprovalPrompt = ({ request, modalInput, modalMouse, onResolve, max
     const isOptionalStage = request.kind === "optional_stage";
     const isOptionalStageRef = useRef(isOptionalStage);
     isOptionalStageRef.current = isOptionalStage;
+    const allowSkip = isOptionalStage || request.allowSkip !== false;
+    const allowSkipRef = useRef(allowSkip);
+    allowSkipRef.current = allowSkip;
     const [feedbackMode, setFeedbackMode] = useState(initialFeedbackMode);
     const [feedbackText, setFeedbackText] = useState(initialFeedbackText);
     const [scrollOffset, setScrollOffset] = useState(0);
@@ -118,7 +121,7 @@ export const ApprovalPrompt = ({ request, modalInput, modalMouse, onResolve, max
             feedbackModeRef.current = true;
             setFeedbackMode(true);
         }
-        else if (lower === "s") {
+        else if (lower === "s" && allowSkipRef.current) {
             onResolveRef.current({ action: "skip" });
         }
         else if (lower === "q") {
@@ -143,11 +146,13 @@ export const ApprovalPrompt = ({ request, modalInput, modalMouse, onResolve, max
     const endLine = Math.min(allLines.length, clampedScroll + visibleLines.length);
     return (_jsx(Box, { flexDirection: "column", marginTop: 1, children: _jsxs(Box, { flexDirection: "column", borderStyle: "round", borderColor: isOptionalStage ? "cyan" : "yellow", paddingX: 2, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, children: [_jsx(Text, { bold: true, color: isOptionalStage ? "cyan" : "yellow", wrap: "truncate", children: isOptionalStage
                                 ? `ETAPA OPCIONAL · ${request.stageTitle}`
-                                : `APROVAÇÃO · ${request.stageTitle} (tentativa ${request.attempt})` }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: isOptionalStage ? "cyan" : "yellow", children: ["linhas ", startLine, "-", endLine, " / ", allLines.length, " \u25B2\u25BC"] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate", children: request.summary.replace(/\s+/g, " ") }), _jsx(Box, { flexDirection: "column", marginY: 1, children: visibleLines.map((line, idx) => {
+                                : `APROVAÇÃO · ${request.stageTitle} (tentativa ${request.attempt})` }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: isOptionalStage ? "cyan" : "yellow", children: ["linhas ", startLine, "-", endLine, " / ", allLines.length, " \u25B2\u25BC"] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate", children: request.summary.replace(/\s+/g, " ") }), request.verdict ? (_jsxs(Text, { color: "magenta", bold: true, wrap: "truncate", children: ["Veredito: ", request.verdict.field, "=", request.verdict.value, " \u2192 ", request.verdict.target] })) : null, _jsx(Box, { flexDirection: "column", marginY: 1, children: visibleLines.map((line, idx) => {
                         const isHeading = line.trimStart().startsWith("#");
                         return (_jsx(Text, { wrap: "truncate", bold: isHeading, color: isHeading ? "cyan" : "white", children: line || " " }, `gate-line-${clampedScroll + idx}`));
                     }) }), feedbackMode ? (_jsxs(_Fragment, { children: [_jsx(Text, { color: "cyan", wrap: "truncate", children: isOptionalStage
                                 ? `▸ Orientação para executar · ${request.stageTitle}`
-                                : `▸ Feedback de revisão · ${request.stageTitle}` }), _jsxs(Text, { wrap: "truncate-start", children: ["\u276F ", feedbackText.replace(/[\r\n]/g, " "), "\u258C"] }), _jsx(Text, { children: isOptionalStage ? "Enter executa · Esc cancela" : "Enter envia · Esc cancela" })] })) : isOptionalStage ? (_jsxs(_Fragment, { children: [_jsxs(Text, { children: [_jsx(Text, { bold: true, color: "black", backgroundColor: "cyan", children: " [e/Enter] Executar " }), _jsx(Text, { color: "yellow", children: " [n] Com orienta\u00E7\u00E3o " }), _jsx(Text, { children: "[s] Pular " }), _jsx(Text, { color: "red", children: "[q] Abortar" })] }), _jsx(Text, { dimColor: true, children: "[\u2191/\u2193 / PgUp / PgDn] ler detalhes da etapa" })] })) : (_jsxs(_Fragment, { children: [_jsxs(Text, { children: [_jsx(Text, { bold: true, color: "black", backgroundColor: "green", children: " [a/Enter] Aprovar " }), _jsx(Text, { color: "cyan", children: " [r] Revisar " }), _jsx(Text, { children: "[s] Pular " }), _jsx(Text, { color: "red", children: "[q] Abortar" })] }), _jsx(Text, { dimColor: true, children: "[\u2191/\u2193 / PgUp / PgDn] ler sa\u00EDda completa" })] }))] }) }));
+                                : `▸ Feedback de revisão · ${request.stageTitle}` }), _jsxs(Text, { wrap: "truncate-start", children: ["\u276F ", feedbackText.replace(/[\r\n]/g, " "), "\u258C"] }), _jsx(Text, { children: isOptionalStage ? "Enter executa · Esc cancela" : "Enter envia · Esc cancela" })] })) : isOptionalStage ? (_jsxs(_Fragment, { children: [_jsxs(Text, { children: [_jsx(Text, { bold: true, color: "black", backgroundColor: "cyan", children: " [e/Enter] Executar " }), _jsx(Text, { color: "yellow", children: " [n] Com orienta\u00E7\u00E3o " }), _jsx(Text, { children: "[s] Pular " }), _jsx(Text, { color: "red", children: "[q] Abortar" })] }), _jsx(Text, { dimColor: true, children: "[\u2191/\u2193 / PgUp / PgDn] ler detalhes da etapa" })] })) : (_jsxs(_Fragment, { children: [_jsxs(Text, { children: [_jsx(Text, { bold: true, color: "black", backgroundColor: "green", children: " [a/Enter] Aprovar " }), _jsx(Text, { color: "cyan", children: " [r] Revisar " }), allowSkip ? _jsx(Text, { children: "[s] Pular " }) : null, _jsx(Text, { color: "red", children: "[q] Abortar" })] }), _jsx(Text, { dimColor: true, children: allowSkip
+                                ? "[↑/↓ / PgUp / PgDn] ler saída completa"
+                                : "[↑/↓ / PgUp / PgDn] ler saída completa · aprovação obrigatória" })] }))] }) }));
 };
 //# sourceMappingURL=ApprovalPrompt.js.map

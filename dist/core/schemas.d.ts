@@ -13,6 +13,8 @@ export declare const WorkflowIdSchema: z.ZodString;
 export declare const ToolIdSchema: z.ZodString;
 export declare const McpServerIdSchema: z.ZodString;
 export declare const ArtifactKeySchema: z.ZodString;
+export declare const VerdictFieldSchema: z.ZodString;
+export declare const VerdictKeySchema: z.ZodString;
 export declare const ModelIdSchema: z.ZodString;
 export declare const ReasoningEffortSchema: z.ZodEnum<{
     low: "low";
@@ -129,8 +131,50 @@ export declare const StageKindSchema: z.ZodDefault<z.ZodEnum<{
     script: "script";
     agent: "agent";
     workflow: "workflow";
+    parallel: "parallel";
 }>>;
 export type StageKind = z.infer<typeof StageKindSchema>;
+/** Allowlist estrita de ferramentas embutidas somente leitura aceitas em branches paralelos. */
+export declare const READ_ONLY_BUILTIN_TOOLS: Set<string>;
+export declare const ParallelBranchSchema: z.ZodObject<{
+    id: z.ZodString;
+    title: z.ZodString;
+    description: z.ZodOptional<z.ZodString>;
+    agent: z.ZodString;
+    skills: z.ZodDefault<z.ZodArray<z.ZodString>>;
+    optional_skills: z.ZodDefault<z.ZodArray<z.ZodString>>;
+    prompt_template: z.ZodString;
+    inputs: z.ZodDefault<z.ZodArray<z.ZodObject<{
+        key: z.ZodString;
+        as: z.ZodOptional<z.ZodString>;
+        inject: z.ZodDefault<z.ZodEnum<{
+            path: "path";
+            inline: "inline";
+        }>>;
+        required: z.ZodDefault<z.ZodBoolean>;
+        label: z.ZodOptional<z.ZodString>;
+    }, z.core.$strip>>>;
+    outputs: z.ZodArray<z.ZodObject<{
+        key: z.ZodString;
+        from: z.ZodOptional<z.ZodString>;
+        path: z.ZodOptional<z.ZodString>;
+        mode: z.ZodDefault<z.ZodEnum<{
+            file: "file";
+            capture: "capture";
+        }>>;
+        required: z.ZodDefault<z.ZodBoolean>;
+        required_sections: z.ZodDefault<z.ZodArray<z.ZodString>>;
+        description: z.ZodOptional<z.ZodString>;
+    }, z.core.$strip>>;
+    model: z.ZodOptional<z.ZodString>;
+    reasoning_effort: z.ZodOptional<z.ZodEnum<{
+        low: "low";
+        medium: "medium";
+        high: "high";
+        xhigh: "xhigh";
+    }>>;
+}, z.core.$strict>;
+export type ParallelBranchDefinition = z.infer<typeof ParallelBranchSchema>;
 export declare const WorkflowGatePolicySchema: z.ZodDefault<z.ZodEnum<{
     inherit: "inherit";
     skip: "skip";
@@ -248,6 +292,7 @@ export declare const WorkflowStageSchema: z.ZodObject<{
         script: "script";
         agent: "agent";
         workflow: "workflow";
+        parallel: "parallel";
     }>>;
     title: z.ZodString;
     description: z.ZodOptional<z.ZodString>;
@@ -256,6 +301,49 @@ export declare const WorkflowStageSchema: z.ZodObject<{
         inherit: "inherit";
         skip: "skip";
     }>>;
+    for_each: z.ZodOptional<z.ZodString>;
+    max_items: z.ZodOptional<z.ZodNumber>;
+    max_item_steps: z.ZodOptional<z.ZodNumber>;
+    branches: z.ZodDefault<z.ZodArray<z.ZodObject<{
+        id: z.ZodString;
+        title: z.ZodString;
+        description: z.ZodOptional<z.ZodString>;
+        agent: z.ZodString;
+        skills: z.ZodDefault<z.ZodArray<z.ZodString>>;
+        optional_skills: z.ZodDefault<z.ZodArray<z.ZodString>>;
+        prompt_template: z.ZodString;
+        inputs: z.ZodDefault<z.ZodArray<z.ZodObject<{
+            key: z.ZodString;
+            as: z.ZodOptional<z.ZodString>;
+            inject: z.ZodDefault<z.ZodEnum<{
+                path: "path";
+                inline: "inline";
+            }>>;
+            required: z.ZodDefault<z.ZodBoolean>;
+            label: z.ZodOptional<z.ZodString>;
+        }, z.core.$strip>>>;
+        outputs: z.ZodArray<z.ZodObject<{
+            key: z.ZodString;
+            from: z.ZodOptional<z.ZodString>;
+            path: z.ZodOptional<z.ZodString>;
+            mode: z.ZodDefault<z.ZodEnum<{
+                file: "file";
+                capture: "capture";
+            }>>;
+            required: z.ZodDefault<z.ZodBoolean>;
+            required_sections: z.ZodDefault<z.ZodArray<z.ZodString>>;
+            description: z.ZodOptional<z.ZodString>;
+        }, z.core.$strip>>;
+        model: z.ZodOptional<z.ZodString>;
+        reasoning_effort: z.ZodOptional<z.ZodEnum<{
+            low: "low";
+            medium: "medium";
+            high: "high";
+            xhigh: "xhigh";
+        }>>;
+    }, z.core.$strict>>>;
+    concurrency: z.ZodOptional<z.ZodNumber>;
+    reuse_session: z.ZodDefault<z.ZodBoolean>;
     agent: z.ZodOptional<z.ZodString>;
     subagents: z.ZodDefault<z.ZodArray<z.ZodString>>;
     skills: z.ZodDefault<z.ZodArray<z.ZodString>>;
@@ -312,6 +400,10 @@ export declare const WorkflowStageSchema: z.ZodObject<{
         approval: "approval";
     }>>;
     gate_message: z.ZodOptional<z.ZodString>;
+    gate_allow_skip: z.ZodDefault<z.ZodBoolean>;
+    verdict_field: z.ZodOptional<z.ZodString>;
+    on: z.ZodOptional<z.ZodPipe<z.ZodUnknown, z.ZodRecord<z.ZodString, z.ZodString>>>;
+    ask_user: z.ZodDefault<z.ZodBoolean>;
     optional: z.ZodDefault<z.ZodBoolean>;
     optional_default: z.ZodOptional<z.ZodEnum<{
         skip: "skip";
@@ -338,9 +430,37 @@ export type WorkflowStageDefinition = z.infer<typeof WorkflowStageSchema>;
 /** Legacy captures use artifact_key (or the agent stage ID) only without outputs. */
 export declare function artifactProducers(stages: WorkflowStageDefinition[], key: string): {
     id: string;
-    kind: "script" | "agent" | "workflow";
+    kind: "script" | "agent" | "workflow" | "parallel";
     title: string;
     gates: "inherit" | "skip";
+    branches: {
+        id: string;
+        title: string;
+        agent: string;
+        skills: string[];
+        optional_skills: string[];
+        prompt_template: string;
+        inputs: {
+            key: string;
+            inject: "path" | "inline";
+            required: boolean;
+            as?: string | undefined;
+            label?: string | undefined;
+        }[];
+        outputs: {
+            key: string;
+            mode: "file" | "capture";
+            required: boolean;
+            required_sections: string[];
+            from?: string | undefined;
+            path?: string | undefined;
+            description?: string | undefined;
+        }[];
+        description?: string | undefined;
+        model?: string | undefined;
+        reasoning_effort?: "low" | "medium" | "high" | "xhigh" | undefined;
+    }[];
+    reuse_session: boolean;
     subagents: string[];
     skills: string[];
     optional_skills: string[];
@@ -381,10 +501,16 @@ export declare function artifactProducers(stages: WorkflowStageDefinition[], key
         timeout_ms?: number | undefined;
     }[];
     gate: "none" | "approval";
+    gate_allow_skip: boolean;
+    ask_user: boolean;
     optional: boolean;
     max_attempts: number;
     description?: string | undefined;
     workflow?: string | undefined;
+    for_each?: string | undefined;
+    max_items?: number | undefined;
+    max_item_steps?: number | undefined;
+    concurrency?: number | undefined;
     agent?: string | undefined;
     prompt_template?: string | undefined;
     command?: string[] | undefined;
@@ -392,6 +518,8 @@ export declare function artifactProducers(stages: WorkflowStageDefinition[], key
     timeout_ms?: number | undefined;
     artifact_key?: string | undefined;
     gate_message?: string | undefined;
+    verdict_field?: string | undefined;
+    on?: Record<string, string> | undefined;
     optional_default?: "skip" | "run" | undefined;
     optional_message?: string | undefined;
     on_fail?: string | undefined;
@@ -432,6 +560,7 @@ export declare const WorkflowDefinitionSchema: z.ZodObject<{
             script: "script";
             agent: "agent";
             workflow: "workflow";
+            parallel: "parallel";
         }>>;
         title: z.ZodString;
         description: z.ZodOptional<z.ZodString>;
@@ -440,6 +569,49 @@ export declare const WorkflowDefinitionSchema: z.ZodObject<{
             inherit: "inherit";
             skip: "skip";
         }>>;
+        for_each: z.ZodOptional<z.ZodString>;
+        max_items: z.ZodOptional<z.ZodNumber>;
+        max_item_steps: z.ZodOptional<z.ZodNumber>;
+        branches: z.ZodDefault<z.ZodArray<z.ZodObject<{
+            id: z.ZodString;
+            title: z.ZodString;
+            description: z.ZodOptional<z.ZodString>;
+            agent: z.ZodString;
+            skills: z.ZodDefault<z.ZodArray<z.ZodString>>;
+            optional_skills: z.ZodDefault<z.ZodArray<z.ZodString>>;
+            prompt_template: z.ZodString;
+            inputs: z.ZodDefault<z.ZodArray<z.ZodObject<{
+                key: z.ZodString;
+                as: z.ZodOptional<z.ZodString>;
+                inject: z.ZodDefault<z.ZodEnum<{
+                    path: "path";
+                    inline: "inline";
+                }>>;
+                required: z.ZodDefault<z.ZodBoolean>;
+                label: z.ZodOptional<z.ZodString>;
+            }, z.core.$strip>>>;
+            outputs: z.ZodArray<z.ZodObject<{
+                key: z.ZodString;
+                from: z.ZodOptional<z.ZodString>;
+                path: z.ZodOptional<z.ZodString>;
+                mode: z.ZodDefault<z.ZodEnum<{
+                    file: "file";
+                    capture: "capture";
+                }>>;
+                required: z.ZodDefault<z.ZodBoolean>;
+                required_sections: z.ZodDefault<z.ZodArray<z.ZodString>>;
+                description: z.ZodOptional<z.ZodString>;
+            }, z.core.$strip>>;
+            model: z.ZodOptional<z.ZodString>;
+            reasoning_effort: z.ZodOptional<z.ZodEnum<{
+                low: "low";
+                medium: "medium";
+                high: "high";
+                xhigh: "xhigh";
+            }>>;
+        }, z.core.$strict>>>;
+        concurrency: z.ZodOptional<z.ZodNumber>;
+        reuse_session: z.ZodDefault<z.ZodBoolean>;
         agent: z.ZodOptional<z.ZodString>;
         subagents: z.ZodDefault<z.ZodArray<z.ZodString>>;
         skills: z.ZodDefault<z.ZodArray<z.ZodString>>;
@@ -496,6 +668,10 @@ export declare const WorkflowDefinitionSchema: z.ZodObject<{
             approval: "approval";
         }>>;
         gate_message: z.ZodOptional<z.ZodString>;
+        gate_allow_skip: z.ZodDefault<z.ZodBoolean>;
+        verdict_field: z.ZodOptional<z.ZodString>;
+        on: z.ZodOptional<z.ZodPipe<z.ZodUnknown, z.ZodRecord<z.ZodString, z.ZodString>>>;
+        ask_user: z.ZodDefault<z.ZodBoolean>;
         optional: z.ZodDefault<z.ZodBoolean>;
         optional_default: z.ZodOptional<z.ZodEnum<{
             skip: "skip";

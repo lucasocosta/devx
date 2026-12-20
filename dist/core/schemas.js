@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { RESERVED_TRANSITION_TARGETS } from "./verdict.js";
 export const ComplexitySchema = z.enum(["simple", "standard", "complex"]);
 export const GateModeSchema = z.enum(["none", "approval"]).default("none");
 export const AgentIdSchema = z.string().regex(/^[a-z0-9-]+$/, "O ID do agente deve usar kebab-case");
@@ -21,6 +22,14 @@ export const ArtifactKeySchema = z
     .string()
     .regex(/^[a-zA-Z0-9_-]+$/, "A chave do artefato deve usar apenas letras, números, '-' ou '_'")
     .refine((key) => key !== "__proto__", "Chave de artefato reservada");
+export const VerdictFieldSchema = z
+    .string()
+    .trim()
+    .regex(/^[A-Za-z][A-Za-z0-9_-]{0,31}$/, "verdict_field deve iniciar com letra e usar apenas letras, números, '-' ou '_' (até 32 caracteres)");
+export const VerdictKeySchema = z
+    .string()
+    .regex(/^[a-z0-9][a-z0-9_-]{0,31}$/, "As chaves de on devem usar letras minúsculas, números, '-' ou '_' (até 32 caracteres)")
+    .refine((key) => key !== "__proto__" && key !== "constructor" && key !== "prototype", "Chave de veredito reservada");
 export const ModelIdSchema = z.string().trim().regex(/^[^\s\p{Cc}=]+$/u, "ID de modelo inválido");
 export const ReasoningEffortSchema = z.enum(["low", "medium", "high", "xhigh"], {
     error: "Nível de raciocínio inválido. Use low, medium, high ou xhigh.",
@@ -107,7 +116,57 @@ export const StageArtifactOutputSchema = z.object({
     required_sections: z.array(z.string().trim().min(1)).default([]),
     description: z.string().min(1).optional(),
 });
-export const StageKindSchema = z.enum(["agent", "script", "workflow"]).default("agent");
+export const StageKindSchema = z.enum(["agent", "script", "workflow", "parallel"]).default("agent");
+/** Allowlist estrita de ferramentas embutidas somente leitura aceitas em branches paralelos. */
+export const READ_ONLY_BUILTIN_TOOLS = new Set(["view", "grep", "glob", "read_file", "list_dir"]);
+export const ParallelBranchSchema = z
+    .strictObject({
+    id: z.string().min(1).regex(/^[a-z0-9-]+$/, "O ID do branch paralelo deve usar kebab-case"),
+    title: z.string().min(1),
+    description: z.string().optional(),
+    agent: z.string().min(1),
+    skills: z.array(z.string().min(1)).default([]),
+    optional_skills: z.array(z.string().min(1)).default([]),
+    prompt_template: z.string().min(1),
+    inputs: z.array(StageArtifactInputSchema).default([]),
+    outputs: z.array(StageArtifactOutputSchema).min(1, "Cada branch paralelo deve declarar uma saída com mode=\"capture\"."),
+    model: ModelIdSchema.optional(),
+    reasoning_effort: ReasoningEffortSchema.optional(),
+})
+    .superRefine((branch, ctx) => {
+    branch.inputs.forEach((inp, idx) => {
+        if (inp.as) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["inputs", idx, "as"],
+                message: `O campo "as" em inputs não é aceito em branches paralelos ("${branch.id}").`,
+            });
+        }
+    });
+    if (branch.outputs.length > 1) {
+        ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["outputs"],
+            message: `Branch paralelo "${branch.id}" deve declarar exatamente uma saída com mode="capture".`,
+        });
+    }
+    branch.outputs.forEach((out, idx) => {
+        if (out.mode !== "capture") {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["outputs", idx, "mode"],
+                message: `Branch paralelo "${branch.id}" só aceita saída com mode="capture" (somente leitura).`,
+            });
+        }
+        if (out.from) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["outputs", idx, "from"],
+                message: `O campo "from" em outputs não é aceito em branches paralelos ("${branch.id}").`,
+            });
+        }
+    });
+});
 export const WorkflowGatePolicySchema = z.enum(["inherit", "skip"]).default("inherit");
 export const EnvVarNameSchema = z
     .string()
@@ -185,6 +244,12 @@ export const WorkflowStageSchema = z
     description: z.string().optional(),
     workflow: WorkflowIdSchema.optional(),
     gates: WorkflowGatePolicySchema,
+    for_each: ArtifactKeySchema.optional(),
+    max_items: z.number().int().min(1).max(50).optional(),
+    max_item_steps: z.number().int().min(1).max(20).optional(),
+    branches: z.array(ParallelBranchSchema).default([]),
+    concurrency: z.number().int().min(1).max(4).optional(),
+    reuse_session: z.boolean({ error: "reuse_session deve ser true ou false." }).default(false),
     agent: z.string().min(1).optional(),
     subagents: z.array(z.string().min(1)).default([]),
     skills: z.array(z.string().min(1)).default([]),
@@ -204,6 +269,10 @@ export const WorkflowStageSchema = z
     after: z.array(StageHookSchema).default([]),
     gate: GateModeSchema,
     gate_message: z.string().optional(),
+    gate_allow_skip: z.boolean({ error: "gate_allow_skip deve ser true ou false." }).default(true),
+    verdict_field: VerdictFieldSchema.optional(),
+    on: safeStringRecordSchema(VerdictKeySchema, "on").optional(),
+    ask_user: z.boolean({ error: "ask_user deve ser true ou false." }).default(false),
     optional: z.boolean({ error: "optional deve ser true ou false." }).default(false),
     optional_default: z.enum(["run", "skip"], { error: 'optional_default deve ser "run" ou "skip".' }).optional(),
     optional_message: z.string({ error: "optional_message deve ser texto." }).trim().min(1, "optional_message não pode ficar vazio.").optional(),
@@ -235,7 +304,159 @@ export const WorkflowStageSchema = z
             message: `Os campos "optional_default" e "optional_message" só são aceitos quando optional = true (etapa "${stage.id}").`,
         });
     }
-    if (stage.kind === "workflow") {
+    if (stage.on !== undefined) {
+        const entries = Object.entries(stage.on);
+        if (entries.length === 0) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["on"],
+                message: `A tabela "on" da etapa "${stage.id}" deve declarar ao menos um veredito.`,
+            });
+        }
+        for (const [verdictKey, target] of entries) {
+            if (!target.trim()) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    path: ["on", verdictKey],
+                    message: `O destino do veredito "${verdictKey}" na etapa "${stage.id}" não pode ficar vazio.`,
+                });
+            }
+        }
+    }
+    if (stage.verdict_field !== undefined && stage.on === undefined) {
+        ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["verdict_field"],
+            message: `O campo "verdict_field" só é aceito quando a tabela "on" está definida (etapa "${stage.id}").`,
+        });
+    }
+    const canOpenApprovalGate = stage.gate === "approval" || Boolean(stage.on && Object.values(stage.on).some((target) => target.trim() === "gate"));
+    if (!stage.gate_allow_skip && !canOpenApprovalGate) {
+        ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["gate_allow_skip"],
+            message: `gate_allow_skip = false só é aceito quando gate = "approval" ou algum veredito em "on" aponta para "gate" (etapa "${stage.id}").`,
+        });
+    }
+    if (stage.kind !== "agent" && stage.ask_user) {
+        ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["ask_user"],
+            message: `ask_user = true só é aceito em etapas kind="agent" (etapa "${stage.id}").`,
+        });
+    }
+    if (stage.kind !== "agent" && stage.reuse_session) {
+        ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["reuse_session"],
+            message: `reuse_session = true só é aceito em etapas kind="agent" (etapa "${stage.id}").`,
+        });
+    }
+    if (!stage.for_each && (stage.max_items !== undefined || stage.max_item_steps !== undefined)) {
+        ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: [stage.max_items !== undefined ? "max_items" : "max_item_steps"],
+            message: `"max_items" e "max_item_steps" só são aceitos quando for_each está definido (etapa "${stage.id}").`,
+        });
+    }
+    if (stage.kind !== "workflow" && stage.for_each) {
+        ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["for_each"],
+            message: `O campo "for_each" só é aceito em etapas kind="workflow" (etapa "${stage.id}").`,
+        });
+    }
+    if (stage.kind !== "parallel" && (stage.branches.length > 0 || stage.concurrency !== undefined)) {
+        ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: [stage.branches.length > 0 ? "branches" : "concurrency"],
+            message: `Os campos "branches" e "concurrency" só são aceitos em etapas kind="parallel" (etapa "${stage.id}").`,
+        });
+    }
+    if (stage.kind === "parallel") {
+        if (stage.before.length || stage.after.length) {
+            ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Etapa paralela somente leitura não aceita hooks de shell." });
+        }
+        if (stage.on !== undefined || stage.verdict_field !== undefined) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: [stage.on !== undefined ? "on" : "verdict_field"],
+                message: `Etapa paralela "${stage.id}" não suporta roteamento por veredito ("on" / "verdict_field"); agregue os pareceres na etapa seguinte.`,
+            });
+        }
+        if (stage.branches.length < 2) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["branches"],
+                message: `Etapa paralela "${stage.id}" exige ao menos 2 branches em [[stages.branches]].`,
+            });
+        }
+        if (stage.workflow ||
+            stage.gates === "skip" ||
+            stage.agent ||
+            stage.prompt_template ||
+            stage.command ||
+            stage.script ||
+            stage.args.length > 0 ||
+            stage.timeout_ms !== undefined ||
+            stage.env.length > 0 ||
+            stage.skills.length > 0 ||
+            stage.optional_skills.length > 0 ||
+            stage.subagents.length > 0 ||
+            stage.custom_tools.length > 0 ||
+            stage.mcp_servers.length > 0 ||
+            stage.model ||
+            stage.reasoning_effort ||
+            stage.artifact_key ||
+            stage.inputs.length > 0 ||
+            stage.outputs.length > 0) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["kind"],
+                message: `Etapa paralela "${stage.id}" deve declarar agente, inputs, outputs e prompt apenas dentro de [[stages.branches]].`,
+            });
+        }
+        const seenBranchIds = new Set();
+        const seenOutputKeys = new Set();
+        const seenOutputPaths = new Set();
+        stage.branches.forEach((branch, bIdx) => {
+            if (seenBranchIds.has(branch.id)) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    path: ["branches", bIdx, "id"],
+                    message: `ID de branch duplicado "${branch.id}" na etapa paralela "${stage.id}".`,
+                });
+            }
+            seenBranchIds.add(branch.id);
+            branch.outputs.forEach((out, oIdx) => {
+                if (seenOutputKeys.has(out.key)) {
+                    ctx.addIssue({
+                        code: z.ZodIssueCode.custom,
+                        path: ["branches", bIdx, "outputs", oIdx, "key"],
+                        message: `Chave de saída duplicada "${out.key}" entre branches da etapa paralela "${stage.id}".`,
+                    });
+                }
+                seenOutputKeys.add(out.key);
+                const normPath = (out.path ?? `{{artifacts_dir}}/${out.key}.md`).trim().replace(/\\/g, "/");
+                if (seenOutputPaths.has(normPath)) {
+                    ctx.addIssue({
+                        code: z.ZodIssueCode.custom,
+                        path: ["branches", bIdx, "outputs", oIdx, "path"],
+                        message: `Caminho de saída colidente "${normPath}" entre branches da etapa paralela "${stage.id}".`,
+                    });
+                }
+                seenOutputPaths.add(normPath);
+            });
+        });
+    }
+    else if (stage.kind === "workflow") {
+        if (stage.on !== undefined || stage.verdict_field !== undefined) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: [stage.on !== undefined ? "on" : "verdict_field"],
+                message: `Etapa de sub-workflow "${stage.id}" ainda não suporta roteamento por veredito ("on" / "verdict_field").`,
+            });
+        }
         if (!stage.workflow) {
             ctx.addIssue({
                 code: z.ZodIssueCode.custom,
@@ -370,15 +591,64 @@ export const WorkflowStageSchema = z
 });
 /** Legacy captures use artifact_key (or the agent stage ID) only without outputs. */
 export function artifactProducers(stages, key) {
-    return stages.filter((stage) => stage.outputs.length
-        ? stage.outputs.some((output) => output.key === key)
-        : (stage.artifact_key ?? (stage.kind === "agent" ? stage.id : undefined)) === key);
+    return stages.filter((stage) => {
+        if (stage.kind === "parallel") {
+            return stage.branches.some((branch) => branch.outputs.some((output) => output.key === key));
+        }
+        return stage.outputs.length
+            ? stage.outputs.some((output) => output.key === key)
+            : (stage.artifact_key ?? (stage.kind === "agent" ? stage.id : undefined)) === key;
+    });
 }
 export function missingProducerComplexity(producers, key, consumer) {
     const complexities = consumer.when_complexity?.length ? consumer.when_complexity : ComplexitySchema.options;
     return complexities.find((complexity) => !producers.some((stage) => !stage.optional &&
         (!stage.when_complexity?.length || stage.when_complexity.includes(complexity)) &&
-        (!stage.outputs.length || stage.outputs.some((output) => output.key === key && output.required))));
+        (stage.kind === "parallel"
+            ? stage.branches.some((branch) => branch.outputs.some((output) => output.key === key && output.required))
+            : !stage.outputs.length || stage.outputs.some((output) => output.key === key && output.required))));
+}
+function jumpLosesInput(stages, i, targetIdx, consumer, key) {
+    // Follow all forward paths to this jump, then all paths from its target.
+    // A path stops being unsafe as soon as a required producer executes.
+    return ComplexitySchema.options.some((level) => {
+        const applies = (item) => !item.when_complexity?.length || item.when_complexity.includes(level);
+        if (!applies(stages[i]) || !applies(consumer))
+            return false;
+        const reachable = new Set([0]);
+        for (const [idx, item] of stages.entries()) {
+            if (!reachable.has(idx))
+                continue;
+            if (item === consumer)
+                return true;
+            if (idx > i && idx < targetIdx)
+                continue;
+            if (!applies(item)) {
+                reachable.add(idx + 1);
+                continue;
+            }
+            if ((!item.optional || idx === i) && artifactProducers([item], key).length &&
+                (item.kind === "parallel"
+                    ? item.branches.some((b) => b.outputs.some((o) => o.key === key && o.required))
+                    : !item.outputs.length || item.outputs.some(o => o.key === key && o.required)))
+                continue;
+            if (idx === i) {
+                reachable.add(targetIdx);
+                continue;
+            }
+            if (item.optional || !item.on)
+                reachable.add(idx + 1);
+            for (const raw of Object.values(item.on ?? {})) {
+                const dest = raw.trim();
+                const next = dest === "next" || dest === "gate" ? idx + 1
+                    : RESERVED_TRANSITION_TARGETS.has(dest) ? -1
+                        : stages.findIndex(candidate => candidate.id === dest);
+                if (next > idx && (idx > i || next <= i))
+                    reachable.add(next);
+            }
+        }
+        return false;
+    });
 }
 export const WorkflowDefinitionSchema = z
     .object({
@@ -431,18 +701,37 @@ export const WorkflowDefinitionSchema = z
     }
     for (let i = 0; i < workflow.stages.length; i++) {
         const stage = workflow.stages[i];
+        const allRequiredInputs = [];
         for (let j = 0; j < stage.inputs.length; j++) {
             const inp = stage.inputs[j];
-            if (!inp.required)
-                continue;
-            const producers = artifactProducers(workflow.stages.slice(0, i), inp.key);
+            if (inp.required) {
+                allRequiredInputs.push({ key: inp.key, path: ["stages", i, "inputs", j, "required"] });
+            }
+        }
+        if (stage.for_each) {
+            allRequiredInputs.push({ key: stage.for_each, path: ["stages", i, "for_each"] });
+        }
+        if (stage.kind === "parallel") {
+            stage.branches.forEach((branch, bIdx) => {
+                branch.inputs.forEach((inp, j) => {
+                    if (inp.required) {
+                        allRequiredInputs.push({
+                            key: inp.key,
+                            path: ["stages", i, "branches", bIdx, "inputs", j, "required"],
+                        });
+                    }
+                });
+            });
+        }
+        for (const reqInp of allRequiredInputs) {
+            const producers = artifactProducers(workflow.stages.slice(0, i), reqInp.key);
             const optional = producers.find((producer) => producer.optional);
-            const missing = missingProducerComplexity(producers, inp.key, stage);
+            const missing = missingProducerComplexity(producers, reqInp.key, stage);
             if (optional && missing) {
                 ctx.addIssue({
                     code: z.ZodIssueCode.custom,
-                    path: ["stages", i, "inputs", j, "required"],
-                    message: `A entrada obrigatória "${inp.key}" da etapa "${stage.id}" depende da etapa opcional "${optional.id}" e não é garantida para a complexidade "${missing}". Defina required = false na entrada ou garanta a produção do artefato.`,
+                    path: reqInp.path,
+                    message: `A entrada obrigatória "${reqInp.key}" da etapa "${stage.id}" depende da etapa opcional "${optional.id}" e não é garantida para a complexidade "${missing}". Defina required = false na entrada ou garanta a produção do artefato.`,
                 });
             }
         }
@@ -459,6 +748,79 @@ export const WorkflowDefinitionSchema = z
                 path: ["stages", i, "on_reject"],
                 message: `A etapa "${stage.id}" indica um destino on_reject desconhecido "${stage.on_reject}"`,
             });
+        }
+        for (const field of ["on_fail", "on_reject"]) {
+            const target = stage[field];
+            if (!target)
+                continue;
+            const targetIdx = workflow.stages.findIndex(item => item.id === target);
+            if (targetIdx <= i)
+                continue;
+            const blocked = workflow.stages.slice(i, targetIdx).find(item => !item.gate_allow_skip &&
+                ComplexitySchema.options.some(level => (!stage.when_complexity?.length || stage.when_complexity.includes(level)) &&
+                    (!item.when_complexity?.length || item.when_complexity.includes(level))));
+            if (blocked)
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom, path: ["stages", i, field],
+                    message: `O salto por ${field} não pode ignorar a aprovação obrigatória "${blocked.id}".`,
+                });
+        }
+        if (stage.on) {
+            for (const [verdictKey, rawTarget] of Object.entries(stage.on)) {
+                const target = rawTarget.trim();
+                if (RESERVED_TRANSITION_TARGETS.has(target))
+                    continue;
+                const targetIdx = workflow.stages.findIndex((candidate) => candidate.id === target);
+                if (targetIdx === -1) {
+                    ctx.addIssue({
+                        code: z.ZodIssueCode.custom,
+                        path: ["stages", i, "on", verdictKey],
+                        message: `O veredito "${verdictKey}" da etapa "${stage.id}" indica destino desconhecido "${target}". Use "next", "gate", "fail", "complete" ou o ID de uma etapa.`,
+                    });
+                    continue;
+                }
+                if (targetIdx > i + 1) {
+                    const skippedStages = workflow.stages.slice(i + 1, targetIdx);
+                    const skippedMandatoryGate = skippedStages.find((skipped) => !skipped.gate_allow_skip && ComplexitySchema.options.some((level) => (!stage.when_complexity?.length || stage.when_complexity.includes(level)) &&
+                        (!skipped.when_complexity?.length || skipped.when_complexity.includes(level))));
+                    if (skippedMandatoryGate) {
+                        ctx.addIssue({
+                            code: z.ZodIssueCode.custom,
+                            path: ["stages", i, "on", verdictKey],
+                            message: `O veredito "${verdictKey}" da etapa "${stage.id}" não pode saltar sobre a aprovação obrigatória "${skippedMandatoryGate.id}" (gate_allow_skip = false).`,
+                        });
+                    }
+                    for (const consumer of workflow.stages.slice(targetIdx)) {
+                        const consumerReqKeys = new Set();
+                        for (const inp of consumer.inputs) {
+                            if (inp.required)
+                                consumerReqKeys.add(inp.key);
+                        }
+                        if (consumer.for_each)
+                            consumerReqKeys.add(consumer.for_each);
+                        if (consumer.kind === "parallel") {
+                            for (const branch of consumer.branches) {
+                                for (const inp of branch.inputs) {
+                                    if (inp.required)
+                                        consumerReqKeys.add(inp.key);
+                                }
+                            }
+                        }
+                        for (const reqKey of consumerReqKeys) {
+                            if (!artifactProducers(skippedStages, reqKey).length)
+                                continue;
+                            const missing = jumpLosesInput(workflow.stages, i, targetIdx, consumer, reqKey);
+                            if (missing) {
+                                ctx.addIssue({
+                                    code: z.ZodIssueCode.custom,
+                                    path: ["stages", i, "on", verdictKey],
+                                    message: `O salto do veredito "${verdictKey}" (${stage.id} -> ${target}) pula a produção da entrada obrigatória "${reqKey}" exigida pela etapa "${consumer.id}".`,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 });

@@ -27,6 +27,9 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
   const isOptionalStage = request.kind === "optional_stage";
   const isOptionalStageRef = useRef(isOptionalStage);
   isOptionalStageRef.current = isOptionalStage;
+  const allowSkip = isOptionalStage || request.allowSkip !== false;
+  const allowSkipRef = useRef(allowSkip);
+  allowSkipRef.current = allowSkip;
   const [feedbackMode, setFeedbackMode] = useState(initialFeedbackMode);
   const [feedbackText, setFeedbackText] = useState(initialFeedbackText);
   const [scrollOffset, setScrollOffset] = useState(0);
@@ -153,7 +156,7 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
       } else if (lower === "r") {
         feedbackModeRef.current = true;
         setFeedbackMode(true);
-      } else if (lower === "s") {
+      } else if (lower === "s" && allowSkipRef.current) {
         onResolveRef.current({ action: "skip" });
       } else if (lower === "q") {
         onResolveRef.current({ action: "abort", feedback: "Abortado pelo usuário na TUI" });
@@ -201,6 +204,11 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
         <Text dimColor wrap="truncate">
           {request.summary.replace(/\s+/g, " ")}
         </Text>
+        {request.verdict ? (
+          <Text color="magenta" bold wrap="truncate">
+            Veredito: {request.verdict.field}={request.verdict.value} → {request.verdict.target}
+          </Text>
+        ) : null}
 
         <Box flexDirection="column" marginY={1}>
           {visibleLines.map((line, idx) => {
@@ -243,10 +251,14 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
             <Text>
               <Text bold color="black" backgroundColor="green"> [a/Enter] Aprovar </Text>
               <Text color="cyan"> [r] Revisar </Text>
-              <Text>[s] Pular </Text>
+              {allowSkip ? <Text>[s] Pular </Text> : null}
               <Text color="red">[q] Abortar</Text>
             </Text>
-            <Text dimColor>[↑/↓ / PgUp / PgDn] ler saída completa</Text>
+            <Text dimColor>
+              {allowSkip
+                ? "[↑/↓ / PgUp / PgDn] ler saída completa"
+                : "[↑/↓ / PgUp / PgDn] ler saída completa · aprovação obrigatória"}
+            </Text>
           </>
         )}
       </Box>

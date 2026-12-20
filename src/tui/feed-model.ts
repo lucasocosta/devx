@@ -73,6 +73,8 @@ export interface StageRunRecord {
   outputSummary?: string;
   output?: string;
   producedArtifacts?: ProducedArtifactRef[];
+  verdict?: string;
+  verdictTarget?: string;
   error?: string;
   usage: UsageMetrics;
   compactions?: number;
@@ -250,7 +252,7 @@ export function buildFeedRows(params: {
       selectable: true,
       summaryText,
       badgeText:
-        stage.stageKind === "script"
+        stage.stageKind === "parallel" ? "[parallel]" : stage.stageKind === "script"
           ? "[script]"
           : stage.stageKind === "workflow"
             ? "[workflow]"
@@ -271,7 +273,9 @@ export function buildFeedRows(params: {
           kind: "stage_summary",
           stageKey: stage.key,
           text:
-            stage.stageKind === "workflow"
+            stage.stageKind === "parallel"
+              ? stage.status === "running" ? "Executando revisões em paralelo..." : "Revisões finalizadas."
+              : stage.stageKind === "workflow"
               ? stage.status === "running"
                 ? "Executando etapas do sub-workflow..."
                 : "Sub-workflow finalizado (veja as sub-etapas no feed)."

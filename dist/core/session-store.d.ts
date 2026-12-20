@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { ArtifactRecord, ContextWindowUsage, GateAction, GateKind, GateMode, OptionalStageDefault, HarnessEvent, ProducedArtifactRef, ProjectContextSourceRef, StageExecutionKind, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, WorkflowRunState } from "./types.js";
+import type { ArtifactRecord, ContextWindowUsage, ForEachStageCheckpoint, GateAction, GateKind, GateMode, OptionalStageDefault, HarnessEvent, ProducedArtifactRef, ProjectContextSourceRef, ReusableSessionEntry, SessionReuseMode, StageExecutionKind, StageExecutionResult, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, UserInputRecord, WorkflowRunState } from "./types.js";
 export declare const SESSION_RECORD_VERSION = 1;
 export declare const SessionIdSchema: z.ZodString;
 export interface SessionStageSummary {
@@ -7,6 +7,7 @@ export interface SessionStageSummary {
     title: string;
     agent: string;
     gate: GateMode;
+    gateAllowSkip?: boolean;
     kind?: StageExecutionKind;
     optional?: boolean;
     optionalDefault?: OptionalStageDefault;
@@ -84,6 +85,13 @@ export interface SessionStageRunRecord {
     output?: string;
     producedArtifacts?: ProducedArtifactRef[];
     gateAction?: GateAction;
+    verdict?: string;
+    verdictTarget?: string;
+    deliveredInputs?: string[];
+    sessionMode?: SessionReuseMode;
+    sessionFallbackReason?: string;
+    forEachProgress?: StageExecutionResult["forEachProgress"];
+    parallelBranches?: StageExecutionResult["parallelBranches"];
     error?: string;
     usage: UsageMetrics;
     compactions?: number;
@@ -130,6 +138,11 @@ export interface SessionRecord {
     usageByModel: Record<string, UsageMetrics>;
     stages: SessionStageSummary[];
     stageRuns: SessionStageRunRecord[];
+    pendingJump?: {
+        target: string;
+        feedback: string;
+        source?: string;
+    };
     timeline: SessionTimelineItem[];
     artifacts: Record<string, string>;
     artifactRecords: Record<string, ArtifactRecord>;
@@ -142,6 +155,10 @@ export interface SessionRecord {
         stageId?: string;
         message: string;
     }>;
+    userInputs?: UserInputRecord[];
+    forEachCheckpoints?: Record<string, ForEachStageCheckpoint>;
+    usageKeys?: string[];
+    reusableSessions?: Record<string, ReusableSessionEntry>;
     decisions: Array<{
         timestamp: string;
         stageId: string;
@@ -235,6 +252,11 @@ export interface PruneSessionsOptions {
 }
 export interface ResumePlan {
     sourceRunId: string;
+    initialUserInputs?: SessionRecord["userInputs"];
+    initialForEachCheckpoints?: Record<string, ForEachStageCheckpoint>;
+    initialUsageKeys?: string[];
+    initialReusableSessions?: Record<string, ReusableSessionEntry>;
+    initialFeedback?: string;
     automaticResume: boolean;
     workingDirectory: string;
     task: string;
@@ -281,6 +303,7 @@ export declare class SessionRecorder {
     private seenUsageIds;
     private timelineCounter;
     private pendingFlush?;
+    private checkpointFailed;
     private dirty;
     private warned;
     constructor(store: SessionStore, meta: {
@@ -296,7 +319,7 @@ export declare class SessionRecorder {
     private trackModel;
     onEvent(event: HarnessEvent): void;
     finalizeOnError(error: unknown, aborted?: boolean): Promise<void>;
-    flush(): Promise<void>;
+    flush(required?: boolean): Promise<void>;
 }
 export declare class SessionStore {
     readonly sessionsDir: string;

@@ -7,12 +7,20 @@ import {
   type CustomAgentConfig,
   type MCPServerConfig,
   type PermissionHandler,
+  type ResumeSessionOptions,
   type SessionEvent,
   type Tool,
   type ToolExposure,
   type ToolResultObject,
+  type UserInputHandler as SdkUserInputHandler,
 } from "@microsoft/copilot-sdk";
-import { MCP_ENV_PLACEHOLDER, type AgentDefinition, type ToolDefinition } from "../core/schemas.js";
+import {
+  MCP_ENV_PLACEHOLDER,
+  READ_ONLY_BUILTIN_TOOLS,
+  type AgentDefinition,
+  type ToolDefinition,
+} from "../core/schemas.js";
+import { extractLegacyStatus } from "../core/verdict.js";
 import { resolveMcpServerForSdk } from "../core/mcp-registry.js";
 import { LocalScriptExecutor, type ScriptExecutor } from "../core/script-executor.js";
 import { buildToolJsonSchema, toolIdError, validateToolArguments } from "../core/tool-registry.js";
@@ -227,12 +235,17 @@ export function buildCopilotSessionOptions(
     mapAgentToCopilotCustomAgent(sub, sub.default_skills),
   );
 
+  const readOnlyStrict = Boolean(request.readOnlyStrict);
+  const effectiveSubagentConfigs = readOnlyStrict ? [] : subagentConfigs;
+
   const seenToolIds = new Set<string>();
   const customTools: ToolDefinition[] = [];
-  for (const tool of request.customTools ?? []) {
-    if (seenToolIds.has(tool.id)) continue;
-    seenToolIds.add(tool.id);
-    customTools.push(tool);
+  if (!readOnlyStrict) {
+    for (const tool of request.customTools ?? []) {
+      if (seenToolIds.has(tool.id)) continue;
+      seenToolIds.add(tool.id);
+      customTools.push(tool);
+    }
   }
 
   let toolDefs: Tool<unknown>[] | undefined;
@@ -258,7 +271,7 @@ export function buildCopilotSessionOptions(
     );
   }
 
-  const mcpEntries = Object.entries(request.mcpServers ?? {});
+  const mcpEntries = readOnlyStrict ? [] : Object.entries(request.mcpServers ?? {});
   if (mcpEntries.length > 0) {
     const resolvedMcp: Record<string, MCPServerConfig> = {};
     for (const [serverId, serverDef] of mcpEntries) {
@@ -277,6 +290,70 @@ export function buildCopilotSessionOptions(
     }
   }
 
+  for (const agent of [primaryAgentConfig, ...effectiveSubagentConfigs]) {
+    if (agent.tools) agent.tools = agent.tools.filter(name => name !== "ask_user");
+  }
+
+  let readOnlyAllowedTools: string[] | undefined;
+  if (readOnlyStrict) {
+    const baseAllowed = (primaryAgentConfig.tools ?? []).filter((name) => READ_ONLY_BUILTIN_TOOLS.has(name));
+    if (!baseAllowed.length) throw new Error("Branch somente leitura exige ferramentas de leitura explícitas.");
+    readOnlyAllowedTools = Array.from(new Set(baseAllowed));
+    primaryAgentConfig.tools = [...readOnlyAllowedTools];
+  } else if (request.askUser && request.onUserInputRequest && Array.isArray(primaryAgentConfig.tools)) {
+    primaryAgentConfig.tools = Array.from(new Set([...primaryAgentConfig.tools, "ask_user"]));
+  }
+
+  let sdkUserInputHandler: SdkUserInputHandler | undefined;
+  if (!readOnlyStrict && request.askUser && request.onUserInputRequest) {
+    const callback = request.onUserInputRequest;
+    sdkUserInputHandler = async (sdkReq) => {
+      const choices = Array.isArray(sdkReq.choices) && sdkReq.choices.length > 0
+        ? sdkReq.choices
+        : undefined;
+      const allowFreeform = sdkReq.allowFreeform !== false;
+      const res = await callback({
+        question: sdkReq.question,
+        ...(choices ? { choices } : {}),
+        allowFreeform,
+        requestId: sdkReq.requestId,
+      });
+      if (res.cancelled) {
+        throw new Error("Pergunta ao usuário cancelada.");
+      }
+      return {
+        answer: res.answer,
+        wasFreeform: res.wasFreeform,
+      };
+    };
+  }
+
+  const effectivePermissionHandler: PermissionHandler = readOnlyStrict
+    ? (permReq) => {
+        if (permReq.kind === "read") {
+          return { kind: "approved" };
+        }
+        return { kind: "denied-by-rules", rules: [] };
+      }
+    : (options.permissionHandler ?? approveAll);
+
+  const readOnlyToolSet = readOnlyAllowedTools
+    ? new Set([...readOnlyAllowedTools, ...(request.optionalSkillIds.length > 0 ? ["skill"] : [])])
+    : undefined;
+  const readOnlyAvailableTools = readOnlyAllowedTools
+    ? [
+        ...readOnlyAllowedTools.map((name) => `builtin:${name}`),
+        ...(request.optionalSkillIds.length > 0 ? ["builtin:skill"] : []),
+      ]
+    : undefined;
+
+  const sessionTools =
+    readOnlyAvailableTools
+      ? { availableTools: readOnlyAvailableTools }
+      : toolDefs && toolDefs.length > 0
+        ? { definitions: toolDefs }
+        : undefined;
+
   return {
     events: { streaming: true },
     clientName: "devx-harness",
@@ -285,19 +362,48 @@ export function buildCopilotSessionOptions(
     workingDirectory: request.sandbox.workingDirectory,
     enableConfigDiscovery: false,
     agents: {
-      definitions: [primaryAgentConfig, ...subagentConfigs],
+      definitions: [primaryAgentConfig, ...effectiveSubagentConfigs],
       selected: request.agent.id,
       includedBuiltinAgents: [],
     },
-    ...(toolDefs && toolDefs.length > 0 ? { tools: { definitions: toolDefs } } : {}),
+    ...(sessionTools ? { tools: sessionTools } : {}),
     skills: {
       enabled: true,
       includedBuiltinSkills: [],
       provider: request.skillProvider,
     },
     permissions: {
-      onRequest: options.permissionHandler ?? approveAll,
+      onRequest: effectivePermissionHandler,
     },
+    ...(readOnlyToolSet
+      ? {
+          hooks: {
+            handlers: {
+              onPreToolUse(input) {
+                if (!readOnlyToolSet.has(input.toolName)) {
+                  return { permissionDecision: "deny" };
+                }
+              },
+            },
+          },
+        }
+      : sdkUserInputHandler
+        ? {
+            hooks: {
+              handlers: {
+                onPreToolUse(input, invocation) {
+                  if (input.toolName === "ask_user" && (input.agentId || input.parentAgentId || input.sessionId !== invocation.sessionId)) {
+                    return { permissionDecision: "deny" };
+                  }
+                },
+              },
+            },
+            interaction: {
+              askUserVariant: "legacy" as const,
+              onUserInputRequest: sdkUserInputHandler,
+            },
+          }
+        : {}),
     systemMessage: {
       mode: "append",
       content: [
@@ -311,6 +417,9 @@ export function buildCopilotSessionOptions(
           : "",
         customTools.length > 0
           ? `Tools customizadas disponíveis nesta etapa: ${customTools.map((t) => t.id).join(", ")}.`
+          : "",
+        sdkUserInputHandler
+          ? "A ferramenta nativa `ask_user` está disponível nesta etapa para esclarecer dúvidas reais ou solicitar decisões/dispensas ao usuário sem inventar respostas."
           : "",
         mcpEntries.length > 0
           ? `Servidores MCP configurados nesta etapa: ${mcpEntries.map(([id]) => id).join(", ")}.`
@@ -395,8 +504,107 @@ export class CopilotSdkRuntime implements AgentRuntime {
   private async runSession(client: CopilotClient, request: StageRunRequest): Promise<StageRunResponse> {
     request.signal?.throwIfAborted();
     const toolsController = new AbortController();
+    const activeTimeoutMs = request.timeoutMs ?? this.options.stageTimeoutMs ?? stageTimeout();
+    const humanWaitBudgetMs = request.userInputTimeoutMs ?? 1_800_000;
+    let remainingActiveMs = activeTimeoutMs;
+    let remainingHumanMs = humanWaitBudgetMs;
+    let activeStartedAt: number | undefined;
+    let humanStartedAt: number | undefined;
+    let activeHandle: ReturnType<typeof setTimeout> | undefined;
+    let humanHandle: ReturnType<typeof setTimeout> | undefined;
+    let activeTimedOut = false;
+    let humanTimedOut = false;
+    let waiting = 0;
+    let inputFailure: StageRunResponse["userInputFailure"];
+    let rejectRun!: (reason: unknown) => void;
+    const interrupted = new Promise<never>((_, reject) => { rejectRun = reject; });
+    const interrupt = (reason: unknown) => {
+      if (toolsController.signal.aborted) return;
+      rejectRun(reason);
+      toolsController.abort(reason);
+      void activeSession?.abort?.().catch(() => {});
+    };
+
+    const clearTimers = () => {
+      if (activeHandle) clearTimeout(activeHandle);
+      if (humanHandle) clearTimeout(humanHandle);
+      activeHandle = undefined;
+      humanHandle = undefined;
+    };
+    const startActiveTimer = () => {
+      if (activeHandle || activeTimedOut || humanTimedOut) return;
+      activeStartedAt = Date.now();
+      activeHandle = setTimeout(() => {
+        activeTimedOut = true;
+        interrupt(new Error("Timeout"));
+      }, Math.max(1, remainingActiveMs));
+    };
+    const pauseActiveForHuman = () => {
+      if (activeHandle) {
+        clearTimeout(activeHandle);
+        activeHandle = undefined;
+      }
+      if (activeStartedAt !== undefined) {
+        remainingActiveMs = Math.max(0, remainingActiveMs - (Date.now() - activeStartedAt));
+        activeStartedAt = undefined;
+      }
+      if (!humanHandle && !activeTimedOut && !humanTimedOut) {
+        humanStartedAt = Date.now();
+        humanHandle = setTimeout(() => {
+          humanTimedOut = true;
+          inputFailure = "failed";
+          interrupt(new Error("Timeout"));
+        }, Math.max(1, remainingHumanMs));
+      }
+    };
+    const resumeActiveAfterHuman = () => {
+      if (humanHandle) {
+        clearTimeout(humanHandle);
+        humanHandle = undefined;
+      }
+      if (humanStartedAt !== undefined) {
+        remainingHumanMs = Math.max(0, remainingHumanMs - (Date.now() - humanStartedAt));
+        humanStartedAt = undefined;
+      }
+      if (!activeTimedOut && !humanTimedOut) {
+        startActiveTimer();
+      }
+    };
+
+    const wrappedUserInput = request.askUser && request.onUserInputRequest
+      ? async (userReq: Parameters<NonNullable<StageRunRequest["onUserInputRequest"]>>[0]) => {
+          const signal = toolsController.signal;
+          signal.throwIfAborted();
+          if (++waiting === 1) pauseActiveForHuman();
+          try {
+            const answer = await Promise.race([
+              request.onUserInputRequest!({
+                ...userReq, signal, question: redact(userReq.question),
+                ...(userReq.choices ? { choices: userReq.choices.map(redact) } : {}),
+              }),
+              interrupted,
+            ]);
+            signal.throwIfAborted();
+            if (answer.cancelled) {
+              inputFailure = "cancelled";
+              throw new Error("Pergunta ao usuário cancelada.");
+            }
+            return answer;
+          } catch (error) {
+            if (!signal.aborted) {
+              inputFailure ??= "failed";
+              interrupt(error);
+            }
+            throw error;
+          } finally {
+            if (--waiting === 0 && !signal.aborted) resumeActiveAfterHuman();
+          }
+        }
+      : request.onUserInputRequest;
+
     const sessionOptions = buildCopilotSessionOptions({
       ...request,
+      onUserInputRequest: wrappedUserInput,
       signal: combineAbortSignals(request.signal, toolsController.signal),
     }, {
       defaultModel: this.options.defaultModel,
@@ -412,10 +620,41 @@ export class CopilotSdkRuntime implements AgentRuntime {
     const values = [...secrets].sort((a, b) => b.length - a.length);
     const redact = (message: string) =>
       values.reduce((text, secret) => text.replaceAll(secret, "[oculto]"), message);
-    const session = await client.createSession(sessionOptions).catch((error: unknown) => {
-      if (!values.length) throw error;
-      throw new Error(redact(error instanceof Error ? error.message : String(error)));
-    });
+    let activeSession: Awaited<ReturnType<CopilotClient["createSession"]>> | undefined;
+    let sessionMode: StageRunResponse["sessionMode"] = "fresh";
+    let sessionFallbackReason: string | undefined;
+
+    if (request.resumeSessionId && !request.readOnlyStrict && typeof client.resumeSession === "function") {
+      try {
+        const {
+          sessionId: _omitId,
+          name: _omitName,
+          cloud: _omitCloud,
+          filesystem: _omitFs,
+          instructions: _omitInst,
+          ...baseOptions
+        } = sessionOptions;
+        const resumeOptions: ResumeSessionOptions = {
+          ...baseOptions,
+          continuePendingWork: false,
+        };
+        activeSession = await client.resumeSession(request.resumeSessionId, resumeOptions);
+        sessionMode = "resumed";
+      } catch (resumeErr: unknown) {
+        sessionMode = "resumed_fallback";
+        const rawReason = resumeErr instanceof Error ? resumeErr.message : String(resumeErr);
+        sessionFallbackReason = redact(rawReason).replaceAll(request.resumeSessionId, "[sessão]");
+      }
+    }
+
+    if (!activeSession) request.signal?.throwIfAborted();
+    const session =
+      activeSession ??
+      (await client.createSession(sessionOptions).catch((error: unknown) => {
+        if (!values.length) throw error;
+        throw new Error(redact(error instanceof Error ? error.message : String(error)));
+      }));
+    activeSession = session;
     const invokedSkills = new Set<string>(request.requiredSkills.map((s) => s.metadata.name));
     const toolStarts = new Map<string, { name: string; startedAtMs: number }>();
     const seenUsageIds = new Set<string>();
@@ -423,6 +662,7 @@ export class CopilotSdkRuntime implements AgentRuntime {
     let sessionError: string | undefined;
 
     const onEvent = (event: SessionEvent) => {
+      if (toolsController.signal.aborted) return;
       const now = event.timestamp || new Date().toISOString();
       switch (event.type) {
         case "assistant.message_delta": {
@@ -450,7 +690,7 @@ export class CopilotSdkRuntime implements AgentRuntime {
           break;
         }
         case "tool.execution_start": {
-          const args = sanitizeToolArgs(event.data.arguments);
+          const args = event.data.toolName === "ask_user" ? undefined : sanitizeToolArgs(event.data.arguments);
           toolStarts.set(event.data.toolCallId, {
             name: event.data.toolName,
             startedAtMs: Date.now(),
@@ -480,7 +720,7 @@ export class CopilotSdkRuntime implements AgentRuntime {
             path: e.path,
           }));
           const toolError = event.data.error?.message ? redact(event.data.error.message) : undefined;
-          const rawDetailed =
+          const rawDetailed = started?.name === "ask_user" ? undefined :
             event.data.result?.detailedContent ??
             event.data.result?.content ??
             toolError;
@@ -490,7 +730,7 @@ export class CopilotSdkRuntime implements AgentRuntime {
               : undefined;
           const resultSummary = summarizeToolResult(
             event.data.success,
-            event.data.result?.content ? redact(event.data.result.content) : undefined,
+            started?.name !== "ask_user" && event.data.result?.content ? redact(event.data.result.content) : undefined,
             fileEdits,
             toolError,
           );
@@ -624,56 +864,86 @@ export class CopilotSdkRuntime implements AgentRuntime {
       }
     };
 
-    const timeoutMs = request.timeoutMs ?? this.options.stageTimeoutMs ?? stageTimeout();
+    const timeoutMs = activeTimeoutMs;
+    const sdkTimeoutMs = request.askUser && request.onUserInputRequest
+      ? Math.min(2_147_483_647, activeTimeoutMs + humanWaitBudgetMs)
+      : activeTimeoutMs;
     let unsubscribe: (() => void) | undefined;
-    const abort = () => { void session.abort().catch(() => {}); };
+    const abort = () => interrupt(request.signal?.reason);
     request.signal?.addEventListener("abort", abort, { once: true });
+    let result: StageRunResponse;
+    let sessionDetached = false;
     try {
       unsubscribe = session.on(onEvent);
       request.signal?.throwIfAborted();
-      const response = await session.sendAndWait({ prompt: request.prompt }, timeoutMs);
+      if (request.askUser && request.onUserInputRequest) {
+        startActiveTimer();
+      }
+      const response = await Promise.race([
+        interrupted,
+        session.sendAndWait({ prompt: request.prompt }, sdkTimeoutMs),
+      ]);
+      if (waiting) {
+        inputFailure = "failed";
+        throw new Error("Sessão encerrada durante ask_user.");
+      }
+      toolsController.signal.throwIfAborted();
       const finalContent = response?.data.content ?? streamedOutput;
 
       if (sessionError || !finalContent.trim()) {
-        return {
+        result = {
           status: "failed",
           output: finalContent,
           invokedSkills: Array.from(invokedSkills),
           error: sessionError ?? "O agente não retornou uma resposta.",
         };
+      } else {
+        const explicitFail = !request.verdictSpec && extractLegacyStatus(finalContent) === "FAIL";
+        result = {
+          status: explicitFail ? "failed" : "passed",
+          output: finalContent,
+          invokedSkills: Array.from(invokedSkills),
+          error: explicitFail ? "O agente informou falha na etapa (STATUS: FAIL)" : undefined,
+        };
       }
-
-      const explicitFail = /\bSTATUS:\s*FAIL\b/i.test(finalContent);
-      return {
-        status: explicitFail ? "failed" : "passed",
-        output: finalContent,
-        invokedSkills: Array.from(invokedSkills),
-        error: explicitFail ? "O agente informou falha na etapa (STATUS: FAIL)" : undefined,
-      };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      const timedOut = /timeout|timed out/i.test(message);
-      if (timedOut) {
-        toolsController.abort();
-        await session.abort?.().catch(() => {});
-      }
-      return {
+      const timedOut = activeTimedOut || humanTimedOut || (!inputFailure && /timeout|timed out/i.test(message));
+      if (timedOut || waiting) interrupt(err);
+      result = {
         status: "failed",
         output: streamedOutput,
         invokedSkills: Array.from(invokedSkills),
-        error: timedOut
-          ? `Tempo limite de ${timeoutMs} ms excedido na etapa "${request.stageId}". Ajuste DEVX_STAGE_TIMEOUT_MS.`
-          : redact(message),
+        ...(inputFailure ? { userInputFailure: inputFailure } : {}),
+        error: humanTimedOut
+          ? `Tempo limite de espera por resposta humana (${humanWaitBudgetMs} ms) excedido na etapa "${request.stageId}".`
+          : timedOut
+            ? `Tempo limite de ${timeoutMs} ms excedido na etapa "${request.stageId}". Ajuste DEVX_STAGE_TIMEOUT_MS.`
+            : redact(message),
       };
     } finally {
+      clearTimers();
+      if (waiting) interrupt(new Error("Sessão encerrada."));
       toolsController.abort();
       request.signal?.removeEventListener("abort", abort);
       try {
         unsubscribe?.();
       } finally {
-        await session.disconnect().catch(() => {});
+        try {
+          await session.disconnect();
+          sessionDetached = true;
+        } catch {
+          sessionDetached = false;
+        }
       }
     }
+    return {
+      ...result,
+      sdkSessionId: session.sessionId,
+      sessionMode,
+      ...(sessionFallbackReason ? { sessionFallbackReason } : {}),
+      sessionDetached,
+    };
   }
 
   async stop(): Promise<void> {

@@ -7,31 +7,16 @@ A fonte local foi tratada como dados; nenhum script dela foi executado.
 ## Uso e decisões
 
 Requer Node.js 22+ e devx com o built-in verify-and-test. Instale esta pasta com
-`devx workflow add /caminho/absoluto/superpowers-devx` e execute no projeto alvo:
+`devx workflow add /caminho/absoluto/examples/superpowers` e execute no projeto alvo:
 `devx run "Descreva a mudança" -w superpowers-devx`.
 Para atualizar a instalação após editar a origem: `devx workflow update superpowers-devx`.
 Não há roteamento automático, serviços remotos ou configuração privada obrigatória.
 Escolha/crie o worktree e entre nele ANTES de iniciar a execução: o cwd permanece
 fixo. Scripts são localizados no pacote e executados no projeto alvo.
 
-Desenhar → revisar-desenho (opcional) → planejar → implementar → verificar
-(sub-workflow) → revisar → entregar. A revisão opcional custa uma chamada e
-pode ser ativada com `--run-optional revisar-desenho` ou pulada com
-`--skip-optional revisar-desenho`; padrão skip. Gates aprovam desenho, plano,
-revisão e entrega, além da revisão opcional quando ativada.
+Desenhar (`ask_user`) → revisar-desenho (opcional, `[stages.on]`) → aprovar-desenho (candidato gerado por script) → planejar (`on_fail = desenhar`) → capturar-baseline (`script`) → implementar (`reuse_session`) → verificar (sub-workflow) → coletar-diff (`script` pós-testes) → revisar (`[stages.on]`: `pass`/`fix`/`decidir` com `gate_allow_skip = false`) → entregar. A revisão opcional pode ser ativada com `--run-optional revisar-desenho` ou pulada com `--skip-optional revisar-desenho`; padrão `skip`.
 
-Perguntas devem ser respondidas REJEITANDO o desenho com o texto das respostas.
-Aprovar não transmite respostas; capture só é publicado após aprovação.
-A rejeição entrega ao destino somente o feedback escrito pelo humano; inclua
-nele respostas, achados e trechos necessários. O motor não copia automaticamente
-o rascunho rejeitado. Capture pode existir como candidato em disco antes do gate,
-mas ainda não está publicado no mapa artifacts nem em eventos artifact.saved.
-Uma versão previamente aprovada
-pode continuar em artifacts; não a trate como o novo rascunho rejeitado.
-Hooks bloqueiam planejamento com decisões abertas e entrega com FAIL/sem PASS,
-lendo conteúdo inline ou artifactPaths relativos ao cwd com confinamento real.
-Em headless -y os gates são aceitos automaticamente; use apenas com decisões
-previamente resolvidas. O hook conserva as verificações bloqueantes.
+Dúvidas do desenho são resolvidas diretamente na mesma sessão via `ask_user` (persistidas em `{{user_inputs}}`), sem gastar tentativas de erro. Em `revisar`, bloqueantes objetivos (`VERDICT: fix`) voltam automaticamente para `implementar` (que tenta retomar sua sessão preservando progresso e a baseline inicial), enquanto dilemas (`VERDICT: decidir`) abrem um gate humano obrigatório (`gate_allow_skip = false`). O diff rastreado da árvore atual com inventário de arquivos novos e alterações do tester é coletado por `scripts/coletar-diff.mjs` e entregue ao revisor somente leitura. Hooks bloqueiam planejamento com decisões abertas e entrega sem `STATUS: PASS` nos testes ou com `VERDICT: fix` na revisão.
 
 ## Inventário e perímetro
 
@@ -61,23 +46,13 @@ usa o caminho executing-plans e não reproduz todo o harness nem a variante cara
 
 ## Custo e adaptações
 
-7 etapas na raiz, 1 opcional e 1 contêiner de sub-workflow; o filho tem 1 agente.
-Sem opcionais: 6 etapas raiz + 1 filha = 7 execuções e 6 chamadas LLM.
-Com opcionais: 7 raiz + 1 filha = 8 execuções e 7 chamadas LLM.
-Duas execuções de hook por percurso; zero chamadas LLM para cola ou consolidação.
-Contagens excluem novas tentativas e chamadas internas de ferramentas/runtime.
-Apenas implementation entra inline junto com referências por caminho na revisão;
-artefatos extensos não são duplicados inline. Agentes e skills genéricos são built-ins.
+O desenho é um rascunho até a aprovação após a revisão opcional. Rejeite com orientações para voltar ao desenho. Só a versão aprovada segue como `spec`. A rota Native é fixa. A integração e a limpeza ficam para decisão posterior.
 
-Há até duas tentativas por etapa; uma devolução da revisão repete implementação,
-verificação e revisão (+4 execuções contando o contêiner, +3 chamadas LLM).
-O limite padrão do motor é 20 execuções totais: vários retornos combinados podem
-esgotá-lo. Para trabalho muito longo, divida em execuções por entrega testável.
-A fonte prefere uma única correção sem nova revisão; esta adaptação usa um retorno
-limitado e explícito do gate nativo para comprovar novamente o resultado.
-O pacote prepara integração posterior e não faz push/merge/limpeza automaticamente.
-A revisão opcional pode voltar ao desenho; sua saída rejeitada também é transacional.
-Registros operacionais em disco não são publicados transacionalmente como capture.
+São 9 etapas raiz por padrão e 10 com revisão do desenho. Com o tester filho, o percurso custa 10 ou 11 dos 20 passos. Cada volta por `fix` custa mais 5 passos. Sem outros retornos cabem duas voltas no padrão e uma com revisão do desenho.
+
+### Evidência e limites
+
+O script compara o commit inicial com a árvore atual, mesmo sem novos commits. Inclui o efeito líquido de alterações preparadas e locais, lista arquivos não rastreados para leitura e sinaliza cortes por tamanho. Arquivos alterados antes da execução podem aparecer no diff. Confira a baseline para atribuir mudanças. O filtro por nome omite o conteúdo de `.devx/`, arquivos de ambiente e padrões sensíveis comuns. Nomes omitidos podem aparecer no inventário. Não há detecção de segredos embutidos em arquivos comuns. Sem Git ou com material truncado, registre a limitação e confira os arquivos necessários antes de aprovar. O mock simula scripts e hooks.
 
 ## Limites da validação
 

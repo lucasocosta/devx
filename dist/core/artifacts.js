@@ -1,4 +1,4 @@
-import { constants, lstat, mkdir, open } from "node:fs/promises";
+import { constants, lstat, mkdir, open, unlink } from "node:fs/promises";
 import path from "node:path";
 /**
  * Generates a safe, readable kebab-case slug from a natural-language task.
@@ -113,6 +113,43 @@ export async function writeWorkspaceArtifact(absolutePath, workingDirectory, con
     }
     finally {
         await file.close();
+    }
+}
+/** Verifica todos os destinos antes da primeira escrita e desfaz o lote em caso de erro. */
+export async function publishParallelArtifacts(outputs, cwd, signal) {
+    const files = [];
+    for (const { absolutePath, content } of outputs) {
+        if (!absolutePath)
+            continue;
+        if (outputs.some(other => other.absolutePath?.startsWith(absolutePath + path.sep))) {
+            throw new Error(`Saídas paralelas incompatíveis em "${absolutePath}".`);
+        }
+        const previous = await readArtifactFileIfExists(absolutePath, cwd);
+        files.push({ absolutePath, previous, content });
+    }
+    const written = [];
+    try {
+        for (const file of files) {
+            signal?.throwIfAborted();
+            written.push(file);
+            await writeWorkspaceArtifact(file.absolutePath, cwd, file.content);
+        }
+        signal?.throwIfAborted();
+    }
+    catch (error) {
+        const rollback = await Promise.allSettled(written.map(async ({ absolutePath, previous }) => {
+            const current = await readArtifactFileIfExists(absolutePath, cwd);
+            if (current === previous)
+                return;
+            if (previous === undefined)
+                await unlink(absolutePath);
+            else
+                await writeWorkspaceArtifact(absolutePath, cwd, previous);
+        }));
+        const failures = rollback.filter(result => result.status === "rejected");
+        if (failures.length)
+            throw new AggregateError([error, ...failures.map(r => r.reason)], "Falha ao restaurar saídas paralelas.");
+        throw error;
     }
 }
 export async function assertRegularFileUnderRoot(rootDir, targetPath, label = "script") {

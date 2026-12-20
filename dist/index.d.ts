@@ -11,6 +11,8 @@ import { type ScriptExecutor } from "./core/script-executor.js";
 import type { ExecutionSandbox } from "./sandbox/sandbox.js";
 import type { IntegrationProvider } from "./integrations/provider.js";
 export * from "./core/types.js";
+export * from "./core/verdict.js";
+export * from "./core/for-each.js";
 export * from "./core/artifacts.js";
 export * from "./core/script-executor.js";
 export * from "./core/usage.js";

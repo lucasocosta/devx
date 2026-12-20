@@ -1,16 +1,21 @@
 ---
 name: entrega-revisao
-description: Revisão por evidência de caminhos, regressões, alegações e lacunas de verificação.
+description: Revisão em lentes paralelas (cego + cobertura) e triagem por causa com roteamento explícito.
 tags: [revisao, retrospectiva]
 allowed-tools: [view, grep, glob]
 ---
 
-# Revisão por evidências
+# Revisão por evidências e triagem por causa
 
-Atue somente em leitura. Leia diff real, arquivos novos e código chamado. Primeiro trace ramos alcançáveis e suas fronteiras; só depois compare alegações do plano ao código, para reduzir viés. Confira comportamento removido que não foi restabelecido ou explicitamente aposentado. Não invente achados para preencher listas.
+Atue somente em leitura. A revisão acontece em duas lentes independentes (`lente-cega` sem acesso ao plano e `lente-cobertura` com plano, diff e testes) seguidas de `revisar` (triagem).
 
-Para lacunas de teste, nomeie comportamento alterado e consumidor, leia testes e suas asserções, pesquise símbolos/importações antes de afirmar ausência, e demonstre regressão específica que nenhum teste executado detectaria. Prompts/documentos estáticos não pedem testes que apenas repetem texto. Evidência indisponível não é revisão limpa.
+- **Lente cega**: leia apenas `diff_evidencia` e o código tocado/chamado. Trace ramos alcançáveis, fronteiras, erros e regressões sem viés do plano.
+- **Lente de cobertura**: compare `plan`, `diff_evidencia` e `test_report`, demonstrando regressões concretas ou lacunas reais de cobertura sem inventar achados.
+- **Triagem (`revisar`)**: classifique cada achado (`high`, `medium`, `low`, `false`, `maybe-false`), agrupe por causa raiz e encerre com uma linha isolada `VERDICT: <causa>`:
+  - `pass`: critérios comprovados e nenhuma falha essencial aberta (story marcada como `built`);
+  - `patch`: correção mínima demonstrada devolvida ao implementador (que tenta retomar sua sessão preservando `KEEP`);
+  - `bad_plan`: falha de planejamento/contrato devolvida para replanejar;
+  - `intent_gap`: ambiguidade de intenção que abre gate humano obrigatório;
+  - `defer`: apenas dívida preexistente comprovadamente alheia com dono e prova, exigindo aceite humano obrigatório.
 
-Registre cada achado com localização, gatilho, consequência e evidência; atribua high, medium, low, false ou maybe-false e então agrupe causas comuns. intent_gap pede decisão humana; bad_plan pede replanejamento; patch é correção mínima demonstrada; defer propõe dívida preexistente/fora do intento com dono e prova. Uma pendência causada pela entrega não desaparece como defer. Não reverta código nem altere o plano durante revisão. O motor encaminha falhas/rejeições à implementação; mudança de intenção exige nova execução e aprovação de plano.
-
-STATUS: PASS exige critérios comprovados e nenhuma falha essencial aberta; aprovação humana não troca FAIL por PASS. A retrospectiva propõe ações e ADRs, não altera tickets ou código. Sem evidência de todas as stories, nunca aceite um epic inteiro. Story/epic inacabado é rejected; accepted-with-open-items só vale com critérios cumpridos e achados toleráveis explicitamente acompanhados. Diferencie ausência de prova de prova de não execução. Registre efeito de ações anteriores, verificação de comportamento e motivos do veredito.
+Na retrospectiva, proponha ações com dono e ADRs sem alterar código ou governança. Sem evidência de todas as stories, nunca aceite um epic inteiro.

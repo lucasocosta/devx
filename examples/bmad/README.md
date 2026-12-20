@@ -1,13 +1,13 @@
 # Entrega Adaptativa
 
-Adaptação independente dos conceitos de entrega do BMAD-METHOD v7 para devx, sem vínculo ou endosso de BMad Code, LLC. A pasta solicitada é `bmad-devx`; o ID instalável e nome próprios são `entrega-adaptativa` e Entrega Adaptativa. BMad e BMAD-METHOD são marcas de BMad Code, LLC. Código e textos adaptados sob MIT; créditos e aviso em LICENSE.
+Adaptação independente dos conceitos de entrega do BMAD-METHOD v7 para devx, sem vínculo ou endosso de BMad Code, LLC. O ID instalável e o nome são `entrega-adaptativa` e Entrega Adaptativa. BMad e BMAD-METHOD são marcas de BMad Code, LLC. Código e textos adaptados sob MIT; créditos e aviso em LICENSE.
 
 ## Uso
 
 Requer Node.js 22+ e devx com agentes/skills built-in. Instale o diretório inteiro a partir de qualquer cwd:
 
 ```sh
-devx workflow add /caminho/absoluto/bmad-devx
+devx workflow add /caminho/absoluto/examples/bmad
 cd /caminho/do/projeto
 devx run "Implemente a story descrita em docs/story.md" -w entrega-adaptativa
 ```
@@ -38,16 +38,20 @@ Núcleo convertido: docs/start/how-bmad-works.md e orientações de Plan/Build/F
 
 Fora de escopo: instaladores, módulos core-tools/toolsmith/founder/creative e extensões externas TEA/GDS/Loop; protocolos do renderizador, menus, slash commands, trackers/MCP, ticket tree mutável e scripts Python, memlog em disco, publicação remota, commits automáticos, retomada por frontmatter legado, rota oneshot sem gates e loops autônomos. A hierarquia programa/iniciativa/epic é contexto para selecionar a story, não execução automática de todo o portfólio. Esta conversão implementa um recorte de entrega; não é uma reprodução de todas as capacidades da fonte.
 
-## Contratos, decisões e custo
+## Contratos, decisões e custo (v2.0.0)
 
-São oito etapas na raiz: descobrir, ux, arquitetura, planejar, implementar, verificar, revisar, retrospectiva. Quatro opcionais têm default skip: descobrir, ux, arquitetura, retrospectiva. Rota padrão: quatro etapas da raiz, mais uma etapa tester do filho = cinco execuções do motor e quatro chamadas de agente. Com todas as opcionais: oito da raiz mais tester = nove execuções e oito chamadas de agente. Hooks não fazem chamadas LLM. Sem agentes privados, stages de cola ou duplicação inline do plano; documentos extensos entram por caminho. Não há stack obrigatória nem roteamento automático.
+São onze etapas na raiz: `descobrir` (opc., `ask_user`), `ux` (opc., `ask_user`), `arquitetura` (opc., `ask_user`), `capturar-baseline` (`script`), `planejar` (`ask_user`), `implementar` (`reuse_session`), `verificar` (`verify-and-test`), `coletar-diff` (`script` pós-testes), `lentes-revisao` (`kind = "parallel"` com `lente-cega` isolada apenas no diff + `lente-cobertura` com plano/diff/testes), `revisar` (triagem por causa via `[stages.on]`: `pass`, `patch`, `bad_plan`, `intent_gap`, `defer` com `gate_allow_skip = false`) e `retrospectiva` (opc.).
 
-Gates apenas nas análises opcionais, plano, revisão e retrospectiva. Para responder perguntas de um rascunho, REJEITE com as respostas: approve não transmite texto. O destino usa feedback, porque capture rejeitado ainda não foi publicado em artifacts. No plano, escreva PRONTO: SIM / PENDENCIAS: 0 somente sem lacunas; qualquer outra combinação bloqueia o hook antes de implementar, mesmo após aprovação genérica. O hook não prova semanticamente a veracidade do texto: a revisão humana e independente continua necessária.
+Dúvidas de produto/UX/arquitetura/plano são respondidas via `ask_user` na própria sessão (disponíveis em `{{user_inputs}}`). A baseline do repositório é gravada fora do loop de implementação e o diff real pós-testes é gerado por `scripts/coletar-diff.mjs` para as duas lentes paralelas somente leitura. A triagem publica achados e roteia de verdade por causa: `patch` retorna ao implementador (que tenta retomar sua sessão), `bad_plan` volta ao planejamento, e `intent_gap`/`defer` abrem gate humano obrigatório (`gate_allow_skip = false`). O hook `scripts/checar-contrato.mjs` bloqueia implementação sem `PRONTO: SIM` / `PENDENCIAS: 0` e confere o veredito de triagem.
 
-O hook resolve entradas path pelo artifactPaths sob cwd, rejeita traversal e caminhos externos, e aceita conteúdo inline quando fornecido. Revisão só passa com STATUS: PASS terminal e sem linha STATUS: FAIL. Falha da implementação retorna ao planejamento; falha da verificação/revisão e rejeição da revisão voltam à implementação. Mudança de intenção após o plano exige nova execução com plano revisto. Cada etapa da raiz tem no máximo três tentativas; o filho tester tem uma por chamada. O teto global padrão de 20 execuções prevalece: nove no caminho amplo deixam onze para correções; o ciclo implementar/verificar/tester/revisar custa quatro. Ao esgotar tentativas, pare com diagnóstico e retome em nova execução; não aumente silenciosamente o orçamento.
+O retorno por veredito preserva a triagem e invalida as saídas desde o destino. Registre progresso e KEEP na triagem e confira o histórico de implementation.md em disco antes de gerar novas notas. Uma story termina como built, nunca altera done automaticamente. A retrospectiva publica um relatório; sua aprovação não muda verdict rejected nem fecha tickets. Commit, push, publicação e governança permanecem ações posteriores da pessoa.
 
-As capturas são imutáveis por tentativa; novas notas registram delta/progresso e mantêm decisões anteriores pertinentes. Uma story termina como built, nunca altera done automaticamente. A retrospectiva publica um relatório; sua aprovação não muda verdict rejected nem fecha tickets. Commit, push, publicação e governança permanecem ações posteriores da pessoa.
+### Orçamento de 20 passos
 
-## Arquivos e validação
+O padrão custa 10 passos e o percurso amplo custa 14. A conta inclui o contêiner de testes e seu filho, o paralelo e suas duas lentes. Uma volta por `patch` custa 8 passos e por `bad_plan` custa 9. Para reservar uma correção, execute até duas opcionais para patch ou uma para replanejamento. A rota com todas as opcionais exige 22 ou 23 passos se houver retorno. Use a API com `maxTotalSteps` suficiente nesse caso ou separe a retrospectiva e análises dispensáveis. Novas falhas também consomem passos. O pacote limita a triagem a duas tentativas.
 
-O pacote contém apenas workflow.toml, três skills privadas, um hook portátil, README.md e LICENSE. Não inclui relatórios, logs, testes temporários, symlinks, dependências instaladas ou caminhos locais de desenvolvimento. Consulte os relatórios externos `bmad-VALIDATION.md` e `bmad-FEEDBACK.md` junto à pasta do pacote para resultados exatos, limitações do mock e testes de contrato reais.
+A lente cega recebe apenas o diff como artefato, sem pedido ou plano no corpo do prompt. O contexto de projeto e o sistema de arquivos continuam compartilhados. O isolamento de leitura depende também das instruções do papel.
+
+### Evidência e limites
+
+O script compara o commit inicial com a árvore atual, mesmo sem novos commits. Inclui o efeito líquido de alterações preparadas e locais, lista arquivos não rastreados para leitura e sinaliza cortes por tamanho. Arquivos alterados antes da execução podem aparecer no diff. Confira a baseline para atribuir mudanças. O filtro por nome omite o conteúdo de `.devx/`, arquivos de ambiente e padrões sensíveis comuns. Nomes omitidos podem aparecer no inventário. Não há detecção de segredos embutidos em arquivos comuns. Sem Git ou com material truncado, registre a limitação e confira os arquivos necessários antes de aprovar. O mock simula scripts e hooks.

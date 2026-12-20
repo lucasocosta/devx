@@ -12,7 +12,7 @@ export interface RecordedStageInteraction {
     response: StageRunResponse;
 }
 export interface CassetteFile {
-    version: 1 | 2;
+    version: 1 | 2 | 3;
     recordedAt: string;
     interactions: RecordedStageInteraction[];
 }
@@ -34,6 +34,7 @@ export declare class RecordReplayRuntime implements AgentRuntime {
     private readonly cassettePath;
     private readonly innerRuntime?;
     private recordedInteractions;
+    private inFlightRecordKeys;
     private replayMap;
     private loaded;
     private replayVersion?;

@@ -1,0 +1,916 @@
+import { spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  LocalScriptExecutor,
+  buildResumePlan,
+  MockAgentRuntime,
+  RecordReplayRuntime,
+  SessionStore,
+  WorkflowStore,
+  createHarness,
+  formatSessionDetailCli,
+} from "../../src/index.js";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    await rm(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+async function installWorkflow(homeDir: string, id: string, toml: string, scripts?: Record<string, string>) {
+  const pkgDir = path.join(homeDir, `pkg-${id}`);
+  await mkdir(pkgDir, { recursive: true });
+  await writeFile(path.join(pkgDir, "workflow.toml"), toml, "utf8");
+  if (scripts) {
+    await mkdir(path.join(pkgDir, "scripts"), { recursive: true });
+    for (const [name, content] of Object.entries(scripts)) {
+      await writeFile(path.join(pkgDir, "scripts", name), content, "utf8");
+    }
+  }
+  const store = new WorkflowStore({ homeDir });
+  await store.add(pkgDir);
+}
+
+describe("P0.1 e P0.2: Integração no WorkflowEngine", () => {
+  it("roteia por causa via [stages.on], preserva achados publicados, abre gate em intent_gap e bloqueia skip em gate_allow_skip=false", async () => {
+    const homeDir = await makeTempDir("devx-p01-home-");
+    const workingDirectory = await makeTempDir("devx-p01-work-");
+
+    await installWorkflow(
+      homeDir,
+      "triagem-bmad",
+      `
+id = "triagem-bmad"
+name = "Triagem por Veredito"
+description = "Roteamento condicional estilo BMAD"
+
+[artifacts]
+dir = ".devx/specs/{{run_slug}}"
+
+[[stages]]
+id = "plan"
+title = "Planejar"
+agent = "planner"
+prompt_template = "Planeje {{task}}\\nFeedback: {{feedback}}"
+
+[[stages.outputs]]
+key = "plan"
+path = "{{artifacts_dir}}/plan.md"
+mode = "capture"
+required = true
+
+[[stages]]
+id = "implement"
+title = "Implementar"
+agent = "developer"
+max_attempts = 4
+prompt_template = "Implemente {{task}}\\nFeedback: {{feedback}}"
+
+[[stages.inputs]]
+key = "plan"
+inject = "inline"
+
+[[stages.outputs]]
+key = "implementation"
+path = "{{artifacts_dir}}/implementation.md"
+mode = "capture"
+required = true
+
+[[stages]]
+id = "review"
+title = "Revisar"
+agent = "reviewer"
+gate_allow_skip = false
+max_attempts = 4
+prompt_template = "Revise {{task}}"
+
+[stages.on]
+pass = "next"
+patch = "implement"
+bad_plan = "plan"
+intent_gap = "gate"
+
+[[stages.inputs]]
+key = "implementation"
+inject = "inline"
+
+[[stages.outputs]]
+key = "review"
+path = "{{artifacts_dir}}/review.md"
+mode = "capture"
+required = true
+`,
+    );
+
+    const visited: string[] = [];
+    let reviewCalls = 0;
+    let implementSawPatchFeedback = false;
+    let planSawBadPlanFeedback = false;
+    let gateRequestSeen: { verdict?: { field: string; value: string; target: string }; allowSkip?: boolean } | undefined;
+
+    const runtime = new MockAgentRuntime({
+      scripts: {
+        plan: async (req) => {
+          visited.push(`plan#${req.attempt}`);
+          if (req.prompt.includes("ACHADO_BAD_PLAN")) planSawBadPlanFeedback = true;
+          return { output: "Plano atualizado." };
+        },
+        implement: async (req) => {
+          visited.push(`implement#${req.attempt}`);
+          if (req.prompt.includes("ACHADO_PATCH")) implementSawPatchFeedback = true;
+          return { output: "Implementação aplicada." };
+        },
+        review: async (req) => {
+          reviewCalls += 1;
+          visited.push(`review#${req.attempt}`);
+          if (reviewCalls === 1) {
+            return { output: "Encontrei bug pontual: ACHADO_PATCH.\nVERDICT: patch" };
+          }
+          if (reviewCalls === 2) {
+            return { output: "O plano está errado: ACHADO_BAD_PLAN.\nVERDICT: bad_plan" };
+          }
+          return { output: "Dúvida de intenção exige decisão humana.\nVERDICT: intent_gap" };
+        },
+      },
+    });
+
+    const { engine } = createHarness({ workingDirectory, homeDir, runtime });
+    const state = await engine.run({
+      workingDirectory,
+      task: "Implementar triagem",
+      workflowId: "triagem-bmad",
+      approvalHandler: async (req) => {
+        gateRequestSeen = { verdict: req.verdict, allowSkip: req.allowSkip };
+        return { action: "approve" };
+      },
+    });
+
+    expect(state.status).toBe("completed");
+    expect(visited).toEqual([
+      "plan#1",
+      "implement#1",
+      "review#1",
+      "implement#2",
+      "review#2",
+      "plan#2",
+      "implement#3",
+      "review#3",
+    ]);
+    expect(implementSawPatchFeedback).toBe(true);
+    expect(planSawBadPlanFeedback).toBe(true);
+    expect(gateRequestSeen).toEqual({
+      verdict: { field: "VERDICT", value: "intent_gap", target: "gate" },
+      allowSkip: false,
+    });
+    expect(state.artifacts.review).toContain("VERDICT: intent_gap");
+
+    // Garante que decision.action === "skip" é bloqueado no engine quando gate_allow_skip = false
+    let reviewSkipAttempt = 0;
+    const runtimeSkip = new MockAgentRuntime({
+      scripts: {
+        review: async () => {
+          reviewSkipAttempt += 1;
+          return { output: "Precisa decisão.\nVERDICT: intent_gap" };
+        },
+      },
+    });
+    const harnessSkip = createHarness({ workingDirectory, homeDir, runtime: runtimeSkip });
+    const failedSkip = await harnessSkip.engine.run({
+      workingDirectory,
+      task: "Tentar pular gate obrigatório",
+      workflowId: "triagem-bmad",
+      approvalHandler: async () => ({ action: "skip" }),
+    });
+    expect(failedSkip.status).toBe("failed");
+    expect(reviewSkipAttempt).toBe(1);
+    expect(failedSkip.stageResults.some((r) => r.error?.includes("gate_allow_skip = false"))).toBe(true);
+  });
+
+  it("falha sem publicar quando veredito está ausente, e encerra terminalmente publicando achados em destino fail", async () => {
+    const homeDir = await makeTempDir("devx-p01-fail-home-");
+    const workingDirectory = await makeTempDir("devx-p01-fail-work-");
+
+    await installWorkflow(
+      homeDir,
+      "veredito-terminal",
+      `
+id = "veredito-terminal"
+name = "Veredito Terminal"
+description = "Testa ausência de veredito e destino fail"
+
+[[stages]]
+id = "check"
+title = "Checar"
+agent = "reviewer"
+max_attempts = 1
+prompt_template = "Cheque {{task}}"
+
+[stages.on]
+ok = "next"
+bloqueado = "fail"
+
+[[stages.outputs]]
+key = "relatorio"
+mode = "capture"
+required = true
+`,
+    );
+
+    // 1. Veredito ausente -> falha sem publicar
+    const missingRuntime = new MockAgentRuntime({
+      scripts: { check: { output: "Relatório sem marcador final." } },
+    });
+    const h1 = createHarness({ workingDirectory, homeDir, runtime: missingRuntime });
+    const r1 = await h1.engine.run({
+      workingDirectory,
+      task: "Sem veredito",
+      workflowId: "veredito-terminal",
+    });
+    expect(r1.status).toBe("failed");
+    expect(r1.artifacts.relatorio).toBeUndefined();
+    expect(r1.stageResults[0]?.error).toContain("Veredito ausente");
+
+    // 2. Destino "fail" -> publica os achados e encerra como falha terminal sem retry
+    const failRuntime = new MockAgentRuntime({
+      scripts: { check: { output: "Achado crítico persistido.\nVERDICT: bloqueado" } },
+    });
+    const h2 = createHarness({ workingDirectory, homeDir, runtime: failRuntime });
+    const r2 = await h2.engine.run({
+      workingDirectory,
+      task: "Bloqueado",
+      workflowId: "veredito-terminal",
+    });
+    expect(r2.status).toBe("failed");
+    expect(r2.artifacts.relatorio).toContain("Achado crítico persistido.");
+    expect(r2.stageResults[0]?.verdict).toBe("bloqueado");
+    expect(r2.stageResults[0]?.verdictTarget).toBe("fail");
+  });
+
+  it("executa ask_user na mesma sessão, persiste Q&A no histórico, expõe em {{user_inputs}}/hooks, bloqueia -y e suporta record/replay", async () => {
+    const homeDir = await makeTempDir("devx-p02-home-");
+    const workingDirectory = await makeTempDir("devx-p02-work-");
+
+    await installWorkflow(
+      homeDir,
+      "entrevista-ask-user",
+      `
+id = "entrevista-ask-user"
+name = "Entrevista com ask_user"
+description = "Testa ask_user, histórico, hooks e replay"
+
+[artifacts]
+dir = ".devx/specs/{{run_slug}}"
+
+[[stages]]
+id = "clarify"
+title = "Clarificar"
+agent = "architect"
+ask_user = true
+prompt_template = "Clarifique {{task}}"
+
+[[stages.after]]
+name = "checar-decisoes"
+script = "scripts/check-qa.mjs"
+
+[[stages.outputs]]
+key = "spec"
+path = "{{artifacts_dir}}/spec.md"
+mode = "capture"
+required = true
+
+[[stages]]
+id = "plan"
+title = "Planejar"
+agent = "planner"
+prompt_template = "Planeje considerando:\\n{{user_inputs}}"
+
+[[stages.inputs]]
+key = "spec"
+inject = "inline"
+
+[[stages.outputs]]
+key = "plan"
+path = "{{artifacts_dir}}/plan.md"
+mode = "capture"
+required = true
+`,
+      {
+        "check-qa.mjs": [
+          'import { readFileSync } from "node:fs";',
+          'const data = JSON.parse(readFileSync(0, "utf8"));',
+          'if (!Array.isArray(data.userInputs) || data.userInputs.length !== 1 || data.userInputs[0].answer !== "PostgreSQL") {',
+          '  console.error("userInputs ausente no hook");',
+          '  process.exit(1);',
+          '}',
+          'console.log("QA validado no hook");',
+        ].join("\n"),
+      },
+    );
+
+    const cassettePath = path.join(workingDirectory, "qa-cassette.json");
+    let planPromptReceived = "";
+
+    const innerRuntime = new MockAgentRuntime({
+      scripts: {
+        clarify: {
+          askUser: [
+            {
+              question: "Qual banco de dados prefere?",
+              choices: ["PostgreSQL", "SQLite"],
+              allowFreeform: true,
+            },
+          ],
+          output: "Decisão registrada: {{ask_user_answers}}",
+        },
+        plan: async (req) => {
+          planPromptReceived = req.prompt;
+          return { output: "Plano com base nas decisões humanas." };
+        },
+      },
+    });
+
+    const recordRuntime = new RecordReplayRuntime({
+      mode: "record",
+      cassettePath,
+      innerRuntime,
+    });
+    const sessionStore = new SessionStore({ homeDir });
+    const harness = createHarness({
+      workingDirectory,
+      homeDir,
+      sessionStore,
+      runtime: recordRuntime,
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+
+    let askCalls = 0;
+    const state = await harness.engine.run({
+      workingDirectory,
+      task: "Criar serviço de relatórios",
+      workflowId: "entrevista-ask-user",
+      userInputHandler: async (req) => {
+        askCalls += 1;
+        expect(req.question).toBe("Qual banco de dados prefere?");
+        expect(req.choices).toEqual(["PostgreSQL", "SQLite"]);
+        return { answer: "PostgreSQL", wasFreeform: false };
+      },
+    });
+
+    expect(state.status).toBe("completed");
+    expect(askCalls).toBe(1);
+    expect(state.artifacts.spec).toContain("PostgreSQL");
+    expect(state.userInputs).toHaveLength(1);
+    expect(state.userInputs?.[0]?.answer).toBe("PostgreSQL");
+    expect(planPromptReceived).toContain("Qual banco de dados prefere? -> PostgreSQL");
+
+    // Histórico persistiu a pergunta e formata no CLI
+    const saved = await sessionStore.get(state.runId);
+    expect(saved?.userInputs).toHaveLength(1);
+    expect(saved?.userInputs?.[0]?.answer).toBe("PostgreSQL");
+    const detail = formatSessionDetailCli(saved!);
+    expect(detail).toContain("Perguntas ao usuário (1):");
+    expect(detail).toContain("PostgreSQL");
+
+    // Em -y (sem userInputHandler), chamar ask_user DEVE falhar sem inventar resposta
+    const noInputHarness = createHarness({
+      workingDirectory,
+      homeDir,
+      runtime: innerRuntime,
+    });
+    const autoFail = await noInputHarness.engine.run({
+      workingDirectory,
+      task: "Sem humano",
+      workflowId: "entrevista-ask-user",
+      autoApprove: true,
+    });
+    expect(autoFail.status).toBe("failed");
+    expect(autoFail.stageResults[0]?.error).toContain("ask_user");
+
+    // Replay reproduz sem reabrir prompt de usuário
+    const cassetteJson = JSON.parse(await readFile(cassettePath, "utf8"));
+    expect(cassetteJson.version).toBe(3);
+    expect(cassetteJson.interactions[0].response.userInputs).toEqual(saved?.userInputs);
+    expect(cassetteJson.interactions[0].events.filter((event: { type: string }) => event.type === "user_input.resolved")).toHaveLength(1);
+
+    const replayRuntime = new RecordReplayRuntime({ mode: "replay", cassettePath });
+    let replayAskCalled = false;
+    // Cria um workflow equivalente sem hook after (replay bloqueia scripts locais)
+    await installWorkflow(
+      homeDir,
+      "entrevista-ask-user-replay",
+      `
+id = "entrevista-ask-user-replay"
+name = "Replay"
+description = "Replay"
+[[stages]]
+id = "clarify"
+title = "Clarificar"
+agent = "architect"
+ask_user = true
+prompt_template = "{{task}}"
+[[stages]]
+id = "plan"
+title = "Planejar"
+agent = "planner"
+prompt_template = "{{user_inputs}}"
+`,
+    );
+    // Ajusta o workflowId no cassette para testar replay sem hook local
+    cassetteJson.interactions.forEach((it: { key: string; workflowId: string }) => {
+      it.key = it.key.replace("entrevista-ask-user:", "entrevista-ask-user-replay:");
+      it.workflowId = "entrevista-ask-user-replay";
+    });
+    await writeFile(cassettePath, JSON.stringify(cassetteJson, null, 2), "utf8");
+
+    const replayHarness = createHarness({ workingDirectory, homeDir, runtime: replayRuntime });
+    const replayed = await replayHarness.engine.run({
+      workingDirectory,
+      task: "Criar serviço de relatórios",
+      workflowId: "entrevista-ask-user-replay",
+      userInputHandler: async () => {
+        replayAskCalled = true;
+        return { answer: "SQLite", wasFreeform: false };
+      },
+    });
+    expect(replayed.status).toBe("completed");
+    expect(replayAskCalled).toBe(false);
+    expect(replayed.userInputs?.[0]?.answer).toBe("PostgreSQL");
+  });
+
+  it("suporta [stages.on] em etapa script (real, mock e bloqueio quando stdout truncado) e reavalia veredito + hook after em edição no gate", async () => {
+    const workingDirectory = await makeTempDir("devx-verdict-script-proj-");
+    const homeDir = await makeTempDir("devx-verdict-script-home-");
+
+    // 1) Etapa script com [stages.on]: 1ª execução retorna retry -> volta para fix; 2ª retorna ok -> complete
+    const markerFile = path.join(workingDirectory, ".check-count");
+    await installWorkflow(
+      homeDir,
+      "script-verdict",
+      `
+id = "script-verdict"
+name = "Script com Veredito"
+description = "Testa veredito em script real e mock"
+
+[[stages]]
+id = "fix"
+title = "Ajustar"
+agent = "developer"
+max_attempts = 3
+prompt_template = "Ajuste {{task}}\\nFeedback: {{feedback}}"
+
+[[stages]]
+id = "check"
+title = "Checar"
+kind = "script"
+script = "scripts/check.mjs"
+max_attempts = 3
+
+[stages.on]
+ok = "complete"
+retry = "fix"
+
+[[stages.outputs]]
+key = "check_report"
+path = "{{artifacts_dir}}/check.md"
+mode = "capture"
+required = true
+`,
+      {
+        "check.mjs": `import { existsSync, writeFileSync } from "node:fs";
+const marker = ${JSON.stringify(markerFile)};
+if (!existsSync(marker)) {
+  writeFileSync(marker, "1", "utf8");
+  console.log("Falha encontrada na 1a checagem\\nVERDICT: retry");
+} else {
+  console.log("Tudo limpo\\nVERDICT: ok");
+}
+`,
+      },
+    );
+
+    let fixCalls = 0;
+    const runtime = new MockAgentRuntime({
+      scripts: {
+        fix: async () => {
+          fixCalls += 1;
+          return { output: `Fix #${fixCalls}` };
+        },
+      },
+    });
+    const realScriptHarness = createHarness({
+      workingDirectory,
+      homeDir,
+      runtime,
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const scriptState = await realScriptHarness.engine.run({
+      workingDirectory,
+      task: "Validar script com veredito",
+      workflowId: "script-verdict",
+    });
+    expect(scriptState.status).toBe("completed");
+    expect(fixCalls).toBe(2);
+    expect(scriptState.artifacts.check_report).toContain("VERDICT: ok");
+
+    // 2) Script com stdout truncado (> 256 KiB) NÃO pode ter veredito aceito nem publicar
+    await installWorkflow(
+      homeDir,
+      "script-verdict-trunc",
+      `
+id = "script-verdict-trunc"
+name = "Script Truncado"
+description = "Bloqueia stdout truncado"
+
+[[stages]]
+id = "check"
+title = "Checar"
+kind = "script"
+script = "scripts/check.mjs"
+
+[stages.on]
+ok = "complete"
+
+[[stages.outputs]]
+key = "check_report"
+path = "{{artifacts_dir}}/check.md"
+mode = "capture"
+required = true
+`,
+      {
+        "check.mjs": `process.stdout.write("A".repeat(270 * 1024) + "\\nVERDICT: ok\\n");\n`,
+      },
+    );
+    const truncHarness = createHarness({
+      workingDirectory,
+      homeDir,
+      runtime,
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const truncState = await truncHarness.engine.run({
+      workingDirectory,
+      task: "Stdout truncado",
+      workflowId: "script-verdict-trunc",
+    });
+    expect(truncState.status).toBe("failed");
+    expect(truncState.artifacts.check_report).toBeUndefined();
+    expect(truncState.stageResults.at(-1)?.error).toMatch(/truncad/i);
+
+    // 3) MockScriptExecutor emite veredito padrão válido automaticamente
+    const mockHarness = createHarness({
+      workingDirectory,
+      homeDir,
+      mock: true,
+    });
+    const mockState = await mockHarness.engine.run({
+      workingDirectory,
+      task: "Mock com script veredito",
+      workflowId: "script-verdict",
+    });
+    expect(mockState.status).toBe("completed");
+
+    // 4) Edição no gate reavalia veredito e reexecuta hook after, redirecionando rota
+    const afterLog = path.join(workingDirectory, "after-log.txt");
+    await installWorkflow(
+      homeDir,
+      "edit-reavaliacao",
+      `
+id = "edit-reavaliacao"
+name = "Edição com Reavaliação"
+description = "Reavalia veredito e hook after após edição no gate"
+
+[[stages]]
+id = "draft"
+title = "Rascunho"
+agent = "developer"
+max_attempts = 3
+prompt_template = "Rascunho {{task}}\\nFeedback: {{feedback}}"
+
+[[stages]]
+id = "audit"
+title = "Auditar"
+agent = "reviewer"
+gate = "approval"
+max_attempts = 3
+prompt_template = "Audite {{task}}"
+
+[stages.on]
+pass = "next"
+rework = "draft"
+
+[[stages.after]]
+name = "registrar-veredito"
+script = "scripts/after.mjs"
+
+[[stages.outputs]]
+key = "audit_doc"
+path = "{{artifacts_dir}}/audit.md"
+mode = "capture"
+required = true
+`,
+      {
+        "after.mjs": `import { appendFileSync, readFileSync } from "node:fs";
+const input = JSON.parse(readFileSync(0, "utf8"));
+appendFileSync(${JSON.stringify(afterLog)}, (input.verdict ?? "none") + "->" + (input.verdictTarget ?? "none") + "\\n", "utf8");
+`,
+      },
+    );
+
+    let auditAttempts = 0;
+    let draftAttempts = 0;
+    const editRuntime = new MockAgentRuntime({
+      scripts: {
+        draft: async () => {
+          draftAttempts += 1;
+          return { output: `Draft #${draftAttempts}` };
+        },
+        audit: async () => {
+          auditAttempts += 1;
+          return { output: `Auditoria #${auditAttempts}\nVERDICT: pass` };
+        },
+      },
+    });
+    const editHarness = createHarness({
+      workingDirectory,
+      homeDir,
+      runtime: editRuntime,
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    let gateCount = 0;
+    const editState = await editHarness.engine.run({
+      workingDirectory,
+      task: "Editar veredito no gate",
+      workflowId: "edit-reavaliacao",
+      approvalHandler: async (req) => {
+        gateCount += 1;
+        if (gateCount === 1) {
+          const candidatePath = req.producedArtifacts?.[0]?.path;
+          expect(candidatePath).toBeTruthy();
+          await writeFile(candidatePath!, "Auditoria editada pelo humano.\nVERDICT: rework\n", "utf8");
+        }
+        return { action: "approve" };
+      },
+    });
+    expect(editState.status).toBe("completed");
+    expect(draftAttempts).toBe(2);
+    expect(auditAttempts).toBe(2);
+    const logged = (await readFile(afterLog, "utf8")).trim().split("\n");
+    expect(logged).toEqual(["pass->next", "rework->draft", "pass->next"]);
+  });
+});
+
+const interview = `
+id = "resume-qa"
+name = "Resume"
+description = "Resume"
+[[stages]]
+id = "route"
+title = "Route"
+agent = "planner"
+max_attempts = 1
+prompt_template = "{{task}}"
+[stages.on]
+go = "ask"
+[[stages]]
+id = "unused"
+title = "Unused"
+agent = "developer"
+prompt_template = "{{task}}"
+[[stages]]
+id = "ask"
+title = "Ask"
+agent = "architect"
+prompt_template = "{{task}} {{feedback}} {{user_inputs}}"
+ask_user = true
+gate = "approval"
+gate_allow_skip = false
+artifact_key = "report"
+[[stages]]
+id = "end"
+title = "End"
+agent = "developer"
+prompt_template = "{{task}}"
+`;
+
+it("retoma o salto com feedback e respostas duráveis e impede bypass por -y, artefato e --from-stage", async () => {
+  const homeDir = await makeTempDir("qa-home-");
+  const workingDirectory = await makeTempDir("qa-work-");
+  await installWorkflow(homeDir, "resume-qa", interview);
+  const runtime = new MockAgentRuntime({ scripts: {
+    route: { output: "ACHADO\nVERDICT: go" },
+    "ask#1": { askUser: [{ question: "Texto?" }, { question: "Outro?" }], output: "ok" },
+  } });
+  const { engine, sessionStore } = createHarness({ homeDir, workingDirectory, runtime });
+  let calls = 0;
+  const state = await engine.run({
+    workingDirectory, task: "test", workflowId: "resume-qa",
+    userInputHandler: () => ++calls === 1
+      ? { answer: "\x1b[31mResposta\x1b[0m", wasFreeform: true }
+      : { answer: "", wasFreeform: true, cancelled: true },
+  });
+  expect(state.status).toBe("aborted");
+  expect(calls).toBe(2);
+  expect(state.stageStatuses.unused).toBe("skipped");
+  const saved = (await sessionStore!.get(state.runId))!;
+  await expect(buildResumePlan(saved, { fromStage: "end" })).rejects.toThrow(/obrigatória/);
+  const plan = await buildResumePlan(saved);
+  expect(plan.fromStage).toBe("ask");
+  expect(plan.initialUserInputs?.[0]?.answer).toBe("Resposta");
+  expect(plan.initialFeedback).toContain("ACHADO");
+  const second = new MockAgentRuntime();
+  const resumed = createHarness({ homeDir, workingDirectory, runtime: second });
+  const result = await resumed.engine.run({ ...plan, approvalHandler: () => ({ action: "approve" }) });
+  expect(result.status).toBe("completed");
+  expect(second.calls[0]?.prompt).toContain("Resposta");
+  expect(second.calls[0]?.prompt).toContain("ACHADO");
+  const blocked = await resumed.engine.run({
+    workingDirectory, task: "test", workflowId: "resume-qa", autoApprove: true,
+    initialArtifacts: { report: { content: "preloaded" } },
+  });
+  expect(blocked.status).toBe("failed");
+  expect(blocked.stageResults.at(-1)?.error).toMatch(/gate_allow_skip/);
+});
+
+it("não reutiliza produtos derivados ao voltar e retoma no destino interrompido", async () => {
+  const homeDir = await makeTempDir("back-home-");
+  const workingDirectory = await makeTempDir("back-work-");
+  await installWorkflow(homeDir, "resume-qa", interview.replace("max_attempts = 1", "ask_user = true")
+    .replace('go = "ask"', 'go = "next"').replace('gate = "approval"\ngate_allow_skip = false\nartifact_key = "report"', '[stages.on]\nback = "route"'));
+  const runtime = new MockAgentRuntime({ scripts: {
+    "route#1": { output: "VERDICT: go" },
+    "route#2": { askUser: [{ question: "?" }] },
+    ask: { output: "Problema\nVERDICT: back" },
+  } });
+  const { engine, sessionStore } = createHarness({ homeDir, workingDirectory, runtime });
+  const state = await engine.run({
+    workingDirectory, task: "test", workflowId: "resume-qa",
+    userInputHandler: () => ({ answer: "", wasFreeform: true, cancelled: true }),
+  });
+  expect(state.artifacts.unused).toBeUndefined();
+  expect(state.artifacts.ask).toContain("Problema");
+  const saved = (await sessionStore!.get(state.runId))!;
+  expect(saved.artifactRecords.unused).toBeUndefined();
+  const plan = await buildResumePlan(saved);
+  expect(plan.fromStage).toBe("route");
+  expect(plan.initialFeedback).toContain("Problema");
+  expect(plan.initialArtifacts.ask?.content).toContain("Problema");
+});
+
+it("CLI --headless lê ask_user e gate obrigatório no mesmo stdin e aborta no EOF", async () => {
+  const homeDir = await makeTempDir("cli-qa-");
+  await installWorkflow(homeDir, "resume-qa", interview);
+  const script = `
+    import { runCli } from "./src/cli.ts";
+    import { MockAgentRuntime } from "./src/index.ts";
+    const scripted = new MockAgentRuntime({ scripts: {
+      ask: { askUser: [{ question: "Banco?", choices: ["A", "B"], allowFreeform: false }], output: "Banco={{ask_user_answers}}" }
+    }});
+    MockAgentRuntime.prototype.executeStage = scripted.executeStage.bind(scripted);
+    process.exitCode = await runCli(["run","test","--headless","--mock","--cwd",process.env.HOME,"-w","resume-qa"]);
+  `;
+  const run = (input: string) => spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+    input, encoding: "utf8", env: { ...process.env, HOME: homeDir }, timeout: 12000,
+  });
+  const ok = run("0\n2\ns\na\n");
+  expect(ok.status, ok.stderr + ok.stdout).toBe(0);
+  expect(ok.stdout).toContain("Banco=B");
+  expect(ok.stdout).toContain("não pode ser pulada");
+  const eof = run("");
+  expect(eof.status, eof.stderr + eof.stdout).toBe(1);
+  expect(eof.stdout.match(/Banco\?/g)).toHaveLength(1);
+}, 30000);
+
+it("preserva a aprovação obrigatória do filho com gates=skip e complete encerra apenas o filho", async () => {
+  const homeDir = await makeTempDir("nested-qa-");
+  const workingDirectory = await makeTempDir("nested-qa-work-");
+  await writeFile(path.join(homeDir, "child.toml"), `
+id = "child"
+name = "Child"
+description = "Child"
+[[stages]]
+id = "check"
+title = "Check"
+agent = "reviewer"
+gate = "approval"
+gate_allow_skip = false
+prompt_template = "{{task}}"
+[stages.on]
+ok = "complete"
+[[stages]]
+id = "unused"
+title = "Unused"
+agent = "developer"
+prompt_template = "{{task}}"
+`);
+  await writeFile(path.join(homeDir, "parent.toml"), `
+id = "parent"
+name = "Parent"
+description = "Parent"
+[[stages]]
+id = "nested"
+title = "Nested"
+kind = "workflow"
+workflow = "child"
+gates = "skip"
+[[stages]]
+id = "finish"
+title = "Finish"
+agent = "developer"
+prompt_template = "{{task}}"
+`);
+  const runtime = new MockAgentRuntime({ scripts: { check: { output: "STATUS: FAIL - legado\nVERDICT: ok" } } });
+  const { engine } = createHarness({ homeDir, workflowDirs: [homeDir], workingDirectory, runtime });
+  const gates: string[] = [];
+  const base = { workingDirectory, task: "test", workflowId: "parent" };
+  const state = await engine.run({ ...base, approvalHandler: request => {
+    gates.push(request.stageId);
+    return { action: "approve" };
+  } });
+  expect(state.status).toBe("completed");
+  expect(gates).toEqual(["check"]);
+  expect(runtime.calls.map(req => req.stageId)).toEqual(["check", "finish"]);
+  expect((await engine.run({ ...base, autoApprove: true })).status).toBe("failed");
+  expect(runtime.calls).toHaveLength(3);
+});
+
+it.each(["empty", "invalid", "freeform", "auto", "storage"])("ask_user falha sem retry nem aceite indevido (%s)", async mode => {
+  const homeDir = await makeTempDir("fail-qa-");
+  const workingDirectory = await makeTempDir("fail-qa-work-");
+  await installWorkflow(homeDir, "resume-qa", interview);
+  const runtime = new MockAgentRuntime({ scripts: {
+    ask: { askUser: [{ question: "Escolha", choices: ["A"], allowFreeform: false }], output: "ok" },
+  } });
+  const { engine, sessionStore } = createHarness({ homeDir, workingDirectory, runtime });
+  let calls = 0;
+  if (mode === "storage") {
+    const save = sessionStore!.save.bind(sessionStore!);
+    sessionStore!.save = async record => {
+      if (record.userInputs?.length) throw new Error("disk full");
+      return save(record);
+    };
+  }
+  const state = await engine.run({
+    workflowId: "resume-qa", workingDirectory, task: "test", autoApprove: mode === "auto",
+    approvalHandler: () => ({ action: "approve" }),
+    userInputHandler: () => {
+      ++calls;
+      return { answer: mode === "empty" ? "  " : mode === "invalid" ? "B" : "A", wasFreeform: mode === "freeform" };
+    },
+  });
+  expect(calls).toBe(mode === "auto" ? 0 : 1);
+  expect(state.status).toBe("failed");
+  expect(state.stageResults.at(-1)?.error).toMatch(/ask_user/);
+  expect(state.artifacts.report).toBeUndefined();
+});
+
+it.each([
+  { verdict: "loop", maxTotalSteps: 1, expected: 1 },
+  { verdict: "loop", maxTotalSteps: 8, expected: 2 },
+  { verdict: "stop", maxTotalSteps: 8, expected: 1 },
+  { verdict: "unknown", maxTotalSteps: 8, expected: 2 },
+])("respeita limites de salto e separa falha terminal de on_fail ($verdict, $maxTotalSteps)", async ({ verdict, maxTotalSteps, expected }) => {
+  const homeDir = await makeTempDir("limit-qa-");
+  const workingDirectory = await makeTempDir("limit-work-");
+  await installWorkflow(homeDir, "limits", `
+id = "limits"
+name = "Limits"
+description = "Limits"
+[[stages]]
+id = "review"
+title = "Review"
+agent = "reviewer"
+prompt_template = "{{task}}"
+max_attempts = 2
+on_fail = "recover"
+[stages.on]
+loop = "review"
+stop = "fail"
+[[stages]]
+id = "recover"
+agent = "developer"
+title = "Recover"
+prompt_template = "{{task}}"
+`);
+  const runtime = new MockAgentRuntime({ scripts: { review: { output: `Achados\nVERDICT: ${verdict}` } } });
+  const { engine } = createHarness({ homeDir, workingDirectory, runtime });
+  const state = await engine.run({ workingDirectory, workflowId: "limits", task: "test", maxTotalSteps });
+  expect(runtime.calls).toHaveLength(expected);
+  if (verdict === "unknown") {
+    expect(runtime.calls.at(-1)?.stageId).toBe("recover");
+    expect(state.artifacts.review).toBeUndefined();
+  } else {
+    expect(state.status).toBe("failed");
+    expect(state.artifacts.review).toContain("Achados");
+    expect(runtime.calls.every(req => req.stageId === "review")).toBe(true);
+  }
+});

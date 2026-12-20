@@ -60,6 +60,7 @@ const recordSchema = sessionMetadata.extend({
         id: z.string(), title: z.string(), status: z.string(),
         optional: z.boolean().optional(), optionalDefault: z.enum(["run", "skip"]).optional(),
     })),
+    pendingJump: z.object({ target: z.string(), feedback: z.string(), source: z.string().optional() }).optional(),
     stageRuns: z.array(z.object({
         key: z.string(), stageId: z.string(), stageTitle: z.string(), usage: usageSchema,
         tools: z.array(z.object({ toolName: z.string() })), toolCounts: z.object({ total: z.number(), error: z.number() }),
@@ -85,6 +86,36 @@ const recordSchema = sessionMetadata.extend({
         action: z.enum(["approve", "revise", "skip", "abort"]), feedback: z.string().optional(),
     })),
     interventions: z.array(z.object({ message: z.string() })),
+    userInputs: z.array(z.object({
+        id: z.string(),
+        timestamp: z.string(),
+        workflowId: z.string(),
+        stageId: z.string(),
+        attempt: z.number().int().positive(),
+        callPath: z.string().optional(),
+        question: z.string(),
+        choices: z.array(z.string()).optional(),
+        answer: z.string(),
+        wasFreeform: z.boolean(),
+    })).optional(),
+    forEachCheckpoints: z.record(z.string(), z.object({
+        stageId: z.string(),
+        fingerprint: z.string(),
+        completedItems: z.array(z.object({
+            id: z.string(),
+            title: z.string().optional(),
+            exportsHash: z.string().optional(),
+            exports: z.record(z.string(), z.string()),
+            completedAt: z.string(),
+        })),
+    })).optional(),
+    usageKeys: z.array(z.string()).optional(),
+    reusableSessions: z.record(z.string(), z.object({
+        stageKey: z.string(),
+        sessionId: z.string(),
+        fingerprint: z.string(),
+        updatedAt: z.string(),
+    })).optional(),
 });
 function truncateText(value, maxChars) {
     if (value === undefined)
@@ -218,7 +249,13 @@ export async function buildResumePlan(session, options = {}) {
         throw new Error(`A sessão "${session.runId}" já foi concluída (${statusLabels[session.status]}). Use --from-stage <etapa> se quiser reexecutar a partir de uma etapa específica.`);
     }
     const targetIdx = session.stages.findIndex((s) => s.id === fromStage);
+    const blocked = session.stages.slice(0, targetIdx).find(stage => stage.gateAllowSkip === false && stage.status !== "completed" && stage.status !== "skipped");
+    if (blocked)
+        throw new Error(`A retomada não pode pular a aprovação obrigatória de "${blocked.id}".`);
     const priorStageIds = new Set(session.stages.slice(0, targetIdx).map((s) => s.id));
+    if (session.pendingJump?.target === fromStage && session.pendingJump.source) {
+        priorStageIds.add(session.pendingJump.source);
+    }
     const initialArtifacts = Object.create(null);
     const loadedArtifacts = [];
     const records = session.artifactRecords ?? {};
@@ -258,8 +295,23 @@ export async function buildResumePlan(session, options = {}) {
             continue;
         loadSnapshot(key, content);
     }
+    const eligibleForEach = {};
+    if (session.forEachCheckpoints) {
+        for (const [stageId, checkpoint] of Object.entries(session.forEachCheckpoints)) {
+            if (stageId.split("#")[0] === fromStage && checkpoint.completedItems.length > 0) {
+                eligibleForEach[stageId] = structuredClone(checkpoint);
+            }
+        }
+    }
     return {
         sourceRunId: session.runId,
+        initialUsageKeys: session.usageKeys?.slice(),
+        ...(session.userInputs?.length ? { initialUserInputs: [...session.userInputs] } : {}),
+        ...(Object.keys(eligibleForEach).length > 0 ? { initialForEachCheckpoints: eligibleForEach } : {}),
+        ...(session.reusableSessions && Object.keys(session.reusableSessions).length > 0
+            ? { initialReusableSessions: structuredClone(session.reusableSessions) }
+            : {}),
+        ...(session.pendingJump?.target === fromStage ? { initialFeedback: session.pendingJump.feedback } : {}),
         automaticResume: !options.fromStage,
         workingDirectory: cwd,
         task: session.task,
@@ -297,6 +349,7 @@ export class SessionRecorder {
     seenUsageIds = new Set();
     timelineCounter = 0;
     pendingFlush;
+    checkpointFailed = false;
     dirty = false;
     warned = false;
     constructor(store, meta) {
@@ -321,8 +374,10 @@ export class SessionRecorder {
             this.dirty = false;
             try {
                 await this.store.save(this.buildSnapshot());
+                this.checkpointFailed = false;
             }
             catch (error) {
+                this.checkpointFailed = true;
                 if (!this.warned)
                     console.warn("Não foi possível salvar o histórico da sessão.", error);
                 this.warned = true;
@@ -366,7 +421,7 @@ export class SessionRecorder {
             this.pendingStageSkills.clear();
             this.stageGates.clear();
             this.stageTitles.clear();
-            this.seenUsageIds.clear();
+            this.seenUsageIds = new Set(event.usageKeys);
             this.timelineCounter = 0;
             const runtimeName = event.runtimeName ?? this.defaultRuntimeName;
             const workingDirectory = normalizeWorkingDirectory(event.workingDirectory ?? this.defaultWorkingDirectory);
@@ -378,6 +433,7 @@ export class SessionRecorder {
             this.record = {
                 version: SESSION_RECORD_VERSION,
                 runId: event.runId,
+                ...(event.usageKeys?.length ? { usageKeys: [...event.usageKeys] } : {}),
                 ...(event.resumedFromRunId ? { resumedFromRunId: event.resumedFromRunId } : {}),
                 workingDirectory,
                 task: event.task,
@@ -398,11 +454,20 @@ export class SessionRecorder {
                     title: s.title,
                     agent: s.agent,
                     gate: s.gate,
+                    gateAllowSkip: s.gateAllowSkip,
                     kind: s.kind,
                     ...(s.optional ? { optional: true, optionalDefault: s.optionalDefault } : {}),
                     status: "pending",
                 })),
                 stageRuns: [],
+                ...(event.pendingJump ? { pendingJump: event.pendingJump } : {}),
+                ...(event.userInputs?.length ? { userInputs: [...event.userInputs] } : {}),
+                ...(event.forEachCheckpoints && Object.keys(event.forEachCheckpoints).length > 0
+                    ? { forEachCheckpoints: structuredClone(event.forEachCheckpoints) }
+                    : {}),
+                ...(event.reusableSessions && Object.keys(event.reusableSessions).length > 0
+                    ? { reusableSessions: structuredClone(event.reusableSessions) }
+                    : {}),
                 timeline: [],
                 artifacts: Object.create(null),
                 artifactRecords: Object.create(null),
@@ -719,6 +784,18 @@ export class SessionRecorder {
                 this.scheduleCheckpoint();
                 break;
             }
+            case "user_input.requested": {
+                this.scheduleCheckpoint();
+                break;
+            }
+            case "user_input.resolved": {
+                rec.userInputs ??= [];
+                rec.userInputs.push({ ...event.record });
+                const stageTitle = (event.callPath ? undefined : this.stageTitles.get(event.stageId)) ?? event.stageId;
+                this.pushTimelineEvent("decision", "pergunta", `${stageTitle}: ${truncateText(event.record.question, 80)} -> ${truncateText(event.record.answer, 80)}`, event.timestamp);
+                this.scheduleCheckpoint();
+                break;
+            }
             case "human.intervention": {
                 rec.interventions.push({
                     timestamp: event.timestamp,
@@ -734,6 +811,8 @@ export class SessionRecorder {
                     if (this.seenUsageIds.has(dedupeKey))
                         break;
                     this.seenUsageIds.add(dedupeKey);
+                    if (event.sourceSessionId)
+                        (rec.usageKeys ??= []).push(dedupeKey);
                 }
                 rec.usage = accumulateUsage(rec.usage, event);
                 const stageKey = event.callPath ?? this.latestStageKeyById.get(event.stageId);
@@ -773,6 +852,33 @@ export class SessionRecorder {
                 this.scheduleCheckpoint();
                 break;
             }
+            case "for_each.checkpoint": {
+                rec.forEachCheckpoints ??= {};
+                const key = event.stageKey ?? event.stageId;
+                if (event.checkpoint.completedItems.length)
+                    rec.forEachCheckpoints[key] = structuredClone(event.checkpoint);
+                else {
+                    delete rec.forEachCheckpoints[key];
+                    if (!Object.keys(rec.forEachCheckpoints).length)
+                        delete rec.forEachCheckpoints;
+                }
+                this.scheduleCheckpoint();
+                break;
+            }
+            case "session.reusable_updated": {
+                if (event.entry) {
+                    rec.reusableSessions ??= {};
+                    rec.reusableSessions[event.stageKey] = structuredClone(event.entry);
+                }
+                else if (rec.reusableSessions) {
+                    delete rec.reusableSessions[event.stageKey];
+                    if (Object.keys(rec.reusableSessions).length === 0) {
+                        delete rec.reusableSessions;
+                    }
+                }
+                this.scheduleCheckpoint();
+                break;
+            }
             case "stage.completed": {
                 const isChild = Boolean(event.parentStageKey ?? event.result.parentStageKey);
                 const nextStatus = event.result.status === "passed"
@@ -789,6 +895,19 @@ export class SessionRecorder {
                         summary.durationMs = event.result.durationMs;
                         summary.attempt = event.result.attempt;
                     }
+                }
+                if (!isChild && event.transition) {
+                    const { statuses, invalidated, feedback, target } = event.transition;
+                    for (const stage of rec.stages)
+                        stage.status = statuses[stage.id] ?? stage.status;
+                    for (const key of invalidated) {
+                        delete rec.artifacts[key];
+                        delete rec.artifactRecords[key];
+                    }
+                    rec.pendingJump = { target, source: event.result.stageId, feedback: truncateText(feedback, MAX_STAGE_OUTPUT_CHARS) };
+                }
+                else if (!isChild && rec.pendingJump?.target === event.result.stageId && nextStatus !== "failed") {
+                    delete rec.pendingJump;
                 }
                 if (event.result.attempt === 0 && nextStatus === "skipped") {
                     if (!isChild) {
@@ -815,8 +934,30 @@ export class SessionRecorder {
                     }
                     if (event.result.gateAction)
                         current.gateAction = event.result.gateAction;
+                    if (event.result.verdict)
+                        current.verdict = event.result.verdict;
+                    if (event.result.verdictTarget)
+                        current.verdictTarget = event.result.verdictTarget;
+                    if (event.result.deliveredInputs)
+                        current.deliveredInputs = [...event.result.deliveredInputs];
+                    if (event.result.sessionMode)
+                        current.sessionMode = event.result.sessionMode;
+                    if (event.result.sessionFallbackReason) {
+                        current.sessionFallbackReason = truncateText(event.result.sessionFallbackReason, MAX_TOOL_SUMMARY_CHARS);
+                    }
+                    if (event.result.forEachProgress)
+                        current.forEachProgress = { ...event.result.forEachProgress };
+                    if (event.result.parallelBranches) {
+                        current.parallelBranches = event.result.parallelBranches.map((b) => ({ ...b }));
+                    }
                     if (event.result.error) {
                         current.error = truncateText(event.result.error, MAX_TOOL_SUMMARY_CHARS);
+                    }
+                }
+                if (!isChild && nextStatus === "completed" && rec.forEachCheckpoints?.[event.result.stageId]) {
+                    delete rec.forEachCheckpoints[event.result.stageId];
+                    if (Object.keys(rec.forEachCheckpoints).length === 0) {
+                        delete rec.forEachCheckpoints;
                     }
                 }
                 if (!isChild && event.result.artifactContents) {
@@ -893,8 +1034,10 @@ export class SessionRecorder {
         }
         await this.flush();
     }
-    async flush() {
+    async flush(required = false) {
         await this.pendingFlush;
+        if (required && this.checkpointFailed)
+            throw new Error("Falha ao persistir o checkpoint da sessão (ask_user, for_each ou reutilização).");
     }
 }
 export class SessionStore {

@@ -33,7 +33,7 @@ Para instalar uma versão específica, atualizar ou remover:
 
 ```bash
 # Fixar uma versão específica:
-npm install -g https://github.com/lucasocosta/devx/releases/download/v0.8.1/devx.tgz
+npm install -g https://github.com/lucasocosta/devx/releases/download/v0.9.0/devx.tgz
 
 # Atualizar para a versão mais recente:
 npm install -g https://github.com/lucasocosta/devx/releases/latest/download/devx.tgz
@@ -65,7 +65,7 @@ npm link                 # opcional: aponta o comando global `devx` para este re
 - **Workflows em Pacotes Autocontidos + Distribuição via Git + Sub-workflows**:
   - Catálogo 100% global (`~/.devx/` + embutidos), sem sobrescritas implícitas por repositório. Cada workflow é uma pasta (`<id>/workflow.toml`) que pode embutir seus próprios `agents/`, `skills/`, `tools/` e `scripts/` privados.
   - **Distribuição via Git com store versionado**: `devx workflow add github:org/repo//subpath#v1`, `devx workflow list`, `devx workflow update` e `devx workflow remove <id>`, com lockfile em `~/.devx/workflows.lock.toml` e coexistência de versões diferentes para dependências em diamante.
-  - **Composição de workflows (`kind = "workflow"`)**: um workflow embutido ou instalado como raiz pode rodar sozinho ou ser chamado como etapa de outro (com mapeamento de `inputs`/`outputs` e política de `gates = "inherit" | "skip"`).
+  - **Composição de workflows (`kind = "workflow"`), `for_each`, lentes paralelas (`kind = "parallel"`) e `reuse_session`**: um workflow pode rodar sozinho, ser chamado como etapa de outro, iterar sobre uma coleção JSON validada com ordenação topológica e retomada por item (`for_each`), rodar revisores independentes somente leitura em paralelo com isolamento estrito de entradas (`kind = "parallel"`) e reutilizar a sessão do Copilot SDK em loops de correção (`reuse_session = true`) com procedência gravada no histórico.
   - **Workflows embutidos**:
     - `quick-fix` (`simple` — Correção Rápida)
     - `feature` (`standard` — Entrega de Feature: `plan` + gate → `implement` → `test` via sub-workflow `verify-and-test` ↔ `implement` → `review` + gate)
@@ -92,7 +92,7 @@ npm link                 # opcional: aponta o comando global `devx` para este re
   - **Suporte a cliques e rolagem de mouse SGR** (com `[Ctrl+T]` para pausar/reativar captura de mouse e restauração garantida ao sair).
   - Stepper horizontal em 1 linha com spinner e tempo por etapa, drawer expansível de detalhes (`[Ctrl+D]`), streaming ao vivo, abas `[Tab]` (`Atividade` / `Artefatos`) com scroll real (`↑/↓`, `PgUp/PgDn`).
   - **Canal interativo fixo** na base para enviar ajustes/orientações ao agente ao vivo durante a execução (`Enter`).
-  - **Gates HITL e Etapas Opcionais**: aprovação pós-etapa com leitura completa com scroll, revisão inline (`[r]`), aprovação (`[a/Enter]`), pular (`[s]`) e abortar (`[q]`), além de **pré-gate para etapas opcionais (`optional = true`)** que permite decidir antes de carregar recursos (`[e/Enter]` executar, `[n]` com orientação, `[s]` pular com custo zero, `--run-optional` / `--skip-optional` em CI).
+  - **Gates HITL, Roteamento por Veredito (`[stages.on]`) e Perguntas Interativas (`ask_user`)**: aprovação pós-etapa com leitura completa com scroll, revisão inline (`[r]`), aprovação (`[a/Enter]`), pular (`[s]`, bloqueável via `gate_allow_skip = false`) e abortar (`[q]`); roteamento condicional simples por veredito de domínio (`[stages.on]` com `next`, `gate`, `fail`, `complete` ou `<stage-id>`); perguntas interativas nativas na própria sessão do agente (`ask_user = true`) com persistência no histórico e `{{user_inputs}}`; além de **pré-gate para etapas opcionais (`optional = true`)** (`[e/Enter]` executar, `[n]` com orientação, `[s]` pular com custo zero, `--run-optional` / `--skip-optional` em CI).
   - **Seletor de Modelo interativo** (`[Ctrl+P]`) na tela inicial com persistência em `.devx/config.toml` e suporte a modelos por papel (`[agent_models]`).
   - **Histórico de Sessões e Métricas (`[Ctrl+L]`, `devx history`, `devx resume`)**: salva automaticamente cada execução em `~/.devx/sessions/` com passos, ferramentas, artefatos, janela de contexto e métricas de gastos por etapa/modelo, permite reabrir sessões passadas na TUI e retomar execuções que falharam ou foram abortadas.
   - **Contexto automático do projeto**. Em workflows com agentes, o devx lê `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md` e `.devx/instructions.md` uma vez por execução. [Configure o limite e os arquivos extras](docs/mcp-e-configuracao.md#contexto-automático-do-projeto-project_context) ou use `--no-project-context` em `run`, `tui` e `resume`.

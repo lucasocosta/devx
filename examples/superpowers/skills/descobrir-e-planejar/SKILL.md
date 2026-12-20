@@ -11,7 +11,7 @@ Compare abordagens reais, custos e restrições. Distinga fatos, decisões human
 propostas do agente; não invente concordância. Proporcione o documento ao tamanho
 real da mudança. Questões só quando a resposta muda o resultado.
 
-Perguntas abertas ficam no desenho; o gate pede rejeitar com respostas para gerar
+Use ask_user no desenho, uma pergunta por vez. Com pendências, rejeite no gate para gerar
 uma nova versão. Uma aprovação genérica não responde perguntas. Finalize o desenho
 com DECISOES: FECHADAS somente quando não houver decisão bloqueante pendente;
 caso contrário, DECISOES: ABERTAS. Rejeição recebe as respostas e correções fornecidas pelo humano em
@@ -26,5 +26,5 @@ passos pequenos com teste e asserções, comando e resultado esperado, implement
 mínima e verificação. Evite escrever o programa inteiro no plano. Liste riscos e
 classes de entrada relevantes, com testes atribuídos à tarefa responsável.
 Faça autorrevisão de cobertura do desenho, coerência das interfaces e proporção.
-A revisão opcional informa lacunas; não altera silenciosamente o desenho aprovado.
+A revisão opcional informa lacunas; não altera silenciosamente o rascunho antes da aprovação.
 Se mudar o escopo, volte à decisão humana antes de implementar.

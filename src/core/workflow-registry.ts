@@ -1,6 +1,12 @@
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
-import { artifactProducers, missingProducerComplexity, WorkflowDefinitionSchema, type WorkflowDefinition } from "./schemas.js";
+import {
+  artifactProducers,
+  missingProducerComplexity,
+  READ_ONLY_BUILTIN_TOOLS,
+  WorkflowDefinitionSchema,
+  type WorkflowDefinition,
+} from "./schemas.js";
 import { resolveScriptInvocation } from "./script-executor.js";
 import { parseTomlFile } from "./toml.js";
 import type { TaskComplexity } from "./types.js";
@@ -481,23 +487,25 @@ export class WorkflowRegistry {
 
   /**
    * Checks recursively whether a workflow (or any composed descendant) contains
-   * `kind = "script"` stages or `before`/`after` hooks.
+   * scripts or hooks. Auto-skip also checks interactive and routing stages.
    */
   workflowTreeHasScriptsOrHooks(
     entry: ResolvedWorkflowEntry | undefined,
     visited = new Set<string>(),
+    includeDecisions = false,
   ): boolean {
     if (!entry) return false;
     const key = entry.nodeKey ?? entry.filePath ?? entry.workflow.id;
     if (visited.has(key)) return false;
     visited.add(key);
     for (const stage of entry.workflow.stages) {
-      if (stage.kind === "script" || stage.before.length > 0 || stage.after.length > 0) {
+      if (stage.kind === "script" || stage.before.length > 0 || stage.after.length > 0 ||
+          (includeDecisions && (!stage.gate_allow_skip || stage.on || stage.ask_user))) {
         return true;
       }
       if (stage.kind === "workflow" && stage.workflow) {
         const child = this.resolveChildWorkflowEntry(entry, stage.workflow);
-        if (this.workflowTreeHasScriptsOrHooks(child, visited)) return true;
+        if (this.workflowTreeHasScriptsOrHooks(child, visited, includeDecisions)) return true;
       }
     }
     return false;
@@ -576,6 +584,7 @@ export class WorkflowRegistry {
       _validatedNodes?: Set<string>;
       _depth?: number;
       _pathPrefix?: string;
+      _inForEach?: boolean;
     } = {},
   ): Promise<WorkflowReferenceValidationResult> {
     await this.ensureDiscovered();
@@ -623,7 +632,79 @@ export class WorkflowRegistry {
       if (stage.kind === "script") {
         continue;
       }
+      if (stage.kind === "parallel") {
+        if (stage.before.length || stage.after.length || stage.command || stage.script ||
+            stage.ask_user || stage.subagents.length || stage.custom_tools.length || stage.mcp_servers.length) {
+          errors.push(`${prefix}Etapa paralela "${stage.id}" permite apenas branches de leitura.`);
+        }
+        const shouldValidateDefinitions = Boolean(options.validateToolDefinitions || options.validateMcpDefinitions);
+        for (const branch of stage.branches) {
+          const bCtx = `${prefix}Etapa paralela "${stage.id}", branch "${branch.id}"`;
+          if (!scopedAgents.has(branch.agent)) {
+            errors.push(`${bCtx}: referencia um agente inexistente "${branch.agent}".`);
+          } else {
+            try {
+              const agent = await scopedAgents.loadAgent(branch.agent, { stageId: stage.id });
+              if (!agent.tools || agent.tools.length === 0) {
+                errors.push(
+                  `${bCtx}, agente "${branch.agent}": branches paralelos exigem lista explícita "tools" apenas de leitura (${[...READ_ONLY_BUILTIN_TOOLS].join(", ")}).`,
+                );
+              } else {
+                const disallowed = agent.tools.filter((t) => !READ_ONLY_BUILTIN_TOOLS.has(t));
+                if (disallowed.length > 0) {
+                  errors.push(
+                    `${bCtx}, agente "${branch.agent}": ferramentas não permitidas em branch paralelo somente leitura: ${disallowed.join(", ")}.`,
+                  );
+                }
+              }
+              if (agent.custom_tools.length > 0) {
+                errors.push(
+                  `${bCtx}, agente "${branch.agent}": branches paralelos não permitem custom_tools herdados do agente (${agent.custom_tools.join(", ")}).`,
+                );
+              }
+              if (agent.mcp_servers.length > 0) {
+                errors.push(
+                  `${bCtx}, agente "${branch.agent}": branches paralelos não permitem mcp_servers herdados do agente (${agent.mcp_servers.join(", ")}).`,
+                );
+              }
+              for (const skill of agent.default_skills) {
+                if (!scopedSkills.has(skill)) errors.push(`${bCtx}, agente "${branch.agent}": skill inexistente "${skill}".`);
+                else if (shouldValidateDefinitions) await scopedSkills.loadSkill(skill, { stageId: stage.id, trigger: "agent-default" });
+              }
+            } catch (err) {
+              errors.push(`${bCtx}, agente "${branch.agent}": ${err instanceof Error ? err.message : err}`);
+            }
+          }
+          for (const skill of branch.skills) {
+            if (!scopedSkills.has(skill)) {
+              errors.push(`${bCtx}: referencia uma skill obrigatória inexistente "${skill}".`);
+            }
+          }
+          for (const optSkill of branch.optional_skills) {
+            if (!scopedSkills.has(optSkill)) {
+              errors.push(`${bCtx}: referencia uma skill opcional inexistente "${optSkill}".`);
+            }
+          }
+          if (shouldValidateDefinitions) {
+            for (const id of new Set([...branch.skills, ...branch.optional_skills])) {
+              if (!scopedSkills.has(id)) continue;
+              try {
+                await scopedSkills.loadSkill(id, { stageId: stage.id, trigger: "stage-required" });
+              } catch (err) {
+                errors.push(`${bCtx}, skill "${id}": ${err instanceof Error ? err.message : err}`);
+              }
+            }
+          }
+        }
+        continue;
+      }
       if (stage.kind === "workflow") {
+        if (stage.for_each && options._inForEach) {
+          errors.push(
+            `${prefix}A etapa "${stage.id}" declara for_each aninhado dentro de outro for_each, o que não é suportado.`,
+          );
+          continue;
+        }
         const childId = stage.workflow!;
         const childEntry = this.resolveChildWorkflowEntry(entry, childId);
         if (!childEntry) {
@@ -662,7 +743,8 @@ export class WorkflowRegistry {
         }
 
         // The same node can be valid on a short branch and exceed the depth limit on another.
-        const validationKey = JSON.stringify([...activeStack, childIdentity]);
+        const nextInForEach = Boolean(options._inForEach || stage.for_each);
+        const validationKey = JSON.stringify([...activeStack, childIdentity, nextInForEach]);
         if (!validatedNodes.has(validationKey)) {
           validatedNodes.add(validationKey);
           const childCheck = await this.validateReferences(
@@ -678,6 +760,7 @@ export class WorkflowRegistry {
               _validatedNodes: validatedNodes,
               _depth: depth + 1,
               _pathPrefix: `${prefix}${stage.id} › ${childEntry.workflow.id}`,
+              _inForEach: nextInForEach,
             },
           );
           errors.push(...childCheck.errors);

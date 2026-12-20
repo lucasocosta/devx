@@ -31,6 +31,14 @@ export interface ScriptedStageBehavior {
         error?: string;
     }>;
     /**
+     * Simulates the agent calling `ask_user` before producing its final output.
+     */
+    askUser?: Array<{
+        question: string;
+        choices?: string[];
+        allowFreeform?: boolean;
+    }>;
+    /**
      * Optional simulated context window usage emitted during the stage.
      */
     contextWindow?: {
@@ -59,6 +67,8 @@ export interface ScriptedStageBehavior {
     aiCredits?: number;
     inputTokens?: number;
     outputTokens?: number;
+    /** Quando definido, simula falha ao tentar retomar sessão anterior (dispara fallback para sessão nova). */
+    failResume?: string;
 }
 export type StageScriptHandler = ScriptedStageBehavior | ((request: StageRunRequest) => ScriptedStageBehavior | Promise<ScriptedStageBehavior>);
 export interface MockAgentRuntimeOptions {
@@ -76,6 +86,8 @@ export declare class MockAgentRuntime implements AgentRuntime {
     private readonly scripts;
     private readonly defaultDelayMs;
     private readonly models;
+    private readonly mockSessions;
+    private sessionCounter;
     constructor(options?: MockAgentRuntimeOptions);
     listModels(): Promise<RuntimeModelInfo[]>;
     executeStage(request: StageRunRequest): Promise<StageRunResponse>;

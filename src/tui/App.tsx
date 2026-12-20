@@ -20,6 +20,8 @@ import type {
   ProjectContextSourceRef,
   TaskComplexity,
   UsageMetrics,
+  UserInputRequest,
+  UserInputResponse,
   WorkflowRunState,
 } from "../core/types.js";
 import { classifyTaskComplexity } from "../core/workflow-registry.js";
@@ -48,6 +50,7 @@ import {
   type ModalMouseHandler,
 } from "./components/AgentModal.js";
 import { ApprovalPrompt } from "./components/ApprovalPrompt.js";
+import { UserInputPrompt } from "./components/UserInputPrompt.js";
 import {
   ComposeView,
   type TuiWorkflowStagePreview,
@@ -70,7 +73,7 @@ interface InspectedAgentState {
 export interface HarnessAppProps {
   engine: WorkflowEngine;
   sessionStore?: SessionStore;
-  runOptions: Omit<WorkflowRunOptions, "approvalHandler" | "task"> & {
+  runOptions: Omit<WorkflowRunOptions, "approvalHandler" | "userInputHandler" | "task"> & {
     task?: string;
   };
   runtimeName: string;
@@ -197,6 +200,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [loadingModels, setLoadingModels] = useState(false);
   const [modelStatusNote, setModelStatusNote] = useState<string | null>(null);
   const [pendingGate, setPendingGate] = useState<HumanApprovalRequest | null>(null);
+  const [pendingUserInput, setPendingUserInput] = useState<UserInputRequest | null>(null);
   const [composerInput, setComposerInput] = useState("");
   const [lastSentNote, setLastSentNote] = useState<string | null>(null);
   const [runStartedAtMs, setRunStartedAtMs] = useState<number | null>(
@@ -206,12 +210,23 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [spinnerIdx, setSpinnerIdx] = useState(0);
 
   const gateResolverRef = useRef<((decision: GateDecision) => void) | null>(null);
+  const userInputQueueRef = useRef<Array<{
+    request: UserInputRequest;
+    resolve: (response: UserInputResponse) => void;
+    cleanup?: () => void;
+  }>>([]);
+  const activeUserInputEntryRef = useRef<{
+    request: UserInputRequest;
+    resolve: (response: UserInputResponse) => void;
+    cleanup?: () => void;
+  } | null>(null);
   const entryCounterRef = useRef(0);
   const initialStartedRef = useRef(false);
   const stageTitlesRef = useRef<Record<string, string>>({});
   const stageGatesRef = useRef<Record<string, GateMode>>({});
   const latestStageKeyByIdRef = useRef<Record<string, string>>({});
   const seenUsage = useRef(new Set<string>());
+  const activeAgentKeys = useRef(new Set<string>());
   const activeStageKeys = useRef(new Map<string, string>());
   const pendingStageSkillsRef = useRef<Record<string, Array<{ id: string; trigger: string; fromCache: boolean }>>>({});
 
@@ -299,6 +314,15 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       runController.current?.abort();
       gateResolverRef.current?.({ action: "abort" });
       gateResolverRef.current = null;
+      const cancelResponse: UserInputResponse = { answer: "", wasFreeform: true, cancelled: true };
+      activeUserInputEntryRef.current?.cleanup?.();
+      activeUserInputEntryRef.current?.resolve(cancelResponse);
+      activeUserInputEntryRef.current = null;
+      while (userInputQueueRef.current.length > 0) {
+        const queued = userInputQueueRef.current.shift()!;
+        queued.cleanup?.();
+        queued.resolve(cancelResponse);
+      }
     },
     [],
   );
@@ -314,6 +338,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   workflowChoicesRef.current = workflowChoices;
   const pendingGateRef = useRef(pendingGate);
   pendingGateRef.current = pendingGate;
+  const pendingUserInputRef = useRef(pendingUserInput);
+  pendingUserInputRef.current = pendingUserInput;
   const modelPickerOpenRef = useRef(modelPickerOpen);
   modelPickerOpenRef.current = modelPickerOpen;
   const historyOpenRef = useRef(historyOpen);
@@ -489,7 +515,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const handleMouseEvent = useCallback(
     (ev: MouseEvent) => {
       if (!tracking.current || modelPickerOpenRef.current) return;
-      if (pendingGateRef.current || historyOpenRef.current || inspectedAgentRef.current) {
+      if (pendingUserInputRef.current || pendingGateRef.current || historyOpenRef.current || inspectedAgentRef.current) {
         modalMouse.current?.(ev);
         return;
       }
@@ -623,6 +649,11 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       extra?: {
         fromStage?: string;
         automaticResume?: boolean;
+        initialUserInputs?: WorkflowRunOptions["initialUserInputs"];
+        initialForEachCheckpoints?: WorkflowRunOptions["initialForEachCheckpoints"];
+        initialUsageKeys?: string[];
+        initialReusableSessions?: WorkflowRunOptions["initialReusableSessions"];
+        initialFeedback?: string;
         initialArtifacts?: WorkflowRunOptions["initialArtifacts"];
         complexityOverride?: TaskComplexity;
         resumedFromRunId?: string;
@@ -683,6 +714,13 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           ...runOptions,
           workingDirectory: extra?.workingDirectory ?? runOptions.workingDirectory,
           complexityOverride: extra?.complexityOverride ?? runOptions.complexityOverride,
+          initialFeedback: extra?.initialFeedback ?? (firstRun ? runOptions.initialFeedback : undefined),
+          initialUserInputs: extra?.initialUserInputs ?? (firstRun ? runOptions.initialUserInputs : undefined),
+          initialForEachCheckpoints:
+            extra?.initialForEachCheckpoints ?? (firstRun ? runOptions.initialForEachCheckpoints : undefined),
+          initialUsageKeys: extra?.initialUsageKeys ?? (firstRun ? runOptions.initialUsageKeys : undefined),
+          initialReusableSessions:
+            extra?.initialReusableSessions ?? (firstRun ? runOptions.initialReusableSessions : undefined),
           initialArtifacts: extra?.initialArtifacts ?? (firstRun ? runOptions.initialArtifacts : undefined),
           fromStage: extra?.fromStage ?? (firstRun ? runOptions.fromStage : undefined),
           automaticResume: extra?.automaticResume ?? (firstRun && runOptions.automaticResume),
@@ -708,6 +746,43 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
               setPendingGate(request);
             });
           },
+          userInputHandler: runOptions.autoApprove
+            ? undefined
+            : async (request, signal) => {
+                if (controller.signal.aborted || signal?.aborted) {
+                  return { answer: "", wasFreeform: true, cancelled: true };
+                }
+                return new Promise<UserInputResponse>((resolve) => {
+                  const entry: {
+                    request: UserInputRequest;
+                    resolve: (response: UserInputResponse) => void;
+                    cleanup?: () => void;
+                  } = { request, resolve };
+                  const onAbort = () => {
+                    if (activeUserInputEntryRef.current === entry) {
+                      activeUserInputEntryRef.current = null;
+                      const next = userInputQueueRef.current.shift() ?? null;
+                      activeUserInputEntryRef.current = next;
+                      setPendingUserInput(next?.request ?? null);
+                    } else {
+                      const idx = userInputQueueRef.current.indexOf(entry);
+                      if (idx !== -1) userInputQueueRef.current.splice(idx, 1);
+                    }
+                    resolve({ answer: "", wasFreeform: true, cancelled: true });
+                  };
+                  const combined = signal
+                    ? AbortSignal.any([controller.signal, signal])
+                    : controller.signal;
+                  combined.addEventListener("abort", onAbort, { once: true });
+                  entry.cleanup = () => combined.removeEventListener("abort", onAbort);
+                  if (!activeUserInputEntryRef.current) {
+                    activeUserInputEntryRef.current = entry;
+                    setPendingUserInput(request);
+                  } else {
+                    userInputQueueRef.current.push(entry);
+                  }
+                });
+              },
         })
         .then((finalState) => {
           if (controller.signal.aborted) return;
@@ -721,6 +796,15 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           setActiveAgent(undefined);
           gateResolverRef.current = null;
           setPendingGate(null);
+          activeUserInputEntryRef.current?.cleanup?.();
+          activeUserInputEntryRef.current?.resolve({ answer: "", wasFreeform: true, cancelled: true });
+          activeUserInputEntryRef.current = null;
+          while (userInputQueueRef.current.length > 0) {
+            const queued = userInputQueueRef.current.shift()!;
+            queued.cleanup?.();
+            queued.resolve({ answer: "", wasFreeform: true, cancelled: true });
+          }
+          setPendingUserInput(null);
           const error = err instanceof Error ? err : new Error(String(err));
           setErrorMessage(error.message);
           setStatus("failed");
@@ -886,6 +970,11 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         fromStage: plan.fromStage,
         automaticResume: plan.automaticResume,
         initialArtifacts: plan.initialArtifacts,
+        initialUserInputs: plan.initialUserInputs,
+        initialForEachCheckpoints: plan.initialForEachCheckpoints,
+        initialUsageKeys: plan.initialUsageKeys,
+        initialReusableSessions: plan.initialReusableSessions,
+        initialFeedback: plan.initialFeedback,
         complexityOverride: plan.complexityOverride,
         resumedFromRunId: plan.resumedFromRunId,
         workingDirectory: plan.workingDirectory,
@@ -907,7 +996,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         setMouseEnabled((prev) => !prev);
         return;
       }
-      if (pendingGateRef.current || modelPickerOpenRef.current || historyOpenRef.current || inspectedAgentRef.current) {
+      if (pendingUserInputRef.current || pendingGateRef.current || modelPickerOpenRef.current || historyOpenRef.current || inspectedAgentRef.current) {
         modalInput.current?.(input, key);
         return;
       }
@@ -1211,6 +1300,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       switch (event.type) {
         case "workflow.started":
           seenUsage.current.clear();
+          activeAgentKeys.current.clear();
           activeStageKeys.current.clear();
           setWorkflowId(event.workflowId);
           setWorkflowName(event.workflowName);
@@ -1242,6 +1332,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             latestStageKeyByIdRef.current[event.stageId] = stageKey;
           }
           activeStageKeys.current.set(bufferKey, stageKey);
+          if ((event.stageKind ?? "agent") === "agent") activeAgentKeys.current.add(stageKey);
           const bufferedSkills = pendingStageSkillsRef.current[bufferKey] ?? [];
           delete pendingStageSkillsRef.current[bufferKey];
 
@@ -1326,9 +1417,17 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           break;
         }
 
-        case "agent.delta":
-          setStreamingText((prev) => (prev + event.content).slice(-500));
+        case "agent.delta": {
+          // Oculta o painel de streaming global quando múltiplos branches paralelos correm juntos,
+          // evitando embaralhar texto de sessões simultâneas.
+          const runningAgents = activeAgentKeys.current.size;
+          if (runningAgents > 1) {
+            setStreamingText("");
+          } else {
+            setStreamingText((prev) => (prev + event.content).slice(-500));
+          }
           break;
+        }
 
         case "agent.message": {
           setStreamingText("");
@@ -1580,6 +1679,15 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         case "gate.resolved": {
           gateResolverRef.current = null;
           setPendingGate(null);
+          activeUserInputEntryRef.current?.cleanup?.();
+          activeUserInputEntryRef.current?.resolve({ answer: "", wasFreeform: true, cancelled: true });
+          activeUserInputEntryRef.current = null;
+          while (userInputQueueRef.current.length > 0) {
+            const queued = userInputQueueRef.current.shift()!;
+            queued.cleanup?.();
+            queued.resolve({ answer: "", wasFreeform: true, cancelled: true });
+          }
+          setPendingUserInput(null);
           setStatus("running");
           const isOptional = event.kind === "optional_stage";
           const rootId = event.rootStageId ?? event.stageId;
@@ -1668,6 +1776,17 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           break;
         }
 
+        case "user_input.resolved": {
+          const stageTitle =
+            (event.callPath ? undefined : stageTitlesRef.current[event.stageId]) ?? event.stageId;
+          pushTimelineEvent(
+            "decision",
+            "pergunta",
+            `${stageTitle}: ${event.record.question} → ${event.record.answer}`,
+          );
+          break;
+        }
+
         case "stage.completed": {
           const isChild = Boolean(event.parentStageKey ?? event.result.parentStageKey);
           const nextStatus =
@@ -1682,11 +1801,11 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
                 s.id === event.result.stageId
                   ? {
                       ...s,
-                      status: nextStatus,
+                      status: event.transition?.statuses[s.id] ?? nextStatus,
                       durationMs: event.result.durationMs,
                       attempt: event.result.attempt,
                     }
-                  : s,
+                  : event.transition ? { ...s, status: event.transition.statuses[s.id] ?? s.status } : s,
               ),
             );
           }
@@ -1698,6 +1817,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           const lookupKey = event.callPath ?? event.result.callPath ?? event.result.stageId;
           if (activeStageKeys.current.get(lookupKey) === stageKey) {
             activeStageKeys.current.delete(lookupKey);
+            activeAgentKeys.current.delete(stageKey);
           }
           setStageRuns((prev) => {
             const current = prev[stageKey];
@@ -1713,6 +1833,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
                 ),
                 output: event.result.output,
                 outputSummary: summarizeMessageText(event.result.output) || current.outputSummary,
+                ...(event.result.verdict ? { verdict: event.result.verdict, verdictTarget: event.result.verdictTarget } : {}),
                 producedArtifacts: event.result.producedArtifacts ?? current.producedArtifacts,
                 error: event.result.error,
               },
@@ -1797,6 +1918,17 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     resolver?.(decision);
   };
 
+  const handleResolveUserInput = (response: UserInputResponse) => {
+    const active = activeUserInputEntryRef.current;
+    if (!active || active.request.id !== pendingUserInput?.id) return;
+    activeUserInputEntryRef.current = null;
+    active?.cleanup?.();
+    const next = userInputQueueRef.current.shift() ?? null;
+    activeUserInputEntryRef.current = next;
+    setPendingUserInput(next?.request ?? null);
+    active?.resolve(response);
+  };
+
   const handleSelectModel = (modelId: string | undefined, persist: boolean, effort?: ReasoningEffort) => {
     setEffortOverride(persist ? undefined : effort ?? "auto");
     const version = ++saveVersion.current;
@@ -1855,6 +1987,41 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         ...(bounded && mouseEnabled ? { height: frameHeight(termRows), overflow: "hidden" as const } : {}),
       };
 
+  if (pendingUserInput) {
+    return (
+      <Box flexDirection="column" {...rootBoxProps} paddingY={0}>
+        <Box justifyContent="space-between" gap={2} width="100%">
+          <Box flexShrink={1}>
+            <Text wrap="truncate-end">
+              {workflowName} · {displayedModel}
+              {activeEffort ? ` (${activeEffort})` : ""}
+            </Text>
+          </Box>
+          <Box flexShrink={0}>
+            <Text color="yellow" bold>
+              ⚡ {formatAiCreditsBadge(sessionUsage)}
+            </Text>
+          </Box>
+        </Box>
+        <Text dimColor wrap="truncate-end">
+          Pergunta interativa do agente (responda para continuar na mesma sessão)
+        </Text>
+        <Box
+          flexDirection="column"
+          flexGrow={isFullScreen ? 1 : 0}
+          flexBasis={isFullScreen ? 0 : undefined}
+          overflow="hidden"
+        >
+          <UserInputPrompt
+            modalInput={modalInput}
+            request={pendingUserInput}
+            onResolve={handleResolveUserInput}
+          />
+        </Box>
+      </Box>
+    );
+  }
+
   if (pendingGate) {
     return (
       <Box flexDirection="column" {...rootBoxProps} paddingY={0}>
@@ -1885,7 +2052,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           <ApprovalPrompt
             modalMouse={modalMouse}
             modalInput={modalInput}
-            maxPreviewLines={gateRows}
+            maxPreviewLines={Math.max(1, gateRows - (pendingGate.verdict ? 1 : 0))}
             request={pendingGate}
             onResolve={handleResolveGate}
           />

@@ -73,7 +73,7 @@ export function buildFeedRows(params) {
             expanded,
             selectable: true,
             summaryText,
-            badgeText: stage.stageKind === "script"
+            badgeText: stage.stageKind === "parallel" ? "[parallel]" : stage.stageKind === "script"
                 ? "[script]"
                 : stage.stageKind === "workflow"
                     ? "[workflow]"
@@ -91,13 +91,15 @@ export function buildFeedRows(params) {
                     id: `stage-empty:${stage.key}`,
                     kind: "stage_summary",
                     stageKey: stage.key,
-                    text: stage.stageKind === "workflow"
-                        ? stage.status === "running"
-                            ? "Executando etapas do sub-workflow..."
-                            : "Sub-workflow finalizado (veja as sub-etapas no feed)."
-                        : stage.status === "running"
-                            ? "Aguardando primeira ação do agente..."
-                            : "Nenhuma chamada de ferramenta nesta etapa.",
+                    text: stage.stageKind === "parallel"
+                        ? stage.status === "running" ? "Executando revisões em paralelo..." : "Revisões finalizadas."
+                        : stage.stageKind === "workflow"
+                            ? stage.status === "running"
+                                ? "Executando etapas do sub-workflow..."
+                                : "Sub-workflow finalizado (veja as sub-etapas no feed)."
+                            : stage.status === "running"
+                                ? "Aguardando primeira ação do agente..."
+                                : "Nenhuma chamada de ferramenta nesta etapa.",
                     selectable: false,
                 });
             }

@@ -4,11 +4,11 @@ Esta pasta reúne workflows completos e auto-contidos gerados com a skill [`devx
 
 Eles **não** são workflows built-in (não alteram o catálogo padrão até serem instalados explicitamente) e podem ser instalados direto do GitHub ou de uma cópia local.
 
-| Exemplo | ID do workflow | Origem adaptada | Etapas (padrão → com opcionais) | Hook determinístico |
+| Exemplo | ID do workflow | Origem adaptada | Etapas raiz (padrão → com opcionais) | Recursos modernos do motor usados |
 | --- | --- | --- | --- | --- |
-| [`superpowers/`](./superpowers/README.md) | `superpowers-devx` | [obra/superpowers](https://github.com/obra/superpowers) | 6 → 7 (`revisar-desenho`) | `scripts/conferir-contrato.mjs` |
-| [`bmad/`](./bmad/README.md) | `entrega-adaptativa` | [bmad-code-org/BMAD-METHOD](https://github.com/bmad-code-org/BMAD-METHOD) (v7) | 4 → 8 (`descobrir`, `ux`, `arquitetura`, `retrospectiva`) | `scripts/checar-contrato.mjs` |
-| [`spec-kit/`](./spec-kit/README.md) | `spec-kit-devx` | [github/spec-kit](https://github.com/github/spec-kit) | 6 → 10 (`constitution`, `clarify`, `checklist`, `analysis`) | `scripts/guard.mjs` |
+| [`superpowers/`](./superpowers/README.md) | `superpowers-devx` | [obra/superpowers](https://github.com/obra/superpowers) | 9 → 10 (`revisar-desenho`) | `ask_user`, `[stages.on]`, `gate_allow_skip = false`, `reuse_session`, baseline + diff pós-testes |
+| [`bmad/`](./bmad/README.md) | `entrega-adaptativa` | [bmad-code-org/BMAD-METHOD](https://github.com/bmad-code-org/BMAD-METHOD) (v7) | 7 → 11 (`descobrir`, `ux`, `arquitetura`, `retrospectiva`) | `ask_user`, `kind = "parallel"` (revisor cego + cobertura), `[stages.on]` por causa (`patch`/`bad_plan`/`intent_gap`/`defer`), `gate_allow_skip = false`, `reuse_session`, baseline + diff pós-testes |
+| [`spec-kit/`](./spec-kit/README.md) | `spec-kit-devx` | [github/spec-kit](https://github.com/github/spec-kit) | 8 → 12 (`constitution`, `clarify`, `checklist`, `analysis`) | `ask_user` (entrevistas e checklist), `[stages.on]` em `plan`/`analysis`/`convergence`, `gate_allow_skip = false`, `reuse_session`, baseline + diff pós-testes |
 
 ## Instalação
 

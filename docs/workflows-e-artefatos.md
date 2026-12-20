@@ -65,6 +65,9 @@ Analise a tarefa e produza o plano em PT-BR:
 | `after` | array (`[[stages.after]]`) | `[]` | Hooks executados **após** a etapa (validações determinísticas) |
 | `gate` | `"none" \| "approval"` | `"none"` | Pausa para aprovação humana (HITL) após a etapa |
 | `gate_message` | string | — | Mensagem exibida no gate de aprovação |
+| `gate_allow_skip` | boolean | `true` | Quando `false`, bloqueia a opção de pular (`skip`) no gate (exige `gate = "approval"` ou um veredito apontando para `"gate"`) |
+| `verdict_field` | string | `"VERDICT"` | Nome do campo de veredito lido na última linha isolada fora de cercas/citações (requer `[stages.on]`) |
+| `on` | tabela (`[stages.on]`) | — | Roteamento condicional por veredito de domínio (`<valor> = "next" \| "gate" \| "fail" \| "complete" \| "<stage-id>"`), suportado em `agent` e `script` |
 | `optional` | boolean | `false` | Abre um pré-gate antes da etapa perguntando se deve executar (com orientação opcional), pular (custo zero) ou abortar |
 | `optional_default` | `"run" \| "skip"` | `"skip"` | Decisão automática quando `optional = true` em `-y`/`--auto-approve` ou sub-workflow com `gates = "skip"` |
 | `optional_message` | string | — | Pergunta exibida no pré-gate da etapa opcional (requer `optional = true`) |
@@ -109,6 +112,55 @@ O pré-gate vale para agentes, scripts e sub-workflows. A TUI aceita **E** ou **
 | `mcp_servers` | string[] | IDs de servidores MCP conectados apenas nesta etapa |
 | `model` | string | Override de modelo para esta etapa |
 | `reasoning_effort` | `"low" \| "medium" \| "high" \| "xhigh"` | Override de raciocínio para esta etapa |
+| `ask_user` | boolean | Padrão `false`. Quando `true`, libera a ferramenta nativa `ask_user` do Copilot SDK para perguntas interativas na mesma sessão, com pausa do relógio ativo, persistência no histórico e exposição em `{{user_inputs}}` e hooks |
+| `reuse_session` | boolean | Padrão `false`. Quando `true`, tenta retomar a sessão anterior do Copilot SDK na mesma etapa (e mesmo item em `for_each`) em loops de correção, validando fingerprint (projeto, agente, modelo, esforço, skills, tools, MCP) e caindo para sessão nova caso o `resumeSession` falhe antes do envio |
+
+### Roteamento por veredito (`[stages.on]`) e gate obrigatório (`gate_allow_skip = false`)
+
+Quando uma etapa `agent` ou `script` precisa decidir o próximo passo por causa de domínio (em vez de tratar toda revisão como erro técnico `on_fail`), declare `[stages.on]` na etapa:
+
+```toml
+[[stages]]
+id = "review"
+title = "Revisar"
+agent = "reviewer"
+gate_allow_skip = false
+max_attempts = 4
+prompt_template = "Revise {{task}}."
+
+[stages.on]
+pass = "next"          # avança para a próxima etapa
+patch = "implement"    # volta para corrigir código (preservando os achados publicados)
+bad_plan = "plan"      # volta para replanejar
+intent_gap = "gate"    # abre o gate humano obrigatório
+blocker = "fail"       # encerra com falha terminal (publicando o relatório)
+```
+
+- **Formato do marcador**: o motor lê o último `<verdict_field>: <valor>` (padrão `VERDICT`) em linha própria, ignorando blocos de código cercados (` ``` ` / `~~~`) e citações (`>`). Em etapas com `[stages.on]`, o motor injeta automaticamente uma instrução curta com os valores permitidos e ignora o legado `STATUS: FAIL`.
+- **Ordem determinística**: contrato de saída → validação do veredito (ausente, desconhecido ou `stdout` truncado em script bloqueia sem publicar) → hooks `after` (recebem `verdict` e `verdictTarget`) → gate unificado (se `gate = "approval"` ou destino `"gate"`) → reavaliação de veredito e `after` se o artefato for editado no gate → publicação dos artefatos → transição (`next`, `complete`, `fail` ou salto para `<stage-id>` com feedback).
+- **Segurança estrutural**: saltos para frente não podem pular etapas com `gate_allow_skip = false` nem únicos produtores de entradas obrigatórias das etapas seguintes; saltos para trás reabrem etapas intermediárias e respeitam `max_attempts` e o limite global de passos.
+- **Gate obrigatório**: `gate_allow_skip = false` oculta e bloqueia `skip` na TUI, na CLI `--headless` e no motor. Quando esse gate abre, `-y` falha e `gates = "skip"` ainda exige aprovação humana. Artefatos pré-carregados não substituem essa decisão. Na retomada, uma aprovação pendente impede começar depois dela.
+- `complete` encerra o workflow atual e devolve o controle ao pai. `fail` publica os achados e encerra a execução da etapa sem seguir `on_fail`. Falhas de contrato ou de validação continuam sujeitas a `on_fail` e aos limites de tentativas.
+
+### Entrevistas interativas na mesma sessão (`ask_user = true`)
+
+As respostas ficam em texto aberto no histórico e nas gravações e podem chegar a agentes, scripts e hooks. Evite fornecer credenciais ou segredos. A retomada reinicia a etapa interrompida com as respostas anteriores disponíveis em `{{user_inputs}}`. Esc cancela a pergunta ou volta à lista quando você está digitando uma opção livre. Em `--headless`, EOF cancela a execução. O tempo de espera humana acumulado por etapa tem limite padrão de 30 minutos.
+
+Etapas `kind = "agent"` podem habilitar `ask_user = true` para permitir que o agente faça perguntas estruturadas (escolha única ou texto livre) diretamente ao desenvolvedor durante a própria etapa, sem perder o contexto da sessão:
+
+```toml
+[[stages]]
+id = "clarify"
+title = "Esclarecer"
+agent = "architect"
+ask_user = true
+prompt_template = "Esclareça ambiguidades antes do plano: {{task}}"
+```
+
+- **Permissões mínimas**: em agentes somente leitura (ex.: `tools = ["view", "grep", "glob"]`), apenas `ask_user` é acrescentada ao agente principal — sem abrir shell/escrita nem alterar subagentes.
+- **Tempo ativo pausável**: o relógio de timeout da etapa pausa enquanto aguarda a resposta humana na TUI ou na CLI `--headless`.
+- **Sem resposta inventada**: em `-y`/`--auto-approve` ou execução não interativa sem handler, uma chamada a `ask_user` falha explicitamente em vez de aprovar por omissão.
+- **Persistência e reuso**: cada pergunta e resposta é gravada no histórico da sessão antes de retornar ao agente, fica disponível às etapas seguintes via `{{user_inputs}}` e no JSON de entrada de scripts/hooks (`userInputs`), e é reproduzida sem reabrir prompts em cassettes `--record`/`--replay` (versão 3).
 
 ### Campos exclusivos de `kind = "script"`
 | Campo | Tipo | Descrição |
@@ -124,8 +176,22 @@ O pré-gate vale para agentes, scripts e sub-workflows. A TUI aceita **E** ou **
 | --- | --- | --- | --- |
 | `workflow` | string | obrigatório | ID (ou alias de um embutido em `[dependencies]`) do sub-workflow invocado |
 | `gates` | `"inherit" \| "skip"` | `"inherit"` | Controla se os gates HITL internos do sub-workflow são preservados (`"inherit"`) ou ignorados (`"skip"`) |
+| `for_each` | string (`artifactKey`) | — | Executa o sub-workflow sequencialmente para cada item de um artefato JSON estrito (`[{ id, title?, depends_on?, ... }]` ou array de strings), respeitando ordenação topológica estável, checkpoint por item na retomada e agregação das saídas |
+| `max_items` | inteiro (1–50) | `20` | Limite máximo de itens processados em `for_each` (requer `for_each`) |
+| `max_item_steps` | inteiro (1–20) | `10` | Orçamento local de etapas por item em `for_each` (requer `for_each`) |
 
-> Etapas `kind = "script"` e `kind = "workflow"` **não aceitam** `agent`, `skills`, `optional_skills`, `custom_tools`, `mcp_servers`, `subagents`, `model` ou `reasoning_effort`. Detalhes completos de composição em [Distribuição e Sub-workflows](./distribuicao-e-subworkflows.md).
+> **Iteração por item (`for_each`)**: cada item recebe as entradas declaradas da etapa pai mais `item`, `item_id`, `item_title`, `item_index`, `item_total` e `completed_items`. Se falhar ou abortar no meio do lote, `devx resume` reaproveita automaticamente os itens já concluídos (desde que lista, entradas, tarefa, complexidade, diretório de trabalho e definições do fluxo chamado coincidam e os exports estejam íntegros) e retoma do próximo item pendente. Aceita JSON puro ou um único bloco cercado `json` sem texto externo. O limite por item inclui chamadas descendentes e branches. `for_each` aninhado não é suportado. Saídas com caminho `.json` são agregadas como array JSON `[{ id, title?, value }]`; demais saídas como Markdown estruturado.
+
+### Campos exclusivos de `kind = "parallel"` (lentes paralelas somente leitura)
+| Campo | Tipo | Padrão | Descrição |
+| --- | --- | --- | --- |
+| `branches` | array (`[[stages.branches]]`) | obrigatório (≥ 2) | Mini-etapas `agent` somente leitura executadas em paralelo (`id`, `title`, `agent`, `skills`, `optional_skills`, `inputs`, `outputs`, `prompt_template`, `model`, `reasoning_effort`) |
+| `concurrency` | inteiro (1–4) | `2` | Quantidade máxima de branches executados simultaneamente |
+
+- **Ferramentas de leitura**: a etapa paralela não aceita hooks de shell. `validate`, `doctor` e o runtime exigem que o agente de cada branch tenha `tools` explícita contendo apenas ferramentas embutidas de leitura (`view`, `grep`, `glob`, `read_file`, `list_dir`), sem `custom_tools`, `mcp_servers`, `subagents` ou `ask_user`, com permissões negando mutações por padrão e saídas `mode = "capture"` de chaves e caminhos disjuntos.
+- **Isolamento de contexto ("revisor cego")**: o prompt de cada branch recebe apenas os artefatos de seu próprio `[[stages.branches.inputs]]`. As ferramentas de leitura ainda têm acesso aos arquivos do projeto. O histórico registra `deliveredInputs` por branch. Se qualquer branch falhar, os irmãos pendentes são cancelados via `AbortController`, aguardam `Promise.allSettled`, nada parcial é publicado e o `on_fail` da etapa é acionado uma única vez.
+
+> Etapas `kind = "script"`, `kind = "workflow"` e `kind = "parallel"` **não aceitam** campos diretos de agente (`agent`, `skills`, `optional_skills`, `custom_tools`, `mcp_servers`, `subagents`, `model`, `reasoning_effort` — em `parallel`, use apenas os campos de branch listados na tabela). Detalhes completos de composição em [Distribuição e Sub-workflows](./distribuicao-e-subworkflows.md).
 
 ---
 
@@ -141,6 +207,7 @@ Dentro de `prompt_template`, você pode usar:
 - `{{artifact_paths.<chave>}}`: caminho relativo em disco de um artefato salvo
 - `{{feedback}}`: feedback de revisão (de um humano no gate ou da falha de um hook `after` / contrato de saída)
 - `{{interventions}}`: orientações enviadas ao vivo pelo desenvolvedor durante a execução
+- `{{user_inputs}}`: resumo estruturado das perguntas e respostas coletadas via `ask_user = true` em etapas anteriores
 
 Se você declarar `[[stages.inputs]]` ou `[[stages.outputs]]` e não referenciar explicitamente os placeholders no template, o `WorkflowEngine` injeta automaticamente as seções `## Artefatos de Entrada` e `## Artefatos Esperados` ao final do prompt.
 

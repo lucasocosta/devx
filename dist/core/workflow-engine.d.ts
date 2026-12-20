@@ -3,7 +3,7 @@ import type { ReasoningEffort, StageArtifactInput, StageArtifactOutput } from ".
 import type { McpRegistry } from "./mcp-registry.js";
 import type { SkillRegistry } from "./skill-registry.js";
 import type { ToolRegistry } from "./tool-registry.js";
-import type { ArtifactRecord, HarnessEventListener, HumanApprovalHandler, TaskComplexity, WorkflowRunState } from "./types.js";
+import type { ArtifactRecord, ForEachStageCheckpoint, HarnessEventListener, HumanApprovalHandler, ReusableSessionEntry, TaskComplexity, UserInputHandler, UserInputRecord, WorkflowRunState } from "./types.js";
 import { type WorkflowRegistry } from "./workflow-registry.js";
 import type { AgentRuntime } from "../runtime/agent-runtime.js";
 import { type ScriptExecutor } from "./script-executor.js";
@@ -64,6 +64,7 @@ export interface WorkflowRunOptions {
      */
     skipSatisfiedStages?: boolean;
     approvalHandler?: HumanApprovalHandler;
+    userInputHandler?: UserInputHandler;
     autoApprove?: boolean;
     maxTotalSteps?: number;
     issueId?: string;
@@ -71,6 +72,11 @@ export interface WorkflowRunOptions {
      * Optional prior session runId when resuming a previous execution.
      */
     resumedFromRunId?: string;
+    initialUserInputs?: UserInputRecord[];
+    initialForEachCheckpoints?: Record<string, ForEachStageCheckpoint>;
+    initialUsageKeys?: string[];
+    initialReusableSessions?: Record<string, ReusableSessionEntry>;
+    initialFeedback?: string;
     /**
      * Set false to skip persisting this run to the session history store.
      */
@@ -85,6 +91,7 @@ export interface WorkflowRunOptions {
      */
     disableProjectContext?: boolean;
 }
+export declare function collectDeliveredInputKeys(template: string, stageInputs: StageArtifactInput[] | undefined, artifacts: Record<string, string>, artifactRecords?: Record<string, ArtifactRecord>): string[];
 export declare function renderPromptTemplate(template: string, context: {
     task: string;
     workflowName: string;
@@ -99,6 +106,11 @@ export declare function renderPromptTemplate(template: string, context: {
     }>;
     feedback?: string;
     interventions: string[];
+    userInputs?: UserInputRecord[];
+    verdictHint?: {
+        field: string;
+        values: string[];
+    };
 }): string;
 export declare class WorkflowEngine {
     private readonly homeDir?;

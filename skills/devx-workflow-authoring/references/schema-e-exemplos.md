@@ -22,20 +22,23 @@ Esta referência resume o contrato validado por `src/core/schemas.ts`, `src/core
 
 ### Campos de `[[stages]]`
 - **Comuns**:
-  - `id` (`kebab-case`, único no workflow), `title`, `description?`, `kind` (`"agent"` padrão | `"script"` | `"workflow"`).
-  - `gate` (`"none"` padrão | `"approval"`), `gate_message?`.
+  - `id` (`kebab-case`, único no workflow), `title`, `description?`, `kind` (`"agent"` padrão | `"script"` | `"workflow"` | `"parallel"`).
+  - `gate` (`"none"` padrão | `"approval"`), `gate_message?`, `gate_allow_skip` (`true` padrão; `false` exige `gate = "approval"` ou algum destino `"gate"` em `[stages.on]`, bloqueia `skip`, `-y` e `gates = "skip"` quando o gate abre).
+  - `on` (tabela `[stages.on]` mapeando `<veredito> = "next" | "gate" | "fail" | "complete" | "<stage-id>"`, suportado em `agent` e `script`), `verdict_field` (padrão `"VERDICT"`, requer `on`).
   - `optional` (`false` padrão), `optional_default` (`"run" | "skip"`, padrão `"skip"`, só com `optional = true`), `optional_message` (string não vazia, só com `optional = true`).
   - `max_attempts` (inteiro 1–10, padrão `2`), `on_fail?` (ID de etapa existente), `on_reject?` (ID de etapa existente), `when_complexity?` (`("simple" | "standard" | "complex")[]`).
-  - `artifact_key?` (legado para `agent`/`script`, proibido em `workflow`).
-  - `[[stages.inputs]]`: `{ key, as?, inject = "inline" | "path", required = true | false, label? }` (`as` só em `kind = "workflow"`).
-  - `[[stages.outputs]]`: `{ key, from?, path?, mode = "capture" | "file", required = true | false, required_sections = [], description? }` (`from` só em `kind = "workflow"`; no máximo 1 saída `mode = "capture"` em `agent`/`script`).
+  - `artifact_key?` (legado para `agent`/`script`, proibido em `workflow`/`parallel`).
+  - `[[stages.inputs]]`: `{ key, as?, inject = "inline" | "path", required = true | false, label? }` (`as` só em `kind = "workflow"`; em `parallel`, declare dentro de `[[stages.branches.inputs]]`).
+  - `[[stages.outputs]]`: `{ key, from?, path?, mode = "capture" | "file", required = true | false, required_sections = [], description? }` (`from` só em `kind = "workflow"`; no máximo 1 saída `mode = "capture"` em `agent`/`script`; em `parallel`, declare 1 saída `mode = "capture"` por branch com chaves e caminhos disjuntos).
   - `[[stages.before]]` e `[[stages.after]]`: `{ name, command? | script?, args = [], timeout_ms?, env = [] }` (exatamente um entre `command` ou `script`; `name` único por fase).
 - **Exclusivos de `kind = "agent"`**:
-  - `agent` (obrigatório), `prompt_template` (obrigatório), `subagents = []`, `skills = []`, `optional_skills = []`, `custom_tools = []`, `mcp_servers = []`, `model?`, `reasoning_effort?`.
+  - `agent` (obrigatório), `prompt_template` (obrigatório), `subagents = []`, `skills = []`, `optional_skills = []`, `custom_tools = []`, `mcp_servers = []`, `model?`, `reasoning_effort?`, `ask_user` (`false` padrão — libera a tool nativa `ask_user` na mesma sessão com persistência e `{{user_inputs}}`), `reuse_session` (`false` padrão — tenta retomar a sessão anterior do SDK na mesma etapa/item com validação de fingerprint e fallback seguro).
 - **Exclusivos de `kind = "script"`**:
   - `command` (`string[]`) **ou** `script` (caminho relativo à pasta do workflow), `args = []`, `timeout_ms?` (máx. `3600000`), `env = []`.
 - **Exclusivos de `kind = "workflow"`**:
-  - `workflow` (obrigatório), `gates` (`"inherit"` padrão | `"skip"`).
+  - `workflow` (obrigatório), `gates` (`"inherit"` padrão | `"skip"`), `for_each?` (chave de artefato JSON estrito `[{ id, title?, depends_on?, ... }]` ou array de strings; proibido aninhar `for_each`), `max_items?` (1–50, padrão `20`), `max_item_steps?` (1–20, padrão `10`).
+- **Exclusivos de `kind = "parallel"`**:
+  - `branches` (`[[stages.branches]]`, mín. 2; cada branch aceita apenas `id`, `title`, `description?`, `agent`, `skills`, `optional_skills`, `prompt_template`, `inputs`, `outputs` com 1 saída `mode = "capture"`, `model?`, `reasoning_effort?`), `concurrency?` (1–4, padrão `2`). O agente de cada branch deve ter `tools` explícita contendo apenas ferramentas embutidas de leitura (`view`, `grep`, `glob`, `read_file`, `list_dir`) sem `custom_tools` nem `mcp_servers`.
 
 ### Placeholders em `prompt_template`
 - `{{task}}` — tarefa informada pelo usuário
@@ -44,8 +47,12 @@ Esta referência resume o contrato validado por `src/core/schemas.ts`, `src/core
 - `{{artifacts_dir}}` — diretório relativo de artefatos da execução
 - `{{artifacts.<chave>}}` — conteúdo de artefato anterior
 - `{{artifact_paths.<chave>}}` — caminho relativo em disco de artefato salvo
-- `{{feedback}}` — feedback de rejeição no gate, falha de verificação/hook ou orientação do pré-gate opcional
+- `{{feedback}}` — feedback de rejeição no gate, veredito de retorno, falha de verificação/hook ou orientação do pré-gate opcional
 - `{{interventions}}` — orientações enviadas ao vivo durante a execução
+- `{{user_inputs}}` — histórico formatado das perguntas e respostas coletadas via `ask_user = true`
+
+### Entradas automáticas em sub-workflows chamados por `for_each`
+- `item` (JSON/texto do item), `item_id`, `item_title`, `item_index` (`"1"`..`"N"`), `item_total`, `completed_items` (resumo dos itens anteriores concluídos). Saídas da etapa pai com caminho `.json` são agregadas como array JSON `[{ id, title?, value }]`; demais saídas como Markdown estruturado.
 
 O motor injeta as entradas disponíveis sem marcador explícito. Para `path` sem arquivo, injeta o conteúdo. Anexa instruções de saída para arquivos e seções ausentes no prompt, além de feedback e intervenções não interpolados. Não escreva marcadores literalmente para documentá-los em prompts, pois serão substituídos.
 
@@ -57,15 +64,15 @@ O motor injeta as entradas disponíveis sem marcador explícito. Para `path` sem
 - Caminhos de artefatos são relativos ao projeto, sem `..`, links, nomes Windows reservados ou componentes terminados em ponto ou espaço. Use caminhos distintos. Em disco, a saída sem caminho usa `{{artifacts_dir}}/<chave>.md`. Nos caminhos aceitam-se `{{run_slug}}`, `{{run_id}}`, `{{workflow_id}}` e, nas saídas, `{{stage_id}}` e `{{artifacts_dir}}`. O filho usa uma subpasta isolada em `.calls/`.
 - Em pacotes instalados, declare cada filho externo em `[dependencies]` mesmo se já instalado. A chave usada em `workflow` deve apontar para o ID real do externo ou um alias de `builtin:<id>`. Caminhos locais são relativos à origem local do pacote pai e não aceitam `#ref`. Dependências de origem Git não podem usar caminhos locais. Não inclua credenciais. Evite ciclos, respeite até cinco chamadas aninhadas abaixo da raiz e 64 nós externos no grafo de instalação.
 - Só entradas declaradas são repassadas ao filho, com destino `as` ou a mesma chave. O filho controla a injeção no próprio prompt. Exporte via `from` ou mesma chave. Só vale artefato produzido pelo filho, não mera entrada repassada. Para saídas condicionais, use exportação opcional salvo garantia em todas as complexidades relevantes. Use `capture` para exportar.
-- `optional` decide antes da execução. `gate = "approval"` solicita aprovação depois do sucesso. `gates = "skip"` ignora gates internos do filho, mantendo o gate do contêiner. Com gates ignorados ou `-y`, vale `optional_default`. As opções repetíveis `--run-optional` e `--skip-optional` valem para etapas da raiz e não se combinam para o mesmo ID.
-- Reserve tentativas na etapa que falha ou é rejeitada, no destino e no percurso de volta. `on_fail` requer tentativas restantes na origem. `on_reject` atua na revisão pelo usuário. O limite global padrão é de 20 execuções, incluindo novas tentativas e a composição.
+- `optional` decide antes da execução. `gate = "approval"` solicita aprovação depois do sucesso e antes da transição, inclusive para destinos diferentes de `"gate"`. Para abrir só em determinados vereditos, use `gate = "none"` com esses destinos em `"gate"`. `gates = "skip"` ignora gates internos dispensáveis do filho, mantendo o gate do contêiner. Com gates ignorados ou `-y`, vale `optional_default`. As opções repetíveis `--run-optional` e `--skip-optional` valem para etapas da raiz e não se combinam para o mesmo ID.
+- Reserve tentativas na etapa que falha ou é rejeitada, no destino e no percurso de volta. `on_fail` requer tentativas restantes na origem e trata erros técnicos/contrato. Para decisões de domínio (ex.: `patch` → `implement`, `bad_plan` → `plan`, `intent_gap` → `gate`, `blocker` → `fail`), use `[stages.on]`: o motor valida o último `<verdict_field>: <valor>` fora de cercas/citações, publica os achados antes da transição, ignora `STATUS: FAIL` na etapa e impede saltos que pulem `gate_allow_skip = false` ou produtores obrigatórios. `on_reject` atua na revisão pelo usuário. O limite global padrão é de 20 execuções (expandido com teto explícito até 200 quando há `for_each`), incluindo novas tentativas, contêineres, branches paralelos e etapas filhas. Retornos por veredito invalidam os produtos desde o destino, exceto os resultados da etapa que originou o salto e entradas pré-carregadas.
 - Em pacotes, limite o caminho relativo a 240 caracteres com `/`, sem `.` ou `..` como segmentos, caracteres de controle, dois-pontos, nomes reservados do Windows, ponto ou espaço final. Exclua `.git` aninhado e `.gitmodules`. Não distribua segredos ou dependências instaladas.
 
 ### Scripts, hooks e ferramentas
 
 - Use `command` com executável e argumentos separados, sem shell implícito, ou `script` relativo à pasta do pacote. `args` acrescenta argumentos. Prefira `.mjs` para portabilidade. Também são aceitos `.js`, `.cjs`, `.ts` com Node.js 22.6+ compatível, `.py` com python no Windows ou python3 no POSIX, `.sh` com bash e `.ps1` com pwsh. Não inclua `args`, `env` ou `timeout_ms` na etapa de agente, apenas em seus hooks.
 - `timeout_ms` é inteiro positivo, padrão 60000 e máximo 3600000 para scripts de etapa e hooks, padrão 30000 e máximo 300000 para tools. `env` é uma lista de nomes no formato `[A-Za-z_][A-Za-z0-9_]*`. O processo roda no projeto com permissões do usuário. Limite a saída a 256 KiB por fluxo para evitar truncamento.
-- Leia JSON de stdin. Etapas recebem `kind = "stage"`, `task`, `artifacts`, `artifactPaths`, `outputTargets`, `feedback` e outros dados da execução. Use stdout para captura, stderr para diagnóstico e código zero para sucesso. Hooks recebem `kind = "hook"`, `phase` e `hookName`. `before` roda antes da ação. `after` recebe também a saída e os artefatos após sucesso, antes da aprovação, e pode repetir após edição. Falha de hook falha a etapa. Faça hooks idempotentes.
+- Leia JSON de stdin. Etapas recebem `kind = "stage"`, `task`, `artifacts`, `artifactPaths`, `outputTargets`, `userInputs`, `feedback` e outros dados da execução. Use stdout para captura, stderr para diagnóstico e código zero para sucesso (em etapas `script` com `[stages.on]`, stdout truncado > 256 KiB bloqueia a validação do veredito). Hooks recebem `kind = "hook"`, `phase`, `hookName` e `userInputs`. `before` roda antes da ação. `after` recebe também `output`, as saídas candidatas em `artifacts` e `artifactPaths` e, quando houver roteamento, `verdict` e `verdictTarget` após sucesso, antes da aprovação, e pode repetir após edição. Falha de hook falha a etapa. Faça hooks idempotentes.
 - Tools recebem `kind = "tool"` e os parâmetros em `args`. Cada parâmetro precisa de `description`, nome com a mesma sintaxe das variáveis de ambiente, `type` padrão `string` e `required` padrão `false`. Só strings aceitam `enum` de valores não vazios e únicos. Só arrays aceitam `items_type` (`string`, `number`, `boolean`). Limite argumentos JSON a 64 KiB e profundidade 64. Não use `__proto__`, `constructor` ou `prototype` como parâmetro, tool ou servidor MCP. Prefixe tools com o domínio para evitar nomes nativos como `view`, `bash`, `grep`, `glob`, `skill` ou `task`.
 - Declare `custom_tools` e `mcp_servers` na etapa ou no agente principal. Não conte com os campos de subagentes para habilitá-los. Eles ampliam até a lista explícita de ferramentas do agente principal. `read_only` de tool sinaliza idempotência ao SDK e não impede escrita.
 - O pacote referencia MCP por ID. Configure `[mcp_servers.<id>]` em `~/.devx/config.toml` ou `.devx/config.toml` do projeto. Use `type = "stdio"` ou `"local"` com `command` string, `args` lista, `env` mapa de strings e `working_directory` opcional, ou `"http"`/`"sse"` com `url` HTTP(S) e `headers` mapa de strings. Campos comuns opcionais são `tools` (lista), `timeout` (inteiro de 1 a 3600000) e `defer_tools` (`"auto"` ou `"never"`). Prefira referências `${VAR}` para segredos. Mesmo em mock, validate exige as definições e doctor pode verificar variáveis e executáveis.

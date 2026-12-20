@@ -33,6 +33,8 @@ import {
   type InitialArtifactInput,
   type RuntimeModelInfo,
   type TaskComplexity,
+  type UserInputRequest,
+  type UserInputResponse,
   type WorkflowRunState,
 } from "./index.js";
 import { statusLabels, complexityLabels, triggerLabel } from "./core/labels.js";
@@ -421,17 +423,80 @@ function createApprovalPrompt() {
       }
       console.log(`\n=== Aprovação: ${request.stageTitle} ===`);
       console.log(request.summary);
-      console.log(request.output);
-      const answer = (await read("[a] Aprovar / [r] Revisar / [s] Pular / [q] Abortar: "))?.toLowerCase();
-      if (answer === "a" || answer === "aprovar" || answer === "approve") return { action: "approve" };
-      if (answer === "r" || answer === "revisar" || answer === "revise") {
-        const feedback = await read("Ajustes solicitados: ");
-        if (feedback !== undefined) return { action: "revise", feedback };
+      if (request.verdict) {
+        console.log(`Veredito: ${request.verdict.field}=${request.verdict.value} -> ${request.verdict.target}`);
       }
-      if (answer === "s" || answer === "pular" || answer === "skip") return { action: "skip" };
-      return { action: "abort", feedback: "Execução encerrada sem aprovação." };
+      console.log(request.output);
+      const allowSkip = request.allowSkip !== false;
+      const promptText = allowSkip
+        ? "[a] Aprovar / [r] Revisar / [s] Pular / [q] Abortar: "
+        : "[a] Aprovar / [r] Revisar / [q] Abortar (aprovação obrigatória): ";
+      while (true) {
+        const answer = (await read(promptText))?.toLowerCase();
+        if (answer === "a" || answer === "aprovar" || answer === "approve") return { action: "approve" };
+        if (answer === "r" || answer === "revisar" || answer === "revise") {
+          const feedback = await read("Ajustes solicitados: ");
+          if (feedback !== undefined) return { action: "revise", feedback };
+          return { action: "abort", feedback: "Execução encerrada sem aprovação." };
+        }
+        if (answer === "s" || answer === "pular" || answer === "skip") {
+          if (allowSkip) return { action: "skip" };
+          console.log("Esta etapa tem aprovação obrigatória (gate_allow_skip = false) e não pode ser pulada.");
+          continue;
+        }
+        return { action: "abort", feedback: "Execução encerrada sem aprovação." };
+      }
+    },
+    async askUser(request: UserInputRequest, signal?: AbortSignal): Promise<UserInputResponse> {
+      const close = () => rl?.close();
+      signal?.throwIfAborted();
+      signal?.addEventListener("abort", close, { once: true });
+      try {
+        return await askUser(request);
+      } finally {
+        signal?.removeEventListener("abort", close);
+      }
     },
   };
+
+  async function askUser(request: UserInputRequest): Promise<UserInputResponse> {
+    console.log(`\n=== Pergunta do agente: ${request.stageTitle} (${request.agentId}) ===`);
+    console.log(request.question);
+    const choices = request.choices ?? [];
+    if (choices.length > 0) {
+      choices.forEach((choice, idx) => console.log(`  ${idx + 1}. ${choice}`));
+    }
+    while (true) {
+      const promptLabel = choices.length > 0
+        ? (request.allowFreeform
+            ? `Escolha (1-${choices.length}) ou digite sua resposta: `
+            : `Escolha uma opção (1-${choices.length}): `)
+        : "Sua resposta: ";
+      const raw = await read(promptLabel);
+      if (raw === undefined) {
+        return { answer: "", wasFreeform: true, cancelled: true };
+      }
+      if (!raw) continue;
+      if (choices.length > 0 && /^\d+$/.test(raw)) {
+        const idx = Number(raw) - 1;
+        if (idx >= 0 && idx < choices.length) {
+          return { answer: choices[idx]!, wasFreeform: false };
+        }
+        if (!request.allowFreeform) {
+          console.log(`Opção inválida. Escolha entre 1 e ${choices.length}.`);
+          continue;
+        }
+      }
+      if (choices.length > 0 && choices.includes(raw)) {
+        return { answer: raw, wasFreeform: false };
+      }
+      if (!request.allowFreeform && choices.length > 0) {
+        console.log(`Resposta livre não permitida. Escolha entre 1 e ${choices.length}.`);
+        continue;
+      }
+      return { answer: raw, wasFreeform: true };
+    }
+  }
 }
 
 export async function runCli(argv: string[]): Promise<number> {
@@ -698,6 +763,10 @@ export async function runCli(argv: string[]): Promise<number> {
   let effectiveComplexity = parsed.complexity;
   let effectiveFromStage = parsed.fromStage;
   let automaticResume = false;
+  let resumeContext: Pick<
+    Awaited<ReturnType<typeof buildResumePlan>>,
+    "initialUserInputs" | "initialFeedback" | "initialForEachCheckpoints" | "initialUsageKeys" | "initialReusableSessions"
+  > = {};
   let effectiveInitialArtifacts: Record<string, InitialArtifactInput> | undefined = parsed.initialArtifacts;
   let resumedFromRunId: string | undefined;
   let resumeBanner: string | undefined;
@@ -731,6 +800,15 @@ export async function runCli(argv: string[]): Promise<number> {
     effectiveComplexity = parsed.complexity ?? plan.complexityOverride;
     effectiveFromStage = plan.fromStage;
     automaticResume = plan.automaticResume;
+    if (effectiveWorkflowId === plan.workflowId) {
+      resumeContext = {
+        initialUserInputs: plan.initialUserInputs,
+        initialFeedback: plan.initialFeedback,
+        initialForEachCheckpoints: plan.initialForEachCheckpoints,
+        initialUsageKeys: plan.initialUsageKeys,
+        initialReusableSessions: plan.initialReusableSessions,
+      };
+    }
     effectiveInitialArtifacts = {
       ...plan.initialArtifacts,
       ...(parsed.initialArtifacts ?? {}),
@@ -1136,9 +1214,11 @@ export async function runCli(argv: string[]): Promise<number> {
       projectContext: devxConfig.project_context ?? {},
       disableProjectContext: parsed.noProjectContext,
       resumedFromRunId,
+      ...resumeContext,
       automaticResume,
       autoApprove: parsed.autoApprove,
       approvalHandler: parsed.autoApprove ? undefined : approval.ask,
+      userInputHandler: parsed.autoApprove ? undefined : approval.askUser,
     }).finally(() => {
       unsubscribe();
       approval.close();
@@ -1163,6 +1243,7 @@ export async function runCli(argv: string[]): Promise<number> {
       projectContext: devxConfig.project_context ?? {},
       disableProjectContext: parsed.noProjectContext,
       resumedFromRunId,
+      ...resumeContext,
       automaticResume,
       autoApprove: parsed.autoApprove,
     },

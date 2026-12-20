@@ -9,7 +9,7 @@ export type { TuiWorkflowStagePreview, TuiWorkflowSummary };
 export interface HarnessAppProps {
     engine: WorkflowEngine;
     sessionStore?: SessionStore;
-    runOptions: Omit<WorkflowRunOptions, "approvalHandler" | "task"> & {
+    runOptions: Omit<WorkflowRunOptions, "approvalHandler" | "userInputHandler" | "task"> & {
         task?: string;
     };
     runtimeName: string;

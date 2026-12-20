@@ -1,7 +1,7 @@
 id = "entrega-adaptativa"
 name = "Entrega Adaptativa"
-description = "Entrega uma story por execução com planejamento proporcional, testes independentes e decisões explícitas; adaptação do BMAD-METHOD v7."
-version = "1.0.0"
+description = "Entrega uma story por execução com entrevista interativa, baseline fixa, reuso de sessão, lentes paralelas (revisor cego + cobertura) e triagem por causa; adaptação do BMAD-METHOD v7."
+version = "2.0.0"
 
 [dependencies]
 verify-and-test = "builtin:verify-and-test"
@@ -14,18 +14,20 @@ id = "descobrir"
 title = "Clarificar intenção e escopo"
 agent = "planner"
 skills = ["repo-analysis", "entrega-planejamento"]
+ask_user = true
 max_attempts = 3
 optional = true
 optional_default = "skip"
 optional_message = "Clarificar intenção e escopo: executar somente se esta análise agregar decisões necessárias ao trabalho?"
 gate = "approval"
-gate_message = "Revise clarificar intenção e escopo; para responder perguntas ou mudar decisões, rejeite com as respostas e depois aprove a versão regenerada. Aprovação genérica não resolve pendências."
+gate_message = "Revise o brief de intenção e escopo; aprove ou rejeite com ajustes."
 on_reject = "descobrir"
 prompt_template = """
 Tarefa: {{task}}
-Investigue o contexto disponível e produza um único brief: problema, público, resultado mensurável, requisitos e exclusões. Se já há PRD ou ticket, preserve IDs, referências e decisões; não invente respostas de produto. Distinga fatos, hipóteses e questões que só uma pessoa resolve. Dimensione story, epic, iniciativa ou programa pelo resultado, não pelo tamanho da equipe. Não crie tickets nem implemente.
-Feedback desta tentativa (rejeição/falha/orientação): {{feedback}}
-Não presuma que a saída rejeitada esteja em artifacts: ela só será publicada após aprovação. Use o feedback para regenerar.
+Investigue o contexto disponível e use `ask_user` para resolver dúvidas reais de produto sem inventar respostas.
+Decisões já registradas: {{user_inputs}}
+Produza um único brief: problema, público, resultado mensurável, requisitos e exclusões. Preserve IDs, referências e decisões existentes. Dimensione story, epic, iniciativa ou programa pelo resultado. Não crie tickets nem implemente.
+Feedback desta tentativa: {{feedback}}
 """
 
 [[stages.outputs]]
@@ -39,18 +41,19 @@ id = "ux"
 title = "Desenhar experiência quando necessária"
 agent = "architect"
 skills = ["entrega-planejamento"]
+ask_user = true
 max_attempts = 3
 optional = true
 optional_default = "skip"
 optional_message = "Desenhar experiência quando necessária: executar somente se esta análise agregar decisões necessárias ao trabalho?"
 gate = "approval"
-gate_message = "Revise desenhar experiência quando necessária; para responder perguntas ou mudar decisões, rejeite com as respostas e depois aprove a versão regenerada. Aprovação genérica não resolve pendências."
+gate_message = "Revise o contrato textual de experiência; aprove ou rejeite com ajustes."
 on_reject = "ux"
 prompt_template = """
 Tarefa: {{task}}
-Consolide jornada, telas/estados, erros, acessibilidade, comportamento observável e critérios de UX em seções de uma única resposta. Consulte o código existente; preserve padrões adotados. Registre decisões humanas ausentes como questões. Este artefato é um contrato textual de experiência, sem gerar mockups ou alterar arquivos.
-Feedback desta tentativa (rejeição/falha/orientação): {{feedback}}
-Não presuma que a saída rejeitada esteja em artifacts: ela só será publicada após aprovação. Use o feedback para regenerar.
+Consolide jornada, telas/estados, erros, acessibilidade, comportamento observável e critérios de UX em seções de uma única resposta. Consulte o código existente e use `ask_user` apenas para decisões de UX ausentes.
+Decisões já registradas: {{user_inputs}}
+Feedback desta tentativa: {{feedback}}
 """
 
 [[stages.inputs]]
@@ -69,18 +72,19 @@ id = "arquitetura"
 title = "Definir contratos compartilhados"
 agent = "architect"
 skills = ["repo-analysis", "entrega-planejamento"]
+ask_user = true
 max_attempts = 3
 optional = true
 optional_default = "skip"
 optional_message = "Definir contratos compartilhados: executar somente se esta análise agregar decisões necessárias ao trabalho?"
 gate = "approval"
-gate_message = "Revise definir contratos compartilhados; para responder perguntas ou mudar decisões, rejeite com as respostas e depois aprove a versão regenerada. Aprovação genérica não resolve pendências."
+gate_message = "Revise decisões e contratos compartilhados; aprove ou rejeite com ajustes."
 on_reject = "arquitetura"
 prompt_template = """
 Tarefa: {{task}}
-Leia o código e contratos relevantes antes de propor decisões. Registre o que já existe, alternativas, justificativa, contratos de dados/API, invariantes, migração e riscos. UX vem antes de arquitetura quando disponível. Evite abstrações especulativas e não escolha silenciosamente entre fontes contraditórias. Capture um único documento.
-Feedback desta tentativa (rejeição/falha/orientação): {{feedback}}
-Não presuma que a saída rejeitada esteja em artifacts: ela só será publicada após aprovação. Use o feedback para regenerar.
+Leia o código e contratos relevantes antes de propor decisões. Registre o que já existe, alternativas, justificativa, contratos de dados/API, invariantes, migração e riscos. UX vem antes de arquitetura quando disponível. Use `ask_user` se houver contradições reais entre fontes.
+Decisões já registradas: {{user_inputs}}
+Feedback desta tentativa: {{feedback}}
 """
 
 [[stages.inputs]]
@@ -100,19 +104,38 @@ path = "{{artifacts_dir}}/architecture.md"
 required_sections = ["## Contexto", "## Decisões", "## Contratos e Invariantes", "## Riscos e Questões"]
 
 [[stages]]
+id = "capturar-baseline"
+title = "Registrar baseline do repositório"
+kind = "script"
+script = "scripts/coletar-diff.mjs"
+args = ["baseline"]
+max_attempts = 2
+
+[[stages.outputs]]
+key = "baseline"
+mode = "capture"
+path = "{{artifacts_dir}}/baseline.md"
+required_sections = ["## Baseline"]
+
+[[stages]]
 id = "planejar"
 title = "Preparar story e plano executável"
 agent = "planner"
 skills = ["repo-analysis", "entrega-planejamento"]
-max_attempts = 3
+ask_user = true
+max_attempts = 4
 gate = "approval"
-gate_message = "Revise preparar story e plano executável; para responder perguntas ou mudar decisões, rejeite com as respostas e depois aprove a versão regenerada. Aprovação genérica não resolve pendências."
+gate_message = "Revise a story e o plano executável; aprove somente com PRONTO: SIM e PENDENCIAS: 0."
 on_reject = "planejar"
 prompt_template = """
 Tarefa: {{task}}
-Investigue o repositório e a tarefa antes de perguntar. Produza spec e plano consolidados para UMA story selecionada, usando a skill. Se a solicitação contiver várias entregas independentes, apresente a decomposição e peça a seleção em Questões; nunca implemente todo o backlog por inferência. Incorpore decisões opcionais relevantes com sua procedência. O plano deve bastar ao implementador: contexto, requisitos, restrições, tarefas por caminho e verificações concretas. Preserve IDs fornecidos e critérios legados. Registre perguntas pendentes, sem decidir pelo humano. Em ## Prontidão, escreva PRONTO: SIM e PENDENCIAS: 0 apenas quando não houver questões ou conflitos bloqueantes; caso contrário PRONTO: NAO e PENDENCIAS: <quantidade>. Não declare arquivos criados: a resposta será capturada pelo motor.
-Feedback desta tentativa (rejeição/falha/orientação): {{feedback}}
-Não presuma que a saída rejeitada esteja em artifacts: ela só será publicada após aprovação. Use o feedback para regenerar.
+Investigue o repositório e a tarefa antes de perguntar. Se houver decisões bloqueantes ou múltiplas entregas independentes, use `ask_user` para confirmar qual story entregar e fechar pendências com procedência explícita.
+Decisões humanas já coletadas:
+{{user_inputs}}
+
+Produza spec e plano consolidados para UMA story selecionada, usando a skill. O plano deve bastar ao implementador: contexto, requisitos, restrições, tarefas por caminho e verificações concretas. Em ## Prontidão, escreva `PRONTO: SIM` e `PENDENCIAS: 0` apenas quando não houver questões bloqueantes; caso contrário `PRONTO: NAO` e `PENDENCIAS: <quantidade>`.
+Feedback desta tentativa (inclui retorno bad_plan da triagem, se houver):
+{{feedback}}
 """
 
 [[stages.inputs]]
@@ -141,18 +164,34 @@ id = "implementar"
 title = "Implementar a story aprovada"
 agent = "developer"
 skills = ["entrega-construcao"]
-max_attempts = 3
+reuse_session = true
+max_attempts = 2
 on_fail = "planejar"
 prompt_template = """
 Tarefa: {{task}}
-Leia o plano publicado e os caminhos de contexto que ele cita. Implemente somente a story selecionada na stack existente; intenção aprovada e IDs permanecem imutáveis. Execute tarefas em ordem, com testes proporcionais e sem reescrever o plano. Registre baseline com identificador completo do VCS antes das mudanças (ou NO_VCS), arquivos tocados, tarefas concluídas/pendentes, testes e códigos de saída, desvios e evidências em notas de implementação. Em repetição, use feedback para corrigir a causa preservando trabalho válido e mudanças alheias. Se a intenção for ambígua, falhe explicitamente para replanejar. Preserve cwd; não crie worktree esperando mudar o diretório das próximas etapas. Não faça commit, push, publicação remota ou alterações de status de tickets automaticamente.
-Feedback desta tentativa (rejeição/falha/orientação): {{feedback}}
-Não presuma que a saída rejeitada esteja em artifacts: ela só será publicada após aprovação. Use o feedback para regenerar.
+Se o motor invalidou as notas anteriores em um retorno, consulte também {{artifacts_dir}}/implementation.md se existir como histórico, confrontando-o com o código atual. Incorpore progresso e decisões válidas à nova captura. Leia o plano publicado, a baseline inicial e eventuais notas de implementação/revisão anteriores. Implemente somente a story selecionada na stack existente; intenção aprovada e IDs permanecem imutáveis. Execute tarefas em ordem, com testes proporcionais e sem reescrever o plano. Preserve alterações alheias listadas na baseline. Em retorno de verificação ou triagem (`patch`), corrija a causa preservando instruções KEEP e progresso válido. Não faça commit, push ou alterações externas automaticamente.
+Feedback desta tentativa:
+{{feedback}}
 """
 
 [[stages.inputs]]
 key = "plan"
 required = true
+inject = "path"
+
+[[stages.inputs]]
+key = "baseline"
+required = true
+inject = "path"
+
+[[stages.inputs]]
+key = "implementation"
+required = false
+inject = "path"
+
+[[stages.inputs]]
+key = "review"
+required = false
 inject = "path"
 
 [[stages.outputs]]
@@ -171,7 +210,7 @@ id = "verificar"
 title = "Verificar comportamento e testes"
 kind = "workflow"
 workflow = "verify-and-test"
-max_attempts = 3
+max_attempts = 2
 on_fail = "implementar"
 
 [[stages.inputs]]
@@ -189,22 +228,118 @@ from = "test_report"
 mode = "capture"
 path = "{{artifacts_dir}}/test-report.md"
 
+[[stages.after]]
+name = "checar-testes"
+script = "scripts/checar-contrato.mjs"
+args = ["tests"]
+
 [[stages]]
-id = "revisar"
-title = "Revisar diff e aceitar entrega"
+id = "coletar-diff"
+title = "Coletar diff verificável pós-testes"
+kind = "script"
+script = "scripts/coletar-diff.mjs"
+args = ["diff"]
+max_attempts = 2
+
+[[stages.inputs]]
+key = "baseline"
+inject = "path"
+required = true
+
+[[stages.outputs]]
+key = "diff_evidencia"
+mode = "capture"
+path = "{{artifacts_dir}}/diff-evidencia.md"
+required_sections = ["## Resumo do Diff", "## Diff Completo", "## Arquivos Novos", "## Arquivos Omitidos"]
+
+[[stages]]
+id = "lentes-revisao"
+title = "Executar lentes paralelas (cego + cobertura)"
+kind = "parallel"
+concurrency = 2
+max_attempts = 2
+on_fail = "implementar"
+
+[[stages.branches]]
+id = "lente-cega"
+title = "Lente Cega (somente diff e código)"
 agent = "reviewer"
 skills = ["code-review", "entrega-revisao"]
-max_attempts = 3
-gate = "approval"
-gate_message = "Revise revisar diff e aceitar entrega; para responder perguntas ou mudar decisões, rejeite com as respostas e depois aprove a versão regenerada. Aprovação genérica não resolve pendências."
-on_reject = "implementar"
-on_fail = "implementar"
+prompt_template = """
+Você é o REVISOR CEGO (sem acesso ao plano). Inspecione APENAS `diff_evidencia` e os arquivos do código diretamente tocados ou chamados. Trace ramos alcançáveis, erros, regressões, segurança e efeitos colaterais com localização e evidência concreta. Não invente achados.
+"""
+
+[[stages.branches.inputs]]
+key = "diff_evidencia"
+inject = "path"
+required = true
+
+[[stages.branches.outputs]]
+key = "parecer_cego"
+mode = "capture"
+path = "{{artifacts_dir}}/parecer-cego.md"
+required_sections = ["## Achados Cegos", "## Evidências"]
+
+[[stages.branches]]
+id = "lente-cobertura"
+title = "Lente de Cobertura (plano vs diff e testes)"
+agent = "reviewer"
+skills = ["entrega-revisao"]
 prompt_template = """
 Tarefa: {{task}}
-Examine diff real desde a baseline, incluindo arquivos novos, e código/testes relevantes. Aplique as lentes da skill diretamente, sem delegação obrigatória. Registre cada achado e sua evidência/refutação antes de agrupar por causa. Classifique high/medium/low/false/maybe-false e roteie intent_gap, bad_plan, patch ou defer; somente pendências alheias preexistentes podem ser propostas para defer. Falhas relevantes da entrega impedem PASS. Nunca informe aprovação limpa se não foi possível ler o diff ou executar verificação essencial. Capture triagem e resultado da story como built, não done. Se requisitos mudaram, peça uma nova execução com plano revisto. Termine com STATUS: PASS somente com critérios e evidências satisfeitos, senão STATUS: FAIL. A aprovação humana não dispensa falhas.
-Feedback desta tentativa (rejeição/falha/orientação): {{feedback}}
-Não presuma que a saída rejeitada esteja em artifacts: ela só será publicada após aprovação. Use o feedback para regenerar.
+Compare `plan`, `diff_evidencia` e `test_report`. Verifique cobertura de cada requisito/invariante/critério de aceite, escopo excedente e lacunas reais de testes com demonstração concreta de regressão não coberta.
 """
+
+[[stages.branches.inputs]]
+key = "plan"
+inject = "path"
+required = true
+
+[[stages.branches.inputs]]
+key = "diff_evidencia"
+inject = "path"
+required = true
+
+[[stages.branches.inputs]]
+key = "test_report"
+inject = "inline"
+required = true
+
+[[stages.branches.outputs]]
+key = "parecer_cobertura"
+mode = "capture"
+path = "{{artifacts_dir}}/parecer-cobertura.md"
+required_sections = ["## Cobertura", "## Lacunas"]
+
+[[stages]]
+id = "revisar"
+title = "Triar achados por causa e decidir rota"
+agent = "reviewer"
+skills = ["entrega-revisao"]
+max_attempts = 2
+gate = "none"
+gate_allow_skip = false
+on_reject = "implementar"
+gate_message = "A triagem detectou lacuna de intenção (intent_gap) ou dívida preexistente (defer) que exige decisão humana obrigatória."
+prompt_template = """
+Tarefa: {{task}}
+Consolide os pareceres independentes (`parecer_cego` e `parecer_cobertura`), `plan`, `implementation` e `test_report`. Classifique cada achado em high/medium/low/false/maybe-false, agrupe por causa raiz e preserve instruções KEEP. Priorize intent_gap, bad_plan, patch e defer nessa ordem. Inclua no parecer as instruções KEEP e o progresso válido a preservar em qualquer retorno. Somente pendências preexistentes comprovadamente alheias podem ser propostas para `defer`.
+Encerre com uma linha isolada escolhendo exatamente um veredito:
+- `VERDICT: pass` — critérios e evidências satisfeitos, story marcada como built;
+- `VERDICT: patch` — correção objetiva de código/testes no implementador;
+- `VERDICT: bad_plan` — falha de planejamento/contrato que exige voltar ao plano;
+- `VERDICT: intent_gap` — ambiguidade de intenção que exige decisão humana obrigatória no gate;
+- `VERDICT: defer` — apenas dívida preexistente alheia registrada com dono, exigindo aceite humano no gate.
+Feedback desta tentativa:
+{{feedback}}
+"""
+
+[stages.on]
+pass = "next"
+patch = "implementar"
+bad_plan = "planejar"
+intent_gap = "gate"
+defer = "gate"
 
 [[stages.inputs]]
 key = "plan"
@@ -218,6 +353,16 @@ inject = "path"
 
 [[stages.inputs]]
 key = "test_report"
+required = true
+inject = "inline"
+
+[[stages.inputs]]
+key = "parecer_cego"
+required = true
+inject = "inline"
+
+[[stages.inputs]]
+key = "parecer_cobertura"
 required = true
 inject = "inline"
 
@@ -242,13 +387,12 @@ optional = true
 optional_default = "skip"
 optional_message = "Reconciliar evidências e aprendizados: executar somente se esta análise agregar decisões necessárias ao trabalho?"
 gate = "approval"
-gate_message = "Revise reconciliar evidências e aprendizados; para responder perguntas ou mudar decisões, rejeite com as respostas e depois aprove a versão regenerada. Aprovação genérica não resolve pendências."
+gate_message = "Revise a retrospectiva e os aprendizados registrados; aprove ou rejeite com ajustes."
 on_reject = "retrospectiva"
 prompt_template = """
 Tarefa: {{task}}
-Inspecione evidências da entrega e, apenas se um epic foi explicitamente indicado, de todas as stories desse epic e seu histórico completo. Sem essa evidência, registre retrospectiva limitada à story e NÃO conclua aceite do epic. Compare requisitos/INV/OKR e Done when; tarefas do epic inacabadas forçam rejected; ausência de dados não equivale a conclusão. Proponha ações com dono, decisões/ADRs e reconciliações, sem alterar código, tickets ou governança. Registre accepted, accepted-with-open-items ou rejected e motivo, verificações de comportamento, ações anteriores comprovadas e lacunas. Aprovação do relatório não modifica esse veredito nem fecha tickets.
-Feedback desta tentativa (rejeição/falha/orientação): {{feedback}}
-Não presuma que a saída rejeitada esteja em artifacts: ela só será publicada após aprovação. Use o feedback para regenerar.
+Inspecione evidências da entrega (`plan`, `implementation`, `test_report`, `diff_evidencia`, `review`). Sem evidência de todas as stories de um epic, registre retrospectiva limitada à story e NÃO conclua aceite do epic. Proponha ações com dono e ADRs sem alterar código ou governança.
+Feedback desta tentativa: {{feedback}}
 """
 
 [[stages.inputs]]
@@ -263,6 +407,11 @@ inject = "path"
 
 [[stages.inputs]]
 key = "test_report"
+required = true
+inject = "path"
+
+[[stages.inputs]]
+key = "diff_evidencia"
 required = true
 inject = "path"
 

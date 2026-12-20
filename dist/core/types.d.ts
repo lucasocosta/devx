@@ -29,6 +29,12 @@ export interface HumanApprovalRequest extends EventScopeMeta {
     kind?: GateKind;
     stageKind?: StageExecutionKind;
     optionalDefault?: OptionalStageDefault;
+    allowSkip?: boolean;
+    verdict?: {
+        field: string;
+        value: string;
+        target: string;
+    };
     workflowId: string;
     stageId: string;
     stageTitle: string;
@@ -40,6 +46,34 @@ export interface HumanApprovalRequest extends EventScopeMeta {
     producedArtifacts?: ProducedArtifactRef[];
 }
 export type HumanApprovalHandler = (request: HumanApprovalRequest) => Promise<GateDecision> | GateDecision;
+export interface UserInputRequest extends EventScopeMeta {
+    id: string;
+    workflowId: string;
+    stageId: string;
+    stageTitle: string;
+    agentId: string;
+    attempt: number;
+    question: string;
+    choices?: string[];
+    allowFreeform: boolean;
+}
+export interface UserInputResponse {
+    answer: string;
+    wasFreeform: boolean;
+    cancelled?: boolean;
+}
+export interface UserInputRecord extends EventScopeMeta {
+    id: string;
+    timestamp: string;
+    workflowId: string;
+    stageId: string;
+    attempt: number;
+    question: string;
+    choices?: string[];
+    answer: string;
+    wasFreeform: boolean;
+}
+export type UserInputHandler = (request: UserInputRequest, signal?: AbortSignal) => Promise<UserInputResponse> | UserInputResponse;
 export type StageStatus = "pending" | "running" | "awaiting_approval" | "completed" | "failed" | "skipped";
 export interface LoadedResourceEvent extends EventScopeMeta {
     kind: "agent" | "skill" | "tool" | "mcp";
@@ -50,7 +84,26 @@ export interface LoadedResourceEvent extends EventScopeMeta {
     sourcePath: string;
     timestamp: string;
 }
-export type StageExecutionKind = "agent" | "script" | "workflow";
+export type StageExecutionKind = "agent" | "script" | "workflow" | "parallel";
+export type SessionReuseMode = "fresh" | "resumed" | "resumed_fallback";
+export interface ForEachCompletedItemCheckpoint {
+    id: string;
+    title?: string;
+    exports: Record<string, string>;
+    exportsHash?: string;
+    completedAt: string;
+}
+export interface ForEachStageCheckpoint {
+    stageId: string;
+    fingerprint: string;
+    completedItems: ForEachCompletedItemCheckpoint[];
+}
+export interface ReusableSessionEntry {
+    stageKey: string;
+    sessionId: string;
+    fingerprint: string;
+    updatedAt: string;
+}
 export interface StageExecutionResult extends EventScopeMeta {
     stageId: string;
     stageKind?: StageExecutionKind;
@@ -66,6 +119,31 @@ export interface StageExecutionResult extends EventScopeMeta {
     producedArtifacts?: ProducedArtifactRef[];
     artifactContents?: Record<string, string>;
     gateAction?: GateAction;
+    verdict?: string;
+    verdictTarget?: string;
+    userInputs?: UserInputRecord[];
+    /** Chaves de artefatos efetivamente entregues ao prompt (inputs + placeholders/paths). */
+    deliveredInputs?: string[];
+    /** Procedência da sessão do agente (nova, retomada ou fallback após falha no resume). */
+    sessionMode?: SessionReuseMode;
+    sessionFallbackReason?: string;
+    /** Identificador lógico da sessão do SDK quando disponível. */
+    sdkSessionId?: string;
+    /** Resumo de execução para etapas kind="workflow" com for_each. */
+    forEachProgress?: {
+        total: number;
+        completed: number;
+        reused: number;
+        failedItemId?: string;
+    };
+    /** Resumo de execução para etapas kind="parallel". */
+    parallelBranches?: Array<{
+        id: string;
+        agentId: string;
+        status: "passed" | "failed" | "aborted";
+        deliveredInputs?: string[];
+        error?: string;
+    }>;
     error?: string;
 }
 export type AiCreditsStatus = "complete" | "partial" | "unavailable";
@@ -116,6 +194,9 @@ export interface WorkflowRunState {
     artifactRecords?: Record<string, ArtifactRecord>;
     artifactsDir?: string;
     projectContextSources?: ProjectContextSourceRef[];
+    userInputs?: UserInputRecord[];
+    forEachCheckpoints?: Record<string, ForEachStageCheckpoint>;
+    reusableSessions?: Record<string, ReusableSessionEntry>;
     loadHistory: LoadedResourceEvent[];
     usage?: UsageMetrics;
     startedAt: string;
@@ -123,6 +204,14 @@ export interface WorkflowRunState {
 }
 export type HarnessEvent = {
     type: "workflow.started";
+    pendingJump?: {
+        target: string;
+        feedback: string;
+    };
+    userInputs?: UserInputRecord[];
+    forEachCheckpoints?: Record<string, ForEachStageCheckpoint>;
+    usageKeys?: string[];
+    reusableSessions?: Record<string, ReusableSessionEntry>;
     timestamp: string;
     runId: string;
     resumedFromRunId?: string;
@@ -139,6 +228,7 @@ export type HarnessEvent = {
         title: string;
         agent: string;
         gate: GateMode;
+        gateAllowSkip?: boolean;
         kind?: StageExecutionKind;
         optional?: boolean;
         optionalDefault?: OptionalStageDefault;
@@ -254,6 +344,15 @@ export type HarnessEvent = {
     stageId: string;
     kind?: GateKind;
     decision: GateDecision;
+} & EventScopeMeta) | ({
+    type: "user_input.requested";
+    timestamp: string;
+    request: UserInputRequest;
+} & EventScopeMeta) | ({
+    type: "user_input.resolved";
+    timestamp: string;
+    stageId: string;
+    record: UserInputRecord;
 } & EventScopeMeta) | {
     type: "human.intervention";
     timestamp: string;
@@ -284,7 +383,24 @@ export type HarnessEvent = {
     source: ArtifactRecord["source"];
     content?: string;
 } | ({
+    type: "for_each.checkpoint";
+    timestamp: string;
+    stageId: string;
+    checkpoint: ForEachStageCheckpoint;
+    stageKey?: string;
+} & EventScopeMeta) | ({
+    type: "session.reusable_updated";
+    timestamp: string;
+    stageKey: string;
+    entry?: ReusableSessionEntry;
+} & EventScopeMeta) | ({
     type: "stage.completed";
+    transition?: {
+        statuses: Record<string, StageStatus>;
+        invalidated: string[];
+        feedback: string;
+        target: string;
+    };
     timestamp: string;
     result: StageExecutionResult;
 } & EventScopeMeta) | {

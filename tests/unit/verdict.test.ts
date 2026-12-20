@@ -1,0 +1,386 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  WorkflowDefinitionSchema,
+  CopilotSdkRuntime, type StageRunRequest,
+  buildCopilotSessionOptions,
+  chooseDefaultMockVerdict,
+  extractLegacyStatus,
+  extractStageVerdict,
+  parseTomlString,
+  SkillRegistry,
+  resolveDefaultDirectories,
+} from "../../src/index.js";
+
+describe("P0.1: Parser seguro de STATUS e VERDICT", () => {
+  it("ignora STATUS: FAIL citado em blocos de código, citações ou meio de frase e usa o último marcador isolado", () => {
+    const quoted = [
+      "Documentação do contrato:",
+      "```markdown",
+      "STATUS: FAIL",
+      "```",
+      "~~~txt",
+      "STATUS: FAIL",
+      "~~~",
+      "> STATUS: FAIL",
+      "A etapa deve encerrar com STATUS: FAIL somente quando houver bloqueio real.",
+      "Tudo validado com evidências.",
+    ].join("\n");
+    expect(extractLegacyStatus(quoted)).toBeUndefined();
+
+    const recovered = [
+      "Na análise inicial considerei:",
+      "STATUS: FAIL",
+      "Mas após reexecutar todos os testes:",
+      "**STATUS: PASS**",
+    ].join("\n");
+    expect(extractLegacyStatus(recovered)).toBe("PASS");
+
+    const explicitFail = "Resumo dos erros.\n- **STATUS: FAIL**\n";
+    expect(extractLegacyStatus(explicitFail)).toBe("FAIL");
+
+    expect(extractLegacyStatus("STATUS: FAIL - CSV vazio sem cabeçalho")).toBe("FAIL");
+    expect(extractLegacyStatus("STATUS: PASS (14/14 tests passed)")).toBe("PASS");
+    expect(extractLegacyStatus("STATUS: PASS ou FAIL")).toBeUndefined();
+  });
+
+  it("extrai o último veredito válido fora de cercas e citações, com match case-insensitive", () => {
+    const content = [
+      "```toml",
+      "VERDICT: bad_plan",
+      "```",
+      "> VERDICT: fail",
+      "Achados analisados.",
+      "**VERDICT: Patch**",
+    ].join("\n");
+
+    const res = extractStageVerdict(content, "VERDICT", ["pass", "patch", "bad_plan"]);
+    expect(res).toEqual({ raw: "Patch", matched: "patch" });
+
+    const unknown = extractStageVerdict("RESULTADO: desconhecido", "RESULTADO", ["ok", "erro"]);
+    expect(unknown).toEqual({ raw: "desconhecido", matched: undefined });
+
+    expect(chooseDefaultMockVerdict({ patch: "implement", pass: "next" })).toBe("pass");
+    expect(chooseDefaultMockVerdict({ retry: "plan", revisar: "gate" })).toBe("revisar");
+  });
+});
+
+describe("P0.1 e P0.2: Validação de schema TOML para [stages.on], gate_allow_skip e ask_user", () => {
+  it("aceita [stages.on], verdict_field, gate_allow_skip=false e ask_user=true válidos", () => {
+    const wf = parseTomlString(
+      `
+id = "fluxo-veredito"
+name = "Fluxo com Veredito"
+description = "Valida roteamento simples e ask_user"
+
+[[stages]]
+id = "plan"
+title = "Planejar"
+agent = "planner"
+ask_user = true
+gate = "approval"
+gate_allow_skip = false
+prompt_template = "Planeje {{task}}"
+
+[[stages]]
+id = "implement"
+title = "Implementar"
+agent = "developer"
+prompt_template = "Implemente {{task}} {{feedback}}"
+
+[[stages]]
+id = "review"
+title = "Revisar"
+agent = "reviewer"
+gate_allow_skip = false
+verdict_field = "RESULTADO"
+prompt_template = "Revise {{task}}"
+
+[stages.on]
+pass = "next"
+patch = "implement"
+bad_plan = "plan"
+intent_gap = "gate"
+`,
+      WorkflowDefinitionSchema,
+      "valid-on.toml",
+    );
+
+    expect(wf.stages[0]?.ask_user).toBe(true);
+    expect(wf.stages[0]?.gate_allow_skip).toBe(false);
+    expect(wf.stages[2]?.verdict_field).toBe("RESULTADO");
+    expect(wf.stages[2]?.on).toEqual({
+      pass: "next",
+      patch: "implement",
+      bad_plan: "plan",
+      intent_gap: "gate",
+    });
+  });
+
+  it("rejeita configurações inválidas de on, verdict_field, gate_allow_skip e ask_user", () => {
+    // 1. on vazio
+    expect(() =>
+      parseTomlString(
+        `
+id = "bad-1"
+name = "Bad"
+description = "Bad"
+[[stages]]
+id = "s1"
+title = "S1"
+agent = "planner"
+prompt_template = "{{task}}"
+[stages.on]
+`,
+        WorkflowDefinitionSchema,
+        "bad-1.toml",
+      ),
+    ).toThrow(/ao menos um veredito/);
+
+    // 2. verdict_field sem on
+    expect(() =>
+      parseTomlString(
+        `
+id = "bad-2"
+name = "Bad"
+description = "Bad"
+[[stages]]
+id = "s1"
+title = "S1"
+agent = "planner"
+verdict_field = "RESULTADO"
+prompt_template = "{{task}}"
+`,
+        WorkflowDefinitionSchema,
+        "bad-2.toml",
+      ),
+    ).toThrow(/verdict_field/);
+
+    // 3. destino desconhecido em on
+    expect(() =>
+      parseTomlString(
+        `
+id = "bad-3"
+name = "Bad"
+description = "Bad"
+[[stages]]
+id = "s1"
+title = "S1"
+agent = "planner"
+prompt_template = "{{task}}"
+[stages.on]
+ok = "etapa-que-nao-existe"
+`,
+        WorkflowDefinitionSchema,
+        "bad-3.toml",
+      ),
+    ).toThrow(/destino desconhecido/);
+
+    // 4. ask_user em script
+    expect(() =>
+      parseTomlString(
+        `
+id = "bad-4"
+name = "Bad"
+description = "Bad"
+[[stages]]
+id = "s1"
+title = "S1"
+kind = "script"
+command = ["echo", "ok"]
+ask_user = true
+`,
+        WorkflowDefinitionSchema,
+        "bad-4.toml",
+      ),
+    ).toThrow(/ask_user = true só é aceito/);
+
+    // 5. gate_allow_skip = false sem gate
+    expect(() =>
+      parseTomlString(
+        `
+id = "bad-5"
+name = "Bad"
+description = "Bad"
+[[stages]]
+id = "s1"
+title = "S1"
+agent = "planner"
+gate_allow_skip = false
+prompt_template = "{{task}}"
+`,
+        WorkflowDefinitionSchema,
+        "bad-5.toml",
+      ),
+    ).toThrow(/gate_allow_skip = false/);
+
+    // 6. salto para frente pulando aprovação obrigatória
+    expect(() =>
+      parseTomlString(
+        `
+id = "bad-6"
+name = "Bad"
+description = "Bad"
+[[stages]]
+id = "s1"
+title = "S1"
+agent = "planner"
+prompt_template = "{{task}}"
+[stages.on]
+atalho = "s3"
+[[stages]]
+id = "s2"
+title = "S2"
+agent = "architect"
+gate = "approval"
+gate_allow_skip = false
+prompt_template = "{{task}}"
+[[stages]]
+id = "s3"
+title = "S3"
+agent = "developer"
+prompt_template = "{{task}}"
+`,
+        WorkflowDefinitionSchema,
+        "bad-6.toml",
+      ),
+    ).toThrow(/aprovação obrigatória/);
+  });
+});
+
+describe("P0.2: Exposição controlada de ask_user em buildCopilotSessionOptions", () => {
+  it("adiciona apenas ask_user a um agente somente leitura sem abrir shell nem alterar subagentes", async () => {
+    const dirs = resolveDefaultDirectories(process.cwd());
+    const skillRegistry = new SkillRegistry(dirs.skillDirs);
+    await skillRegistry.discover();
+    const skillProvider = skillRegistry.createScopedCopilotSkillProvider({
+      stageId: "clarify",
+      allowedSkillIds: [],
+    });
+
+    const options = buildCopilotSessionOptions({
+      workflowId: "wf",
+      stageId: "clarify",
+      attempt: 1,
+      prompt: "Esclareça dúvidas",
+      askUser: true,
+      onUserInputRequest: async () => ({ answer: "PostgreSQL", wasFreeform: false }),
+      agent: {
+        id: "architect",
+        name: "Arquiteto",
+        role: "architect",
+        description: "Somente leitura",
+        tools: ["view", "grep", "glob"],
+        custom_tools: [],
+        mcp_servers: [],
+        default_skills: [],
+        prompt: "Analise o projeto",
+      },
+      subagents: [
+        {
+          id: "reviewer",
+          name: "Revisor",
+          role: "reviewer",
+          description: "Somente leitura",
+          tools: ["view", "grep", "glob"],
+          custom_tools: [],
+          mcp_servers: [],
+          default_skills: [],
+          prompt: "Revise",
+        },
+      ],
+      requiredSkills: [],
+      optionalSkillIds: [],
+      skillProvider,
+      sandbox: { workingDirectory: process.cwd(), kind: "local" },
+      emit: () => {},
+    });
+
+    const primary = options.agents?.definitions?.[0];
+    const sub = options.agents?.definitions?.[1];
+    expect(primary?.tools).toEqual(["view", "grep", "glob", "ask_user"]);
+    expect(primary?.tools).not.toContain("bash");
+    expect(sub?.tools).toEqual(["view", "grep", "glob"]);
+    expect(options.interaction?.askUserVariant).toBe("legacy");
+    expect(typeof options.interaction?.onUserInputRequest).toBe("function");
+
+    const answer = await options.interaction!.onUserInputRequest!(
+      { question: "Qual banco?", choices: ["PostgreSQL", "SQLite"], allowFreeform: true },
+      { sessionId: "s-1" },
+    );
+    expect(answer).toEqual({ answer: "PostgreSQL", wasFreeform: false });
+  });
+});
+
+it("ignora código indentado e cercas longas, reconhece ênfase e normaliza destinos", () => {
+  expect(extractLegacyStatus("STATUS: PASS\n    STATUS: FAIL")).toBe("PASS");
+  expect(extractStageVerdict("VERDICT: __ok__\n~~~~\n~~~\nVERDICT: erro\n~~~~")).toEqual({ raw: "ok", matched: "ok" });
+  expect(chooseDefaultMockVerdict({ erro: "fail", ok: " next " })).toBe("ok");
+});
+
+it("valida caminhos por complexidade, inclusive saltos encadeados e produtores após o destino", () => {
+  const stage = (id: string, extra = {}) => ({ id, title: id, agent: "planner", prompt_template: "{{task}}", ...extra });
+  const producer = (id: string, extra = {}) => stage(id, { artifact_key: "doc", ...extra });
+  const check = (...stages: unknown[]) => WorkflowDefinitionSchema.safeParse({
+    id: "route", name: "Route", description: "Route", stages: [...stages, stage("end", { inputs: [{ key: "doc" }] })],
+  }).success;
+  const start = stage("start", { on: { ok: "dest" }, when_complexity: ["simple"] });
+  expect(check(start, producer("one"), producer("dest"))).toBe(true);
+  expect(check(producer("early", { when_complexity: ["simple"] }), start, producer("one"), stage("dest"))).toBe(true);
+  expect(check(start, producer("one"), producer("dest", { optional: true }))).toBe(false);
+  expect(check(stage("first", { on: { ok: "start" } }), producer("early"), start, producer("one"), stage("dest"))).toBe(false);
+  expect(check(start, stage("review", { on: { ok: "gate" }, gate_allow_skip: false }), producer("dest"))).toBe(false);
+});
+
+it.each(["answer", "timeout", "active", "cancel", "throw", "abort"])("SDK pausa o relógio e encerra a sessão (%s)", async (mode) => {
+  vi.useFakeTimers();
+  try {
+    const controller = new AbortController();
+    let signal: AbortSignal | undefined;
+    const abort = vi.fn(async () => {});
+    const disconnect = vi.fn(async () => {});
+    const runtime = new CopilotSdkRuntime({
+      clientFactory: () => ({
+        start: async () => {},
+        stop: async () => [],
+        createSession: async (options: ReturnType<typeof buildCopilotSessionOptions>) => ({
+          on: () => () => {},
+          abort, disconnect,
+          sendAndWait: async () => {
+            await new Promise(resolve => setTimeout(resolve, 7));
+            await options.interaction!.onUserInputRequest!({ question: "Qual?" }, { sessionId: "s" }).catch(() => {});
+            if (mode !== "answer") await new Promise(() => {});
+            return { data: { content: "OK" } };
+          },
+        }),
+      }) as never,
+    });
+    const run = runtime.executeStage({
+      workflowId: "wf", stageId: "test", attempt: 1, prompt: "test",
+      agent: { id: "planner", prompt: "test" }, requiredSkills: [], optionalSkillIds: [], subagents: [],
+      sandbox: { workingDirectory: process.cwd() }, emit: () => {},
+      signal: controller.signal, askUser: true, timeoutMs: 10, userInputTimeoutMs: 100,
+      onUserInputRequest: async (request) => {
+        signal = request.signal;
+        if (mode === "throw") throw new Error("erro humano");
+        if (mode === "abort") controller.abort();
+        if (mode === "timeout") await new Promise(() => {});
+        await new Promise(resolve => setTimeout(resolve, 50));
+        return { answer: "ok", wasFreeform: true, cancelled: mode === "cancel" };
+      },
+    } as StageRunRequest);
+    await vi.advanceTimersByTimeAsync(mode === "active" ? 61 : 120);
+    const result = await run;
+    expect(result.status).toBe(mode === "answer" ? "passed" : "failed");
+    if (mode === "timeout") expect(result.error).toMatch(/espera por resposta humana/);
+    if (mode === "active") expect(result.error).toContain("10 ms");
+    if (mode === "cancel") expect(result.userInputFailure).toBe("cancelled");
+    if (mode === "throw") expect(result.error).toBe("erro humano");
+    expect(signal?.aborted).toBe(true);
+    expect(abort).toHaveBeenCalledTimes(mode === "answer" ? 0 : 1);
+    expect(disconnect).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+    await runtime.stop();
+  } finally {
+    vi.useRealTimers();
+  }
+});

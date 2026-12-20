@@ -1,9 +1,11 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { HarnessEvent } from "../core/types.js";
+import type { HarnessEvent, UserInputRecord } from "../core/types.js";
 import type {
   AgentRuntime,
   RuntimeModelInfo,
+  RuntimeUserInputRequest,
   StageRunRequest,
   StageRunResponse,
 } from "./agent-runtime.js";
@@ -20,8 +22,32 @@ export interface RecordedStageInteraction {
   response: StageRunResponse;
 }
 
+// Mantém a identidade relativa das origens de uso sem persistir handles do SDK.
+function sanitizeInteraction(item: RecordedStageInteraction, previousId?: string): RecordedStageInteraction {
+  const ids = new Set([previousId, item.response.sdkSessionId]);
+  for (const event of item.events) {
+    if (event.type === "usage.recorded") ids.add(event.sourceSessionId);
+  }
+  const aliases = [...ids].filter((id): id is string => !!id && !/^cassette-[a-f0-9]{64}$/.test(id))
+    .sort((a, b) => b.length - a.length)
+    .map(id => [id, `cassette-${createHash("sha256").update(id).digest("hex")}`] as const);
+  const { sdkSessionId, sessionDetached, ...response } = item.response;
+  if (!aliases.length) return { ...item, response };
+  const payload = JSON.parse(JSON.stringify({ events: item.events, response }, (key, value) => {
+    if (typeof value !== "string") return value;
+    for (const [id, alias] of aliases) {
+      if (key === "sourceSessionId" && value === id) return alias;
+      if (id.length >= 8 || ["sessionFallbackReason", "error", "output", "content"].includes(key)) {
+        value = value.replaceAll(id, alias);
+      }
+    }
+    return value;
+  }));
+  return { ...item, ...payload };
+}
+
 export interface CassetteFile {
-  version: 1 | 2;
+  version: 1 | 2 | 3;
   recordedAt: string;
   interactions: RecordedStageInteraction[];
 }
@@ -45,6 +71,7 @@ export class RecordReplayRuntime implements AgentRuntime {
   private readonly cassettePath: string;
   private readonly innerRuntime?: AgentRuntime;
   private recordedInteractions: RecordedStageInteraction[] = [];
+  private inFlightRecordKeys = new Set<string>();
   private replayMap = new Map<string, RecordedStageInteraction>();
   private loaded = false;
   private replayVersion?: CassetteFile["version"];
@@ -67,6 +94,7 @@ export class RecordReplayRuntime implements AgentRuntime {
     this.loaded = false;
     if (this.mode === "record") {
       this.recordedInteractions = [];
+      this.inFlightRecordKeys.clear();
       await this.innerRuntime?.start?.();
       this.loaded = true;
       return;
@@ -74,7 +102,7 @@ export class RecordReplayRuntime implements AgentRuntime {
 
     const raw = await readFile(this.cassettePath, "utf8");
     const cassette = JSON.parse(raw) as CassetteFile;
-    if (cassette.version !== 1 && cassette.version !== 2) {
+    if (cassette.version !== 1 && cassette.version !== 2 && cassette.version !== 3) {
       throw new Error(`Versão de cassette não suportada (${String((cassette as { version?: unknown }).version)}) em ${this.cassettePath}.`);
     }
     this.replayVersion = cassette.version;
@@ -83,7 +111,7 @@ export class RecordReplayRuntime implements AgentRuntime {
       if (this.replayMap.has(item.key)) {
         throw new Error(`Chave duplicada "${item.key}" no cassette ${this.cassettePath}.`);
       }
-      this.replayMap.set(item.key, item);
+      this.replayMap.set(item.key, sanitizeInteraction(item));
     }
     this.loaded = true;
   }
@@ -99,31 +127,68 @@ export class RecordReplayRuntime implements AgentRuntime {
     const key = request.callPath ?? `${request.workflowId}:${request.stageId}#${request.attempt}`;
 
     if (this.mode === "record") {
-      if (this.recordedInteractions.some((item) => item.key === key)) {
+      if (this.inFlightRecordKeys.has(key) || this.recordedInteractions.some((item) => item.key === key)) {
         throw new Error(`Interação duplicada ao gravar cassette para "${key}".`);
       }
+      this.inFlightRecordKeys.add(key);
       const capturedEvents: HarnessEvent[] = [];
-      const response = await this.innerRuntime!.executeStage({
-        ...request,
-        emit: (event) => {
-          capturedEvents.push(event);
-          request.emit(event);
-        },
-      });
+      const capturedUserInputs: UserInputRecord[] = [];
+      try {
+        const wrappedOnUserInput = request.onUserInputRequest
+          ? async (userReq: RuntimeUserInputRequest) => {
+              const answer = await request.onUserInputRequest!(userReq);
+              if (!answer.cancelled) {
+                const record: UserInputRecord = answer.record ?? {
+                  id: userReq.requestId ?? `${request.stageId}-q${capturedUserInputs.length + 1}`,
+                  timestamp: new Date().toISOString(),
+                  workflowId: request.workflowId,
+                  stageId: request.stageId,
+                  attempt: request.attempt,
+                  ...(request.callPath ? { callPath: request.callPath } : {}),
+                  question: userReq.question,
+                  ...(userReq.choices ? { choices: userReq.choices } : {}),
+                  answer: answer.answer.trim(),
+                  wasFreeform: answer.wasFreeform,
+                };
+                capturedUserInputs.push(record);
+                capturedEvents.push({
+                  type: "user_input.resolved",
+                  timestamp: record.timestamp,
+                  stageId: request.stageId,
+                  record,
+                });
+              }
+              return answer;
+            }
+          : undefined;
+        const response = await this.innerRuntime!.executeStage({
+          ...request,
+          onUserInputRequest: wrappedOnUserInput,
+          emit: (event) => {
+            capturedEvents.push(event);
+            request.emit(event);
+          },
+        });
+        const recordedResponse = capturedUserInputs.length && !response.userInputs?.length
+          ? { ...response, userInputs: capturedUserInputs }
+          : response;
 
-      this.recordedInteractions.push({
-        key,
-        ...(request.callPath ? { callPath: request.callPath } : {}),
-        workflowId: request.workflowId,
-        stageId: request.stageId,
-        attempt: request.attempt,
-        agentId: request.agent.id,
-        requiredSkills: request.requiredSkills.map((s) => s.metadata.name),
-        events: capturedEvents,
-        response,
-      });
+        this.recordedInteractions.push(sanitizeInteraction({
+          key,
+          ...(request.callPath ? { callPath: request.callPath } : {}),
+          workflowId: request.workflowId,
+          stageId: request.stageId,
+          attempt: request.attempt,
+          agentId: request.agent.id,
+          requiredSkills: request.requiredSkills.map((s) => s.metadata.name),
+          events: capturedEvents,
+          response: recordedResponse,
+        }, request.resumeSessionId));
 
-      return response;
+        return response;
+      } finally {
+        this.inFlightRecordKeys.delete(key);
+      }
     }
 
     if (!this.loaded) {
@@ -143,7 +208,9 @@ export class RecordReplayRuntime implements AgentRuntime {
       );
     }
 
+    const inputs = new Map<string, UserInputRecord>();
     for (const event of recorded.events) {
+      if (event.type === "user_input.resolved") inputs.set(event.record.id, event.record);
       request.signal?.throwIfAborted();
       if (event.type === "skill.invoked") {
         // Trigger lazy skill loading telemetry during replay as well.
@@ -154,7 +221,12 @@ export class RecordReplayRuntime implements AgentRuntime {
       request.emit(event);
     }
 
-    return recorded.response;
+    for (const record of recorded.response.userInputs ?? []) {
+      if (inputs.has(record.id)) continue;
+      inputs.set(record.id, record);
+      request.emit({ type: "user_input.resolved", timestamp: record.timestamp, stageId: request.stageId, record });
+    }
+    return inputs.size ? { ...recorded.response, userInputs: [...inputs.values()] } : recorded.response;
   }
 
   async stop(): Promise<void> {
@@ -163,13 +235,25 @@ export class RecordReplayRuntime implements AgentRuntime {
       if (!this.loaded || !this.recordedInteractions.length) return;
       this.loaded = false;
       await mkdir(path.dirname(this.cassettePath), { recursive: true });
+      const hasV3Features = this.recordedInteractions.some(
+        (i) =>
+          (i.response.userInputs?.length ?? 0) > 0 ||
+          (i.response.sessionMode && i.response.sessionMode !== "fresh") ||
+          i.events.some((e) => e.type === "user_input.resolved"),
+      );
       const hasScoped = this.recordedInteractions.some((i) => Boolean(i.callPath));
       const cassette: CassetteFile = {
-        version: hasScoped ? 2 : 1,
+        version: hasV3Features ? 3 : hasScoped ? 2 : 1,
         recordedAt: new Date().toISOString(),
         interactions: this.recordedInteractions,
       };
-      await writeFile(this.cassettePath, JSON.stringify(cassette, null, 2), "utf8");
+      const temporary = `${this.cassettePath}.${randomUUID()}.tmp`;
+      try {
+        await writeFile(temporary, JSON.stringify(cassette, null, 2), { flag: "wx", mode: 0o600 });
+        await rename(temporary, this.cassettePath);
+      } finally {
+        await rm(temporary, { force: true });
+      }
     }
   }
 }

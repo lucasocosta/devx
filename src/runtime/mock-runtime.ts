@@ -1,3 +1,4 @@
+import { extractLegacyStatus } from "../core/verdict.js";
 import type {
   AgentRuntime,
   RuntimeModelInfo,
@@ -35,6 +36,14 @@ export interface ScriptedStageBehavior {
     error?: string;
   }>;
   /**
+   * Simulates the agent calling `ask_user` before producing its final output.
+   */
+  askUser?: Array<{
+    question: string;
+    choices?: string[];
+    allowFreeform?: boolean;
+  }>;
+  /**
    * Optional simulated context window usage emitted during the stage.
    */
   contextWindow?: {
@@ -59,6 +68,8 @@ export interface ScriptedStageBehavior {
   aiCredits?: number;
   inputTokens?: number;
   outputTokens?: number;
+  /** Quando definido, simula falha ao tentar retomar sessão anterior (dispara fallback para sessão nova). */
+  failResume?: string;
 }
 
 export type StageScriptHandler =
@@ -81,6 +92,8 @@ export class MockAgentRuntime implements AgentRuntime {
   private readonly scripts: Record<string, StageScriptHandler>;
   private readonly defaultDelayMs: number;
   private readonly models: RuntimeModelInfo[];
+  private readonly mockSessions = new Set<string>();
+  private sessionCounter = 0;
 
   constructor(options: MockAgentRuntimeOptions = {}) {
     this.scripts = options.scripts ?? {};
@@ -112,6 +125,27 @@ export class MockAgentRuntime implements AgentRuntime {
         ? await handler(request)
         : handler
       : buildDefaultMockBehavior(request);
+
+    let sessionMode: StageRunResponse["sessionMode"] = "fresh";
+    let sessionFallbackReason: string | undefined;
+    let sdkSessionId: string;
+    if (request.resumeSessionId && !request.readOnlyStrict) {
+      if (behavior.failResume) {
+        sessionMode = "resumed_fallback";
+        sessionFallbackReason = behavior.failResume;
+        sdkSessionId = `mock-session-${++this.sessionCounter}`;
+      } else if (this.mockSessions.has(request.resumeSessionId)) {
+        sessionMode = "resumed";
+        sdkSessionId = request.resumeSessionId;
+      } else {
+        sessionMode = "resumed_fallback";
+        sessionFallbackReason = `Sessão simulada "${request.resumeSessionId}" não encontrada.`;
+        sdkSessionId = `mock-session-${++this.sessionCounter}`;
+      }
+    } else {
+      sdkSessionId = `mock-session-${++this.sessionCounter}`;
+    }
+    this.mockSessions.add(sdkSessionId);
 
     const delayMs = behavior.delayMs ?? this.defaultDelayMs;
     const invokedSkills = new Set<string>(request.requiredSkills.map((s) => s.metadata.name));
@@ -184,16 +218,57 @@ export class MockAgentRuntime implements AgentRuntime {
       });
     }
 
+    const askUserAnswers: string[] = [];
+    for (const q of behavior.askUser ?? []) {
+      request.signal?.throwIfAborted();
+      if (!request.askUser || !request.onUserInputRequest) {
+        return {
+          status: "failed",
+          output: "",
+          invokedSkills: Array.from(invokedSkills),
+          error: `A etapa "${request.stageId}" tentou usar ask_user, mas ask_user não está habilitado.`,
+        };
+      }
+      try {
+        const res = await request.onUserInputRequest({
+          question: q.question,
+          ...(q.choices ? { choices: q.choices } : {}),
+          allowFreeform: q.allowFreeform !== false,
+        });
+        if (res.cancelled) {
+          return {
+            status: "failed",
+            output: "",
+            invokedSkills: Array.from(invokedSkills),
+            userInputFailure: "cancelled",
+            error: "Pergunta ao usuário cancelada.",
+          };
+        }
+        askUserAnswers.push(res.answer);
+      } catch (err) {
+        return {
+          status: "failed",
+          output: "",
+          invokedSkills: Array.from(invokedSkills),
+          userInputFailure: "failed",
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+
     const chunks = behavior.chunks ?? (behavior.output ? [behavior.output] : []);
     let output = "";
     for (const chunk of chunks) {
-      output += chunk;
+      const rendered = askUserAnswers.length > 0
+        ? chunk.replaceAll("{{ask_user_answers}}", () => askUserAnswers.join(" | "))
+        : chunk;
+      output += rendered;
       request.emit({
         type: "agent.delta",
         timestamp: new Date().toISOString(),
         stageId: request.stageId,
         agentId: request.agent.id,
-        content: chunk,
+        content: rendered,
       });
       if (delayMs > 0) await sleep(delayMs);
     }
@@ -232,9 +307,13 @@ export class MockAgentRuntime implements AgentRuntime {
     }
 
     return {
-      status: behavior.status ?? "passed",
+      status: behavior.status ?? (!request.verdictSpec && extractLegacyStatus(output) === "FAIL" ? "failed" : "passed"),
       output,
       invokedSkills: Array.from(invokedSkills),
+      sdkSessionId,
+      sessionMode,
+      ...(sessionFallbackReason ? { sessionFallbackReason } : {}),
+      sessionDetached: true,
       error: behavior.error,
     };
   }
@@ -258,6 +337,7 @@ function buildDefaultMockBehavior(request: StageRunRequest): ScriptedStageBehavi
         ? ["## Objetivo\nSimular a tarefa.\n## Requisitos\nValidar o fluxo.\n## Casos Extremos\nEntrada vazia.\n## Critérios de Aceite\nEtapas concluídas.\n"]
         : (request.captureSections ?? []).map((titulo) => `${titulo}\nConteúdo simulado.\n`)),
       `Concluído com sucesso para o workflow "${request.workflowId}".`,
+      ...(request.verdictSpec ? [`\n${request.verdictSpec.field}: ${request.verdictSpec.defaultValue}`] : []),
     ],
     status: "passed",
   };

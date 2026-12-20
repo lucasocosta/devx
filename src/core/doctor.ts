@@ -229,6 +229,11 @@ async function collectWorkflowScope(
       continue;
     }
 
+    if (stage.kind === "parallel") {
+      acc.usesAgents = true;
+      continue;
+    }
+
     if (stage.kind === "workflow" && stage.workflow) {
       const child = deps.workflowRegistry.resolveChildWorkflowEntry(entry, stage.workflow);
       if (child) {

@@ -1,10 +1,13 @@
 import { lstat, mkdir } from "node:fs/promises";
+import { stripVTControlCharacters } from "node:util";
 import path from "node:path";
 import { statusLabels, complexityLabels } from "./labels.js";
 import { accumulateUsage, createEmptyUsageMetrics } from "./usage.js";
-import { findMissingRequiredSections, formatRelativeArtifactPath, readArtifactFileIfExists, resolveWorkspaceArtifactPath, slugifyTask, writeWorkspaceArtifact, } from "./artifacts.js";
+import { findMissingRequiredSections, formatRelativeArtifactPath, readArtifactFileIfExists, publishParallelArtifacts, resolveWorkspaceArtifactPath, slugifyTask, writeWorkspaceArtifact, } from "./artifacts.js";
 import { randomUUID } from "node:crypto";
-import { ArtifactKeySchema } from "./schemas.js";
+import { ArtifactKeySchema, READ_ONLY_BUILTIN_TOOLS } from "./schemas.js";
+import { RESERVED_TRANSITION_TARGETS, chooseDefaultMockVerdict, extractLegacyStatus, extractStageVerdict, } from "./verdict.js";
+import { aggregateForEachOutputs, computeForEachFingerprint, formatCompletedItemsSummary, parseAndOrderForEachItems, sha256Hex, } from "./for-each.js";
 import { MAX_WORKFLOW_DEPTH } from "./workflow-registry.js";
 import { BlockedScriptExecutor, LocalScriptExecutor, MockScriptExecutor } from "./script-executor.js";
 import { LocalSandbox } from "../sandbox/local-sandbox.js";
@@ -22,7 +25,37 @@ async function fileVersion(file) {
         throw error;
     }
 }
+export function collectDeliveredInputKeys(template, stageInputs, artifacts, artifactRecords) {
+    const keys = new Set();
+    for (const match of template.matchAll(/\{\{(?:artifacts|artifact_paths)\.([a-zA-Z0-9_-]+)\}\}/g)) {
+        const key = match[1];
+        if (match[0].startsWith("{{artifact_paths.")) {
+            const record = artifactRecords?.[key];
+            if (record?.relativePath || record?.path)
+                keys.add(key);
+        }
+        else if (Object.hasOwn(artifacts, key))
+            keys.add(key);
+    }
+    for (const input of stageInputs ?? []) {
+        if (template.includes(`{{artifacts.${input.key}}}`) || template.includes(`{{artifact_paths.${input.key}}}`))
+            continue;
+        const record = artifactRecords?.[input.key];
+        const hasContent = record?.content !== undefined ||
+            (Object.hasOwn(artifacts, input.key) && artifacts[input.key] !== undefined);
+        if (hasContent) {
+            keys.add(input.key);
+        }
+    }
+    return Array.from(keys).sort();
+}
 export function renderPromptTemplate(template, context) {
+    const formattedUserInputs = (context.userInputs ?? [])
+        .map((entry, idx) => {
+        const origin = entry.wasFreeform ? "resposta livre" : "opção selecionada";
+        return `${idx + 1}. [${entry.stageId}] ${entry.question.replace(/\s+/g, " ")} -> ${entry.answer.replace(/\s+/g, " ")} (${origin})`;
+    })
+        .join("\n");
     const fields = {
         task: context.task,
         workflow_name: context.workflowName,
@@ -30,8 +63,9 @@ export function renderPromptTemplate(template, context) {
         artifacts_dir: context.artifactsDir ?? "",
         feedback: context.feedback ?? "",
         interventions: context.interventions.join("\n- "),
+        user_inputs: formattedUserInputs,
     };
-    let rendered = template.replace(/\{\{(task|workflow_name|complexity|artifacts_dir|feedback|interventions|artifacts\.([a-zA-Z0-9_-]+)|artifact_paths\.([a-zA-Z0-9_-]+))\}\}/g, (_, field, artifact, artifactPathKey) => {
+    let rendered = template.replace(/\{\{(task|workflow_name|complexity|artifacts_dir|feedback|interventions|user_inputs|artifacts\.([a-zA-Z0-9_-]+)|artifact_paths\.([a-zA-Z0-9_-]+))\}\}/g, (_, field, artifact, artifactPathKey) => {
         if (artifact) {
             return Object.hasOwn(context.artifacts, artifact)
                 ? context.artifacts[artifact]
@@ -93,6 +127,12 @@ export function renderPromptTemplate(template, context) {
     }
     if (context.interventions.length > 0 && !template.includes("{{interventions}}")) {
         rendered += `\n\n## Orientações do Desenvolvedor\n- ${context.interventions.join("\n- ")}`;
+    }
+    if (context.verdictHint && context.verdictHint.values.length > 0) {
+        const fieldPrefix = `${context.verdictHint.field}:`;
+        if (!template.toUpperCase().includes(fieldPrefix.toUpperCase())) {
+            rendered += `\n\n## Veredito Esperado\nEncerre sua resposta com uma linha isolada no formato \`${context.verdictHint.field}: <valor>\` usando um dos valores válidos: ${context.verdictHint.values.join(", ")}.`;
+        }
     }
     return rendered.trim();
 }
@@ -221,6 +261,13 @@ export class WorkflowEngine {
         }
         const state = {
             runId,
+            ...(options.initialUserInputs?.length ? { userInputs: [...options.initialUserInputs] } : {}),
+            ...(options.initialForEachCheckpoints && Object.keys(options.initialForEachCheckpoints).length > 0
+                ? { forEachCheckpoints: structuredClone(options.initialForEachCheckpoints) }
+                : {}),
+            ...(options.initialReusableSessions && Object.keys(options.initialReusableSessions).length > 0
+                ? { reusableSessions: structuredClone(options.initialReusableSessions) }
+                : {}),
             ...(options.resumedFromRunId ? { resumedFromRunId: options.resumedFromRunId } : {}),
             task: enrichedTask,
             workflowId: workflow.id,
@@ -264,6 +311,18 @@ export class WorkflowEngine {
                 const available = workflow.stages.map((s) => s.id).join(", ");
                 throw new Error(`Etapa inicial desconhecida "${options.fromStage}" no workflow "${workflow.id}". Etapas disponíveis: ${available}`);
             }
+            const mandatory = workflow.stages.slice(0, targetIdx).filter(item => !item.gate_allow_skip &&
+                (!item.when_complexity?.length || item.when_complexity.includes(selection.complexity)));
+            if (mandatory.length) {
+                const previous = options.resumedFromRunId ? await this.sessionStore?.get(options.resumedFromRunId) : undefined;
+                for (const item of mandatory) {
+                    const prior = previous?.stages.find(s => s.id === item.id);
+                    if (previous?.workflowId !== workflow.id || previous.complexity !== selection.complexity ||
+                        prior?.gateAllowSkip !== false || (prior.status !== "completed" && prior.status !== "skipped")) {
+                        throw new Error(`--from-stage não pode pular a aprovação obrigatória "${item.id}".`);
+                    }
+                }
+            }
             startCursor = targetIdx;
         }
         const workflowTreeNeedsArtifactsDir = (entry, wf, visited = new Set()) => {
@@ -272,7 +331,10 @@ export class WorkflowEngine {
                 return false;
             visited.add(idKey);
             if (Boolean(wf.artifacts) ||
-                wf.stages.some((s) => s.outputs.some((out) => Boolean(out.path) || out.mode === "file"))) {
+                wf.stages.some((s) => Boolean(s.for_each) ||
+                    (s.kind === "parallel" && s.gate === "approval") ||
+                    s.outputs.some((out) => Boolean(out.path) || out.mode === "file") ||
+                    s.branches.some((b) => b.outputs.some((out) => Boolean(out.path))))) {
                 return true;
             }
             for (const stage of wf.stages) {
@@ -291,7 +353,7 @@ export class WorkflowEngine {
                 return false;
             visited.add(idKey);
             for (const stage of wf.stages) {
-                if (stage.kind === "agent")
+                if (stage.kind === "agent" || stage.kind === "parallel")
                     return true;
                 if (stage.kind === "workflow" && stage.workflow) {
                     const child = this.workflowRegistry.resolveChildWorkflowEntry(entry, stage.workflow);
@@ -301,6 +363,16 @@ export class WorkflowEngine {
             }
             return false;
         };
+        const extraBudget = (wf, entry, depth = 0) => wf.stages.reduce((sum, stage) => {
+            if (stage.for_each)
+                return sum + (stage.max_items ?? 20) * (stage.max_item_steps ?? 10);
+            if (!stage.workflow || depth >= MAX_WORKFLOW_DEPTH)
+                return sum;
+            const child = this.workflowRegistry.resolveChildWorkflowEntry(entry, stage.workflow);
+            return child ? sum + extraBudget(child.workflow, child, depth + 1) : sum;
+        }, 0);
+        const forEachBudgetExtra = extraBudget(workflow, workflowEntry);
+        const defaultMaxTotalSteps = forEachBudgetExtra > 0 ? Math.min(200, 20 + forEachBudgetExtra) : 20;
         const sandboxCtx = await this.sandbox.prepare(options.workingDirectory);
         let preparing = true;
         const shared = {
@@ -316,10 +388,12 @@ export class WorkflowEngine {
                     : () => {
                         throw new Error("A etapa exige aprovação humana. Informe approvalHandler ou autoApprove: true.");
                     }),
-            seenUsageIds: new Set(),
+            seenUsageIds: new Set(options.initialUsageKeys),
+            forEachCheckpoints: new Map(Object.entries(options.initialForEachCheckpoints ?? {}).map(([k, v]) => [k, structuredClone(v)])),
+            reusableSessions: new Map(Object.entries(options.initialReusableSessions ?? {}).map(([k, v]) => [k, structuredClone(v)])),
             rootState: state,
             runtimeStarted: false,
-            maxTotalSteps: options.maxTotalSteps ?? 20,
+            maxTotalSteps: options.maxTotalSteps ?? defaultMaxTotalSteps,
             totalStepsExecuted: 0,
             activeStack: [workflowEntry?.nodeKey ?? workflowEntry?.filePath ?? workflow.id],
         };
@@ -416,6 +490,11 @@ export class WorkflowEngine {
                 timestamp: startedAt,
                 runId,
                 ...(options.resumedFromRunId ? { resumedFromRunId: options.resumedFromRunId } : {}),
+                usageKeys: options.initialUsageKeys,
+                userInputs: state.userInputs?.slice(),
+                ...(state.forEachCheckpoints ? { forEachCheckpoints: structuredClone(state.forEachCheckpoints) } : {}),
+                ...(state.reusableSessions ? { reusableSessions: structuredClone(state.reusableSessions) } : {}),
+                ...(options.initialFeedback && options.fromStage ? { pendingJump: { target: options.fromStage, feedback: options.initialFeedback } } : {}),
                 workingDirectory: sandboxCtx.workingDirectory,
                 runtimeName: this.runtime.name,
                 sandboxKind: this.sandbox.kind,
@@ -427,8 +506,15 @@ export class WorkflowEngine {
                 stages: workflow.stages.map((s) => ({
                     id: s.id,
                     title: s.title,
-                    agent: s.kind === "script" ? "script" : s.kind === "workflow" ? (s.workflow ?? "workflow") : (s.agent ?? "agent"),
+                    agent: s.kind === "script"
+                        ? "script"
+                        : s.kind === "workflow"
+                            ? (s.workflow ?? "workflow")
+                            : s.kind === "parallel"
+                                ? "parallel"
+                                : (s.agent ?? "agent"),
                     gate: s.gate,
+                    gateAllowSkip: s.gate_allow_skip,
                     kind: s.kind,
                     ...(s.optional ? { optional: true, optionalDefault: s.optional_default ?? "skip" } : {}),
                 })),
@@ -501,6 +587,9 @@ export class WorkflowEngine {
     async executeWorkflowFrame(shared, frame) {
         const { workflow, workflowEntry, isRoot, depth, stageStatuses, stageResults, artifacts, artifactRecords, skipInternalGates, } = frame;
         const { options, sandboxCtx, approvalHandler, seenUsageIds, rootState } = shared;
+        if (frame.itemBudget && workflow.stages.some(s => s.for_each)) {
+            throw new Error(`for_each aninhado não é permitido no workflow "${workflow.id}".`);
+        }
         const workflowScriptRoot = workflowEntry?.scriptRoot;
         const { agentRegistry: scopedAgentRegistry, skillRegistry: scopedSkillRegistry, toolRegistry: scopedToolRegistry, } = this.workflowRegistry.resolveScopedRegistries(workflowEntry, {
             agentRegistry: this.agentRegistry,
@@ -514,6 +603,10 @@ export class WorkflowEngine {
             : undefined;
         const stageAttempts = new Map();
         const feedbackByStage = new Map();
+        if (isRoot && options.fromStage && options.initialFeedback) {
+            feedbackByStage.set(options.fromStage, options.initialFeedback);
+        }
+        let terminalFailure = false;
         const skipSatisfiedStages = isRoot ? (options.skipSatisfiedStages ?? true) : false;
         const autoSkippedStages = new Set();
         const producedKeys = new Set();
@@ -548,11 +641,35 @@ export class WorkflowEngine {
         while (cursor < workflow.stages.length) {
             options.signal?.throwIfAborted();
             const stage = workflow.stages[cursor];
+            const checkpointKey = frame.callPathPrefix ? `${frame.callPathPrefix}/${stage.id}` : stage.id;
+            const clearCheckpoint = (key) => {
+                const old = shared.forEachCheckpoints.get(key);
+                if (!old)
+                    return;
+                shared.forEachCheckpoints.delete(key);
+                if (rootState.forEachCheckpoints)
+                    delete rootState.forEachCheckpoints[key];
+                this.emit({
+                    type: "for_each.checkpoint", timestamp: new Date().toISOString(),
+                    stageId: old.stageId, stageKey: key, checkpoint: { ...old, completedItems: [] },
+                });
+            };
+            const invalidateFrom = (target) => {
+                for (const candidate of workflow.stages.slice(target)) {
+                    const prefix = frame.callPathPrefix ? `${frame.callPathPrefix}/${candidate.id}` : candidate.id;
+                    for (const key of shared.forEachCheckpoints.keys()) {
+                        if (key === prefix || key.startsWith(prefix + "#"))
+                            clearCheckpoint(key);
+                    }
+                }
+            };
             const stageAgentLabel = stage.kind === "script"
                 ? "script"
                 : stage.kind === "workflow"
                     ? (stage.workflow ?? "workflow")
-                    : (stage.agent ?? "agent");
+                    : stage.kind === "parallel"
+                        ? "parallel"
+                        : (stage.agent ?? "agent");
             const displayTitle = frame.titlePrefix ? `${frame.titlePrefix} › ${stage.title}` : stage.title;
             const previousActiveStageId = this.activeStageId;
             this.activeStageId = isRoot ? stage.id : (frame.rootStageId ?? stage.id);
@@ -588,9 +705,9 @@ export class WorkflowEngine {
                 startCursor = 0; // Backward transitions must execute previously skipped stages.
                 const stageCanAutoSkip = stage.kind === "agent" ||
                     (stage.kind === "workflow" &&
-                        !this.workflowRegistry.workflowTreeHasScriptsOrHooks(this.workflowRegistry.resolveChildWorkflowEntry(workflowEntry, stage.workflow)));
+                        !this.workflowRegistry.workflowTreeHasScriptsOrHooks(this.workflowRegistry.resolveChildWorkflowEntry(workflowEntry, stage.workflow), undefined, true));
                 if (isRoot &&
-                    stageCanAutoSkip &&
+                    stageCanAutoSkip && stage.gate_allow_skip && !stage.on && !stage.ask_user &&
                     stage.before.length === 0 &&
                     stage.after.length === 0 &&
                     skipSatisfiedStages &&
@@ -816,12 +933,19 @@ export class WorkflowEngine {
                         continue;
                     }
                 }
+                if (frame.itemBudget && frame.itemBudget.remaining <= 0) {
+                    frameStatus = "failed";
+                    lastStageError = `Limite local de etapas do item (${frame.itemBudget.limit}) excedido durante o sub-workflow "${workflow.id}".`;
+                    break;
+                }
                 if (shared.totalStepsExecuted >= shared.maxTotalSteps) {
                     frameStatus = "failed";
                     lastStageError = `Limite global de etapas (${shared.maxTotalSteps}) excedido durante o workflow "${workflow.id}".`;
                     break;
                 }
                 shared.totalStepsExecuted += 1;
+                if (frame.itemBudget)
+                    frame.itemBudget.remaining--;
                 const attempt = (stageAttempts.get(stage.id) ?? 0) + 1;
                 if (attempt > stage.max_attempts) {
                     frameStatus = "failed";
@@ -839,6 +963,18 @@ export class WorkflowEngine {
                         rootStageId: frame.rootStageId,
                         parentStageKey: frame.parentStageKey,
                     };
+                // Consumir o handle antes de qualquer hook, validação ou envio desta tentativa.
+                const existingHandle = shared.reusableSessions.get(checkpointKey);
+                if (existingHandle) {
+                    shared.reusableSessions.delete(checkpointKey);
+                    if (rootState.reusableSessions)
+                        delete rootState.reusableSessions[checkpointKey];
+                    this.emit({
+                        type: "session.reusable_updated", timestamp: new Date().toISOString(),
+                        ...stageScope, stageKey: checkpointKey, entry: undefined,
+                    });
+                    await this.activeRecorder?.flush(true);
+                }
                 const stageStartMs = Date.now();
                 const stageLoadedAgents = [];
                 const stageLoadedSkills = [];
@@ -860,7 +996,7 @@ export class WorkflowEngine {
                         resource: scopedEvent,
                     });
                 };
-                const interventionsSnapshot = stage.kind === "workflow" ? [] : this.pendingInterventions.splice(0);
+                const interventionsSnapshot = stage.kind === "workflow" || stage.kind === "parallel" ? [] : this.pendingInterventions.splice(0);
                 const feedback = [frame.feedback, feedbackByStage.get(stage.id)].filter(Boolean).join("\n\n") || undefined;
                 feedbackByStage.delete(stage.id);
                 const artifactPathCtx = {
@@ -872,11 +1008,14 @@ export class WorkflowEngine {
                     workingDirectory: sandboxCtx.workingDirectory,
                 };
                 // Recheck path handoffs after intervening stages may have changed the workspace.
-                for (const input of stage.inputs) {
+                const inputsToRecheck = stage.kind === "parallel"
+                    ? stage.branches.flatMap((b) => b.inputs.map((input) => ({ input, template: b.prompt_template })))
+                    : stage.inputs.map((input) => ({ input, template: stage.prompt_template }));
+                for (const { input, template } of inputsToRecheck) {
                     const record = artifactRecords[input.key];
                     if (record?.path &&
                         (input.inject === "path" ||
-                            (stage.prompt_template?.includes(`{{artifact_paths.${input.key}}}`) ?? false))) {
+                            (template?.includes(`{{artifact_paths.${input.key}}}`) ?? false))) {
                         const content = await readArtifactFileIfExists(record.path, sandboxCtx.workingDirectory);
                         if (content !== record.content) {
                             throw new Error(`Artefato "${input.key}" alterado ou removido após validação: ${record.relativePath}.`);
@@ -884,15 +1023,18 @@ export class WorkflowEngine {
                     }
                 }
                 const resolvedOutputs = [];
-                for (const out of stage.outputs) {
+                const stageOutputsToResolve = stage.kind === "parallel"
+                    ? stage.branches.flatMap((branch) => branch.outputs)
+                    : stage.outputs;
+                for (const out of stageOutputsToResolve) {
                     const pathTemplate = out.path ?? (frameArtifactsDir ? `{{artifacts_dir}}/${out.key}.md` : undefined);
                     if (pathTemplate) {
                         const resolved = await resolveWorkspaceArtifactPath(pathTemplate, artifactPathCtx, `${stage.id}.outputs.${out.key}`);
                         claimOutput(resolved.absolutePath, stage.id, out.key);
-                        // For workflow exports with an approval gate, stage editable drafts separately so previously approved files are not overwritten prior to approval.
+                        // For workflow exports or parallel branches with an approval gate, stage editable drafts separately so previously approved files are not overwritten prior to approval.
                         let draftAbsolutePath;
                         let draftRelativePath;
-                        if (stage.kind === "workflow" && stage.gate === "approval" && shared.artifactsDir) {
+                        if ((stage.kind === "workflow" || stage.kind === "parallel") && stage.gate === "approval" && shared.artifactsDir) {
                             const draftRel = path.posix.join(".calls", shared.runId, `${stage.id}-${attempt}-export`, out.key, path.basename(resolved.absolutePath));
                             const draftResolved = await resolveWorkspaceArtifactPath(`{{artifacts_dir}}/${draftRel}`, artifactPathCtx, `${stage.id}.outputs.${out.key}.draft`);
                             draftAbsolutePath = draftResolved.absolutePath;
@@ -904,10 +1046,23 @@ export class WorkflowEngine {
                         resolvedOutputs.push({ output: out });
                     }
                 }
-                // Validate required declared inputs before invoking agent, script, or sub-workflow
-                const missingInputs = stage.inputs
+                // Validate required declared inputs before invoking agent, script, parallel, or sub-workflow
+                const missingInputsSet = new Set(stage.inputs
                     .filter((inp) => inp.required && (!Object.hasOwn(artifacts, inp.key) || !artifacts[inp.key]?.trim()))
-                    .map((inp) => inp.key);
+                    .map((inp) => inp.key));
+                if (stage.for_each && (!Object.hasOwn(artifacts, stage.for_each) || !artifacts[stage.for_each]?.trim())) {
+                    missingInputsSet.add(stage.for_each);
+                }
+                if (stage.kind === "parallel") {
+                    for (const branch of stage.branches) {
+                        for (const inp of branch.inputs) {
+                            if (inp.required && (!Object.hasOwn(artifacts, inp.key) || !artifacts[inp.key]?.trim())) {
+                                missingInputsSet.add(inp.key);
+                            }
+                        }
+                    }
+                }
+                const missingInputs = Array.from(missingInputsSet);
                 const runHooks = async (phase, hooks, getContext) => {
                     for (let i = 0; i < hooks.length; i++) {
                         const hook = hooks[i];
@@ -940,10 +1095,12 @@ export class WorkflowEngine {
                             workingDirectory: sandboxCtx.workingDirectory,
                             artifactsDir: frameRelativeArtifactsDir ?? null,
                             ...(hookContext.output !== undefined ? { output: hookContext.output } : {}),
+                            ...(hookContext.verdict !== undefined ? { verdict: hookContext.verdict, verdictTarget: hookContext.verdictTarget ?? null } : {}),
                             artifacts: hookContext.artifacts,
                             artifactPaths: hookContext.artifactPaths,
                             ...(hookContext.outputTargets ? { outputTargets: hookContext.outputTargets } : {}),
                             ...(hookContext.producedArtifacts ? { producedArtifacts: hookContext.producedArtifacts } : {}),
+                            userInputs: rootState.userInputs ?? [],
                             feedback: feedback ?? null,
                             interventions: interventionsSnapshot,
                         });
@@ -991,6 +1148,15 @@ export class WorkflowEngine {
                             const refreshed = await refreshCandidates(`hook after "${hook.name}"`);
                             if (refreshed.error)
                                 return { ok: false, error: refreshed.error };
+                            if (stage.on && refreshed.changed) {
+                                const before = resolvedVerdict;
+                                const verdict = evaluateVerdict(runtimeResponse.output);
+                                if (!verdict.ok)
+                                    return verdict;
+                                if (before !== resolvedVerdict) {
+                                    return { ok: false, error: `Hook after "${hook.name}" alterou o veredito da etapa "${stage.id}".` };
+                                }
+                            }
                         }
                         if (!ok) {
                             return {
@@ -1035,7 +1201,24 @@ export class WorkflowEngine {
                 };
                 let childFrameResult;
                 let childAborted = false;
-                let runtimeResponse;
+                let scriptTruncated = false;
+                let stageDeliveredInputs;
+                let stageForEachProgress;
+                let stageParallelBranches;
+                const parallelOutputsByKey = new Map();
+                let reusableSessionKey;
+                let reusableSessionFingerprint;
+                const stageUserInputs = [];
+                const stageVerdictField = stage.verdict_field ?? "VERDICT";
+                const stageVerdictKeys = stage.on ? Object.keys(stage.on) : [];
+                const stageVerdictSpec = stage.on
+                    ? {
+                        field: stageVerdictField,
+                        values: stageVerdictKeys,
+                        defaultValue: chooseDefaultMockVerdict(stage.on),
+                    }
+                    : undefined;
+                let runtimeResponse = { status: "failed", output: "", invokedSkills: [] };
                 if (missingInputs.length > 0) {
                     runtimeResponse = {
                         status: "failed",
@@ -1063,7 +1246,7 @@ export class WorkflowEngine {
                         ...stageScope,
                         stageId: stage.id,
                         stageTitle: displayTitle,
-                        gate: skipInternalGates ? "none" : stage.gate,
+                        gate: skipInternalGates && stage.gate_allow_skip ? "none" : stage.gate,
                         stageKind: "workflow",
                         agentId: childId,
                         childWorkflowId: childId,
@@ -1082,6 +1265,272 @@ export class WorkflowEngine {
                         : { ok: true };
                     if (!beforeRes.ok) {
                         runtimeResponse = { status: "failed", output: "", invokedSkills: [], error: beforeRes.error };
+                    }
+                    else if (stage.for_each) {
+                        const baseChildArtifacts = {};
+                        const baseChildArtifactRecords = {};
+                        for (const inp of stage.inputs) {
+                            const targetKey = inp.as ?? inp.key;
+                            const rec = artifactRecords[inp.key];
+                            if (rec) {
+                                baseChildArtifacts[targetKey] = rec.content;
+                                baseChildArtifactRecords[targetKey] = {
+                                    ...rec,
+                                    key: targetKey,
+                                    source: rec.source === "preloaded" ? "stage-capture" : rec.source,
+                                };
+                            }
+                            else if (Object.hasOwn(artifacts, inp.key)) {
+                                baseChildArtifacts[targetKey] = artifacts[inp.key];
+                            }
+                        }
+                        stageDeliveredInputs = Array.from(new Set([stage.for_each, ...Object.keys(baseChildArtifacts)])).sort();
+                        let orderedItems;
+                        try {
+                            orderedItems = parseAndOrderForEachItems(artifacts[stage.for_each], {
+                                artifactKey: stage.for_each,
+                                maxItems: stage.max_items ?? 20,
+                            });
+                        }
+                        catch (parseErr) {
+                            runtimeResponse = {
+                                status: "failed",
+                                output: "",
+                                invokedSkills: [],
+                                error: parseErr instanceof Error ? parseErr.message : String(parseErr),
+                            };
+                            orderedItems = undefined;
+                        }
+                        if (orderedItems) {
+                            const signature = (entry, depthLeft) => sha256Hex(JSON.stringify([
+                                entry.workflow,
+                                depthLeft > 0 && entry.workflow.stages.map(s => {
+                                    const child = s.workflow && this.workflowRegistry.resolveChildWorkflowEntry(entry, s.workflow);
+                                    return child ? signature(child, depthLeft - 1) : null;
+                                }),
+                            ]));
+                            const childWorkflowSignature = sha256Hex(JSON.stringify({
+                                workflow: signature(childEntry, MAX_WORKFLOW_DEPTH - depth),
+                                stage, complexity: shared.complexity, task: shared.enrichedTask,
+                                list: artifacts[stage.for_each], cwd: sandboxCtx.workingDirectory,
+                            }));
+                            const fingerprint = computeForEachFingerprint({
+                                stageId: stage.id,
+                                childWorkflowId: childEntry.workflow.id,
+                                childWorkflowSignature,
+                                items: orderedItems,
+                                parentInputs: baseChildArtifacts,
+                            });
+                            const existingCheckpoint = shared.forEachCheckpoints.get(checkpointKey);
+                            const reusableCompleted = existingCheckpoint && existingCheckpoint.fingerprint === fingerprint
+                                ? existingCheckpoint.completedItems
+                                : [];
+                            const completedById = new Map();
+                            const requiredExports = stage.outputs.length
+                                ? stage.outputs.filter(o => o.required).map(o => o.from ?? o.key)
+                                : ["__output__"];
+                            for (const entry of reusableCompleted) {
+                                if (entry.id !== orderedItems[completedById.size]?.id ||
+                                    entry.exportsHash !== sha256Hex(JSON.stringify(entry.exports)) ||
+                                    Object.values(entry.exports).some(value => !value.trim() || value.endsWith(" caracteres truncados no histórico]")) ||
+                                    requiredExports.some(key => !Object.hasOwn(entry.exports, key)))
+                                    break;
+                                completedById.set(entry.id, entry);
+                            }
+                            if (existingCheckpoint && completedById.size !== existingCheckpoint.completedItems.length) {
+                                clearCheckpoint(checkpointKey);
+                            }
+                            const parentKey = stageCallPath ?? `${stage.id}#${attempt}`;
+                            const childSubdir = path.posix.join(frame.frameArtifactsSubdir ?? path.posix.join(".calls", shared.runId), `${stage.id}-${attempt}`);
+                            let reusedCount = 0;
+                            let failedItemError;
+                            let failedItemId;
+                            const itemStepBudget = stage.max_item_steps ?? 10;
+                            shared.activeStack.push(childIdentity);
+                            try {
+                                for (let idx = 0; idx < orderedItems.length; idx++) {
+                                    options.signal?.throwIfAborted();
+                                    const item = orderedItems[idx];
+                                    if (completedById.has(item.id)) {
+                                        reusedCount += 1;
+                                        continue;
+                                    }
+                                    const completedSoFar = orderedItems
+                                        .slice(0, idx)
+                                        .filter((prev) => completedById.has(prev.id))
+                                        .map((prev) => ({ id: prev.id, title: prev.title }));
+                                    const itemArtifacts = {
+                                        ...baseChildArtifacts,
+                                        item: item.serialized,
+                                        item_id: item.id,
+                                        item_title: item.title ?? item.id,
+                                        item_index: String(idx + 1),
+                                        item_total: String(orderedItems.length),
+                                        completed_items: formatCompletedItemsSummary(completedSoFar),
+                                    };
+                                    const itemArtifactRecords = {
+                                        ...baseChildArtifactRecords,
+                                        item: { key: "item", content: item.serialized, stageId: stage.id, source: "stage-capture" },
+                                        item_id: { key: "item_id", content: item.id, stageId: stage.id, source: "stage-capture" },
+                                        item_title: { key: "item_title", content: item.title ?? item.id, stageId: stage.id, source: "stage-capture" },
+                                        item_index: { key: "item_index", content: String(idx + 1), stageId: stage.id, source: "stage-capture" },
+                                        item_total: { key: "item_total", content: String(orderedItems.length), stageId: stage.id, source: "stage-capture" },
+                                        completed_items: {
+                                            key: "completed_items",
+                                            content: itemArtifacts.completed_items,
+                                            stageId: stage.id,
+                                            source: "stage-capture",
+                                        },
+                                    };
+                                    const itemStatuses = {};
+                                    for (const cs of childEntry.workflow.stages)
+                                        itemStatuses[cs.id] = "pending";
+                                    const itemResult = await this.executeWorkflowFrame(shared, {
+                                        workflow: childEntry.workflow,
+                                        workflowEntry: childEntry,
+                                        isRoot: false,
+                                        depth: depth + 1,
+                                        startCursor: 0,
+                                        stageStatuses: itemStatuses,
+                                        stageResults: [],
+                                        artifacts: itemArtifacts,
+                                        artifactRecords: itemArtifactRecords,
+                                        preloadedCount: 0,
+                                        feedback,
+                                        skipInternalGates: skipInternalGates || stage.gates === "skip",
+                                        callPathPrefix: `${parentKey}/item[${item.id}]/${childEntry.workflow.id}`,
+                                        titlePrefix: `${displayTitle} [${idx + 1}/${orderedItems.length} ${item.id}]`,
+                                        rootStageId: frame.rootStageId ?? stage.id,
+                                        parentStageKey: parentKey,
+                                        frameArtifactsSubdir: path.posix.join(childSubdir, `item-${idx + 1}-${item.id}`),
+                                        itemBudget: { remaining: itemStepBudget, limit: itemStepBudget, fingerprint },
+                                    });
+                                    if (itemResult.terminalFailure)
+                                        terminalFailure = true;
+                                    if (itemResult.status === "aborted") {
+                                        childAborted = true;
+                                        failedItemId = item.id;
+                                        failedItemError =
+                                            itemResult.error ?? `Sub-workflow "${childId}" abortado no item "${item.id}".`;
+                                        break;
+                                    }
+                                    if (itemResult.status !== "completed") {
+                                        failedItemId = item.id;
+                                        failedItemError =
+                                            itemResult.error ?? `Sub-workflow "${childId}" falhou no item "${item.id}".`;
+                                        break;
+                                    }
+                                    // Valida e extrai apenas saídas realmente produzidas em producedKeys.
+                                    const itemExports = {};
+                                    let exportMissingErr;
+                                    for (const out of stage.outputs) {
+                                        const sourceKey = out.from ?? out.key;
+                                        const produced = itemResult.producedKeys.has(sourceKey);
+                                        const value = produced ? (itemResult.artifacts[sourceKey] ?? "") : "";
+                                        if (!produced || !value.trim()) {
+                                            if (out.required) {
+                                                exportMissingErr = `Item "${item.id}" do for_each ("${stage.id}") não produziu a saída obrigatória "${sourceKey}" em "${childId}".`;
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                        itemExports[sourceKey] = value;
+                                    }
+                                    if (exportMissingErr) {
+                                        failedItemId = item.id;
+                                        failedItemError = exportMissingErr;
+                                        break;
+                                    }
+                                    if (stage.outputs.length === 0) {
+                                        itemExports.__output__ = itemResult.output;
+                                    }
+                                    completedById.set(item.id, {
+                                        id: item.id,
+                                        ...(item.title ? { title: item.title } : {}),
+                                        exports: itemExports,
+                                        exportsHash: sha256Hex(JSON.stringify(itemExports)),
+                                        completedAt: new Date().toISOString(),
+                                    });
+                                    const updatedCheckpoint = {
+                                        stageId: stage.id,
+                                        fingerprint,
+                                        completedItems: orderedItems
+                                            .filter((it) => completedById.has(it.id))
+                                            .map((it) => completedById.get(it.id)),
+                                    };
+                                    shared.forEachCheckpoints.set(checkpointKey, updatedCheckpoint);
+                                    rootState.forEachCheckpoints ??= {};
+                                    rootState.forEachCheckpoints[checkpointKey] = structuredClone(updatedCheckpoint);
+                                    this.emit({
+                                        type: "for_each.checkpoint",
+                                        timestamp: new Date().toISOString(),
+                                        ...stageScope,
+                                        stageId: stage.id,
+                                        stageKey: checkpointKey,
+                                        checkpoint: structuredClone(updatedCheckpoint),
+                                    });
+                                    await this.activeRecorder?.flush(true);
+                                }
+                            }
+                            finally {
+                                shared.activeStack.pop();
+                            }
+                            stageForEachProgress = {
+                                total: orderedItems.length,
+                                completed: completedById.size,
+                                reused: reusedCount,
+                                ...(failedItemId ? { failedItemId } : {}),
+                            };
+                            if (failedItemError) {
+                                runtimeResponse = {
+                                    status: "failed",
+                                    output: "",
+                                    invokedSkills: [],
+                                    error: failedItemError,
+                                };
+                            }
+                            else {
+                                const aggregatedArtifacts = {};
+                                const aggregatedProducedKeys = new Set();
+                                for (const out of stage.outputs) {
+                                    const sourceKey = out.from ?? out.key;
+                                    const entries = [];
+                                    for (const item of orderedItems) {
+                                        const done = completedById.get(item.id);
+                                        const value = done?.exports[sourceKey];
+                                        if (value !== undefined && value.trim()) {
+                                            entries.push({ id: item.id, title: item.title, value });
+                                        }
+                                    }
+                                    if (entries.length > 0) {
+                                        aggregatedArtifacts[out.key] = aggregateForEachOutputs(entries, {
+                                            asJson: out.path?.trim().toLowerCase().endsWith(".json"),
+                                        });
+                                        aggregatedProducedKeys.add(out.key);
+                                    }
+                                }
+                                const summaryOutput = stage.outputs.length > 0
+                                    ? Object.values(aggregatedArtifacts).join("\n\n---\n\n")
+                                    : aggregateForEachOutputs(orderedItems.map((item) => ({
+                                        id: item.id,
+                                        title: item.title,
+                                        value: completedById.get(item.id)?.exports.__output__ ?? "",
+                                    })));
+                                childFrameResult = {
+                                    terminalFailure: false,
+                                    status: "completed",
+                                    output: summaryOutput,
+                                    producedKeys: aggregatedProducedKeys,
+                                    artifacts: aggregatedArtifacts,
+                                    artifactRecords: {},
+                                };
+                                runtimeResponse = {
+                                    status: "passed",
+                                    output: summaryOutput,
+                                    invokedSkills: [],
+                                };
+                            }
+                        }
                     }
                     else {
                         const childArtifacts = {};
@@ -1102,6 +1551,7 @@ export class WorkflowEngine {
                                 childArtifacts[targetKey] = artifacts[inp.key];
                             }
                         }
+                        stageDeliveredInputs = Object.keys(childArtifacts).sort();
                         const childStatuses = {};
                         for (const cs of childEntry.workflow.stages)
                             childStatuses[cs.id] = "pending";
@@ -1126,12 +1576,14 @@ export class WorkflowEngine {
                                 titlePrefix: displayTitle,
                                 rootStageId: frame.rootStageId ?? stage.id,
                                 parentStageKey: parentKey,
+                                itemBudget: frame.itemBudget,
                                 frameArtifactsSubdir: childSubdir,
                             });
                         }
                         finally {
                             shared.activeStack.pop();
                         }
+                        terminalFailure = childFrameResult.terminalFailure;
                         if (childFrameResult.status === "aborted") {
                             childAborted = true;
                             runtimeResponse = {
@@ -1165,7 +1617,7 @@ export class WorkflowEngine {
                         ...stageScope,
                         stageId: stage.id,
                         stageTitle: displayTitle,
-                        gate: skipInternalGates ? "none" : stage.gate,
+                        gate: skipInternalGates && stage.gate_allow_skip ? "none" : stage.gate,
                         stageKind: "script",
                         agentId: "script",
                         attempt,
@@ -1199,6 +1651,7 @@ export class WorkflowEngine {
                             artifacts: inputArtifacts,
                             artifactPaths: inputArtifactPaths,
                             outputTargets,
+                            userInputs: rootState.userInputs ?? [],
                             feedback: feedback ?? null,
                             interventions: interventionsSnapshot,
                         });
@@ -1234,9 +1687,13 @@ export class WorkflowEngine {
                                 ...(frameRelativeArtifactsDir ? { DEVX_ARTIFACTS_DIR: frameRelativeArtifactsDir } : {}),
                             },
                             captureSections: stage.outputs.find((out) => out.mode === "capture")?.required_sections,
+                            verdictSpec: stageVerdictSpec
+                                ? { field: stageVerdictSpec.field, defaultValue: stageVerdictSpec.defaultValue }
+                                : undefined,
                             signal: options.signal,
                         });
                         options.signal?.throwIfAborted();
+                        scriptTruncated = Boolean(execRes.truncated);
                         const ok = execRes.exitCode === 0 && !execRes.timedOut && !execRes.aborted && !execRes.error;
                         const combinedDetail = [execRes.stdout.trim(), execRes.stderr.trim()].filter(Boolean).join("\n---\n");
                         this.emit({
@@ -1261,6 +1718,367 @@ export class WorkflowEngine {
                             invokedSkills: [],
                             error: ok ? undefined : (execRes.error ?? `Script falhou (exit ${execRes.exitCode ?? "null"}).`),
                         };
+                    }
+                }
+                else if (stage.kind === "parallel") {
+                    this.emit({
+                        type: "stage.started",
+                        timestamp: new Date().toISOString(),
+                        ...stageScope,
+                        stageId: stage.id,
+                        stageTitle: displayTitle,
+                        gate: skipInternalGates && stage.gate_allow_skip ? "none" : stage.gate,
+                        stageKind: "parallel",
+                        agentId: "parallel",
+                        attempt,
+                        requiredSkills: [],
+                        optionalSkills: [],
+                        subagents: [],
+                    });
+                    if (stage.before.length || stage.after.length) {
+                        throw new Error("Etapa paralela somente leitura não aceita hooks de shell.");
+                    }
+                    options.signal?.throwIfAborted();
+                    if (!shared.runtimeStarted) {
+                        shared.runtimeStarted = true;
+                        await this.runtime.start?.();
+                    }
+                    options.signal?.throwIfAborted();
+                    const effortForParallel = async (agent, branchEffortOverride, model) => {
+                        const perAgent = options.agentEffortOverrides;
+                        const eff = options.reasoningEffortOverride ??
+                            branchEffortOverride ??
+                            workflow.default_reasoning_effort ??
+                            (perAgent && Object.hasOwn(perAgent, agent.id) ? perAgent[agent.id] : undefined) ??
+                            agent.reasoning_effort ??
+                            options.defaultReasoningEffort;
+                        if (!eff || eff === "auto")
+                            return undefined;
+                        const list = (shared.catalog ??= (await this.runtime.listModels?.().catch(() => [])) ?? []);
+                        const info = list.find((m) => m.id === model);
+                        if (info && (info.supportsReasoningEffort === false ||
+                            (info.supportedReasoningEfforts?.length && !info.supportedReasoningEfforts.includes(eff)))) {
+                            return undefined;
+                        }
+                        return eff;
+                    };
+                    const parentKey = stageCallPath ?? `${stage.id}#${attempt}`;
+                    const groupController = new AbortController();
+                    const forwardParentAbort = () => groupController.abort(options.signal?.reason);
+                    options.signal?.addEventListener("abort", forwardParentAbort, { once: true });
+                    const concurrency = Math.min(stage.concurrency ?? 2, stage.branches.length);
+                    const branchOutcomes = new Array(stage.branches.length);
+                    let nextIndex = 0;
+                    const runBranchWorker = async () => {
+                        while (true) {
+                            const idx = nextIndex++;
+                            if (idx >= stage.branches.length)
+                                return;
+                            const branch = stage.branches[idx];
+                            const branchOut = branch.outputs[0];
+                            const branchCallPath = `${parentKey}/${branch.id}#1`;
+                            const branchScope = {
+                                callPath: branchCallPath,
+                                rootStageId: frame.rootStageId ?? stage.id,
+                                parentStageKey: parentKey,
+                            };
+                            const branchStartMs = Date.now();
+                            if (groupController.signal.aborted) {
+                                branchOutcomes[idx] = {
+                                    id: branch.id,
+                                    agentId: branch.agent,
+                                    status: "aborted",
+                                    deliveredInputs: [],
+                                    output: "",
+                                    outputKey: branchOut.key,
+                                    invokedSkills: [],
+                                    error: "Cancelado após falha ou aborto em branch irmão.",
+                                };
+                                continue;
+                            }
+                            const localLimit = frame.itemBudget && frame.itemBudget.remaining <= 0;
+                            if (localLimit || shared.totalStepsExecuted >= shared.maxTotalSteps) {
+                                const budgetErr = localLimit ? "Limite local de etapas do item excedido." : `Limite global de etapas (${shared.maxTotalSteps}) excedido no branch paralelo "${branch.id}".`;
+                                branchOutcomes[idx] = {
+                                    id: branch.id,
+                                    agentId: branch.agent,
+                                    status: "failed",
+                                    deliveredInputs: [],
+                                    output: "",
+                                    outputKey: branchOut.key,
+                                    invokedSkills: [],
+                                    error: budgetErr,
+                                };
+                                groupController.abort(new Error(budgetErr));
+                                continue;
+                            }
+                            if (frame.itemBudget)
+                                frame.itemBudget.remaining--;
+                            shared.totalStepsExecuted += 1;
+                            // Isolamento estrito de contexto: branch só enxerga os artefatos declarados em branch.inputs!
+                            const branchArtifacts = {};
+                            const branchArtifactRecords = {};
+                            for (const inp of branch.inputs) {
+                                const rec = artifactRecords[inp.key];
+                                if (rec) {
+                                    branchArtifacts[inp.key] = rec.content;
+                                    branchArtifactRecords[inp.key] = rec;
+                                }
+                                else if (Object.hasOwn(artifacts, inp.key)) {
+                                    branchArtifacts[inp.key] = artifacts[inp.key];
+                                }
+                            }
+                            let branchDelivered = [];
+                            const promptKeys = collectDeliveredInputKeys(branch.prompt_template, branch.inputs, branchArtifacts, branchArtifactRecords);
+                            try {
+                                const branchLoaded = (resource) => {
+                                    const scoped = { ...resource, stageId: branch.id, ...branchScope };
+                                    rootState.loadHistory.push(scoped);
+                                    const ids = resource.kind === "skill" ? stageLoadedSkills : stageLoadedAgents;
+                                    if (!ids.includes(resource.id))
+                                        ids.push(resource.id);
+                                    this.emit({ type: "resource.loaded", timestamp: resource.timestamp, ...branchScope, resource: scoped });
+                                };
+                                const branchAgent = await scopedAgentRegistry.loadAgent(branch.agent, {
+                                    stageId: stage.id,
+                                    trigger: "stage-required",
+                                    onLoaded: branchLoaded,
+                                });
+                                if (!branchAgent.tools?.length || branchAgent.tools.some(t => !READ_ONLY_BUILTIN_TOOLS.has(t)) ||
+                                    branchAgent.custom_tools.length || branchAgent.mcp_servers.length) {
+                                    throw new Error(`Branch "${branch.id}" exige agente somente leitura.`);
+                                }
+                                const branchModel = options.modelOverride ??
+                                    branch.model ??
+                                    options.agentModelOverrides?.[branchAgent.id] ??
+                                    branchAgent.model ??
+                                    workflow.default_model ??
+                                    options.defaultModel;
+                                const branchEffort = await effortForParallel(branchAgent, branch.reasoning_effort, branchModel);
+                                const branchRequiredSkillIds = Array.from(new Set([...branch.skills, ...branchAgent.default_skills]));
+                                const branchRequiredSkills = [];
+                                for (const skillId of branchRequiredSkillIds) {
+                                    const loaded = await scopedSkillRegistry.loadSkill(skillId, {
+                                        stageId: stage.id,
+                                        trigger: branch.skills.includes(skillId) ? "stage-required" : "agent-default",
+                                        onLoaded: branchLoaded,
+                                    });
+                                    branchRequiredSkills.push(loaded);
+                                }
+                                const branchAllowedSkillIds = Array.from(new Set([...branchRequiredSkillIds, ...branch.optional_skills]));
+                                const branchSkillProvider = scopedSkillRegistry.createScopedCopilotSkillProvider({
+                                    stageId: stage.id,
+                                    allowedSkillIds: branchAllowedSkillIds,
+                                    onLoaded: branchLoaded,
+                                });
+                                this.emit({
+                                    type: "stage.started",
+                                    timestamp: new Date().toISOString(),
+                                    ...branchScope,
+                                    stageId: branch.id,
+                                    stageTitle: `${branch.title} · ${displayTitle}`,
+                                    gate: "none",
+                                    stageKind: "agent",
+                                    agentId: branchAgent.id,
+                                    model: branchModel,
+                                    reasoningEffort: branchEffort,
+                                    attempt: 1,
+                                    requiredSkills: branchRequiredSkillIds,
+                                    optionalSkills: branch.optional_skills,
+                                    subagents: [],
+                                });
+                                const branchResolvedOut = resolvedOutputs.find((entry) => entry.output.key === branchOut.key);
+                                const branchPrompt = renderPromptTemplate(branch.prompt_template, {
+                                    task: shared.enrichedTask,
+                                    workflowName: workflow.name,
+                                    complexity: shared.complexity,
+                                    artifacts: branchArtifacts,
+                                    artifactRecords: branchArtifactRecords,
+                                    artifactsDir: frameRelativeArtifactsDir,
+                                    stageInputs: branch.inputs,
+                                    stageOutputs: branchResolvedOut
+                                        ? [{ output: branchResolvedOut.output, relativePath: branchResolvedOut.relativePath }]
+                                        : [],
+                                    interventions: [],
+                                });
+                                groupController.signal.throwIfAborted();
+                                branchDelivered = promptKeys;
+                                const branchRes = await this.runtime.executeStage({
+                                    signal: groupController.signal,
+                                    workflowId: workflow.id,
+                                    stageId: branch.id,
+                                    attempt: 1,
+                                    callPath: branchCallPath,
+                                    rootWorkflowId: rootState.workflowId,
+                                    prompt: branchPrompt,
+                                    captureSections: branchOut.required_sections,
+                                    readOnlyStrict: true,
+                                    agent: { ...branchAgent, reasoning_effort: branchEffort },
+                                    subagents: [],
+                                    requiredSkills: branchRequiredSkills,
+                                    optionalSkillIds: branch.optional_skills,
+                                    skillProvider: branchSkillProvider,
+                                    projectContext: shared.projectContext,
+                                    scriptExecutor: this.scriptExecutor,
+                                    sandbox: sandboxCtx,
+                                    model: branchModel,
+                                    reasoningEffort: branchEffort,
+                                    emit: (event) => {
+                                        if (event.type === "usage.recorded") {
+                                            if (event.usageId) {
+                                                const key = JSON.stringify([event.sourceSessionId, event.usageId]);
+                                                if (seenUsageIds.has(key))
+                                                    return;
+                                                seenUsageIds.add(key);
+                                            }
+                                            rootState.usage = accumulateUsage(rootState.usage ?? createEmptyUsageMetrics(), event);
+                                        }
+                                        this.emit({ ...event, ...branchScope });
+                                    },
+                                });
+                                let bStatus = groupController.signal.aborted && branchRes.status !== "passed"
+                                    ? "aborted"
+                                    : branchRes.status;
+                                let bError = branchRes.error;
+                                if (bStatus === "passed") {
+                                    const missingSec = findMissingRequiredSections(branchRes.output, branchOut.required_sections);
+                                    if (!branchRes.output.trim()) {
+                                        bStatus = "failed";
+                                        bError = `Branch "${branch.id}" retornou saída vazia para "${branchOut.key}".`;
+                                    }
+                                    else if (missingSec.length > 0) {
+                                        bStatus = "failed";
+                                        bError = `Branch "${branch.id}" ("${branchOut.key}") sem seções obrigatórias: ${missingSec.join(", ")}.`;
+                                    }
+                                }
+                                branchOutcomes[idx] = {
+                                    id: branch.id,
+                                    agentId: branchAgent.id,
+                                    status: bStatus,
+                                    deliveredInputs: branchDelivered,
+                                    output: branchRes.output,
+                                    outputKey: branchOut.key,
+                                    invokedSkills: branchRes.invokedSkills,
+                                    ...(bError ? { error: bError } : {}),
+                                };
+                                this.emit({
+                                    type: "stage.completed",
+                                    timestamp: new Date().toISOString(),
+                                    ...branchScope,
+                                    result: {
+                                        stageId: branch.id,
+                                        stageKind: "agent",
+                                        agentId: branchAgent.id,
+                                        ...branchScope,
+                                        status: bStatus,
+                                        output: branchRes.output,
+                                        attempt: 1,
+                                        loadedAgents: [branchAgent.id],
+                                        loadedSkills: branchRequiredSkillIds,
+                                        invokedSkills: branchRes.invokedSkills,
+                                        deliveredInputs: branchDelivered,
+                                        sessionMode: "fresh",
+                                        durationMs: Date.now() - branchStartMs,
+                                        ...(bError ? { error: bError } : {}),
+                                    },
+                                });
+                                if (bStatus !== "passed") {
+                                    groupController.abort(new Error(bError ?? `Branch "${branch.id}" falhou.`));
+                                }
+                            }
+                            catch (err) {
+                                const errMsg = err instanceof Error ? err.message : String(err);
+                                const bStatus = groupController.signal.aborted ? "aborted" : "failed";
+                                branchOutcomes[idx] = {
+                                    id: branch.id,
+                                    agentId: branch.agent,
+                                    status: bStatus,
+                                    deliveredInputs: branchDelivered,
+                                    output: "",
+                                    outputKey: branchOut.key,
+                                    invokedSkills: [],
+                                    error: errMsg,
+                                };
+                                this.emit({
+                                    type: "stage.completed",
+                                    timestamp: new Date().toISOString(),
+                                    ...branchScope,
+                                    result: {
+                                        stageId: branch.id,
+                                        stageKind: "agent",
+                                        agentId: branch.agent,
+                                        ...branchScope,
+                                        status: bStatus,
+                                        output: "",
+                                        attempt: 1,
+                                        loadedAgents: [],
+                                        loadedSkills: [],
+                                        invokedSkills: [],
+                                        deliveredInputs: branchDelivered,
+                                        sessionMode: "fresh",
+                                        durationMs: Date.now() - branchStartMs,
+                                        error: errMsg,
+                                    },
+                                });
+                                groupController.abort(err);
+                            }
+                        }
+                    };
+                    try {
+                        const settled = await Promise.allSettled(Array.from({ length: concurrency }, () => runBranchWorker().catch(error => {
+                            groupController.abort(error);
+                            throw error;
+                        })));
+                        const rejected = settled.find(result => result.status === "rejected");
+                        if (rejected)
+                            throw rejected.reason;
+                    }
+                    finally {
+                        options.signal?.removeEventListener("abort", forwardParentAbort);
+                    }
+                    stageParallelBranches = branchOutcomes.map((b) => ({
+                        id: b.id,
+                        agentId: b.agentId,
+                        status: b.status,
+                        deliveredInputs: b.deliveredInputs,
+                        ...(b.error ? { error: b.error } : {}),
+                    }));
+                    stageDeliveredInputs = Array.from(new Set(branchOutcomes.flatMap((b) => b.deliveredInputs))).sort();
+                    if (options.signal?.aborted) {
+                        childAborted = true;
+                        runtimeResponse = {
+                            status: "failed",
+                            output: "",
+                            invokedSkills: [],
+                            error: "Etapa paralela abortada pelo desenvolvedor.",
+                        };
+                    }
+                    else {
+                        const failedBranches = branchOutcomes.filter((b) => b.status !== "passed");
+                        if (failedBranches.length > 0) {
+                            const details = failedBranches
+                                .map((b) => `${b.id}: ${b.error ?? b.status}`)
+                                .join(" | ");
+                            runtimeResponse = {
+                                status: "failed",
+                                output: "",
+                                invokedSkills: [],
+                                error: `Etapa paralela "${stage.id}" falhou: ${details}`,
+                            };
+                        }
+                        else {
+                            for (const b of branchOutcomes) {
+                                parallelOutputsByKey.set(b.outputKey, b.output);
+                            }
+                            const combinedOutput = branchOutcomes
+                                .map((b) => `## Branch ${b.id} (${b.outputKey})\n\n${b.output.trim()}`)
+                                .join("\n\n");
+                            runtimeResponse = {
+                                status: "passed",
+                                output: combinedOutput,
+                                invokedSkills: Array.from(new Set(branchOutcomes.flatMap((b) => b.invokedSkills))),
+                            };
+                        }
                     }
                 }
                 else {
@@ -1392,7 +2210,7 @@ export class WorkflowEngine {
                         ...stageScope,
                         stageId: stage.id,
                         stageTitle: displayTitle,
-                        gate: skipInternalGates ? "none" : stage.gate,
+                        gate: skipInternalGates && stage.gate_allow_skip ? "none" : stage.gate,
                         stageKind: "agent",
                         agentId: primaryAgent.id,
                         model: effectiveModel,
@@ -1431,6 +2249,7 @@ export class WorkflowEngine {
                         }
                         // Include live guidance received during stage.started or preflight.
                         interventionsSnapshot.push(...this.pendingInterventions.splice(0));
+                        stageDeliveredInputs = collectDeliveredInputKeys(stage.prompt_template, stage.inputs, artifacts, artifactRecords);
                         const prompt = renderPromptTemplate(stage.prompt_template, {
                             task: shared.enrichedTask,
                             workflowName: workflow.name,
@@ -1445,7 +2264,117 @@ export class WorkflowEngine {
                             })),
                             feedback,
                             interventions: interventionsSnapshot,
+                            userInputs: rootState.userInputs,
+                            verdictHint: stageVerdictSpec
+                                ? { field: stageVerdictSpec.field, values: stageVerdictSpec.values }
+                                : undefined,
                         });
+                        const onUserInputRequest = stage.ask_user
+                            ? async (runtimeReq) => {
+                                options.signal?.throwIfAborted();
+                                const signal = runtimeReq.signal ?? options.signal;
+                                signal?.throwIfAborted();
+                                if (options.autoApprove || !options.userInputHandler) {
+                                    throw new Error(`A etapa "${stage.id}" solicitou resposta humana via ask_user, mas o modo atual não possui entrada interativa (ex.: -y ou sem handler).`);
+                                }
+                                const clean = (text) => stripVTControlCharacters(text)
+                                    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/gu, "").trim();
+                                const question = clean(runtimeReq.question);
+                                const choices = runtimeReq.choices?.map(value => clean(value).replace(/\s*\n\s*/g, " "));
+                                if (!question || choices?.some(value => !value) || (!runtimeReq.allowFreeform && !choices?.length)) {
+                                    throw new Error("Pergunta ou opções inválidas para ask_user.");
+                                }
+                                const reqId = `ui-${randomUUID().slice(0, 8)}`;
+                                const userRequest = {
+                                    id: reqId,
+                                    workflowId: workflow.id,
+                                    stageId: stage.id,
+                                    stageTitle: displayTitle,
+                                    agentId: stageAgentLabel,
+                                    attempt,
+                                    ...stageScope,
+                                    question,
+                                    ...(choices?.length
+                                        ? { choices }
+                                        : {}),
+                                    allowFreeform: runtimeReq.allowFreeform,
+                                };
+                                this.emit({
+                                    type: "user_input.requested",
+                                    timestamp: new Date().toISOString(),
+                                    ...stageScope,
+                                    request: userRequest,
+                                });
+                                const response = await options.userInputHandler(userRequest, signal);
+                                signal?.throwIfAborted();
+                                options.signal?.throwIfAborted();
+                                if (response.cancelled) {
+                                    return response;
+                                }
+                                const cleanAnswer = clean(response.answer);
+                                if (!cleanAnswer) {
+                                    throw new Error(`Resposta vazia recebida para ask_user na etapa "${stage.id}".`);
+                                }
+                                if (typeof response.wasFreeform !== "boolean" || (response.wasFreeform ? !userRequest.allowFreeform : !choices?.includes(cleanAnswer))) {
+                                    throw new Error(`Resposta de ask_user não corresponde às opções permitidas na etapa "${stage.id}".`);
+                                }
+                                const record = {
+                                    id: reqId,
+                                    timestamp: new Date().toISOString(),
+                                    workflowId: workflow.id,
+                                    stageId: stage.id,
+                                    attempt,
+                                    ...stageScope,
+                                    question: userRequest.question,
+                                    ...(userRequest.choices ? { choices: userRequest.choices } : {}),
+                                    answer: cleanAnswer,
+                                    wasFreeform: response.wasFreeform,
+                                };
+                                stageUserInputs.push(record);
+                                rootState.userInputs ??= [];
+                                rootState.userInputs.push(record);
+                                this.emit({
+                                    type: "user_input.resolved",
+                                    timestamp: record.timestamp,
+                                    ...stageScope,
+                                    stageId: stage.id,
+                                    record,
+                                });
+                                // Persiste antes de devolver a resposta ao SDK para garantir durabilidade.
+                                await this.activeRecorder?.flush(true);
+                                signal?.throwIfAborted();
+                                return {
+                                    answer: cleanAnswer,
+                                    wasFreeform: response.wasFreeform,
+                                    record,
+                                };
+                            }
+                            : undefined;
+                        let resumeSessionId;
+                        if (stage.reuse_session) {
+                            reusableSessionKey = checkpointKey;
+                            reusableSessionFingerprint = sha256Hex(JSON.stringify({
+                                workingDirectory: path.resolve(sandboxCtx.workingDirectory),
+                                workflowId: workflow.id,
+                                stageId: stage.id,
+                                agentId: primaryAgent.id,
+                                item: frame.itemBudget?.fingerprint,
+                                model: effectiveModel ?? null,
+                                reasoningEffort: reasoningEffort ?? null,
+                                agent: primaryAgent,
+                                subagents: loadedSubagents,
+                                requiredSkills,
+                                optionalSkills: [...stage.optional_skills].sort(),
+                                customTools: loadedCustomTools,
+                                mcpServers: loadedMcpServers,
+                                askUser: Boolean(stage.ask_user),
+                                tools: primaryAgent.tools ?? null,
+                            }));
+                            if (existingHandle?.stageKey === reusableSessionKey &&
+                                existingHandle.fingerprint === reusableSessionFingerprint) {
+                                resumeSessionId = existingHandle.sessionId;
+                            }
+                        }
                         options.signal?.throwIfAborted();
                         runtimeResponse = await this.runtime.executeStage({
                             signal: options.signal,
@@ -1456,6 +2385,10 @@ export class WorkflowEngine {
                             rootWorkflowId: rootState.workflowId,
                             prompt,
                             captureSections: stage.outputs.find((out) => out.mode === "capture")?.required_sections,
+                            verdictSpec: stageVerdictSpec,
+                            askUser: stage.ask_user || undefined,
+                            onUserInputRequest,
+                            resumeSessionId,
                             agent: { ...primaryAgent, reasoning_effort: reasoningEffort },
                             subagents: loadedSubagents,
                             requiredSkills,
@@ -1483,8 +2416,22 @@ export class WorkflowEngine {
                                 this.emit(scoped);
                             },
                         });
+                        if (runtimeResponse.userInputs?.length && stageUserInputs.length === 0) {
+                            for (const rec of runtimeResponse.userInputs) {
+                                stageUserInputs.push(rec);
+                                rootState.userInputs ??= [];
+                                rootState.userInputs.push(rec);
+                            }
+                        }
+                        if (stageUserInputs.length > 0 && !runtimeResponse.userInputs) {
+                            runtimeResponse = { ...runtimeResponse, userInputs: [...stageUserInputs] };
+                        }
                     }
                 }
+                if (runtimeResponse.userInputFailure === "cancelled")
+                    childAborted = true;
+                if (runtimeResponse.userInputFailure)
+                    terminalFailure = true;
                 if (!childAborted)
                     options.signal?.throwIfAborted();
                 // If a child sub-workflow was aborted by the developer, propagate abort immediately without retrying.
@@ -1529,12 +2476,35 @@ export class WorkflowEngine {
                     const contractErrors = [];
                     for (const { output: out, absolutePath, relativePath, draftAbsolutePath, draftRelativePath } of resolvedOutputs) {
                         if (stage.kind === "workflow") {
-                            const sourceKey = out.from ?? out.key;
+                            const sourceKey = stage.for_each ? out.key : (out.from ?? out.key);
                             const producedByChild = childFrameResult?.producedKeys.has(sourceKey) ?? false;
                             const content = producedByChild ? (childFrameResult?.artifacts[sourceKey] ?? "") : "";
                             if (!producedByChild || !content.trim()) {
                                 if (out.required) {
                                     contractErrors.push(`Artefato obrigatório "${out.key}" (origem "${sourceKey}") não foi produzido pelo sub-workflow "${stage.workflow}".`);
+                                }
+                                continue;
+                            }
+                            const missingSections = findMissingRequiredSections(content, out.required_sections);
+                            if (missingSections.length > 0) {
+                                contractErrors.push(`Artefato "${out.key}" não contém as seções obrigatórias: ${missingSections.join(", ")}.`);
+                                continue;
+                            }
+                            pendingPublish.push({
+                                key: out.key,
+                                content,
+                                absolutePath,
+                                relativePath,
+                                draftAbsolutePath,
+                                draftRelativePath,
+                                source: "stage-capture",
+                            });
+                        }
+                        else if (stage.kind === "parallel") {
+                            const content = parallelOutputsByKey.get(out.key) ?? "";
+                            if (!content.trim()) {
+                                if (out.required) {
+                                    contractErrors.push(`Artefato "${out.key}" da etapa paralela "${stage.id}" veio vazio.`);
                                 }
                                 continue;
                             }
@@ -1618,7 +2588,7 @@ export class WorkflowEngine {
                         for (const item of pendingPublish) {
                             const writePath = item.draftAbsolutePath ?? item.absolutePath;
                             const writeRel = item.draftRelativePath ?? item.relativePath;
-                            if (item.source === "stage-capture" && writePath) {
+                            if (item.source === "stage-capture" && writePath && (stage.kind !== "parallel" || item.draftAbsolutePath)) {
                                 await writeWorkspaceArtifact(writePath, sandboxCtx.workingDirectory, item.content);
                             }
                             producedArtifacts.push({
@@ -1655,7 +2625,7 @@ export class WorkflowEngine {
                 }
                 // Track omitted optional files separately so unchanged drafts stay unpublished.
                 const omittedFiles = new Map();
-                if (effectiveStatus === "passed" && (stage.after.length || stage.gate === "approval")) {
+                if (effectiveStatus === "passed" && (stage.after.length || stage.gate === "approval" || stage.on)) {
                     for (const { output, absolutePath } of resolvedOutputs) {
                         if (stage.kind !== "workflow" && output.mode === "file" && absolutePath && keysToClearOnPublish.includes(output.key)) {
                             omittedFiles.set(output.key, await fileVersion(absolutePath));
@@ -1680,7 +2650,7 @@ export class WorkflowEngine {
                         if (!inspectPath)
                             continue;
                         const updated = await readArtifactFileIfExists(inspectPath, sandboxCtx.workingDirectory);
-                        const output = stage.outputs.find(out => out.key === item.key);
+                        const output = stageOutputsToResolve.find(out => out.key === item.key);
                         const missing = findMissingRequiredSections(updated ?? "", output?.required_sections ?? []);
                         if (!updated?.trim() || missing.length) {
                             if (updated?.trim() || output?.required !== false) {
@@ -1703,8 +2673,54 @@ export class WorkflowEngine {
                             runtimeResponse.output = updated;
                         }
                     }
+                    if (stage.kind === "parallel") {
+                        runtimeResponse.output = stage.branches.map(branch => {
+                            const key = branch.outputs[0].key;
+                            const value = pendingPublish.find(item => item.key === key)?.content ?? "";
+                            return `## Branch ${branch.id} (${key})\n\n${value.trim()}`;
+                        }).join("\n\n");
+                    }
                     return { changed, error: errors.join(" ") };
                 };
+                let resolvedVerdict;
+                let resolvedVerdictTarget;
+                const evaluateVerdict = (text) => {
+                    if (!stage.on) {
+                        resolvedVerdict = undefined;
+                        resolvedVerdictTarget = undefined;
+                        return { ok: true };
+                    }
+                    if (stage.kind === "script" && scriptTruncated) {
+                        return {
+                            ok: false,
+                            error: `Stdout truncado na etapa "${stage.id}"; não é possível validar o veredito "${stageVerdictField}" com segurança.`,
+                        };
+                    }
+                    const extracted = extractStageVerdict(text, stageVerdictField, stageVerdictKeys);
+                    if (!extracted) {
+                        return {
+                            ok: false,
+                            error: `Veredito ausente na etapa "${stage.id}". Inclua uma linha isolada "${stageVerdictField}: <valor>" usando: ${stageVerdictKeys.join(", ")}.`,
+                        };
+                    }
+                    if (!extracted.matched) {
+                        return {
+                            ok: false,
+                            error: `Veredito inválido "${extracted.raw}" na etapa "${stage.id}". Valores permitidos para "${stageVerdictField}": ${stageVerdictKeys.join(", ")}.`,
+                        };
+                    }
+                    resolvedVerdict = extracted.matched;
+                    resolvedVerdictTarget = stage.on[extracted.matched].trim();
+                    return { ok: true };
+                };
+                // Extrai e valida o veredito de domínio ANTES dos hooks `after` e do gate HITL.
+                if (effectiveStatus === "passed" && stage.on) {
+                    const verdictRes = evaluateVerdict(runtimeResponse.output);
+                    if (!verdictRes.ok) {
+                        effectiveStatus = "failed";
+                        effectiveError = verdictRes.error;
+                    }
+                }
                 const buildAfterHookContext = () => {
                     const candidateArtifacts = {};
                     const candidateArtifactPaths = {};
@@ -1719,6 +2735,7 @@ export class WorkflowEngine {
                         artifacts: candidateArtifacts,
                         artifactPaths: candidateArtifactPaths,
                         producedArtifacts,
+                        ...(resolvedVerdict ? { verdict: resolvedVerdict, verdictTarget: resolvedVerdictTarget } : {}),
                     };
                 };
                 // Run deterministic `after` hooks BEFORE the HITL approval gate
@@ -1743,11 +2760,25 @@ export class WorkflowEngine {
                     loadedSkills: stageLoadedSkills,
                     invokedSkills: runtimeResponse.invokedSkills,
                     durationMs,
+                    ...(resolvedVerdict ? { verdict: resolvedVerdict, verdictTarget: resolvedVerdictTarget } : {}),
+                    ...(stageUserInputs.length > 0 ? { userInputs: [...stageUserInputs] } : {}),
+                    ...(stageDeliveredInputs ? { deliveredInputs: stageDeliveredInputs } : {}),
+                    ...(runtimeResponse.sessionMode ? { sessionMode: runtimeResponse.sessionMode } : {}),
+                    ...(runtimeResponse.sessionFallbackReason ? { sessionFallbackReason: runtimeResponse.sessionFallbackReason } : {}),
+                    ...(runtimeResponse.sdkSessionId ? { sdkSessionId: runtimeResponse.sdkSessionId } : {}),
+                    ...(stageForEachProgress ? { forEachProgress: stageForEachProgress } : {}),
+                    ...(stageParallelBranches ? { parallelBranches: stageParallelBranches } : {}),
                     error: effectiveError,
                 };
                 // Handle Human-in-the-loop (HITL) approval gate BEFORE publishing artifacts into shared state
-                if (effectiveStatus === "passed" && stage.gate === "approval") {
-                    if (!isRoot && skipInternalGates) {
+                const shouldOpenGate = effectiveStatus === "passed" && (stage.gate === "approval" || resolvedVerdictTarget === "gate");
+                if (shouldOpenGate) {
+                    if (!stage.gate_allow_skip && (options.autoApprove || !options.approvalHandler)) {
+                        terminalFailure = true;
+                        effectiveStatus = stageResult.status = "failed";
+                        effectiveError = stageResult.error = 'Aprovação humana obrigatória (gate_allow_skip = false). Execute sem -y e com entrada interativa.';
+                    }
+                    else if (!isRoot && skipInternalGates && stage.gate_allow_skip) {
                         stageResult.gateAction = "approve";
                     }
                     else {
@@ -1759,6 +2790,16 @@ export class WorkflowEngine {
                             stageTitle: displayTitle,
                             agentId: stageAgentLabel,
                             attempt,
+                            allowSkip: stage.gate_allow_skip,
+                            ...(resolvedVerdict && resolvedVerdictTarget
+                                ? {
+                                    verdict: {
+                                        field: stageVerdictField,
+                                        value: resolvedVerdict,
+                                        target: resolvedVerdictTarget,
+                                    },
+                                }
+                                : {}),
                             ...stageScope,
                             summary: stage.gate_message ??
                                 `Revise a saída da etapa "${displayTitle}" antes de continuar.`,
@@ -1790,14 +2831,29 @@ export class WorkflowEngine {
                                 effectiveStatus = stageResult.status = "failed";
                                 effectiveError = stageResult.error = refreshed.error;
                             }
-                            else if (refreshed.changed && stage.after.length > 0) {
-                                const recheck = await runHooks("after", stage.after, () => ({
-                                    ...buildAfterHookContext(),
-                                    suffix: "post-gate",
-                                }));
-                                if (!recheck.ok) {
-                                    effectiveStatus = stageResult.status = "failed";
-                                    effectiveError = stageResult.error = recheck.error;
+                            else {
+                                if (refreshed.changed && stage.on) {
+                                    delete stageResult.verdict;
+                                    delete stageResult.verdictTarget;
+                                    const reVerdict = evaluateVerdict(runtimeResponse.output);
+                                    if (!reVerdict.ok) {
+                                        effectiveStatus = stageResult.status = "failed";
+                                        effectiveError = stageResult.error = reVerdict.error;
+                                    }
+                                    else {
+                                        stageResult.verdict = resolvedVerdict;
+                                        stageResult.verdictTarget = resolvedVerdictTarget;
+                                    }
+                                }
+                                if (effectiveStatus === "passed" && refreshed.changed && stage.after.length > 0) {
+                                    const recheck = await runHooks("after", stage.after, () => ({
+                                        ...buildAfterHookContext(),
+                                        suffix: "post-gate",
+                                    }));
+                                    if (!recheck.ok) {
+                                        effectiveStatus = stageResult.status = "failed";
+                                        effectiveError = stageResult.error = recheck.error;
+                                    }
                                 }
                             }
                             stageResult.output = runtimeResponse.output;
@@ -1822,20 +2878,30 @@ export class WorkflowEngine {
                             break;
                         }
                         if (decision.action === "skip") {
-                            stageStatuses[stage.id] = "skipped";
-                            const skippedResult = {
-                                ...stageResult,
-                                status: "skipped",
-                            };
-                            stageResults.push(skippedResult);
-                            this.emit({
-                                type: "stage.completed",
-                                timestamp: new Date().toISOString(),
-                                ...stageScope,
-                                result: skippedResult,
-                            });
-                            cursor += 1;
-                            continue;
+                            if (!stage.gate_allow_skip) {
+                                terminalFailure = true;
+                                effectiveStatus = stageResult.status = "failed";
+                                effectiveError = stageResult.error =
+                                    `A etapa "${stage.id}" possui aprovação obrigatória (gate_allow_skip = false) e não pode ser pulada.`;
+                            }
+                            else {
+                                if (stage.for_each)
+                                    clearCheckpoint(checkpointKey);
+                                stageStatuses[stage.id] = "skipped";
+                                const skippedResult = {
+                                    ...stageResult,
+                                    status: "skipped",
+                                };
+                                stageResults.push(skippedResult);
+                                this.emit({
+                                    type: "stage.completed",
+                                    timestamp: new Date().toISOString(),
+                                    ...stageScope,
+                                    result: skippedResult,
+                                });
+                                cursor += 1;
+                                continue;
+                            }
                         }
                         if (decision.action === "revise") {
                             stageResults.push(stageResult);
@@ -1848,15 +2914,28 @@ export class WorkflowEngine {
                             const targetId = stage.on_reject ?? stage.id;
                             const targetIdx = stageIndexById.get(targetId) ?? cursor;
                             feedbackByStage.set(targetId, decision.feedback?.trim() || "O desenvolvedor solicitou ajustes.");
+                            if (targetIdx <= cursor)
+                                invalidateFrom(targetIdx);
                             cursor = targetIdx;
                             continue;
                         }
                     }
                 }
+                if (stage.kind === "parallel" && effectiveStatus === "passed") {
+                    try {
+                        await publishParallelArtifacts(pendingPublish, sandboxCtx.workingDirectory, options.signal);
+                    }
+                    catch (error) {
+                        options.signal?.throwIfAborted();
+                        effectiveStatus = stageResult.status = "failed";
+                        effectiveError = stageResult.error = error instanceof Error ? error.message : String(error);
+                        delete stageResult.producedArtifacts;
+                    }
+                }
                 // Handle failure transitions (on_fail jump or retry)
                 if (effectiveStatus === "failed") {
                     // Legacy agent stages without declarative outputs still expose their output on failure
-                    if (!resolvedOutputs.length && stage.kind === "agent" && runtimeResponse.status === "failed" && pendingPublish.length === 1) {
+                    if (!terminalFailure && !stage.on && !resolvedOutputs.length && stage.kind === "agent" && runtimeResponse.status === "failed" && pendingPublish.length === 1) {
                         const legacy = pendingPublish[0];
                         artifacts[legacy.key] = legacy.content;
                         artifactRecords[legacy.key] = {
@@ -1878,15 +2957,21 @@ export class WorkflowEngine {
                     lastStageOutput = runtimeResponse.output;
                     lastStageError = effectiveError ?? runtimeResponse.output;
                     const budgetExhausted = shared.totalStepsExecuted >= shared.maxTotalSteps;
+                    if (terminalFailure) {
+                        frameStatus = "failed";
+                        break;
+                    }
                     if (!budgetExhausted && stage.on_fail && attempt < stage.max_attempts) {
                         const targetIdx = stageIndexById.get(stage.on_fail);
                         if (targetIdx !== undefined) {
                             // O SDK pode resumir a falha em uma mensagem genérica. Preserve o diagnóstico do agente.
                             const diagnostico = runtimeResponse.output.trim();
-                            const feedbackDeFalha = effectiveError && /\bSTATUS:\s*FAIL\b/i.test(diagnostico) && !effectiveError.includes(diagnostico)
+                            const feedbackDeFalha = effectiveError && extractLegacyStatus(diagnostico) === "FAIL" && !effectiveError.includes(diagnostico)
                                 ? `${effectiveError}\n${diagnostico}`
                                 : effectiveError ?? runtimeResponse.output;
                             feedbackByStage.set(stage.on_fail, `A etapa "${stage.id}" falhou na tentativa ${attempt}:\n${feedbackDeFalha}`);
+                            if (targetIdx <= cursor)
+                                invalidateFrom(targetIdx);
                             cursor = targetIdx;
                             continue;
                         }
@@ -1906,7 +2991,7 @@ export class WorkflowEngine {
                 }
                 const finalProducedRefs = [];
                 for (const item of pendingPublish) {
-                    if (item.draftAbsolutePath && item.absolutePath) {
+                    if (stage.kind !== "parallel" && item.draftAbsolutePath && item.absolutePath) {
                         await writeWorkspaceArtifact(item.absolutePath, sandboxCtx.workingDirectory, item.content);
                     }
                     artifacts[item.key] = item.content;
@@ -1944,8 +3029,130 @@ export class WorkflowEngine {
                 if (pendingPublish.length) {
                     stageResult.artifactContents = Object.fromEntries(pendingPublish.map(({ key, content }) => [key, content]));
                 }
+                const saveCleanSession = () => {
+                    // Salva handle de sessão reutilizável SOMENTE após êxito limpo e detach confirmado.
+                    if (stage.reuse_session &&
+                        reusableSessionKey &&
+                        reusableSessionFingerprint &&
+                        runtimeResponse.sdkSessionId &&
+                        runtimeResponse.status === "passed" &&
+                        runtimeResponse.sessionDetached === true &&
+                        !childAborted &&
+                        !runtimeResponse.userInputFailure &&
+                        !options.signal?.aborted) {
+                        const entry = {
+                            stageKey: reusableSessionKey,
+                            sessionId: runtimeResponse.sdkSessionId,
+                            fingerprint: reusableSessionFingerprint,
+                            updatedAt: new Date().toISOString(),
+                        };
+                        shared.reusableSessions.set(reusableSessionKey, entry);
+                        rootState.reusableSessions ??= {};
+                        rootState.reusableSessions[reusableSessionKey] = structuredClone(entry);
+                        this.emit({
+                            type: "session.reusable_updated",
+                            timestamp: entry.updatedAt,
+                            ...stageScope,
+                            stageKey: reusableSessionKey,
+                            entry: structuredClone(entry),
+                        });
+                    }
+                };
+                if (stage.for_each)
+                    clearCheckpoint(checkpointKey);
                 lastStageOutput = runtimeResponse.output;
-                // Stage passed & approved (or no gate)
+                // Roteamento condicional por veredito ([stages.on]) — achados já foram publicados acima.
+                if (resolvedVerdict && resolvedVerdictTarget) {
+                    if (resolvedVerdictTarget === "fail") {
+                        const failMsg = `A etapa "${stage.id}" encerrou com veredito "${resolvedVerdict}" (${stageVerdictField}: ${resolvedVerdict} -> fail).`;
+                        stageStatuses[stage.id] = "failed";
+                        stageResult.status = "failed";
+                        stageResult.error = failMsg;
+                        stageResults.push(stageResult);
+                        this.emit({
+                            type: "stage.completed",
+                            timestamp: new Date().toISOString(),
+                            ...stageScope,
+                            result: stageResult,
+                        });
+                        lastStageError = failMsg;
+                        frameStatus = "failed";
+                        break;
+                    }
+                    if (resolvedVerdictTarget === "complete") {
+                        saveCleanSession();
+                        stageStatuses[stage.id] = "completed";
+                        stageResults.push(stageResult);
+                        this.emit({
+                            type: "stage.completed",
+                            timestamp: new Date().toISOString(),
+                            ...stageScope,
+                            result: stageResult,
+                        });
+                        frameStatus = "completed";
+                        break;
+                    }
+                    if (!RESERVED_TRANSITION_TARGETS.has(resolvedVerdictTarget)) {
+                        const targetIdx = stageIndexById.get(resolvedVerdictTarget);
+                        const budgetExhausted = shared.totalStepsExecuted >= shared.maxTotalSteps;
+                        const target = targetIdx === undefined ? undefined : workflow.stages[targetIdx];
+                        const exhausted = target && (stageAttempts.get(target.id) ?? 0) >= target.max_attempts;
+                        if (targetIdx === undefined || budgetExhausted || exhausted || (targetIdx <= cursor && attempt >= stage.max_attempts)) {
+                            const limitMsg = targetIdx === undefined
+                                ? `Destino de veredito desconhecido "${resolvedVerdictTarget}" na etapa "${stage.id}".`
+                                : `A etapa "${stage.id}" atingiu o limite de tentativas/passos ao redirecionar o veredito "${resolvedVerdict}" para "${resolvedVerdictTarget}".`;
+                            stageStatuses[stage.id] = "failed";
+                            stageResult.status = "failed";
+                            stageResult.error = limitMsg;
+                            stageResults.push(stageResult);
+                            this.emit({
+                                type: "stage.completed",
+                                timestamp: new Date().toISOString(),
+                                ...stageScope,
+                                result: stageResult,
+                            });
+                            lastStageError = limitMsg;
+                            frameStatus = "failed";
+                            break;
+                        }
+                        saveCleanSession();
+                        stageStatuses[stage.id] = "completed";
+                        const feedback = `A etapa "${stage.id}" retornou o veredito "${resolvedVerdict}" (${stageVerdictField}: ${resolvedVerdict}) na tentativa ${attempt}:\n${runtimeResponse.output}`;
+                        feedbackByStage.set(resolvedVerdictTarget, feedback);
+                        const invalidated = [];
+                        if (targetIdx <= cursor) {
+                            invalidateFrom(targetIdx);
+                            for (const candidate of workflow.stages.slice(targetIdx))
+                                stageStatuses[candidate.id] = "pending";
+                            // Keep the findings that triggered the jump, discard superseded products.
+                            for (const [key, record] of Object.entries(artifactRecords)) {
+                                if (!record.stageId || record.stageId === stage.id || record.source === "preloaded" ||
+                                    (stageIndexById.get(record.stageId) ?? -1) < targetIdx)
+                                    continue;
+                                invalidated.push(key);
+                                delete artifacts[key];
+                                delete artifactRecords[key];
+                                producedKeys.delete(key);
+                            }
+                        }
+                        else {
+                            for (const candidate of workflow.stages.slice(cursor + 1, targetIdx))
+                                stageStatuses[candidate.id] = "skipped";
+                        }
+                        stageResults.push(stageResult);
+                        this.emit({
+                            type: "stage.completed",
+                            timestamp: new Date().toISOString(),
+                            ...stageScope,
+                            result: stageResult,
+                            transition: { statuses: { ...stageStatuses }, invalidated, feedback, target: resolvedVerdictTarget },
+                        });
+                        cursor = targetIdx;
+                        continue;
+                    }
+                }
+                // Stage passed & approved (or no gate / verdict "next" or "gate")
+                saveCleanSession();
                 stageStatuses[stage.id] = "completed";
                 stageResults.push(stageResult);
                 this.emit({
@@ -1965,6 +3172,7 @@ export class WorkflowEngine {
         }
         return {
             status: frameStatus,
+            terminalFailure,
             output: lastStageOutput,
             error: lastStageError,
             producedKeys,

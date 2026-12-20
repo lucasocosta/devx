@@ -8,8 +8,31 @@ import type {
 } from "../core/schemas.js";
 import type { ScriptExecutor } from "../core/script-executor.js";
 import type { LoadedProjectContext } from "../core/project-context.js";
-import type { HarnessEvent } from "../core/types.js";
+import type {
+  HarnessEvent,
+  SessionReuseMode,
+  UserInputRecord,
+  UserInputResponse,
+} from "../core/types.js";
 import type { SandboxContext } from "../sandbox/sandbox.js";
+
+export interface RuntimeUserInputRequest {
+  question: string;
+  choices?: string[];
+  allowFreeform: boolean;
+  requestId?: string;
+  signal?: AbortSignal;
+}
+
+export type RuntimeUserInputCallback = (
+  request: RuntimeUserInputRequest,
+) => Promise<UserInputResponse & { record?: UserInputRecord }>;
+
+export interface StageVerdictSpec {
+  field: string;
+  values: string[];
+  defaultValue: string;
+}
 
 export interface StageRunRequest {
   workflowId: string;
@@ -22,6 +45,18 @@ export interface StageRunRequest {
   prompt: string;
   /** Seções de captura usadas para simular a estrutura da resposta sem executar um agente. */
   captureSections?: readonly string[];
+  /** Quando definido, o roteamento é decidido pelo veredito no engine (sem falhar por STATUS: FAIL no runtime). */
+  verdictSpec?: StageVerdictSpec;
+  /** Habilita a tool nativa `ask_user` do Copilot SDK para esta etapa. */
+  askUser?: boolean;
+  /** Callback acionado quando o agente invoca `ask_user`. */
+  onUserInputRequest?: RuntimeUserInputCallback;
+  /** Teto opcional de espera humana acumulada (ms) antes de encerrar `ask_user`. */
+  userInputTimeoutMs?: number;
+  /** Quando true (branches paralelos), restringe estritamente a ferramentas builtin de leitura e nega mutações por padrão. */
+  readOnlyStrict?: boolean;
+  /** Quando definido, tenta retomar a sessão anterior do SDK (fallback para sessão nova se falhar antes do envio). */
+  resumeSessionId?: string;
   agent: AgentDefinition;
   subagents: AgentDefinition[];
   /**
@@ -57,6 +92,13 @@ export interface StageRunResponse {
   status: "passed" | "failed";
   output: string;
   invokedSkills: string[];
+  userInputs?: UserInputRecord[];
+  userInputFailure?: "cancelled" | "failed";
+  sdkSessionId?: string;
+  sessionMode?: SessionReuseMode;
+  sessionFallbackReason?: string;
+  /** True apenas quando session.disconnect() completou de forma limpa e a sessão pode ser reutilizada. */
+  sessionDetached?: boolean;
   error?: string;
 }
 

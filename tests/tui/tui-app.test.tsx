@@ -1291,3 +1291,54 @@ it("mantém a contagem e o clique nos detalhes a 80×24 e limpa o contexto entre
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it("mostra as duas lentes a 80×24 e oculta deltas concorrentes", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "devx-par-feed-"));
+  const release = Promise.withResolvers<void>();
+  const ready = Promise.withResolvers<void>();
+  let started = 0;
+  const branch = async (req: Parameters<MockAgentRuntime["executeStage"]>[0]) => {
+    if (++started === 2) ready.resolve();
+    await ready.promise;
+    req.emit({ type: "agent.delta", stageId: req.stageId, agentId: req.agent.id,
+      timestamp: new Date().toISOString(), content: "NAO_MISTURAR" });
+    await release.promise;
+    return { output: "parecer" };
+  };
+  await writeFile(path.join(dir, "lentes.toml"), `
+id = "lentes"
+name = "Pareceres"
+description = "Revisão"
+[[stages]]
+id = "grupo"
+title = "Grupo"
+kind = "parallel"
+${["cega", "cobertura"].map(id => `
+[[stages.branches]]
+id = "${id}"
+title = "Lente ${id}"
+agent = "reviewer"
+prompt_template = "Revise"
+[[stages.branches.outputs]]
+key = "${id}"
+`).join("")}`);
+  const runtime = new MockAgentRuntime({ scripts: { cega: branch, cobertura: branch } });
+  const { engine } = createHarness({ workingDirectory: dir, workflowDirs: [dir], homeDir: dir, runtime });
+  const done = Promise.withResolvers<void>();
+  const app = render(<HarnessApp engine={engine} runtimeName="mock" sandboxKind="local" fullScreen
+    onComplete={() => done.resolve()} runOptions={{ workingDirectory: dir, task: "teste", workflowId: "lentes" }} />);
+  try {
+    Object.defineProperties(app.stdout, { rows: { value: 24 }, columns: { value: 80 } });
+    app.stdout.emit("resize");
+    const frame = await waitForFrame(app.lastFrame, f => f.includes("Lente cega") && f.includes("Lente cobertura"));
+    checkViewport(frame, 80, 24);
+    expect(frame).not.toContain("NAO_MISTURAR");
+    expect(frame).toContain("[parallel]");
+    release.resolve();
+    await done.promise;
+  } finally {
+    release.resolve();
+    app.unmount();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

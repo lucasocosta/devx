@@ -1,3 +1,4 @@
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -5,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   AgentDefinitionSchema,
   createHarness,
+  LocalScriptExecutor,
   WorkflowStore,
   AgentRegistry,
   MockAgentRuntime,
@@ -326,5 +328,292 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
       });
       expect(fullRun.status).toBe("completed");
     }
+  });
+
+  it("confere o contrato do checklist e os marcadores efetivos dos hooks", () => {
+    function hook(script: string, mode: string, data: object) {
+      return spawnSync(process.execPath, [path.join(REPO_ROOT, "examples", script), mode], {
+        input: JSON.stringify(data),
+      }).status;
+    }
+    const guard = "spec-kit/scripts/guard.mjs";
+    const plan = "- **VERDICT: pass**";
+    for (const checklist of [
+      "## Checklist", "- [ ] sem ID", "- [ ]\nCHK001 teste", "- [x] CHK001 A\n- [ ] CHK001 B",
+      "- [ ] CHK001 A\nWAIVER: CHK001 |  \n## Decisões", "- [x] CHK001 A\nWAIVER: CHK002 | órfã",
+      "- [ ] CHK001 A\nWAIVER: CHK001 | razão\nWAIVER: CHK001 | outra",
+      "- [ ] CHK001 A\n> WAIVER: CHK001 | citação", "- [ ] CHK001 A\n~~~~\n~~~\nWAIVER: CHK001 | exemplo\n~~~~",
+    ]) {
+      expect(hook(guard, "preflight", { artifacts: { plan, checklist } }), checklist).toBe(1);
+    }
+    expect(hook(guard, "preflight", { artifacts: { plan, checklist: "- [x] CHK001 OK\n- [ ] CHK040 A\nWAIVER: CHK040 | exceção" } })).toBe(0);
+    expect(hook(guard, "preflight", { artifacts: { plan, analysis: "VERDICT: bloqueio" } })).toBe(1);
+    expect(hook(guard, "tests", { artifacts: { test_report: "STATUS: FAIL\n    STATUS: PASS" } })).toBe(1);
+    expect(hook(guard, "verdict", { verdict: "convergido", output: "VERDICT: remediar" })).toBe(1);
+    expect(hook("superpowers/scripts/conferir-contrato.mjs", "delivery", {
+      artifacts: { test_report: "- **STATUS:** PASS", review: "VERDICT: pass\n- **VERDICT: fix**" },
+    })).toBe(1);
+    expect(hook("bmad/scripts/checar-contrato.mjs", "plan", { artifacts: { plan: "~~~\nPRONTO: SIM\nPENDENCIAS: 0\n~~~" } })).toBe(1);
+    expect(hook("bmad/scripts/checar-contrato.mjs", "review", { verdict: "pass", output: "VERDICT: patch" })).toBe(1);
+  });
+
+  it("coleta staged, unstaged e inventário com BASE igual a HEAD sem vazar nomes escapados nem exceder 256 KiB", async () => {
+    const cwd = await makeTempDir("devx-diff-");
+    const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+    const script = (dir: string) => path.join(REPO_ROOT, "examples", dir, "scripts/coletar-diff.mjs");
+    const run = (dir: string, mode: string, baseline = "") =>
+      execFileSync(process.execPath, [script(dir), mode], { cwd, encoding: "utf8", input: JSON.stringify({ artifacts: { baseline } }) });
+    git("init", "-q");
+    git("config", "core.quotePath", "true");
+    git("config", "diff.noprefix", "true");
+    await writeFile(path.join(cwd, "app.ts"), "inicial\n");
+    git("add", "app.ts");
+    expect(run("bmad", "diff")).toContain("+inicial");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "init");
+    await writeFile(path.join(cwd, "prévio.ts"), "anterior");
+    const base = run("bmad", "baseline");
+    await mkdir(path.join(cwd, "á"));
+    await mkdir(path.join(cwd, ".devx"));
+    for (const name of ["á/.env.local", ".devx/log", "segredo.key", "credentials.json"]) {
+      await writeFile(path.join(cwd, name), "NUNCA_PUBLICAR");
+      git("add", "-f", name);
+    }
+    await writeFile(path.join(cwd, "staged.ts"), "preparado");
+    git("add", "staged.ts");
+    await writeFile(path.join(cwd, "app.ts"), "modificado");
+    await writeFile(path.join(cwd, "novo.ts"), "novo");
+    const head = git("rev-parse", "HEAD");
+    for (const dir of ["bmad", "superpowers", "spec-kit"]) {
+      const diff = run(dir, "diff", base);
+      expect(diff).toContain("BASE=" + head + " · HEAD=" + head);
+      expect(diff).toContain("+modificado");
+      expect(diff).toContain("+preparado");
+      expect(diff).toContain("novo.ts");
+      expect(diff.split("### Pré-existentes").at(-1)).toContain("prévio.ts");
+      expect(diff).not.toContain("NUNCA_PUBLICAR");
+    }
+    await writeFile(path.join(cwd, "app.ts"), "界".repeat(100000));
+    const large = run("spec-kit", "diff", base);
+    expect(Buffer.byteLength(large)).toBeLessThan(256 * 1024);
+    expect(large).toContain("truncado");
+    expect(large).toContain("## Arquivos Omitidos");
+  });
+
+  it.each(["bad_plan", "intent_gap", "defer"])("BMAD preserva a base e roteia %s", async (cause) => {
+    const homeDir = await makeTempDir("devx-bmad-home-");
+    const workingDirectory = await makeTempDir("devx-bmad-work-");
+    await new WorkflowStore({ homeDir }).add(path.join(REPO_ROOT, "examples/bmad"));
+    const runtime = new MockAgentRuntime({
+      scripts: {
+        planejar: async req => ({
+          output: [...(req.captureSections ?? []), "PRONTO: SIM", "PENDENCIAS: 0"].join("\n"),
+        }),
+        test: { output: "STATUS: PASS" },
+        revisar: async req => ({
+          output: [...(req.captureSections ?? []), "VERDICT: " + (req.attempt === 1 ? cause : "pass")].join("\n"),
+        }),
+      },
+    });
+    const { engine } = createHarness({ workingDirectory, homeDir, runtime, scriptExecutor: new LocalScriptExecutor() });
+    const gates: string[] = [];
+    const state = await engine.run({
+      workingDirectory, workflowId: "entrega-adaptativa", task: "Verificar triagem",
+      includeOptionalStages: ["retrospectiva"],
+      skipOptionalStages: ["descobrir", "ux", "arquitetura"],
+      approvalHandler: async req => {
+        if (req.allowSkip === false && req.verdict) gates.push(req.verdict.value);
+        return { action: "approve" };
+      },
+    });
+    expect(state.status, state.stageResults.at(-1)?.error).toBe("completed");
+    expect(state.stageResults.filter(r => r.stageId === "capturar-baseline")).toHaveLength(1);
+    expect(state.stageResults.filter(r => r.stageId === "planejar")).toHaveLength(cause === "bad_plan" ? 2 : 1);
+    expect(gates).toEqual(cause === "bad_plan" ? [] : [cause]);
+  });
+
+  it("exercita scripts reais (coletar-diff e hooks), lentes paralelas e roteamento por veredito nos exemplos v2.0.0", async () => {
+    const homeDir = await makeTempDir("devx-examples-real-home-");
+    const workingDirectory = await makeTempDir("devx-examples-real-git-");
+
+    // Cria repositório Git real com arquivo inicial, alteração não commitada, arquivo novo e .env sensível
+    execFileSync("git", ["init", "-q"], { cwd: workingDirectory });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: workingDirectory });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: workingDirectory });
+    await writeFile(path.join(workingDirectory, "app.ts"), "export const x = 1;\n", "utf8");
+    execFileSync("git", ["add", "app.ts"], { cwd: workingDirectory });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: workingDirectory });
+
+    const store = new WorkflowStore({ homeDir });
+    await store.add(path.join(REPO_ROOT, "examples", "superpowers"));
+    await store.add(path.join(REPO_ROOT, "examples", "bmad"));
+    await store.add(path.join(REPO_ROOT, "examples", "spec-kit"));
+
+    // 1) BMAD: baseline + alteração real + lentes paralelas (cego sem plan!) + triagem patch -> reuse_session -> pass
+    let bmadReviewCalls = 0;
+    let bmadBlindPrompt = "";
+    const bmadRuntime = new MockAgentRuntime({
+      scripts: {
+        planejar: {
+          output: [
+            "## Intenção\nEntrega\n## Requisitos e Aceite\nR1\n## Limites e Invariantes\nL1\n## Mapa do Código\napp.ts",
+            "## Tarefas\nT1\n## Verificação\nV1\n## Decisões\nD1\n## Questões\nNenhuma\n## Prontidão\nPRONTO: SIM\nPENDENCIAS: 0",
+            "SEGREDO_PLANO_BMAD",
+          ].join("\n"),
+        },
+        implementar: async (req) => {
+          await writeFile(path.join(workingDirectory, "app.ts"), `export const x = ${req.attempt + 1};\n`, "utf8");
+          await writeFile(path.join(workingDirectory, "novo.ts"), "export const ok = true;\n", "utf8");
+          await writeFile(path.join(workingDirectory, ".env"), "SECRET_TOKEN=nao_vazar\n", "utf8");
+          return {
+            output: "## Baseline\ngit\n## Alterações\napp.ts\n## Progresso\nT1\n## Verificação\nOK\n## Desvios\nNenhum",
+          };
+        },
+        "verificar#1/verify-and-test/test#1": { output: "STATUS: PASS" },
+        "verificar#2/verify-and-test/test#1": { output: "STATUS: PASS" },
+        "lentes-revisao#1/lente-cega#1": async (req) => {
+          bmadBlindPrompt = req.prompt;
+          return { output: "## Achados Cegos\nBug pontual\n## Evidências\napp.ts" };
+        },
+        "lentes-revisao#2/lente-cega#1": { output: "## Achados Cegos\nLimpo\n## Evidências\napp.ts" },
+        "lentes-revisao#1/lente-cobertura#1": { output: "## Cobertura\nR1\n## Lacunas\nAjuste menor" },
+        "lentes-revisao#2/lente-cobertura#1": { output: "## Cobertura\nR1\n## Lacunas\nNenhuma" },
+        revisar: async () => {
+          bmadReviewCalls += 1;
+          return {
+            output:
+              bmadReviewCalls === 1
+                ? "## Evidências\nDiff\n## Triagem\nPatch\n## Aceite\nPendente\n## Próximas Ações\nCorrigir\nVERDICT: patch"
+                : "## Evidências\nDiff\n## Triagem\nOK\n## Aceite\nbuilt\n## Próximas Ações\nNenhuma\nVERDICT: pass",
+          };
+        },
+      },
+    });
+    const bmadHarness = createHarness({
+      workingDirectory,
+      homeDir,
+      runtime: bmadRuntime,
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const bmadState = await bmadHarness.engine.run({
+      workingDirectory,
+      task: "Testar BMAD v2 real",
+      includeOptionalStages: ["descobrir", "retrospectiva"],
+      workflowId: "entrega-adaptativa",
+      autoApprove: true,
+    });
+    expect(bmadState.status, bmadState.stageResults.at(-1)?.error).toBe("completed");
+    expect(bmadReviewCalls).toBe(2);
+    expect(bmadBlindPrompt).not.toContain("SEGREDO_PLANO_BMAD");
+    expect(bmadBlindPrompt).not.toContain("Testar BMAD v2 real");
+    expect(bmadBlindPrompt).toContain("diff_evidencia");
+    expect(bmadState.artifacts.diff_evidencia).toContain("+export const x = 3;");
+    expect(bmadState.artifacts.diff_evidencia).toContain("app.ts");
+    expect(bmadState.artifacts.diff_evidencia).toContain("novo.ts");
+    expect(bmadState.artifacts.diff_evidencia).not.toContain("SECRET_TOKEN=nao_vazar");
+    expect(bmadState.artifacts.diff_evidencia).toContain(".env");
+    const bmadImplRuns = bmadState.stageResults.filter((r) => r.stageId === "implementar");
+    expect(bmadImplRuns.map((r) => r.sessionMode)).toEqual(["fresh", "resumed"]);
+
+    // 2) Superpowers: revisar VERDICT: fix -> volta para implementar (reuse_session) -> VERDICT: pass -> entregar
+    let spRevCalls = 0;
+    const spRuntime = new MockAgentRuntime({
+      scripts: {
+        desenhar: {
+          output: "## Intenção\nI\n## Abordagens\nA\n## Restrições\nR\n## Critérios de aceite\nC\n## Decisões\nDECISOES: FECHADAS",
+        },
+        planejar: {
+          output: "## Objetivo\nO\n## Restrições globais\nR\n## Tarefas\nT\n## Foco da revisão\nF",
+        },
+        implementar: {
+          output: "## Alterações\nA\n## Evidências\nE\n## Decisões\nD\n## Pendências\nNenhuma",
+        },
+        "verificar#1/verify-and-test/test#1": { output: "STATUS: PASS" },
+        "verificar#2/verify-and-test/test#1": { output: "STATUS: PASS" },
+        revisar: async () => {
+          spRevCalls += 1;
+          return {
+            output:
+              spRevCalls === 1
+                ? "## Achados\nBloqueante\n## Fora do julgamento\nN\n## Veredito\nVERDICT: fix"
+                : "## Achados\nNenhum\n## Fora do julgamento\nN\n## Veredito\nVERDICT: pass",
+          };
+        },
+        entregar: {
+          output: "## Entrega\nOK\n## Evidências\nPASS\n## Decisões e pendências\nNenhuma\n## Integração\nManter branch",
+        },
+      },
+    });
+    const spHarness = createHarness({
+      workingDirectory,
+      homeDir,
+      runtime: spRuntime,
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const spState = await spHarness.engine.run({
+      workingDirectory,
+      task: "Testar Superpowers v2 real",
+      includeOptionalStages: ["revisar-desenho"],
+      workflowId: "superpowers-devx",
+      autoApprove: true,
+    });
+    expect(spState.status).toBe("completed");
+    expect(spState.stageResults.slice(0, 4).map(r => r.stageId)).toEqual(["desenhar", "revisar-desenho", "aprovar-desenho", "planejar"]);
+    expect(spRevCalls).toBe(2);
+    expect(spState.stageResults.filter((r) => r.stageId === "implementar").map((r) => r.sessionMode)).toEqual([
+      "fresh",
+      "resumed",
+    ]);
+
+    // 3) Spec Kit: checklist dispensado e convergence remediar -> implementation (reuse_session) -> convergido
+    let skConvCalls = 0;
+    const skRuntime = new MockAgentRuntime({
+      scripts: {
+        spec: {
+          output: "## Histórias e Cenários\nH\n## Requisitos\nFR1\n## Critérios de Aceite\nSC1\n## Premissas\nP\n## Qualidade\nOK",
+        },
+        plan: {
+          output: "## Requisitos Efetivos e Governança\nR\n## Contexto Técnico\nC\n## Checagem Constitucional\nOK\n## Estrutura\nE\n## Pesquisa\nP\n## Modelo de Dados\nM\n## Contratos\nK\n## Guia de Validação\nG\nVERDICT: pass",
+        },
+        tasks: {
+          output: "## Tarefas\nT001\n## Dependências\nNenhuma\n## Estratégia\nSequencial",
+        },
+        checklist: {
+          output: "## Checklist\n- [ ] CHK001 Verificar requisito\n## Decisões do Revisor\nWAIVER: CHK001 | Aprovado pelo revisor",
+        },
+        implementation: {
+          output: "## Alterações\nA\n## Progresso\nT001\n## Evidências\nOK",
+        },
+        "verify#1/verify-and-test/test#1": { output: "STATUS: PASS" },
+        "verify#2/verify-and-test/test#1": { output: "STATUS: PASS" },
+        convergence: async () => {
+          skConvCalls += 1;
+          return {
+            output:
+              skConvCalls === 1
+                ? "## Achados\nFalta T002\n## Delta de Tarefas\nT002\n## Métricas\n50%\nVERDICT: remediar"
+                : "## Achados\nNenhum\n## Delta de Tarefas\nNenhum\n## Métricas\n100%\nVERDICT: convergido",
+          };
+        },
+      },
+    });
+    const skHarness = createHarness({
+      workingDirectory,
+      homeDir,
+      runtime: skRuntime,
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const skState = await skHarness.engine.run({
+      workingDirectory,
+      task: "Testar Spec Kit v2 real",
+      workflowId: "spec-kit-devx",
+      autoApprove: true,
+      includeOptionalStages: ["constitution", "clarify", "checklist", "analysis"],
+    });
+    expect(skState.status).toBe("completed");
+    expect(skConvCalls).toBe(2);
+    expect(skState.stageResults.filter((r) => r.stageId === "implementation").map((r) => r.sessionMode)).toEqual([
+      "fresh",
+      "resumed",
+    ]);
   });
 });

@@ -57,6 +57,8 @@ export interface StageRunRecord {
     outputSummary?: string;
     output?: string;
     producedArtifacts?: ProducedArtifactRef[];
+    verdict?: string;
+    verdictTarget?: string;
     error?: string;
     usage: UsageMetrics;
     compactions?: number;
