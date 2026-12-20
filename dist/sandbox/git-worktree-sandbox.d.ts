@@ -26,11 +26,14 @@ export declare function checkGitWorktreeReadiness(workingDirectory: string): Pro
 export declare class GitWorktreeSandbox implements CheckpointableSandbox {
     readonly kind: "git-worktree";
     private readonly worktreesRoot;
+    private readonly worktreesBaseDir;
+    private readonly worktreesRelativeSegments;
     private readonly runSlug;
     private readonly runId;
     private readonly maxPatchBytes;
     private readonly existingWorktree?;
     constructor(options?: GitWorktreeSandboxOptions);
+    private resolveCanonicalWorktreesRoot;
     withRunLock<T>(operation: () => Promise<T>, originalRoot?: string): Promise<T>;
     prepare(workingDirectory: string): Promise<SandboxContext>;
     /**

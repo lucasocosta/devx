@@ -289,7 +289,7 @@ export class LocalScriptExecutor {
                         : `Script encerrou com código ${exitCode}.`;
                 }
                 resolve({
-                    exitCode,
+                    exitCode: aborted || timedOut ? null : exitCode,
                     stdout,
                     stderr,
                     durationMs: Math.max(0, Date.now() - startedAt),

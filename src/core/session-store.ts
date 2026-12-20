@@ -754,7 +754,7 @@ export async function buildResumePlan(
       // Apply the same containment, symlink and hardlink checks as the engine before reading.
       const disk = await readArtifactFileIfExists(candidatePath, artifactBaseDir).catch(() => undefined);
       if (disk?.trim()) {
-        const rel = path.relative(artifactBaseDir, candidatePath);
+        const rel = path.relative(artifactBaseDir, candidatePath).split(path.sep).join("/");
         initialArtifacts[key] = { path: rel };
         loadedArtifacts.push({ key, source: "disk", path: rel });
         continue;

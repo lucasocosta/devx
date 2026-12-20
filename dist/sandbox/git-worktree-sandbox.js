@@ -333,6 +333,8 @@ export async function checkGitWorktreeReadiness(workingDirectory) {
 export class GitWorktreeSandbox {
     kind = "git-worktree";
     worktreesRoot;
+    worktreesBaseDir;
+    worktreesRelativeSegments;
     runSlug;
     runId;
     maxPatchBytes;
@@ -341,9 +343,31 @@ export class GitWorktreeSandbox {
         if (options.worktreesRoot !== undefined && (!options.worktreesRoot.trim() || options.worktreesRoot.split(/[\\/]/).includes(".."))) {
             throw new Error("Diretório gerenciado inválido.");
         }
-        this.worktreesRoot = options.worktreesRoot
-            ? path.resolve(options.worktreesRoot)
-            : resolveWorktreesRoot(options.homeDir);
+        if (options.worktreesRoot) {
+            const resolved = path.resolve(options.worktreesRoot);
+            const baseDir = path.dirname(resolved);
+            if (baseDir === resolved) {
+                throw new Error("Diretório gerenciado inválido.");
+            }
+            this.worktreesRoot = resolved;
+            this.worktreesBaseDir = baseDir;
+            this.worktreesRelativeSegments = [path.basename(resolved)];
+        }
+        else if (options.homeDir) {
+            this.worktreesBaseDir = path.resolve(options.homeDir);
+            this.worktreesRelativeSegments = [".devx", "worktrees"];
+            this.worktreesRoot = path.join(this.worktreesBaseDir, ...this.worktreesRelativeSegments);
+        }
+        else if (process.env.DEVX_HOME && process.env.DEVX_HOME.trim()) {
+            this.worktreesBaseDir = path.resolve(process.env.DEVX_HOME.trim());
+            this.worktreesRelativeSegments = ["worktrees"];
+            this.worktreesRoot = path.join(this.worktreesBaseDir, ...this.worktreesRelativeSegments);
+        }
+        else {
+            this.worktreesBaseDir = path.resolve(os.homedir());
+            this.worktreesRelativeSegments = [".devx", "worktrees"];
+            this.worktreesRoot = path.join(this.worktreesBaseDir, ...this.worktreesRelativeSegments);
+        }
         this.runSlug = sanitizeSlug(options.runSlug ?? "run");
         this.runId = (options.runId ?? randomUUID())
             .replace(/[^a-zA-Z0-9_-]/g, "")
@@ -351,17 +375,60 @@ export class GitWorktreeSandbox {
         this.maxPatchBytes = options.maxPatchBytes ?? DEFAULT_MAX_PATCH_BYTES;
         this.existingWorktree = options.existingWorktree;
     }
+    async resolveCanonicalWorktreesRoot(createIfMissing) {
+        if (createIfMissing) {
+            await mkdir(this.worktreesBaseDir, { recursive: true, mode: 0o700 });
+        }
+        const realBase = await realpath(this.worktreesBaseDir);
+        let current = realBase;
+        for (const segment of this.worktreesRelativeSegments) {
+            current = path.join(current, segment);
+            const info = await inspectPath(current);
+            if (info) {
+                if (info.isSymbolicLink() || !info.isDirectory()) {
+                    throw new Error("Raiz de worktrees redirecionada.");
+                }
+            }
+            else if (createIfMissing) {
+                try {
+                    await mkdir(current, { mode: 0o700 });
+                }
+                catch (err) {
+                    if (err.code !== "EEXIST")
+                        throw err;
+                    const raced = await inspectPath(current);
+                    if (!raced || raced.isSymbolicLink() || !raced.isDirectory()) {
+                        throw new Error("Raiz de worktrees redirecionada.");
+                    }
+                }
+            }
+            else {
+                throw new Error("Raiz de worktrees inexistente.");
+            }
+        }
+        const realRoot = await realpath(current);
+        if (realRoot !== current) {
+            throw new Error("Raiz de worktrees redirecionada.");
+        }
+        return realRoot;
+    }
     async withRunLock(operation, originalRoot) {
         const branch = this.existingWorktree?.branch ?? `devx/${this.runSlug}-${this.runId}`;
         const key = createHash("sha256").update(branch).digest("hex");
         const original = originalRoot ?? this.existingWorktree?.originalRoot;
-        if (original && (this.worktreesRoot === original || isPathStrictlyInside(original, this.worktreesRoot))) {
+        const realOriginal = original ? await realpath(original).catch(() => path.resolve(original)) : undefined;
+        if (realOriginal && (this.worktreesRoot === realOriginal || isPathStrictlyInside(realOriginal, this.worktreesRoot))) {
             throw new Error("O diretório gerenciado deve ficar fora do repositório original.");
         }
-        await mkdir(this.worktreesRoot, { recursive: true, mode: 0o700 });
-        if (await realpath(this.worktreesRoot) !== this.worktreesRoot)
-            throw new Error("Raiz de worktrees redirecionada.");
-        const locks = path.join(this.worktreesRoot, ".locks");
+        const canonicalRoot = await this.resolveCanonicalWorktreesRoot(true);
+        if (realOriginal && (canonicalRoot === realOriginal || isPathStrictlyInside(realOriginal, canonicalRoot))) {
+            throw new Error("O diretório gerenciado deve ficar fora do repositório original.");
+        }
+        const locks = path.join(canonicalRoot, ".locks");
+        const locksInfo = await inspectPath(locks);
+        if (locksInfo && (locksInfo.isSymbolicLink() || !locksInfo.isDirectory())) {
+            throw new Error("Diretório de travas redirecionado.");
+        }
         await mkdir(locks, { recursive: true, mode: 0o700 });
         if (await realpath(locks) !== locks)
             throw new Error("Diretório de travas redirecionado.");
@@ -416,25 +483,30 @@ export class GitWorktreeSandbox {
         const originalRoot = readiness.repoRoot;
         const baseCommit = readiness.headCommit;
         const projectHash = createHash("sha256").update(originalRoot).digest("hex").slice(0, 12);
+        if (this.worktreesRoot === originalRoot || isPathStrictlyInside(originalRoot, this.worktreesRoot)) {
+            throw new Error("O diretório gerenciado deve ficar fora do repositório original.");
+        }
+        const canonicalRoot = await this.resolveCanonicalWorktreesRoot(true);
+        if (canonicalRoot === originalRoot || isPathStrictlyInside(originalRoot, canonicalRoot)) {
+            throw new Error("O diretório gerenciado deve ficar fora do repositório original.");
+        }
         let branch = `devx/${this.runSlug}-${this.runId}`;
-        let worktreePath = path.join(this.worktreesRoot, projectHash, `${this.runSlug}-${this.runId}`);
+        let worktreePath = path.join(canonicalRoot, projectHash, `${this.runSlug}-${this.runId}`);
         // Avoid branch/path collision if same runId is reused.
         try {
             await runGit(["rev-parse", "--verify", `refs/heads/${branch}`], originalRoot);
             const suffix = randomUUID().slice(0, 6);
             branch = `devx/${this.runSlug}-${this.runId}-${suffix}`;
-            worktreePath = path.join(this.worktreesRoot, projectHash, `${this.runSlug}-${this.runId}-${suffix}`);
+            worktreePath = path.join(canonicalRoot, projectHash, `${this.runSlug}-${this.runId}-${suffix}`);
         }
         catch {
             // Branch does not exist yet — expected.
         }
-        if (this.worktreesRoot === originalRoot || isPathStrictlyInside(originalRoot, this.worktreesRoot)) {
-            throw new Error("O diretório gerenciado deve ficar fora do repositório original.");
-        }
-        await mkdir(this.worktreesRoot, { recursive: true, mode: 0o700 });
-        if (await realpath(this.worktreesRoot) !== this.worktreesRoot)
-            throw new Error("Raiz de worktrees redirecionada.");
         const parent = path.dirname(worktreePath);
+        const parentInfo = await inspectPath(parent);
+        if (parentInfo && (parentInfo.isSymbolicLink() || !parentInfo.isDirectory())) {
+            throw new Error("Destino de worktree existente ou redirecionado.");
+        }
         await mkdir(parent, { recursive: true, mode: 0o700 });
         if (await realpath(parent) !== parent || await inspectPath(worktreePath)) {
             throw new Error("Destino de worktree existente ou redirecionado.");
@@ -484,12 +556,12 @@ export class GitWorktreeSandbox {
             throw new Error("Metadados de worktree inválidos.");
         }
         const [realRoot, realOriginal, realWorktree] = await Promise.all([
-            realpath(this.worktreesRoot),
+            this.resolveCanonicalWorktreesRoot(false),
             realpath(wt.originalRoot),
             realpath(wt.worktreePath),
         ]);
         const projectHash = createHash("sha256").update(realOriginal).digest("hex").slice(0, 12);
-        if (realRoot !== this.worktreesRoot || realOriginal !== wt.originalRoot || realWorktree !== wt.worktreePath ||
+        if (realOriginal !== wt.originalRoot || realWorktree !== wt.worktreePath ||
             realWorktree !== path.join(realRoot, projectHash, wt.branch.slice(5)) ||
             isPathStrictlyInside(realOriginal, realWorktree) || isPathStrictlyInside(realWorktree, realOriginal)) {
             throw new Error("Operação bloqueada: caminho ou branch fora da worktree gerenciada.");
@@ -519,10 +591,15 @@ export class GitWorktreeSandbox {
         if (await inspectPath(path.join(admin, "locked")))
             throw new Error("A worktree está bloqueada pelo Git.");
         const commonPath = await realpath(common.stdout.trim());
-        if (!(await lstat(path.join(realWorktree, ".git"))).isFile() || origin.stdout.trim().replaceAll("/", path.sep) !== realOriginal ||
+        const [realOriginTop, realAdminGitdir, realWorktreeGitFile] = await Promise.all([
+            realpath(origin.stdout.trim()),
+            realpath((await readFile(path.join(admin, "gitdir"), "utf8")).trim()),
+            realpath(path.join(realWorktree, ".git")),
+        ]);
+        if (!(await lstat(path.join(realWorktree, ".git"))).isFile() || realOriginTop !== realOriginal ||
             path.dirname(admin) !== path.join(commonPath, "worktrees") || await realpath(worktreeCommon.stdout.trim()) !== commonPath ||
             originalBranch.stdout.trim() === branch.stdout.trim() ||
-            (await readFile(path.join(admin, "gitdir"), "utf8")).trim().replaceAll("/", path.sep) !== path.join(realWorktree, ".git") ||
+            realAdminGitdir !== realWorktreeGitFile ||
             branch.stdout.trim() !== "refs/heads/" + wt.branch) {
             throw new Error("Vínculo da worktree com o repositório ou a branch foi alterado externamente.");
         }

@@ -344,7 +344,7 @@ export class LocalScriptExecutor implements ScriptExecutor {
         }
 
         resolve({
-          exitCode,
+          exitCode: aborted || timedOut ? null : exitCode,
           stdout,
           stderr,
           durationMs: Math.max(0, Date.now() - startedAt),

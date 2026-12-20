@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   createHarness,
@@ -524,8 +525,8 @@ gate = "none"
             "tsx",
             "-e",
             `
-import { createHarness, MockAgentRuntime } from ${JSON.stringify(path.resolve("src/index.ts"))};
-import { createApprovalPrompt } from ${JSON.stringify(path.resolve("src/cli.ts"))};
+import { createHarness, MockAgentRuntime } from ${JSON.stringify(pathToFileURL(path.resolve("src/index.ts")).href)};
+import { createApprovalPrompt } from ${JSON.stringify(pathToFileURL(path.resolve("src/cli.ts")).href)};
 
 const schema = {
   type: "object",
