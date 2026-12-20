@@ -180,6 +180,21 @@ export interface StageExecutionResult extends EventScopeMeta {
   error?: string;
 }
 
+export type InterventionDelivery = "immediate" | "queued";
+
+export interface RunBudget {
+  /** Consumo anterior da cadeia de retomadas, separado das estatísticas desta sessão. */
+  previousUsage?: UsageMetrics;
+  maxAiCredits?: number;
+  maxCalls?: number;
+}
+
+export interface InfiniteSessionsConfig {
+  enabled?: boolean;
+  backgroundCompactionThreshold?: number;
+  bufferExhaustionThreshold?: number;
+}
+
 export type AiCreditsStatus = "complete" | "partial" | "unavailable";
 
 export interface ToolFileEdit {
@@ -238,6 +253,7 @@ export interface WorkflowRunState {
   reusableSessions?: Record<string, ReusableSessionEntry>;
   loadHistory: LoadedResourceEvent[];
   usage?: UsageMetrics;
+  budget?: RunBudget;
   startedAt: string;
   finishedAt?: string;
 }
@@ -260,6 +276,7 @@ export type HarnessEvent =
       workflowName: string;
       complexity: TaskComplexity;
       task: string;
+      budget?: RunBudget;
       projectContextSources?: ProjectContextSourceRef[];
       stages: Array<{
         id: string;
@@ -412,6 +429,7 @@ export type HarnessEvent =
       timestamp: string;
       stageId?: string;
       message: string;
+      delivery?: InterventionDelivery;
     }
   | ({
       type: "usage.recorded";

@@ -51,7 +51,7 @@ export const AgentDefinitionSchema = z.object({
   description: z.string().min(1),
   model: ModelIdSchema.optional(),
   reasoning_effort: ReasoningEffortSchema.optional(),
-  max_tool_turns: z.number().int().positive().optional(),
+  max_tool_turns: z.number().int().min(1).max(200).optional(),
   tools: z.array(z.string().min(1)).optional(),
   custom_tools: z.array(ToolIdSchema).default([]),
   mcp_servers: z.array(McpServerIdSchema).default([]),
@@ -167,6 +167,7 @@ export const ParallelBranchSchema = z
     outputs: z.array(StageArtifactOutputSchema).min(1, "Cada branch paralelo deve declarar uma saída com mode=\"capture\"."),
     model: ModelIdSchema.optional(),
     reasoning_effort: ReasoningEffortSchema.optional(),
+    max_tool_turns: z.number().int().min(1).max(200).optional(),
   })
   .superRefine((branch, ctx) => {
     branch.inputs.forEach((inp, idx) => {
@@ -347,6 +348,7 @@ export const WorkflowStageSchema = z
     when_complexity: z.array(ComplexitySchema).optional(),
     model: ModelIdSchema.optional(),
     reasoning_effort: ReasoningEffortSchema.optional(),
+    max_tool_turns: z.number().int().min(1).max(200).optional(),
   })
   .superRefine((stage, ctx) => {
     for (const phase of ["before", "after"] as const) {
@@ -474,6 +476,7 @@ export const WorkflowStageSchema = z
         stage.mcp_servers.length > 0 ||
         stage.model ||
         stage.reasoning_effort ||
+        stage.max_tool_turns !== undefined ||
         stage.artifact_key ||
         stage.inputs.length > 0 ||
         stage.outputs.length > 0
@@ -545,12 +548,13 @@ export const WorkflowStageSchema = z
         stage.custom_tools.length > 0 ||
         stage.mcp_servers.length > 0 ||
         stage.model ||
-        stage.reasoning_effort
+        stage.reasoning_effort ||
+        stage.max_tool_turns !== undefined
       ) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ["kind"],
-          message: `Etapa de sub-workflow "${stage.id}" não aceita campos de agente nem de script (agent, prompt_template, command, script, skills, tools, mcp_servers, model).`,
+          message: `Etapa de sub-workflow "${stage.id}" não aceita campos de agente nem de script (agent, prompt_template, command, script, skills, tools, mcp_servers, model, max_tool_turns).`,
         });
       }
       if (stage.artifact_key) {
@@ -626,11 +630,11 @@ export const WorkflowStageSchema = z
             message: `Etapa de script "${stage.id}" não usa skills, custom_tools, mcp_servers nem subagentes.`,
           });
         }
-        if (stage.model || stage.reasoning_effort) {
+        if (stage.model || stage.reasoning_effort || stage.max_tool_turns !== undefined) {
           ctx.addIssue({
             code: z.ZodIssueCode.custom,
             path: ["kind"],
-            message: `Etapa de script "${stage.id}" não usa modelo ou reasoning_effort.`,
+            message: `Etapa de script "${stage.id}" não usa modelo, reasoning_effort ou max_tool_turns.`,
           });
         }
       } else {
@@ -725,6 +729,13 @@ function jumpLosesInput(
   });
 }
 
+export const BudgetConfigSchema = z.strictObject({
+  max_ai_credits: z.number().finite().positive("max_ai_credits deve ser um número positivo.").optional(),
+  max_calls: z.number().int().positive("max_calls deve ser um número inteiro positivo.").optional(),
+});
+
+export type BudgetConfig = z.infer<typeof BudgetConfigSchema>;
+
 export const WorkflowDefinitionSchema = z
   .object({
     id: WorkflowIdSchema,
@@ -733,6 +744,7 @@ export const WorkflowDefinitionSchema = z
     version: z.string().default("1.0"),
     default_reasoning_effort: ReasoningEffortSchema.optional(),
     default_model: ModelIdSchema.optional(),
+    budget: BudgetConfigSchema.optional(),
     artifacts: WorkflowArtifactsConfigSchema.optional(),
     routing: WorkflowRoutingSchema.optional(),
     dependencies: safeStringRecordSchema(WorkflowIdSchema, "dependencies").default({}),

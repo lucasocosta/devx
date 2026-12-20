@@ -1,7 +1,7 @@
 import path from "node:path";
 import { complexityLabels, decisionLabels, optionalDecisionLabels, statusLabels } from "./labels.js";
 import type { SessionRecord, SessionStats, SessionSummary } from "./session-store.js";
-import { formatAiCreditsBadge, formatCompactTokens, formatUsageDetails } from "./usage.js";
+import { budgetUsage, formatAiCreditsBadge, formatAiCreditsBadgeWithBudget, formatBudgetLimit, formatCompactTokens, formatUsageDetails } from "./usage.js";
 
 export function formatSessionDuration(ms?: number): string {
   if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "-";
@@ -89,7 +89,7 @@ export function formatSessionListCli(
     const when = formatSessionShortDate(s.startedAt);
     const stagesText = `${s.completedStages}/${s.totalStages} etapas`;
     const dur = formatSessionDuration(s.durationMs);
-    const cost = formatAiCreditsBadge(s.usage);
+    const cost = formatAiCreditsBadgeWithBudget(s.usage, s.budget);
     const tags: string[] = [];
     if (s.simulated) tags.push(s.runtimeName.startsWith("mock") ? "mock" : "replay");
     if (s.resumableFromStage) tags.push(`retomável:${s.resumableFromStage}`);
@@ -132,6 +132,13 @@ export function formatSessionDetailCli(session: SessionRecord): string {
 
   lines.push("\nMétricas de uso e gastos:");
   lines.push(`  Total:      ${formatUsageDetails(session.usage)}`);
+  const budgetText = formatBudgetLimit(session.budget);
+  if (budgetText) {
+    lines.push(`  Orçamento:  limite de ${budgetText}`);
+    if (session.budget?.previousUsage) {
+      lines.push(`  Acumulado:  ${formatUsageDetails(budgetUsage(session.usage, session.budget))}`);
+    }
+  }
   if (session.modelsUsed.length > 0) {
     lines.push(`  Modelos:    ${session.modelsUsed.join(", ")}`);
   }
@@ -252,7 +259,8 @@ export function formatSessionDetailCli(session: SessionRecord): string {
   if (session.interventions.length > 0) {
     lines.push(`\nIntervenções do desenvolvedor (${session.interventions.length}):`);
     for (const iv of session.interventions) {
-      lines.push(`  - ${iv.stageId ? `[${iv.stageId}] ` : ""}${truncateSingleLine(iv.message, 120)}`);
+      const deliveryTag = iv.delivery === "immediate" ? "[ao vivo] " : iv.delivery === "queued" ? "[enfileirado] " : "";
+      lines.push(`  - ${deliveryTag}${iv.stageId ? `[${iv.stageId}] ` : ""}${truncateSingleLine(iv.message, 120)}`);
     }
   }
 

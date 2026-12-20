@@ -87,6 +87,12 @@ export class RecordReplayRuntime {
         }
         return [];
     }
+    async steer(targetKey, prompt) {
+        if (this.mode === "record" && typeof this.innerRuntime?.steer === "function") {
+            return this.innerRuntime.steer(targetKey, prompt);
+        }
+        return false;
+    }
     async executeStage(request) {
         const key = request.callPath ?? `${request.workflowId}:${request.stageId}#${request.attempt}`;
         if (this.mode === "record") {

@@ -17,7 +17,9 @@ import type {
   GateMode,
   HarnessEvent,
   HumanApprovalRequest,
+  InterventionDelivery,
   ProjectContextSourceRef,
+  RunBudget,
   TaskComplexity,
   UsageMetrics,
   UserInputRequest,
@@ -56,7 +58,7 @@ import {
   type TuiWorkflowStagePreview,
   type TuiWorkflowSummary,
 } from "./components/ComposeView.js";
-import { InteractiveComposer } from "./components/InteractiveComposer.js";
+import { InteractiveComposer, type SentNoteInfo } from "./components/InteractiveComposer.js";
 import { ModelPicker } from "./components/ModelPicker.js";
 import { SessionHistoryModal } from "./components/SessionHistoryModal.js";
 
@@ -190,10 +192,19 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const saveVersion = useRef(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [liveUsage, setSessionUsage] = useState<UsageMetrics>(() => createEmptyUsageMetrics());
+  const [liveBudget, setLiveBudget] = useState<RunBudget | undefined>(() =>
+    runOptions.maxAiCredits !== undefined || runOptions.maxCalls !== undefined
+      ? {
+          ...(runOptions.maxAiCredits !== undefined ? { maxAiCredits: runOptions.maxAiCredits } : {}),
+          ...(runOptions.maxCalls !== undefined ? { maxCalls: runOptions.maxCalls } : {}),
+        }
+      : undefined,
+  );
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [viewingHistorySession, setViewingHistorySession] = useState<SessionRecord | null>(null);
   const sessionUsage = viewingHistorySession?.usage ?? liveUsage;
+  const sessionBudget = viewingHistorySession ? viewingHistorySession.budget : liveBudget;
   const [modelsCatalog, setModelsCatalog] = useState<RuntimeModelInfo[]>(
     availableModels && availableModels.length > 0 ? availableModels : FALLBACK_COPILOT_MODELS,
   );
@@ -202,7 +213,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [pendingGate, setPendingGate] = useState<HumanApprovalRequest | null>(null);
   const [pendingUserInput, setPendingUserInput] = useState<UserInputRequest | null>(null);
   const [composerInput, setComposerInput] = useState("");
-  const [lastSentNote, setLastSentNote] = useState<string | null>(null);
+  const [lastSentNote, setLastSentNote] = useState<SentNoteInfo | null>(null);
   const [runStartedAtMs, setRunStartedAtMs] = useState<number | null>(
     hasInitialTask ? Date.now() : null,
   );
@@ -268,7 +279,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   );
   const visibleRows = isFullScreen ? layout.visibleRows : bounded ? Math.min(12, layout.visibleRows) : 12;
   const detailRows = bounded ? layout.detailRows : stages.length + 4;
-  const details = pipelineDetails(stages.length, detailRows, termColumns || 80, sessionUsage);
+  const details = pipelineDetails(stages.length, detailRows, termColumns || 80, sessionUsage, sessionBudget);
   const gateRows = termRows
     ? Math.max(1, isFullScreen ? frameHeight(termRows) - 12 : Math.min(14, termRows - 14))
     : 14;
@@ -1249,8 +1260,10 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       if (key.return) {
         const msg = composerInputRef.current.trim();
         if (msg) {
-          engine.intervene(msg);
-          setLastSentNote(msg);
+          setLastSentNote({ text: msg });
+          void engine.intervene(msg).catch((error: unknown) => {
+            setErrorMessage(error instanceof Error ? error.message : String(error));
+          });
           composerInputRef.current = "";
           setComposerInput("");
         } else if (activeTabRef.current === "feed") {
@@ -1305,6 +1318,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           setWorkflowId(event.workflowId);
           setWorkflowName(event.workflowName);
           setComplexity(event.complexity);
+          setLiveBudget(event.budget);
           setStatus("running");
           setProjectContextSources(event.projectContextSources ?? []);
           stageTitlesRef.current = Object.fromEntries(event.stages.map((s) => [s.id, s.title]));
@@ -1721,9 +1735,17 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           break;
         }
 
-        case "human.intervention":
-          pushTimelineEvent("intervention", "você", event.message, "injetado");
+        case "human.intervention": {
+          const delivery: InterventionDelivery = event.delivery ?? "queued";
+          pushTimelineEvent(
+            "intervention",
+            "você",
+            event.message,
+            delivery === "immediate" ? "ao vivo" : "enfileirado",
+          );
+          setLastSentNote({ text: event.message, delivery });
           break;
+        }
 
         case "usage.recorded": {
           if (event.usageId) {
@@ -2082,6 +2104,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         task={activeTask || taskDraft || "(aguardando tarefa do desenvolvedor)"}
         elapsedSeconds={mode === "compose" ? undefined : elapsedSeconds}
         usage={sessionUsage}
+        budget={sessionBudget}
       />
 
       {historyOpen && sessionStore ? (
@@ -2186,6 +2209,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             nowMs={nowMs}
             showDetails={showDetails}
             usage={sessionUsage}
+            budget={sessionBudget}
           />
 
           <Box

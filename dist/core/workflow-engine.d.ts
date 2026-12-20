@@ -3,7 +3,7 @@ import type { ReasoningEffort, StageArtifactInput, StageArtifactOutput } from ".
 import type { McpRegistry } from "./mcp-registry.js";
 import type { SkillRegistry } from "./skill-registry.js";
 import type { ToolRegistry } from "./tool-registry.js";
-import type { ArtifactRecord, ForEachStageCheckpoint, HarnessEventListener, HumanApprovalHandler, ReusableSessionEntry, TaskComplexity, UserInputHandler, UserInputRecord, WorkflowRunState } from "./types.js";
+import type { ArtifactRecord, ForEachStageCheckpoint, HarnessEventListener, HumanApprovalHandler, InfiniteSessionsConfig, InterventionDelivery, ReusableSessionEntry, TaskComplexity, UserInputHandler, UserInputRecord, WorkflowRunState } from "./types.js";
 import { type WorkflowRegistry } from "./workflow-registry.js";
 import type { AgentRuntime } from "../runtime/agent-runtime.js";
 import { type ScriptExecutor } from "./script-executor.js";
@@ -67,6 +67,12 @@ export interface WorkflowRunOptions {
     userInputHandler?: UserInputHandler;
     autoApprove?: boolean;
     maxTotalSteps?: number;
+    /** Orçamento agregado máximo de AI credits para esta execução (precedência sobre config.toml e workflow.toml). */
+    maxAiCredits?: number;
+    /** Orçamento agregado máximo de chamadas LLM para esta execução (precedência sobre config.toml e workflow.toml). */
+    maxCalls?: number;
+    /** Configuração opcional de compactação/sessões infinitas (repassada ao SDK somente quando definida). */
+    infiniteSessions?: InfiniteSessionsConfig;
     issueId?: string;
     /**
      * Optional prior session runId when resuming a previous execution.
@@ -128,12 +134,18 @@ export declare class WorkflowEngine {
     private readonly pendingInterventions;
     private activeStageId?;
     private activeRecorder?;
+    private activeAgentRunCount;
+    private activeParallelCount;
+    private activeSteeringTarget?;
     constructor(deps: WorkflowEngineDependencies);
     subscribe(listener: HarnessEventListener): () => void;
     /**
      * Allows a developer to inject mid-run guidance/feedback while a workflow executes.
+     * When a single non-parallel agent stage is actively running and the runtime supports
+     * immediate steering, delivers the prompt live in the current turn; otherwise queues it
+     * for the next stage/attempt without duplicating or losing messages.
      */
-    intervene(message: string): void;
+    intervene(message: string): Promise<InterventionDelivery | undefined>;
     private emit;
     private running;
     run(options: WorkflowRunOptions): Promise<WorkflowRunState>;

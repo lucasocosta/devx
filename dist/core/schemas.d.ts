@@ -173,6 +173,7 @@ export declare const ParallelBranchSchema: z.ZodObject<{
         high: "high";
         xhigh: "xhigh";
     }>>;
+    max_tool_turns: z.ZodOptional<z.ZodNumber>;
 }, z.core.$strict>;
 export type ParallelBranchDefinition = z.infer<typeof ParallelBranchSchema>;
 export declare const WorkflowGatePolicySchema: z.ZodDefault<z.ZodEnum<{
@@ -341,6 +342,7 @@ export declare const WorkflowStageSchema: z.ZodObject<{
             high: "high";
             xhigh: "xhigh";
         }>>;
+        max_tool_turns: z.ZodOptional<z.ZodNumber>;
     }, z.core.$strict>>>;
     concurrency: z.ZodOptional<z.ZodNumber>;
     reuse_session: z.ZodDefault<z.ZodBoolean>;
@@ -425,6 +427,7 @@ export declare const WorkflowStageSchema: z.ZodObject<{
         high: "high";
         xhigh: "xhigh";
     }>>;
+    max_tool_turns: z.ZodOptional<z.ZodNumber>;
 }, z.core.$strip>;
 export type WorkflowStageDefinition = z.infer<typeof WorkflowStageSchema>;
 /** Legacy captures use artifact_key (or the agent stage ID) only without outputs. */
@@ -459,6 +462,7 @@ export declare function artifactProducers(stages: WorkflowStageDefinition[], key
         description?: string | undefined;
         model?: string | undefined;
         reasoning_effort?: "low" | "medium" | "high" | "xhigh" | undefined;
+        max_tool_turns?: number | undefined;
     }[];
     reuse_session: boolean;
     subagents: string[];
@@ -527,8 +531,14 @@ export declare function artifactProducers(stages: WorkflowStageDefinition[], key
     when_complexity?: ("simple" | "standard" | "complex")[] | undefined;
     model?: string | undefined;
     reasoning_effort?: "low" | "medium" | "high" | "xhigh" | undefined;
+    max_tool_turns?: number | undefined;
 }[];
 export declare function missingProducerComplexity(producers: WorkflowStageDefinition[], key: string, consumer: WorkflowStageDefinition): "simple" | "standard" | "complex" | undefined;
+export declare const BudgetConfigSchema: z.ZodObject<{
+    max_ai_credits: z.ZodOptional<z.ZodNumber>;
+    max_calls: z.ZodOptional<z.ZodNumber>;
+}, z.core.$strict>;
+export type BudgetConfig = z.infer<typeof BudgetConfigSchema>;
 export declare const WorkflowDefinitionSchema: z.ZodObject<{
     id: z.ZodString;
     name: z.ZodString;
@@ -541,6 +551,10 @@ export declare const WorkflowDefinitionSchema: z.ZodObject<{
         xhigh: "xhigh";
     }>>;
     default_model: z.ZodOptional<z.ZodString>;
+    budget: z.ZodOptional<z.ZodObject<{
+        max_ai_credits: z.ZodOptional<z.ZodNumber>;
+        max_calls: z.ZodOptional<z.ZodNumber>;
+    }, z.core.$strict>>;
     artifacts: z.ZodOptional<z.ZodObject<{
         dir: z.ZodDefault<z.ZodString>;
     }, z.core.$strip>>;
@@ -609,6 +623,7 @@ export declare const WorkflowDefinitionSchema: z.ZodObject<{
                 high: "high";
                 xhigh: "xhigh";
             }>>;
+            max_tool_turns: z.ZodOptional<z.ZodNumber>;
         }, z.core.$strict>>>;
         concurrency: z.ZodOptional<z.ZodNumber>;
         reuse_session: z.ZodDefault<z.ZodBoolean>;
@@ -693,6 +708,7 @@ export declare const WorkflowDefinitionSchema: z.ZodObject<{
             high: "high";
             xhigh: "xhigh";
         }>>;
+        max_tool_turns: z.ZodOptional<z.ZodNumber>;
     }, z.core.$strip>>;
 }, z.core.$strip>;
 export type WorkflowDefinition = z.infer<typeof WorkflowDefinitionSchema>;

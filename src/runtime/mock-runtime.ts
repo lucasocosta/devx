@@ -70,6 +70,8 @@ export interface ScriptedStageBehavior {
   outputTokens?: number;
   /** Quando definido, simula falha ao tentar retomar sessão anterior (dispara fallback para sessão nova). */
   failResume?: string;
+  /** Callback opcional acionado quando steering imediato chega durante esta etapa no mock. */
+  onSteer?: (prompt: string) => void;
 }
 
 export type StageScriptHandler =
@@ -89,10 +91,15 @@ export class MockAgentRuntime implements AgentRuntime {
   readonly name = "mock-deterministic";
   readonly scriptMode = "mock";
   readonly calls: StageRunRequest[] = [];
+  readonly receivedSteerings: Array<{ targetKey: string; prompt: string; stageId: string; attempt: number }> = [];
   private readonly scripts: Record<string, StageScriptHandler>;
   private readonly defaultDelayMs: number;
   private readonly models: RuntimeModelInfo[];
   private readonly mockSessions = new Set<string>();
+  private readonly activeStages = new Map<
+    string,
+    { stageId: string; attempt: number; messages: string[]; onSteer?: (prompt: string) => void }
+  >();
   private sessionCounter = 0;
 
   constructor(options: MockAgentRuntimeOptions = {}) {
@@ -105,26 +112,55 @@ export class MockAgentRuntime implements AgentRuntime {
     return [...this.models];
   }
 
+  async steer(targetKey: string, prompt: string): Promise<boolean> {
+    const entry = this.activeStages.get(targetKey);
+    if (!entry) return false;
+    entry.messages.push(prompt);
+    this.receivedSteerings.push({
+      targetKey,
+      prompt,
+      stageId: entry.stageId,
+      attempt: entry.attempt,
+    });
+    entry.onSteer?.(prompt);
+    return true;
+  }
+
   async executeStage(request: StageRunRequest): Promise<StageRunResponse> {
     this.calls.push(request);
 
-    const attemptKey = `${request.stageId}#${request.attempt}`;
-    const qualifiedAttemptKey = `${request.workflowId}:${attemptKey}`;
-    const qualifiedStageKey = `${request.workflowId}:${request.stageId}`;
-    const handler =
-      (request.callPath ? this.scripts[request.callPath] : undefined) ??
-      this.scripts[qualifiedAttemptKey] ??
-      this.scripts[qualifiedStageKey] ??
-      this.scripts[attemptKey] ??
-      this.scripts[request.stageId];
+    const activeEntry = request.steeringKey
+      ? { stageId: request.stageId, attempt: request.attempt, messages: [] as string[], onSteer: undefined as ((prompt: string) => void) | undefined }
+      : undefined;
+    if (request.steeringKey && activeEntry) {
+      this.activeStages.set(request.steeringKey, activeEntry);
+    }
 
-    const scopeToken = request.callPath ?? `${request.workflowId}-${request.stageId}-${request.attempt}`;
+    try {
+      const attemptKey = `${request.stageId}#${request.attempt}`;
+      const qualifiedAttemptKey = `${request.workflowId}:${attemptKey}`;
+      const qualifiedStageKey = `${request.workflowId}:${request.stageId}`;
+      const handler =
+        (request.callPath ? this.scripts[request.callPath] : undefined) ??
+        this.scripts[qualifiedAttemptKey] ??
+        this.scripts[qualifiedStageKey] ??
+        this.scripts[attemptKey] ??
+        this.scripts[request.stageId];
 
-    const behavior: ScriptedStageBehavior = handler
-      ? typeof handler === "function"
-        ? await handler(request)
-        : handler
-      : buildDefaultMockBehavior(request);
+      const scopeToken = request.callPath ?? `${request.workflowId}-${request.stageId}-${request.attempt}`;
+
+      const behavior: ScriptedStageBehavior = handler
+        ? typeof handler === "function"
+          ? await handler(request)
+          : handler
+        : buildDefaultMockBehavior(request);
+
+      if (activeEntry && behavior.onSteer) {
+        activeEntry.onSteer = behavior.onSteer;
+        for (const msg of activeEntry.messages) {
+          behavior.onSteer(msg);
+        }
+      }
 
     let sessionMode: StageRunResponse["sessionMode"] = "fresh";
     let sessionFallbackReason: string | undefined;
@@ -259,9 +295,12 @@ export class MockAgentRuntime implements AgentRuntime {
     const chunks = behavior.chunks ?? (behavior.output ? [behavior.output] : []);
     let output = "";
     for (const chunk of chunks) {
-      const rendered = askUserAnswers.length > 0
+      let rendered = askUserAnswers.length > 0
         ? chunk.replaceAll("{{ask_user_answers}}", () => askUserAnswers.join(" | "))
         : chunk;
+      if (activeEntry && rendered.includes("{{live_steering}}")) {
+        rendered = rendered.replaceAll("{{live_steering}}", () => activeEntry.messages.join(" | "));
+      }
       output += rendered;
       request.emit({
         type: "agent.delta",
@@ -306,16 +345,21 @@ export class MockAgentRuntime implements AgentRuntime {
       });
     }
 
-    return {
-      status: behavior.status ?? (!request.verdictSpec && extractLegacyStatus(output) === "FAIL" ? "failed" : "passed"),
-      output,
-      invokedSkills: Array.from(invokedSkills),
-      sdkSessionId,
-      sessionMode,
-      ...(sessionFallbackReason ? { sessionFallbackReason } : {}),
-      sessionDetached: true,
-      error: behavior.error,
-    };
+      return {
+        status: behavior.status ?? (!request.verdictSpec && extractLegacyStatus(output) === "FAIL" ? "failed" : "passed"),
+        output,
+        invokedSkills: Array.from(invokedSkills),
+        sdkSessionId,
+        sessionMode,
+        ...(sessionFallbackReason ? { sessionFallbackReason } : {}),
+        sessionDetached: true,
+        error: behavior.error,
+      };
+    } finally {
+      if (request.steeringKey) {
+        this.activeStages.delete(request.steeringKey);
+      }
+    }
   }
 }
 

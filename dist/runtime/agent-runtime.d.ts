@@ -2,7 +2,7 @@ import type { SkillProvider } from "@microsoft/copilot-sdk";
 import type { AgentDefinition, LoadedSkill, McpServerDefinition, ReasoningEffort, ToolDefinition } from "../core/schemas.js";
 import type { ScriptExecutor } from "../core/script-executor.js";
 import type { LoadedProjectContext } from "../core/project-context.js";
-import type { HarnessEvent, SessionReuseMode, UserInputRecord, UserInputResponse } from "../core/types.js";
+import type { HarnessEvent, InfiniteSessionsConfig, SessionReuseMode, UserInputRecord, UserInputResponse } from "../core/types.js";
 import type { SandboxContext } from "../sandbox/sandbox.js";
 export interface RuntimeUserInputRequest {
     question: string;
@@ -40,6 +40,12 @@ export interface StageRunRequest {
     userInputTimeoutMs?: number;
     /** Quando true (branches paralelos), restringe estritamente a ferramentas builtin de leitura e nega mutações por padrão. */
     readOnlyStrict?: boolean;
+    /** Chave única desta execução de etapa para entrega de steering imediato no meio do turno. */
+    steeringKey?: string;
+    /** Limite máximo de turnos de ferramentas para o agente principal nesta etapa. */
+    maxToolTurns?: number;
+    /** Configuração opcional de compactação/sessões infinitas (enviada ao SDK somente quando definida). */
+    infiniteSessions?: InfiniteSessionsConfig;
     /** Quando definido, tenta retomar a sessão anterior do SDK (fallback para sessão nova se falhar antes do envio). */
     resumeSessionId?: string;
     agent: AgentDefinition;
@@ -100,5 +106,7 @@ export interface AgentRuntime {
     start?(): Promise<void>;
     listModels?(): Promise<RuntimeModelInfo[]>;
     executeStage(request: StageRunRequest): Promise<StageRunResponse>;
+    /** Envia steering imediato para uma execução de etapa ativa; retorna false se não puder entregar ao vivo. */
+    steer?(targetKey: string, prompt: string): Promise<boolean>;
     stop?(): Promise<void>;
 }

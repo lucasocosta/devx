@@ -123,6 +123,13 @@ export class RecordReplayRuntime implements AgentRuntime {
     return [];
   }
 
+  async steer(targetKey: string, prompt: string): Promise<boolean> {
+    if (this.mode === "record" && typeof this.innerRuntime?.steer === "function") {
+      return this.innerRuntime.steer(targetKey, prompt);
+    }
+    return false;
+  }
+
   async executeStage(request: StageRunRequest): Promise<StageRunResponse> {
     const key = request.callPath ?? `${request.workflowId}:${request.stageId}#${request.attempt}`;
 

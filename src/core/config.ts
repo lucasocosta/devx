@@ -6,14 +6,17 @@ import { normalizeContextPath, readWorkspaceText } from "./workspace-text.js";
 import { z } from "zod";
 import { parseTomlString } from "./toml.js";
 import {
+  BudgetConfigSchema,
   ModelIdSchema,
   AgentIdSchema,
   McpServerIdSchema,
   McpServerDefinitionSchema,
   ReasoningEffortSchema,
+  type BudgetConfig,
   type McpServerDefinition,
   type ReasoningEffort,
 } from "./schemas.js";
+import type { InfiniteSessionsConfig } from "./types.js";
 
 const McpServersRecordSchema = z
   .unknown()
@@ -34,6 +37,53 @@ export const ProjectContextConfigSchema = z.strictObject({
 
 export type ProjectContextConfig = z.infer<typeof ProjectContextConfigSchema>;
 
+export const ContextCompactionConfigSchema = z
+  .strictObject({
+    infinite_sessions: z.boolean().optional(),
+    compaction_threshold: z
+      .number()
+      .finite()
+      .min(0.5, "compaction_threshold deve estar entre 0.5 e 0.95.")
+      .max(0.95, "compaction_threshold deve estar entre 0.5 e 0.95.")
+      .optional(),
+    buffer_exhaustion_threshold: z
+      .number()
+      .finite()
+      .min(0.5, "buffer_exhaustion_threshold deve estar entre 0.5 e 0.99.")
+      .max(0.99, "buffer_exhaustion_threshold deve estar entre 0.5 e 0.99.")
+      .optional(),
+  })
+  .superRefine((cfg, ctx) => {
+    if (
+      cfg.compaction_threshold !== undefined &&
+      cfg.buffer_exhaustion_threshold !== undefined &&
+      cfg.compaction_threshold >= cfg.buffer_exhaustion_threshold
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["compaction_threshold"],
+        message: "compaction_threshold deve ser menor que buffer_exhaustion_threshold.",
+      });
+    }
+  });
+
+export type ContextCompactionConfig = z.infer<typeof ContextCompactionConfigSchema>;
+
+export function resolveInfiniteSessionsConfig(
+  context?: ContextCompactionConfig,
+): InfiniteSessionsConfig | undefined {
+  if (!context) return undefined;
+  const resolved: InfiniteSessionsConfig = {};
+  if (context.infinite_sessions !== undefined) resolved.enabled = context.infinite_sessions;
+  if (context.compaction_threshold !== undefined) {
+    resolved.backgroundCompactionThreshold = context.compaction_threshold;
+  }
+  if (context.buffer_exhaustion_threshold !== undefined) {
+    resolved.bufferExhaustionThreshold = context.buffer_exhaustion_threshold;
+  }
+  return Object.keys(resolved).length > 0 ? resolved : undefined;
+}
+
 export const DevxConfigSchema = z.strictObject({
   default_reasoning_effort: ReasoningEffortSchema.optional(),
   agent_efforts: z.record(AgentIdSchema, ReasoningEffortSchema).default({}),
@@ -41,6 +91,8 @@ export const DevxConfigSchema = z.strictObject({
   agent_models: z.record(AgentIdSchema, ModelIdSchema).default({}),
   mcp_servers: McpServersRecordSchema.default({}),
   project_context: ProjectContextConfigSchema.optional(),
+  budget: BudgetConfigSchema.optional(),
+  context: ContextCompactionConfigSchema.optional(),
 });
 
 export type DevxConfig = z.infer<typeof DevxConfigSchema>;
@@ -119,11 +171,27 @@ export async function loadDevxConfig(
             },
           }
         : {}),
+      ...(parsed.budget || merged.budget
+        ? {
+            budget: {
+              ...merged.budget,
+              ...parsed.budget,
+            } as BudgetConfig,
+          }
+        : {}),
+      ...(parsed.context || merged.context
+        ? {
+            context: {
+              ...merged.context,
+              ...parsed.context,
+            },
+          }
+        : {}),
     };
   }
 
   return {
-    config: merged,
+    config: DevxConfigSchema.parse(merged),
     userConfigPath,
     projectConfigPath,
     loadedFrom,
@@ -244,6 +312,31 @@ export function serializeDevxConfigToml(config: DevxConfig): string {
     }
   }
 
+  if (config.budget) {
+    if (lines.length > 1) lines.push("");
+    lines.push("[budget]");
+    if (config.budget.max_ai_credits !== undefined) {
+      lines.push(`max_ai_credits = ${config.budget.max_ai_credits}`);
+    }
+    if (config.budget.max_calls !== undefined) {
+      lines.push(`max_calls = ${config.budget.max_calls}`);
+    }
+  }
+
+  if (config.context) {
+    if (lines.length > 1) lines.push("");
+    lines.push("[context]");
+    if (config.context.infinite_sessions !== undefined) {
+      lines.push(`infinite_sessions = ${config.context.infinite_sessions}`);
+    }
+    if (config.context.compaction_threshold !== undefined) {
+      lines.push(`compaction_threshold = ${config.context.compaction_threshold}`);
+    }
+    if (config.context.buffer_exhaustion_threshold !== undefined) {
+      lines.push(`buffer_exhaustion_threshold = ${config.context.buffer_exhaustion_threshold}`);
+    }
+  }
+
   return `${lines.join("\n")}\n`;
 }
 
@@ -335,6 +428,8 @@ async function updateConfig(filePath: string, patch: SaveDevxConfigPatch) {
     agent_models: nextAgentModels,
     mcp_servers: nextMcpServers,
     ...(current.project_context ? { project_context: current.project_context } : {}),
+    ...(current.budget ? { budget: current.budget } : {}),
+    ...(current.context ? { context: current.context } : {}),
   });
 
   await mkdir(path.dirname(filePath), { recursive: true });

@@ -1,8 +1,8 @@
 import { complexityLabels } from "../../core/labels.js";
-import { formatAiCreditsBadge } from "../../core/usage.js";
+import { formatAiCreditsBadgeWithBudget } from "../../core/usage.js";
 import React from "react";
 import { Box, Text } from "ink";
-import type { TaskComplexity, UsageMetrics } from "../../core/types.js";
+import type { RunBudget, TaskComplexity, UsageMetrics } from "../../core/types.js";
 
 export interface HeaderProps {
   workflowName: string;
@@ -16,6 +16,7 @@ export interface HeaderProps {
   task: string;
   elapsedSeconds?: number;
   usage?: UsageMetrics;
+  budget?: RunBudget;
 }
 
 export function formatDuration(seconds: number): string {
@@ -54,10 +55,11 @@ export const Header: React.FC<HeaderProps> = ({
   task,
   elapsedSeconds,
   usage,
+  budget,
 }) => {
   const badge = statusDisplay(status);
   const showTimer = typeof elapsedSeconds === "number" && status !== "idle";
-  const creditsLabel = usage ? formatAiCreditsBadge(usage) : undefined;
+  const creditsLabel = usage ? formatAiCreditsBadgeWithBudget(usage, budget) : undefined;
 
   return (
     <Box flexDirection="column" flexShrink={0} width="100%">

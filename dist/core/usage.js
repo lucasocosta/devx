@@ -151,4 +151,45 @@ export function formatUsageDetails(usage) {
     }
     return parts.join(" · ");
 }
+export function budgetUsage(usage, budget) {
+    return budget?.previousUsage ? mergeUsageMetrics(budget.previousUsage, usage) : usage;
+}
+export function formatBudgetLimit(budget) {
+    if (!budget)
+        return undefined;
+    const parts = [];
+    if (budget.maxAiCredits !== undefined && Number.isFinite(budget.maxAiCredits) && budget.maxAiCredits > 0) {
+        parts.push(`${formatAiCreditsNumber(budget.maxAiCredits)} AI credits`);
+    }
+    if (budget.maxCalls !== undefined && Number.isSafeInteger(budget.maxCalls) && budget.maxCalls > 0) {
+        parts.push(`${budget.maxCalls} ${budget.maxCalls === 1 ? "chamada" : "chamadas"}`);
+    }
+    return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+export function formatAiCreditsBadgeWithBudget(usage, budget) {
+    usage = budgetUsage(usage, budget);
+    const base = formatAiCreditsBadge(usage);
+    if (!budget)
+        return base;
+    const hasCreditsLimit = budget.maxAiCredits !== undefined && Number.isFinite(budget.maxAiCredits) && budget.maxAiCredits > 0;
+    const hasCallsLimit = budget.maxCalls !== undefined && Number.isSafeInteger(budget.maxCalls) && budget.maxCalls > 0;
+    if (!hasCreditsLimit && !hasCallsLimit)
+        return base;
+    const parts = [];
+    if (hasCreditsLimit) {
+        const spent = usage.calls === 0
+            ? "0"
+            : isNonNegativeFinite(usage.aiCredits) && usage.aiCreditsStatus !== "unavailable"
+                ? `${usage.aiCreditsStatus === "partial" ? "~" : ""}${formatAiCreditsNumber(usage.aiCredits)}`
+                : "?";
+        parts.push(`${spent}/${formatAiCreditsNumber(budget.maxAiCredits)} AI credits`);
+    }
+    else {
+        parts.push(base);
+    }
+    if (hasCallsLimit) {
+        parts.push(`${usage.calls}/${budget.maxCalls} chamadas`);
+    }
+    return parts.join(" · ");
+}
 //# sourceMappingURL=usage.js.map

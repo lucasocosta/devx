@@ -18,6 +18,10 @@ version = "1.0"
 default_model = "claude-sonnet-4.5"        # opcional
 default_reasoning_effort = "medium"        # opcional: low | medium | high | xhigh
 
+[budget]                                   # opcional: teto agregado de execução
+# max_ai_credits = 2.5                     # interrompe novas etapas agent ao atingir o limite
+# max_calls = 12                           # interrompe novas etapas agent ao atingir o limite
+
 [routing]                                  # opcional: omitir torna o workflow somente manual / sub-workflow
 complexities = ["standard"]                # simple | standard | complex
 keywords = ["api", "endpoint"]             # palavras-chave que aumentam o score no roteamento adaptativo
@@ -112,6 +116,7 @@ O pré-gate vale para agentes, scripts e sub-workflows. A TUI aceita **E** ou **
 | `mcp_servers` | string[] | IDs de servidores MCP conectados apenas nesta etapa |
 | `model` | string | Override de modelo para esta etapa |
 | `reasoning_effort` | `"low" \| "medium" \| "high" \| "xhigh"` | Override de raciocínio para esta etapa |
+| `max_tool_turns` | inteiro (1–200) | Limite de turnos de ferramentas do agente principal. O intervalo de 1 a 200 vale para agente, etapa e ramo paralelo (`execution.maxToolTurns` no Copilot SDK). Precedência: `stage.max_tool_turns` > `agent.max_tool_turns` |
 | `ask_user` | boolean | Padrão `false`. Quando `true`, libera a ferramenta nativa `ask_user` do Copilot SDK para perguntas interativas na mesma sessão, com pausa do relógio ativo, persistência no histórico e exposição em `{{user_inputs}}` e hooks |
 | `reuse_session` | boolean | Padrão `false`. Quando `true`, tenta retomar a sessão anterior do Copilot SDK na mesma etapa (e mesmo item em `for_each`) em loops de correção, validando fingerprint (projeto, agente, modelo, esforço, skills, tools, MCP) e caindo para sessão nova caso o `resumeSession` falhe antes do envio |
 
@@ -185,7 +190,7 @@ prompt_template = "Esclareça ambiguidades antes do plano: {{task}}"
 ### Campos exclusivos de `kind = "parallel"` (lentes paralelas somente leitura)
 | Campo | Tipo | Padrão | Descrição |
 | --- | --- | --- | --- |
-| `branches` | array (`[[stages.branches]]`) | obrigatório (≥ 2) | Mini-etapas `agent` somente leitura executadas em paralelo (`id`, `title`, `agent`, `skills`, `optional_skills`, `inputs`, `outputs`, `prompt_template`, `model`, `reasoning_effort`) |
+| `branches` | array (`[[stages.branches]]`) | obrigatório (≥ 2) | Mini-etapas `agent` somente leitura executadas em paralelo (`id`, `title`, `agent`, `skills`, `optional_skills`, `inputs`, `outputs`, `prompt_template`, `model`, `reasoning_effort`, `max_tool_turns`) |
 | `concurrency` | inteiro (1–4) | `2` | Quantidade máxima de branches executados simultaneamente |
 
 - **Ferramentas de leitura**: a etapa paralela não aceita hooks de shell. `validate`, `doctor` e o runtime exigem que o agente de cada branch tenha `tools` explícita contendo apenas ferramentas embutidas de leitura (`view`, `grep`, `glob`, `read_file`, `list_dir`), sem `custom_tools`, `mcp_servers`, `subagents` ou `ask_user`, com permissões negando mutações por padrão e saídas `mode = "capture"` de chaves e caminhos disjuntos.
@@ -206,7 +211,7 @@ Dentro de `prompt_template`, você pode usar:
 - `{{artifacts.<chave>}}`: conteúdo completo de um artefato anterior
 - `{{artifact_paths.<chave>}}`: caminho relativo em disco de um artefato salvo
 - `{{feedback}}`: feedback de revisão (de um humano no gate ou da falha de um hook `after` / contrato de saída)
-- `{{interventions}}`: orientações enviadas ao vivo pelo desenvolvedor durante a execução
+- `{{interventions}}`: orientações enviadas pelo desenvolvedor que foram enfileiradas para a próxima etapa/tentativa (com uma única etapa `agent` ativa fora de `parallel`, o motor tenta entregar as orientações em ordem no turno em curso. Apenas envios sem confirmação até o fim do turno entram na fila)
 - `{{user_inputs}}`: resumo estruturado das perguntas e respostas coletadas via `ask_user = true` em etapas anteriores
 
 Se você declarar `[[stages.inputs]]` ou `[[stages.outputs]]` e não referenciar explicitamente os placeholders no template, o `WorkflowEngine` injeta automaticamente as seções `## Artefatos de Entrada` e `## Artefatos Esperados` ao final do prompt.

@@ -47,7 +47,9 @@ export declare class CopilotSdkRuntime implements AgentRuntime {
     private client?;
     private stopping?;
     private readonly active;
+    private readonly activeSessions;
     constructor(options?: CopilotSdkRuntimeOptions);
+    steer(targetKey: string, prompt: string): Promise<boolean>;
     private connect;
     private withClient;
     start(): Promise<void>;

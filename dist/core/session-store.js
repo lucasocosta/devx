@@ -45,6 +45,11 @@ const sessionMetadata = z.object({
     durationMs: z.number().nonnegative(),
     modelsUsed: z.array(z.string()),
     usage: usageSchema,
+    budget: z.object({
+        previousUsage: usageSchema.optional(),
+        maxAiCredits: z.number().positive().optional(),
+        maxCalls: z.number().int().positive().optional(),
+    }).optional(),
     usageByModel: z.record(z.string(), usageSchema),
 });
 const summarySchema = sessionMetadata.extend({
@@ -85,7 +90,10 @@ const recordSchema = sessionMetadata.extend({
         kind: z.enum(["approval", "optional_stage"]).optional(),
         action: z.enum(["approve", "revise", "skip", "abort"]), feedback: z.string().optional(),
     })),
-    interventions: z.array(z.object({ message: z.string() })),
+    interventions: z.array(z.object({
+        message: z.string(),
+        delivery: z.enum(["immediate", "queued"]).optional(),
+    })),
     userInputs: z.array(z.object({
         id: z.string(),
         timestamp: z.string(),
@@ -213,6 +221,7 @@ export function summarizeSessionRecord(record) {
         ...(record.finishedAt ? { finishedAt: record.finishedAt } : {}),
         durationMs: record.durationMs,
         usage: record.usage,
+        ...(record.budget ? { budget: structuredClone(record.budget) } : {}),
         modelsUsed: [...record.modelsUsed],
         usageByModel: Object.fromEntries(Object.entries(record.usageByModel).map(([k, v]) => [k, { ...v }])),
         totalStages: record.stages.length,
@@ -447,6 +456,7 @@ export class SessionRecorder {
                 startedAt: event.timestamp,
                 durationMs: 0,
                 usage: createEmptyUsageMetrics(),
+                ...(event.budget ? { budget: event.budget } : {}),
                 modelsUsed: [],
                 usageByModel: Object.create(null),
                 stages: event.stages.map((s) => ({
@@ -800,9 +810,11 @@ export class SessionRecorder {
                 rec.interventions.push({
                     timestamp: event.timestamp,
                     ...(event.stageId ? { stageId: event.stageId } : {}),
+                    ...(event.delivery ? { delivery: event.delivery } : {}),
                     message: truncateText(event.message, MAX_TOOL_SUMMARY_CHARS),
                 });
-                this.pushTimelineEvent("intervention", "você", event.message, event.timestamp, "injetado");
+                const badge = event.delivery === "immediate" ? "ao vivo" : "enfileirado";
+                this.pushTimelineEvent("intervention", "você", event.message, event.timestamp, badge);
                 break;
             }
             case "usage.recorded": {

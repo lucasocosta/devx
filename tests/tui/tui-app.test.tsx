@@ -299,7 +299,7 @@ describe("Ink + React TUI interactive harness tests", () => {
         () => app.lastFrame(),
         (f) => f.includes("você") && f.includes("Use semicolon delimiter"),
       );
-      expect(injectedFrame).toContain("injetado");
+      expect(injectedFrame).toMatch(/ao vivo|enfileirado/);
       expect(interventions).toContain("Use semicolon delimiter");
 
       // Toggle Ctrl+D to expand stage/resource details drawer

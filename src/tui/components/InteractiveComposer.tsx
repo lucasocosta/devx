@@ -1,11 +1,17 @@
 import React from "react";
 import { Box, Text } from "ink";
+import type { InterventionDelivery } from "../../core/types.js";
+
+export interface SentNoteInfo {
+  text: string;
+  delivery?: InterventionDelivery;
+}
 
 export interface InteractiveComposerProps {
   mode: "running" | "finished";
   value: string;
   interactiveLoop?: boolean;
-  lastSentNote?: string | null;
+  lastSentNote?: SentNoteInfo | string | null;
   hasArtifacts?: boolean;
   activeTab?: "feed" | "artifacts";
   showDetails?: boolean;
@@ -107,10 +113,21 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
           <Box flexShrink={0}>
             <Text dimColor>
               {isTyping
-                ? "Enter orienta próxima etapa · Esc limpa"
+                ? "Enter envia ao vivo ou enfileira · Esc limpa"
                 : lastSentNote
-                  ? `Último envio: "${lastSentNote.replace(/\s+/g, " ").slice(0, 30)}${lastSentNote.length > 30 ? "..." : ""}"`
-                  : "Enter orienta a próxima etapa"}
+                  ? (() => {
+                      const noteText = typeof lastSentNote === "string" ? lastSentNote : lastSentNote.text;
+                      const delivery = typeof lastSentNote === "string" ? undefined : lastSentNote.delivery;
+                      const prefix =
+                        delivery === "immediate"
+                          ? "Enviado ao vivo"
+                          : delivery === "queued"
+                            ? "Enfileirado"
+                            : "Último envio";
+                      const compact = noteText.replace(/\s+/g, " ");
+                      return `${prefix}: "${compact.slice(0, 30)}${compact.length > 30 ? "..." : ""}"`;
+                    })()
+                  : "Enter envia ao vivo (ou enfileira)"}
             </Text>
           </Box>
         </Box>

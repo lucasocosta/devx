@@ -1,4 +1,4 @@
-import type { AiCreditsStatus, UsageMetrics } from "./types.js";
+import type { AiCreditsStatus, RunBudget, UsageMetrics } from "./types.js";
 
 export interface UsageRecordInput {
   aiCredits?: number;
@@ -165,6 +165,50 @@ export function formatUsageDetails(usage: UsageMetrics): string {
   if (usage.aiCreditsStatus === "unavailable" && calls > 0 &&
       (sum(usage.inputTokens, usage.outputTokens) > 0 || sum(0, usage.premiumCost) > 0)) {
     parts.push("AI credits não informados pelo provedor");
+  }
+  return parts.join(" · ");
+}
+
+export function budgetUsage(usage: UsageMetrics, budget?: RunBudget): UsageMetrics {
+  return budget?.previousUsage ? mergeUsageMetrics(budget.previousUsage, usage) : usage;
+}
+
+export function formatBudgetLimit(budget?: RunBudget): string | undefined {
+  if (!budget) return undefined;
+  const parts: string[] = [];
+  if (budget.maxAiCredits !== undefined && Number.isFinite(budget.maxAiCredits) && budget.maxAiCredits > 0) {
+    parts.push(`${formatAiCreditsNumber(budget.maxAiCredits)} AI credits`);
+  }
+  if (budget.maxCalls !== undefined && Number.isSafeInteger(budget.maxCalls) && budget.maxCalls > 0) {
+    parts.push(`${budget.maxCalls} ${budget.maxCalls === 1 ? "chamada" : "chamadas"}`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
+export function formatAiCreditsBadgeWithBudget(usage: UsageMetrics, budget?: RunBudget): string {
+  usage = budgetUsage(usage, budget);
+  const base = formatAiCreditsBadge(usage);
+  if (!budget) return base;
+  const hasCreditsLimit =
+    budget.maxAiCredits !== undefined && Number.isFinite(budget.maxAiCredits) && budget.maxAiCredits > 0;
+  const hasCallsLimit =
+    budget.maxCalls !== undefined && Number.isSafeInteger(budget.maxCalls) && budget.maxCalls > 0;
+  if (!hasCreditsLimit && !hasCallsLimit) return base;
+
+  const parts: string[] = [];
+  if (hasCreditsLimit) {
+    const spent =
+      usage.calls === 0
+        ? "0"
+        : isNonNegativeFinite(usage.aiCredits) && usage.aiCreditsStatus !== "unavailable"
+          ? `${usage.aiCreditsStatus === "partial" ? "~" : ""}${formatAiCreditsNumber(usage.aiCredits)}`
+          : "?";
+    parts.push(`${spent}/${formatAiCreditsNumber(budget.maxAiCredits!)} AI credits`);
+  } else {
+    parts.push(base);
+  }
+  if (hasCallsLimit) {
+    parts.push(`${usage.calls}/${budget.maxCalls} chamadas`);
   }
   return parts.join(" · ");
 }

@@ -130,6 +130,15 @@ export function createCopilotScriptTool(
         };
       }
 
+      const reportProgress = (message: string) => {
+        try {
+          if (typeof invocation?.reportProgress !== "function") return;
+          void Promise.resolve(invocation.reportProgress(message)).catch(() => {});
+        } catch {
+          // Ignora falhas de reportProgress (opcional/experimental no SDK)
+        }
+      };
+
       const effectiveAgentId = invocation?.agentId ?? ctx.agentId;
       const stdinPayload = JSON.stringify({
         kind: "tool",
@@ -141,6 +150,7 @@ export function createCopilotScriptTool(
         args: validation.value,
       });
 
+      reportProgress(`Executando tool "${tool.id}"...`);
       try {
         const res = await ctx.scriptExecutor.execute({
           label: `tool:${tool.id}`,
@@ -162,6 +172,7 @@ export function createCopilotScriptTool(
         });
 
         if (res.timedOut) {
+          reportProgress(`Tool "${tool.id}" excedeu o tempo limite.`);
           const msg = res.error ?? `Tool "${tool.id}" excedeu o limite de ${tool.timeout_ms}ms.`;
           return {
             resultType: "timeout",
@@ -171,11 +182,13 @@ export function createCopilotScriptTool(
         }
 
         if (res.aborted || signal?.aborted) {
+          reportProgress(`Tool "${tool.id}" cancelada.`);
           const message = `Execução da tool "${tool.id}" cancelada.`;
           return { resultType: "failure", textResultForLlm: message, error: message };
         }
 
         if (res.error || res.exitCode !== 0) {
+          reportProgress(`Tool "${tool.id}" falhou.`);
           const detail = [
             res.error,
             res.stderr.trim() ? `stderr:\n${res.stderr.trim()}` : "",
@@ -191,9 +204,11 @@ export function createCopilotScriptTool(
           };
         }
 
+        reportProgress(`Tool "${tool.id}" concluída.`);
         const out = res.stdout.trim();
         return out || "ok";
       } catch (err) {
+        reportProgress(`Tool "${tool.id}" falhou.`);
         const message = err instanceof Error ? err.message : String(err);
         return {
           resultType: "failure",
@@ -226,8 +241,13 @@ export function buildCopilotSessionOptions(
 
   const requested = request.reasoningEffort ?? request.agent.reasoning_effort;
   const reasoningEffort = requested === "auto" ? undefined : requested;
+  const effectiveMaxToolTurns = request.maxToolTurns ?? request.agent.max_tool_turns;
   const primaryAgentConfig = mapAgentToCopilotCustomAgent(
-    { ...request.agent, reasoning_effort: reasoningEffort },
+    {
+      ...request.agent,
+      reasoning_effort: reasoningEffort,
+      ...(effectiveMaxToolTurns !== undefined ? { max_tool_turns: effectiveMaxToolTurns } : {}),
+    },
     requiredSkillNames,
     effectiveModel,
   );
@@ -354,11 +374,33 @@ export function buildCopilotSessionOptions(
         ? { definitions: toolDefs }
         : undefined;
 
+  const { backgroundCompactionThreshold, bufferExhaustionThreshold } = request.infiniteSessions ?? {};
+  if (backgroundCompactionThreshold !== undefined && bufferExhaustionThreshold !== undefined &&
+      backgroundCompactionThreshold >= bufferExhaustionThreshold) {
+    throw new RangeError("backgroundCompactionThreshold deve ser menor que bufferExhaustionThreshold.");
+  }
+  const infiniteSessions = request.infiniteSessions
+    ? {
+        ...(request.infiniteSessions.enabled !== undefined
+          ? { enabled: request.infiniteSessions.enabled }
+          : {}),
+        ...(request.infiniteSessions.backgroundCompactionThreshold !== undefined
+          ? { backgroundCompactionThreshold: request.infiniteSessions.backgroundCompactionThreshold }
+          : {}),
+        ...(request.infiniteSessions.bufferExhaustionThreshold !== undefined
+          ? { bufferExhaustionThreshold: request.infiniteSessions.bufferExhaustionThreshold }
+          : {}),
+      }
+    : undefined;
+  const hasInfiniteSessions = Boolean(infiniteSessions && Object.keys(infiniteSessions).length > 0);
+
   return {
     events: { streaming: true },
     clientName: "devx-harness",
     model: effectiveModel,
     ...(reasoningEffort && { reasoningEffort }),
+    ...(effectiveMaxToolTurns !== undefined ? { execution: { maxToolTurns: effectiveMaxToolTurns } } : {}),
+    ...(hasInfiniteSessions ? { state: { infiniteSessions } } : {}),
     workingDirectory: request.sandbox.workingDirectory,
     enableConfigDiscovery: false,
     agents: {
@@ -443,9 +485,33 @@ export class CopilotSdkRuntime implements AgentRuntime {
   private client?: Promise<CopilotClient>;
   private stopping?: Promise<void>;
   private readonly active = new Set<Promise<unknown>>();
+  private readonly activeSessions = new Map<
+    string,
+    { session: Awaited<ReturnType<CopilotClient["createSession"]>>; lifetime: AbortController }
+  >();
 
   constructor(options: CopilotSdkRuntimeOptions = {}) {
     this.options = options;
+  }
+
+  async steer(targetKey: string, prompt: string): Promise<boolean> {
+    const entry = this.activeSessions.get(targetKey);
+    if (!entry || entry.lifetime.signal.aborted) return false;
+    if (typeof entry.session.send !== "function") return false;
+    const { signal } = entry.lifetime;
+    let close!: () => void;
+    const closed = new Promise<boolean>((resolve) => { close = () => resolve(false); });
+    signal.addEventListener("abort", close, { once: true });
+    try {
+      return await Promise.race([
+        closed,
+        entry.session.send({ prompt, mode: "immediate" }).then(() => !signal.aborted),
+      ]);
+    } catch {
+      return false;
+    } finally {
+      signal.removeEventListener("abort", close);
+    }
   }
 
   private async connect(): Promise<CopilotClient> {
@@ -518,8 +584,21 @@ export class CopilotSdkRuntime implements AgentRuntime {
     let inputFailure: StageRunResponse["userInputFailure"];
     let rejectRun!: (reason: unknown) => void;
     const interrupted = new Promise<never>((_, reject) => { rejectRun = reject; });
+    let activeSession: Awaited<ReturnType<CopilotClient["createSession"]>> | undefined;
+    let activeSteeringEntry:
+      | { session: Awaited<ReturnType<CopilotClient["createSession"]>>; lifetime: AbortController }
+      | undefined;
+    const deactivateSteering = () => {
+      if (activeSteeringEntry) {
+        activeSteeringEntry.lifetime.abort();
+      }
+      if (request.steeringKey && this.activeSessions.get(request.steeringKey) === activeSteeringEntry) {
+        this.activeSessions.delete(request.steeringKey);
+      }
+    };
     const interrupt = (reason: unknown) => {
       if (toolsController.signal.aborted) return;
+      deactivateSteering();
       rejectRun(reason);
       toolsController.abort(reason);
       void activeSession?.abort?.().catch(() => {});
@@ -620,7 +699,6 @@ export class CopilotSdkRuntime implements AgentRuntime {
     const values = [...secrets].sort((a, b) => b.length - a.length);
     const redact = (message: string) =>
       values.reduce((text, secret) => text.replaceAll(secret, "[oculto]"), message);
-    let activeSession: Awaited<ReturnType<CopilotClient["createSession"]>> | undefined;
     let sessionMode: StageRunResponse["sessionMode"] = "fresh";
     let sessionFallbackReason: string | undefined;
 
@@ -854,8 +932,14 @@ export class CopilotSdkRuntime implements AgentRuntime {
           });
           break;
         }
+        case "session.idle": {
+          if (event.agentId) break;
+          deactivateSteering();
+          break;
+        }
         case "session.error": {
           if (event.agentId) break;
+          deactivateSteering();
           sessionError = redact(event.data.message);
           break;
         }
@@ -879,10 +963,15 @@ export class CopilotSdkRuntime implements AgentRuntime {
       if (request.askUser && request.onUserInputRequest) {
         startActiveTimer();
       }
+      if (request.steeringKey) {
+        activeSteeringEntry = { session, lifetime: new AbortController() };
+        this.activeSessions.set(request.steeringKey, activeSteeringEntry);
+      }
       const response = await Promise.race([
         interrupted,
         session.sendAndWait({ prompt: request.prompt }, sdkTimeoutMs),
       ]);
+      deactivateSteering();
       if (waiting) {
         inputFailure = "failed";
         throw new Error("Sessão encerrada durante ask_user.");
@@ -922,6 +1011,7 @@ export class CopilotSdkRuntime implements AgentRuntime {
             : redact(message),
       };
     } finally {
+      deactivateSteering();
       clearTimers();
       if (waiting) interrupt(new Error("Sessão encerrada."));
       toolsController.abort();

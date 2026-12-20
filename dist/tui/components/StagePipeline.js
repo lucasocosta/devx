@@ -2,7 +2,7 @@ import { jsx as _jsx, jsxs as _jsxs, Fragment as _Fragment } from "react/jsx-run
 import React from "react";
 import wrapAnsi from "wrap-ansi";
 import { Box, Text, useStdout } from "ink";
-import { formatUsageDetails } from "../../core/usage.js";
+import { budgetUsage, formatBudgetLimit, formatUsageDetails } from "../../core/usage.js";
 function formatCompactElapsed(ms) {
     const secs = Math.max(0, Math.floor(ms / 1000));
     if (secs < 60)
@@ -34,18 +34,22 @@ function summarizeList(items, maxShown = 2) {
         return items.join(", ");
     return `${items.slice(0, maxShown).join(", ")}, +${items.length - maxShown}`;
 }
-export function pipelineDetails(count, limit, columns, usage) {
-    const usageLines = usage && limit > 0
-        ? wrapAnsi(`Consumo da sessão: ${formatUsageDetails(usage)}`, Math.max(1, columns - 3), { hard: true })
+export function pipelineDetails(count, limit, columns, usage, budget) {
+    const budgetText = formatBudgetLimit(budget);
+    const usageText = usage
+        ? `${budget?.previousUsage ? "Consumo acumulado" : "Consumo da sessão"}: ${budgetText ? `limite: ${budgetText} · ` : ""}${formatUsageDetails(budgetUsage(usage, budget))}`
+        : undefined;
+    const usageLines = usageText && limit > 0
+        ? wrapAnsi(usageText, Math.max(1, columns - 3), { hard: true })
             .split("\n").slice(0, Math.min(2, limit))
         : [];
     const contextRows = limit - usageLines.length;
     const stageCount = Math.min(count, Math.max(0, contextRows - 2));
     return { usageLines, contextRows, stageCount, height: stageCount + Math.min(2, contextRows) + usageLines.length };
 }
-export const StagePipeline = ({ stages, loadedAgents, loadedSkills, projectContextSources = [], totalAgentsCount, totalSkillsCount, spinnerFrame = "⠋", nowMs, showDetails = false, usage, detailRows = stages.length + 4, }) => {
+export const StagePipeline = ({ stages, loadedAgents, loadedSkills, projectContextSources = [], totalAgentsCount, totalSkillsCount, spinnerFrame = "⠋", nowMs, showDetails = false, usage, budget, detailRows = stages.length + 4, }) => {
     const { stdout } = useStdout();
-    const { usageLines, contextRows, stageCount } = pipelineDetails(stages.length, detailRows, stdout.columns || 80, showDetails ? usage : undefined);
+    const { usageLines, contextRows, stageCount } = pipelineDetails(stages.length, detailRows, stdout.columns || 80, showDetails ? usage : undefined, showDetails ? budget : undefined);
     const agentRatio = typeof totalAgentsCount === "number" && totalAgentsCount > 0
         ? `${loadedAgents.length}/${totalAgentsCount}`
         : String(loadedAgents.length);

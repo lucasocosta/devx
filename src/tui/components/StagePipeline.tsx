@@ -1,10 +1,11 @@
 import React from "react";
 import wrapAnsi from "wrap-ansi";
 import { Box, Text, useStdout } from "ink";
-import { formatUsageDetails } from "../../core/usage.js";
+import { budgetUsage, formatBudgetLimit, formatUsageDetails } from "../../core/usage.js";
 import type {
   GateMode,
   ProjectContextSourceRef,
+  RunBudget,
   StageExecutionKind,
   StageStatus,
   UsageMetrics,
@@ -35,6 +36,7 @@ export interface StagePipelineProps {
   nowMs?: number;
   showDetails?: boolean;
   usage?: UsageMetrics;
+  budget?: RunBudget;
   detailRows?: number;
 }
 
@@ -72,9 +74,19 @@ function summarizeList(items: string[], maxShown = 2): string {
   return `${items.slice(0, maxShown).join(", ")}, +${items.length - maxShown}`;
 }
 
-export function pipelineDetails(count: number, limit: number, columns: number, usage?: UsageMetrics) {
-  const usageLines = usage && limit > 0
-    ? wrapAnsi(`Consumo da sessão: ${formatUsageDetails(usage)}`, Math.max(1, columns - 3), { hard: true })
+export function pipelineDetails(
+  count: number,
+  limit: number,
+  columns: number,
+  usage?: UsageMetrics,
+  budget?: RunBudget,
+) {
+  const budgetText = formatBudgetLimit(budget);
+  const usageText = usage
+    ? `${budget?.previousUsage ? "Consumo acumulado" : "Consumo da sessão"}: ${budgetText ? `limite: ${budgetText} · ` : ""}${formatUsageDetails(budgetUsage(usage, budget))}`
+    : undefined;
+  const usageLines = usageText && limit > 0
+    ? wrapAnsi(usageText, Math.max(1, columns - 3), { hard: true })
         .split("\n").slice(0, Math.min(2, limit))
     : [];
   const contextRows = limit - usageLines.length;
@@ -93,11 +105,16 @@ export const StagePipeline: React.FC<StagePipelineProps> = ({
   nowMs,
   showDetails = false,
   usage,
+  budget,
   detailRows = stages.length + 4,
 }) => {
   const { stdout } = useStdout();
   const { usageLines, contextRows, stageCount } = pipelineDetails(
-    stages.length, detailRows, stdout.columns || 80, showDetails ? usage : undefined,
+    stages.length,
+    detailRows,
+    stdout.columns || 80,
+    showDetails ? usage : undefined,
+    showDetails ? budget : undefined,
   );
   const agentRatio =
     typeof totalAgentsCount === "number" && totalAgentsCount > 0

@@ -5,7 +5,9 @@ import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { stdin as inputStream, stdout as outputStream } from "node:process";
 import {
+  budgetUsage,
   createHarness,
+  formatBudgetLimit,
   formatUsageDetails,
   AgentIdSchema,
   ArtifactKeySchema,
@@ -13,6 +15,7 @@ import {
   ReasoningEffortSchema,
   type ReasoningEffort,
   loadDevxConfig,
+  resolveInfiniteSessionsConfig,
   saveDevxConfig,
   WorkflowStore,
   SessionStore,
@@ -68,6 +71,8 @@ export interface ParsedCliArgs {
   fromStage?: string;
   includeOptionalStages?: string[];
   skipOptionalStages?: string[];
+  maxAiCredits?: number;
+  maxCalls?: number;
   noProjectContext?: boolean;
   checkNetwork?: boolean;
   recordPath?: string;
@@ -89,6 +94,18 @@ function parseNonNegativeIntFlag(flag: string, raw: string, min = 0): number {
   const value = Number.parseInt(raw, 10);
   if (!Number.isSafeInteger(value) || value < min) {
     throw new Error(`Valor inválido para ${flag}: "${raw}". Informe um número inteiro${min > 0 ? ` >= ${min}` : ""}.`);
+  }
+  return value;
+}
+
+function parsePositiveNumberFlag(flag: string, raw: string): number {
+  const normalized = raw.replace(",", ".");
+  if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(normalized)) {
+    throw new Error(`Valor inválido para ${flag}: "${raw}". Informe um número positivo (ex.: 2.5).`);
+  }
+  const value = Number.parseFloat(normalized);
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new Error(`Valor inválido para ${flag}: "${raw}". Informe um número positivo maior que zero.`);
   }
   return value;
 }
@@ -209,6 +226,10 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
       if (!/^[a-z0-9-]+$/.test(stageId)) throw new Error("ID inválido para --skip-optional.");
       result.skipOptionalStages ??= [];
       if (!result.skipOptionalStages.includes(stageId)) result.skipOptionalStages.push(stageId);
+    } else if (token === "--max-credits") {
+      result.maxAiCredits = parsePositiveNumberFlag(token, valueFor());
+    } else if (token === "--max-calls") {
+      result.maxCalls = parseNonNegativeIntFlag(token, valueFor(), 1);
     } else if (token === "--no-project-context") {
       result.noProjectContext = true;
     } else if (token === "--check-network") {
@@ -269,7 +290,8 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
   } else {
     for (const flag of ["--workflow", "-w", "--complexity", "-c", "--model", "-m", "--effort", "-e",
       "--mock", "--headless", "--auto-approve", "-y", "--artifact", "-a", "--from-stage",
-      "--run-optional", "--skip-optional", "--no-project-context", "--record", "--replay"]) allowed.add(flag);
+      "--run-optional", "--skip-optional", "--max-credits", "--max-calls",
+      "--no-project-context", "--record", "--replay"]) allowed.add(flag);
   }
   for (const flag of flags) {
     if (!allowed.has(flag)) {
@@ -373,6 +395,8 @@ Opções:
       --run-optional <etapa>           Executa etapa opcional da raiz sem pré-gate (repetível)
       --skip-optional <etapa>          Pula etapa opcional da raiz (repetível)
                                        Em run, tui e resume. -y usa optional_default (padrão: skip).
+      --max-credits <num>              Limite de orçamento de AI credits nesta execução (ex.: 2.5)
+      --max-calls <int>                Limite de chamadas LLM nesta execução (inteiro >= 1)
       --no-project-context             Desativa o contexto automático em run, tui e resume
       --check-network                  No \`devx doctor\`, testa conectividade HTTP dos MCPs remotos
       --all                            No histórico/métricas, inclui todos os projetos
@@ -824,6 +848,12 @@ export async function runCli(argv: string[]): Promise<number> {
   const loadedConfig = await loadDevxConfig(effectiveCwd);
   const devxConfig = loadedConfig.config;
 
+  const executionBudgetAndContext = {
+    maxAiCredits: parsed.maxAiCredits ?? devxConfig.budget?.max_ai_credits,
+    maxCalls: parsed.maxCalls ?? devxConfig.budget?.max_calls,
+    infiniteSessions: resolveInfiniteSessionsConfig(devxConfig.context),
+  };
+
   const modelOptions = {
     modelOverride: parsed.model === "auto" ? undefined : parsed.model,
     defaultModel: parsed.model === "auto" ? undefined : devxConfig.default_model,
@@ -1080,6 +1110,7 @@ export async function runCli(argv: string[]): Promise<number> {
         workflowId: effectiveWorkflowId,
         complexityOverride: effectiveComplexity,
         ...modelOptions,
+        ...executionBudgetAndContext,
         initialArtifacts: effectiveInitialArtifacts,
         fromStage: effectiveFromStage,
         includeOptionalStages: parsed.includeOptionalStages,
@@ -1141,16 +1172,21 @@ export async function runCli(argv: string[]): Promise<number> {
     const unsubscribe = harness.engine.subscribe((event) => {
       const indent = "callPath" in event && event.callPath ? "  ".repeat(Math.floor(event.callPath.split("/").length / 2)) : "";
       switch (event.type) {
-        case "workflow.started":
+        case "workflow.started": {
           console.log(
             `[workflow] ${event.workflowName} (${event.workflowId}) | complexidade=${complexityLabels[event.complexity]}`,
           );
+          const budgetSummary = formatBudgetLimit(event.budget);
+          if (budgetSummary) {
+            console.log(`[orçamento] limite de ${budgetSummary}`);
+          }
           if (event.projectContextSources && event.projectContextSources.length > 0) {
             console.log(
               `[contexto] ${event.projectContextSources.map((s) => `${s.relativePath} (${s.chars} chars${s.truncated ? ", truncado" : ""})`).join(", ")}`,
             );
           }
           break;
+        }
         case "stage.started": {
           if (event.stageKind === "script") {
             console.log(`${indent}[etapa] ${event.stageId} (script, tentativa=${event.attempt})`);
@@ -1196,6 +1232,9 @@ export async function runCli(argv: string[]): Promise<number> {
           if (event.state.usage && event.state.usage.calls > 0) {
             console.log(`[uso] ${formatUsageDetails(event.state.usage)}`);
           }
+          if (event.state.usage && event.state.budget?.previousUsage) {
+            console.log(`[uso acumulado] ${formatUsageDetails(budgetUsage(event.state.usage, event.state.budget))}`);
+          }
           break;
       }
     });
@@ -1207,6 +1246,7 @@ export async function runCli(argv: string[]): Promise<number> {
       workflowId: effectiveWorkflowId,
       complexityOverride: effectiveComplexity,
       ...modelOptions,
+      ...executionBudgetAndContext,
       initialArtifacts: effectiveInitialArtifacts,
       fromStage: effectiveFromStage,
       includeOptionalStages: parsed.includeOptionalStages,
@@ -1236,6 +1276,7 @@ export async function runCli(argv: string[]): Promise<number> {
       workflowId: effectiveWorkflowId,
       complexityOverride: effectiveComplexity,
       ...modelOptions,
+      ...executionBudgetAndContext,
       initialArtifacts: effectiveInitialArtifacts,
       fromStage: effectiveFromStage,
       includeOptionalStages: parsed.includeOptionalStages,

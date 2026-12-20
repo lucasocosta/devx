@@ -1,11 +1,19 @@
 import { z } from "zod";
 import { type McpServerDefinition, type ReasoningEffort } from "./schemas.js";
+import type { InfiniteSessionsConfig } from "./types.js";
 export declare const ProjectContextConfigSchema: z.ZodObject<{
     enabled: z.ZodOptional<z.ZodBoolean>;
     max_chars: z.ZodOptional<z.ZodNumber>;
     files: z.ZodOptional<z.ZodArray<z.ZodString>>;
 }, z.core.$strict>;
 export type ProjectContextConfig = z.infer<typeof ProjectContextConfigSchema>;
+export declare const ContextCompactionConfigSchema: z.ZodObject<{
+    infinite_sessions: z.ZodOptional<z.ZodBoolean>;
+    compaction_threshold: z.ZodOptional<z.ZodNumber>;
+    buffer_exhaustion_threshold: z.ZodOptional<z.ZodNumber>;
+}, z.core.$strict>;
+export type ContextCompactionConfig = z.infer<typeof ContextCompactionConfigSchema>;
+export declare function resolveInfiniteSessionsConfig(context?: ContextCompactionConfig): InfiniteSessionsConfig | undefined;
 export declare const DevxConfigSchema: z.ZodObject<{
     default_reasoning_effort: z.ZodOptional<z.ZodEnum<{
         low: "low";
@@ -54,6 +62,15 @@ export declare const DevxConfigSchema: z.ZodObject<{
         enabled: z.ZodOptional<z.ZodBoolean>;
         max_chars: z.ZodOptional<z.ZodNumber>;
         files: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    }, z.core.$strict>>;
+    budget: z.ZodOptional<z.ZodObject<{
+        max_ai_credits: z.ZodOptional<z.ZodNumber>;
+        max_calls: z.ZodOptional<z.ZodNumber>;
+    }, z.core.$strict>>;
+    context: z.ZodOptional<z.ZodObject<{
+        infinite_sessions: z.ZodOptional<z.ZodBoolean>;
+        compaction_threshold: z.ZodOptional<z.ZodNumber>;
+        buffer_exhaustion_threshold: z.ZodOptional<z.ZodNumber>;
     }, z.core.$strict>>;
 }, z.core.$strict>;
 export type DevxConfig = z.infer<typeof DevxConfigSchema>;

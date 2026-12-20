@@ -1,5 +1,5 @@
 import React from "react";
-import type { GateMode, ProjectContextSourceRef, StageExecutionKind, StageStatus, UsageMetrics } from "../../core/types.js";
+import type { GateMode, ProjectContextSourceRef, RunBudget, StageExecutionKind, StageStatus, UsageMetrics } from "../../core/types.js";
 export interface StageSummaryItem {
     id: string;
     kind?: StageExecutionKind;
@@ -24,9 +24,10 @@ export interface StagePipelineProps {
     nowMs?: number;
     showDetails?: boolean;
     usage?: UsageMetrics;
+    budget?: RunBudget;
     detailRows?: number;
 }
-export declare function pipelineDetails(count: number, limit: number, columns: number, usage?: UsageMetrics): {
+export declare function pipelineDetails(count: number, limit: number, columns: number, usage?: UsageMetrics, budget?: RunBudget): {
     usageLines: string[];
     contextRows: number;
     stageCount: number;

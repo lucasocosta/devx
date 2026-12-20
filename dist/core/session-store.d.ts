@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { ArtifactRecord, ContextWindowUsage, ForEachStageCheckpoint, GateAction, GateKind, GateMode, OptionalStageDefault, HarnessEvent, ProducedArtifactRef, ProjectContextSourceRef, ReusableSessionEntry, SessionReuseMode, StageExecutionKind, StageExecutionResult, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, UserInputRecord, WorkflowRunState } from "./types.js";
+import type { ArtifactRecord, ContextWindowUsage, ForEachStageCheckpoint, GateAction, GateKind, GateMode, OptionalStageDefault, HarnessEvent, InterventionDelivery, ProducedArtifactRef, ProjectContextSourceRef, ReusableSessionEntry, RunBudget, SessionReuseMode, StageExecutionKind, StageExecutionResult, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, UserInputRecord, WorkflowRunState } from "./types.js";
 export declare const SESSION_RECORD_VERSION = 1;
 export declare const SessionIdSchema: z.ZodString;
 export interface SessionStageSummary {
@@ -134,6 +134,7 @@ export interface SessionRecord {
     finishedAt?: string;
     durationMs: number;
     usage: UsageMetrics;
+    budget?: RunBudget;
     modelsUsed: string[];
     usageByModel: Record<string, UsageMetrics>;
     stages: SessionStageSummary[];
@@ -154,6 +155,7 @@ export interface SessionRecord {
         timestamp: string;
         stageId?: string;
         message: string;
+        delivery?: InterventionDelivery;
     }>;
     userInputs?: UserInputRecord[];
     forEachCheckpoints?: Record<string, ForEachStageCheckpoint>;
@@ -187,6 +189,7 @@ export interface SessionSummary {
     finishedAt?: string;
     durationMs: number;
     usage: UsageMetrics;
+    budget?: RunBudget;
     modelsUsed: string[];
     usageByModel: Record<string, UsageMetrics>;
     totalStages: number;

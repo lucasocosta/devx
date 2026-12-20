@@ -2,7 +2,7 @@ import { lstat, mkdir } from "node:fs/promises";
 import { stripVTControlCharacters } from "node:util";
 import path from "node:path";
 import { statusLabels, complexityLabels } from "./labels.js";
-import { accumulateUsage, createEmptyUsageMetrics } from "./usage.js";
+import { budgetUsage, accumulateUsage, createEmptyUsageMetrics, formatPtBrNumber } from "./usage.js";
 import { findMissingRequiredSections, formatRelativeArtifactPath, readArtifactFileIfExists, publishParallelArtifacts, resolveWorkspaceArtifactPath, slugifyTask, writeWorkspaceArtifact, } from "./artifacts.js";
 import { randomUUID } from "node:crypto";
 import { ArtifactKeySchema, READ_ONLY_BUILTIN_TOOLS } from "./schemas.js";
@@ -152,6 +152,9 @@ export class WorkflowEngine {
     pendingInterventions = [];
     activeStageId;
     activeRecorder;
+    activeAgentRunCount = 0;
+    activeParallelCount = 0;
+    activeSteeringTarget;
     constructor(deps) {
         this.homeDir = deps.homeDir;
         this.workflowRegistry = deps.workflowRegistry;
@@ -175,18 +178,60 @@ export class WorkflowEngine {
     }
     /**
      * Allows a developer to inject mid-run guidance/feedback while a workflow executes.
+     * When a single non-parallel agent stage is actively running and the runtime supports
+     * immediate steering, delivers the prompt live in the current turn; otherwise queues it
+     * for the next stage/attempt without duplicating or losing messages.
      */
-    intervene(message) {
+    async intervene(message) {
         const trimmed = message.trim();
         if (!trimmed)
-            return;
+            return undefined;
+        const target = this.activeAgentRunCount === 1 &&
+            this.activeParallelCount === 0 &&
+            this.activeSteeringTarget &&
+            typeof this.runtime.steer === "function"
+            ? this.activeSteeringTarget
+            : undefined;
+        if (target) {
+            // Serializa os envios e registra o fallback antes de preparar a próxima etapa.
+            const delivery = (target.tail ?? Promise.resolve()).then(async () => {
+                let delivered = false;
+                if (this.activeSteeringTarget === target) {
+                    const closed = new Promise((resolve) => { target.cancel = () => resolve(false); });
+                    try {
+                        delivered = await Promise.race([closed, this.runtime.steer(target.key, trimmed)]);
+                    }
+                    catch {
+                        // Um envio rejeitado permanece disponível para a próxima etapa.
+                    }
+                    finally {
+                        target.cancel = undefined;
+                    }
+                }
+                if (!delivered)
+                    this.pendingInterventions.push(trimmed);
+                const result = delivered ? "immediate" : "queued";
+                this.emit({
+                    type: "human.intervention",
+                    timestamp: new Date().toISOString(),
+                    stageId: target.stageId,
+                    message: trimmed,
+                    delivery: result,
+                });
+                return result;
+            });
+            target.tail = delivery.then(() => { }, () => { });
+            return delivery;
+        }
         this.pendingInterventions.push(trimmed);
         this.emit({
             type: "human.intervention",
             timestamp: new Date().toISOString(),
             stageId: this.activeStageId,
             message: trimmed,
+            delivery: "queued",
         });
+        return "queued";
     }
     emit(event) {
         this.activeRecorder?.onEvent(event);
@@ -218,6 +263,9 @@ export class WorkflowEngine {
         finally {
             this.activeRecorder = undefined;
             this.pendingInterventions.length = 0;
+            this.activeAgentRunCount = 0;
+            this.activeParallelCount = 0;
+            this.activeSteeringTarget = undefined;
             this.running = false;
         }
     }
@@ -304,6 +352,8 @@ export class WorkflowEngine {
                 throw new Error(`Conflito: --from-stage "${id}" não pode ser combinado com --skip-optional "${id}".`);
             }
         }
+        const previous = options.resumedFromRunId ? await this.sessionStore?.get(options.resumedFromRunId) : undefined;
+        const initialUsageKeys = options.initialUsageKeys ?? previous?.usageKeys;
         let startCursor = 0;
         if (options.fromStage !== undefined) {
             const targetIdx = stageIndexById.get(options.fromStage);
@@ -314,7 +364,6 @@ export class WorkflowEngine {
             const mandatory = workflow.stages.slice(0, targetIdx).filter(item => !item.gate_allow_skip &&
                 (!item.when_complexity?.length || item.when_complexity.includes(selection.complexity)));
             if (mandatory.length) {
-                const previous = options.resumedFromRunId ? await this.sessionStore?.get(options.resumedFromRunId) : undefined;
                 for (const item of mandatory) {
                     const prior = previous?.stages.find(s => s.id === item.id);
                     if (previous?.workflowId !== workflow.id || previous.complexity !== selection.complexity ||
@@ -373,6 +422,26 @@ export class WorkflowEngine {
         }, 0);
         const forEachBudgetExtra = extraBudget(workflow, workflowEntry);
         const defaultMaxTotalSteps = forEachBudgetExtra > 0 ? Math.min(200, 20 + forEachBudgetExtra) : 20;
+        const resolvedMaxAiCredits = options.maxAiCredits ?? workflow.budget?.max_ai_credits ?? previous?.budget?.maxAiCredits;
+        const resolvedMaxCalls = options.maxCalls ?? workflow.budget?.max_calls ?? previous?.budget?.maxCalls;
+        if (resolvedMaxAiCredits !== undefined &&
+            (!Number.isFinite(resolvedMaxAiCredits) || resolvedMaxAiCredits <= 0)) {
+            throw new Error("maxAiCredits deve ser um número positivo.");
+        }
+        if (resolvedMaxCalls !== undefined &&
+            (!Number.isSafeInteger(resolvedMaxCalls) || resolvedMaxCalls <= 0)) {
+            throw new Error("maxCalls deve ser um número inteiro positivo.");
+        }
+        const resolvedBudget = resolvedMaxAiCredits !== undefined || resolvedMaxCalls !== undefined
+            ? {
+                ...(previous ? { previousUsage: budgetUsage(previous.usage, previous.budget) } : {}),
+                ...(resolvedMaxAiCredits !== undefined ? { maxAiCredits: resolvedMaxAiCredits } : {}),
+                ...(resolvedMaxCalls !== undefined ? { maxCalls: resolvedMaxCalls } : {}),
+            }
+            : undefined;
+        if (resolvedBudget) {
+            state.budget = resolvedBudget;
+        }
         const sandboxCtx = await this.sandbox.prepare(options.workingDirectory);
         let preparing = true;
         const shared = {
@@ -388,10 +457,11 @@ export class WorkflowEngine {
                     : () => {
                         throw new Error("A etapa exige aprovação humana. Informe approvalHandler ou autoApprove: true.");
                     }),
-            seenUsageIds: new Set(options.initialUsageKeys),
+            seenUsageIds: new Set(initialUsageKeys),
             forEachCheckpoints: new Map(Object.entries(options.initialForEachCheckpoints ?? {}).map(([k, v]) => [k, structuredClone(v)])),
             reusableSessions: new Map(Object.entries(options.initialReusableSessions ?? {}).map(([k, v]) => [k, structuredClone(v)])),
             rootState: state,
+            budget: resolvedBudget,
             runtimeStarted: false,
             maxTotalSteps: options.maxTotalSteps ?? defaultMaxTotalSteps,
             totalStepsExecuted: 0,
@@ -490,7 +560,7 @@ export class WorkflowEngine {
                 timestamp: startedAt,
                 runId,
                 ...(options.resumedFromRunId ? { resumedFromRunId: options.resumedFromRunId } : {}),
-                usageKeys: options.initialUsageKeys,
+                usageKeys: initialUsageKeys,
                 userInputs: state.userInputs?.slice(),
                 ...(state.forEachCheckpoints ? { forEachCheckpoints: structuredClone(state.forEachCheckpoints) } : {}),
                 ...(state.reusableSessions ? { reusableSessions: structuredClone(state.reusableSessions) } : {}),
@@ -502,6 +572,7 @@ export class WorkflowEngine {
                 workflowName: workflow.name,
                 complexity: selection.complexity,
                 task: enrichedTask,
+                ...(resolvedBudget ? { budget: resolvedBudget } : {}),
                 ...(state.projectContextSources ? { projectContextSources: state.projectContextSources } : {}),
                 stages: workflow.stages.map((s) => ({
                     id: s.id,
@@ -943,6 +1014,46 @@ export class WorkflowEngine {
                     lastStageError = `Limite global de etapas (${shared.maxTotalSteps}) excedido durante o workflow "${workflow.id}".`;
                     break;
                 }
+                if (stage.kind !== "script") {
+                    const budgetErr = checkBudgetExceeded(shared);
+                    if (budgetErr) {
+                        terminalFailure = true;
+                        frameStatus = "failed";
+                        stageStatuses[stage.id] = "failed";
+                        lastStageError = budgetErr;
+                        const attemptNum = (stageAttempts.get(stage.id) ?? 0) + 1;
+                        const failCallPath = isRoot ? undefined : `${frame.callPathPrefix}/${stage.id}#${attemptNum}`;
+                        const failScope = isRoot
+                            ? {}
+                            : {
+                                callPath: failCallPath,
+                                rootStageId: frame.rootStageId,
+                                parentStageKey: frame.parentStageKey,
+                            };
+                        const budgetResult = {
+                            stageId: stage.id,
+                            stageKind: stage.kind,
+                            agentId: stage.agent ?? stage.workflow ?? stage.kind,
+                            ...failScope,
+                            status: "failed",
+                            output: "",
+                            attempt: attemptNum,
+                            loadedAgents: [],
+                            loadedSkills: [],
+                            invokedSkills: [],
+                            durationMs: 0,
+                            error: budgetErr,
+                        };
+                        stageResults.push(budgetResult);
+                        this.emit({
+                            type: "stage.completed",
+                            timestamp: new Date().toISOString(),
+                            ...failScope,
+                            result: budgetResult,
+                        });
+                        break;
+                    }
+                }
                 shared.totalStepsExecuted += 1;
                 if (frame.itemBudget)
                     frame.itemBudget.remaining--;
@@ -1354,6 +1465,13 @@ export class WorkflowEngine {
                                     if (completedById.has(item.id)) {
                                         reusedCount += 1;
                                         continue;
+                                    }
+                                    const itemLimit = checkBudgetExceeded(shared);
+                                    if (itemLimit) {
+                                        terminalFailure = true;
+                                        failedItemId = item.id;
+                                        failedItemError = itemLimit;
+                                        break;
                                     }
                                     const completedSoFar = orderedItems
                                         .slice(0, idx)
@@ -1768,9 +1886,15 @@ export class WorkflowEngine {
                     options.signal?.addEventListener("abort", forwardParentAbort, { once: true });
                     const concurrency = Math.min(stage.concurrency ?? 2, stage.branches.length);
                     const branchOutcomes = new Array(stage.branches.length);
+                    let parallelBudgetExceeded = false;
                     let nextIndex = 0;
+                    let reservedCalls = 0;
                     const runBranchWorker = async () => {
                         while (true) {
+                            // Cada ramo em preparação reserva uma chamada até terminar.
+                            if (reservedCalls && shared.budget?.maxCalls !== undefined &&
+                                budgetUsage(rootState.usage, shared.budget).calls + reservedCalls >= shared.budget.maxCalls)
+                                return;
                             const idx = nextIndex++;
                             if (idx >= stage.branches.length)
                                 return;
@@ -1794,6 +1918,22 @@ export class WorkflowEngine {
                                     invokedSkills: [],
                                     error: "Cancelado após falha ou aborto em branch irmão.",
                                 };
+                                continue;
+                            }
+                            const budgetErr = checkBudgetExceeded(shared);
+                            if (budgetErr) {
+                                parallelBudgetExceeded = true;
+                                branchOutcomes[idx] = {
+                                    id: branch.id,
+                                    agentId: branch.agent,
+                                    status: "failed",
+                                    deliveredInputs: [],
+                                    output: "",
+                                    outputKey: branchOut.key,
+                                    invokedSkills: [],
+                                    error: budgetErr,
+                                };
+                                groupController.abort(new Error(budgetErr));
                                 continue;
                             }
                             const localLimit = frame.itemBudget && frame.itemBudget.remaining <= 0;
@@ -1830,6 +1970,7 @@ export class WorkflowEngine {
                             }
                             let branchDelivered = [];
                             const promptKeys = collectDeliveredInputKeys(branch.prompt_template, branch.inputs, branchArtifacts, branchArtifactRecords);
+                            reservedCalls++;
                             try {
                                 const branchLoaded = (resource) => {
                                     const scoped = { ...resource, stageId: branch.id, ...branchScope };
@@ -1902,40 +2043,55 @@ export class WorkflowEngine {
                                     interventions: [],
                                 });
                                 groupController.signal.throwIfAborted();
+                                const lateLimit = checkBudgetExceeded(shared);
+                                if (lateLimit) {
+                                    parallelBudgetExceeded = true;
+                                    throw new Error(lateLimit);
+                                }
                                 branchDelivered = promptKeys;
-                                const branchRes = await this.runtime.executeStage({
-                                    signal: groupController.signal,
-                                    workflowId: workflow.id,
-                                    stageId: branch.id,
-                                    attempt: 1,
-                                    callPath: branchCallPath,
-                                    rootWorkflowId: rootState.workflowId,
-                                    prompt: branchPrompt,
-                                    captureSections: branchOut.required_sections,
-                                    readOnlyStrict: true,
-                                    agent: { ...branchAgent, reasoning_effort: branchEffort },
-                                    subagents: [],
-                                    requiredSkills: branchRequiredSkills,
-                                    optionalSkillIds: branch.optional_skills,
-                                    skillProvider: branchSkillProvider,
-                                    projectContext: shared.projectContext,
-                                    scriptExecutor: this.scriptExecutor,
-                                    sandbox: sandboxCtx,
-                                    model: branchModel,
-                                    reasoningEffort: branchEffort,
-                                    emit: (event) => {
-                                        if (event.type === "usage.recorded") {
-                                            if (event.usageId) {
-                                                const key = JSON.stringify([event.sourceSessionId, event.usageId]);
-                                                if (seenUsageIds.has(key))
-                                                    return;
-                                                seenUsageIds.add(key);
+                                const branchMaxToolTurns = branch.max_tool_turns ?? branchAgent.max_tool_turns;
+                                this.activeAgentRunCount += 1;
+                                let branchRes;
+                                try {
+                                    branchRes = await this.runtime.executeStage({
+                                        signal: groupController.signal,
+                                        workflowId: workflow.id,
+                                        stageId: branch.id,
+                                        attempt: 1,
+                                        callPath: branchCallPath,
+                                        rootWorkflowId: rootState.workflowId,
+                                        prompt: branchPrompt,
+                                        captureSections: branchOut.required_sections,
+                                        readOnlyStrict: true,
+                                        ...(branchMaxToolTurns !== undefined ? { maxToolTurns: branchMaxToolTurns } : {}),
+                                        ...(options.infiniteSessions ? { infiniteSessions: options.infiniteSessions } : {}),
+                                        agent: { ...branchAgent, reasoning_effort: branchEffort },
+                                        subagents: [],
+                                        requiredSkills: branchRequiredSkills,
+                                        optionalSkillIds: branch.optional_skills,
+                                        skillProvider: branchSkillProvider,
+                                        projectContext: shared.projectContext,
+                                        scriptExecutor: this.scriptExecutor,
+                                        sandbox: sandboxCtx,
+                                        model: branchModel,
+                                        reasoningEffort: branchEffort,
+                                        emit: (event) => {
+                                            if (event.type === "usage.recorded") {
+                                                if (event.usageId) {
+                                                    const key = JSON.stringify([event.sourceSessionId, event.usageId]);
+                                                    if (seenUsageIds.has(key))
+                                                        return;
+                                                    seenUsageIds.add(key);
+                                                }
+                                                rootState.usage = accumulateUsage(rootState.usage ?? createEmptyUsageMetrics(), event);
                                             }
-                                            rootState.usage = accumulateUsage(rootState.usage ?? createEmptyUsageMetrics(), event);
-                                        }
-                                        this.emit({ ...event, ...branchScope });
-                                    },
-                                });
+                                            this.emit({ ...event, ...branchScope });
+                                        },
+                                    });
+                                }
+                                finally {
+                                    this.activeAgentRunCount = Math.max(0, this.activeAgentRunCount - 1);
+                                }
                                 let bStatus = groupController.signal.aborted && branchRes.status !== "passed"
                                     ? "aborted"
                                     : branchRes.status;
@@ -2022,8 +2178,12 @@ export class WorkflowEngine {
                                 });
                                 groupController.abort(err);
                             }
+                            finally {
+                                reservedCalls--;
+                            }
                         }
                     };
+                    this.activeParallelCount += 1;
                     try {
                         const settled = await Promise.allSettled(Array.from({ length: concurrency }, () => runBranchWorker().catch(error => {
                             groupController.abort(error);
@@ -2034,7 +2194,11 @@ export class WorkflowEngine {
                             throw rejected.reason;
                     }
                     finally {
+                        this.activeParallelCount = Math.max(0, this.activeParallelCount - 1);
                         options.signal?.removeEventListener("abort", forwardParentAbort);
+                    }
+                    if (parallelBudgetExceeded) {
+                        terminalFailure = true;
                     }
                     stageParallelBranches = branchOutcomes.map((b) => ({
                         id: b.id,
@@ -2350,6 +2514,7 @@ export class WorkflowEngine {
                                 };
                             }
                             : undefined;
+                        const effectiveMaxToolTurns = stage.max_tool_turns ?? primaryAgent.max_tool_turns;
                         let resumeSessionId;
                         if (stage.reuse_session) {
                             reusableSessionKey = checkpointKey;
@@ -2361,6 +2526,7 @@ export class WorkflowEngine {
                                 item: frame.itemBudget?.fingerprint,
                                 model: effectiveModel ?? null,
                                 reasoningEffort: reasoningEffort ?? null,
+                                maxToolTurns: effectiveMaxToolTurns ?? null,
                                 agent: primaryAgent,
                                 subagents: loadedSubagents,
                                 requiredSkills,
@@ -2376,46 +2542,66 @@ export class WorkflowEngine {
                             }
                         }
                         options.signal?.throwIfAborted();
-                        runtimeResponse = await this.runtime.executeStage({
-                            signal: options.signal,
-                            workflowId: workflow.id,
-                            stageId: stage.id,
-                            attempt,
-                            callPath: stageCallPath,
-                            rootWorkflowId: rootState.workflowId,
-                            prompt,
-                            captureSections: stage.outputs.find((out) => out.mode === "capture")?.required_sections,
-                            verdictSpec: stageVerdictSpec,
-                            askUser: stage.ask_user || undefined,
-                            onUserInputRequest,
-                            resumeSessionId,
-                            agent: { ...primaryAgent, reasoning_effort: reasoningEffort },
-                            subagents: loadedSubagents,
-                            requiredSkills,
-                            optionalSkillIds: stage.optional_skills,
-                            skillProvider,
-                            customTools: loadedCustomTools.length > 0 ? loadedCustomTools : undefined,
-                            customToolScriptRoots: Object.keys(customToolScriptRoots).length > 0 ? customToolScriptRoots : undefined,
-                            mcpServers: Object.keys(loadedMcpServers).length > 0 ? loadedMcpServers : undefined,
-                            projectContext: shared.projectContext,
-                            scriptExecutor: this.scriptExecutor,
-                            sandbox: sandboxCtx,
-                            model: effectiveModel,
-                            reasoningEffort,
-                            emit: (event) => {
-                                if (event.type === "usage.recorded") {
-                                    if (event.usageId) {
-                                        const key = JSON.stringify([event.sourceSessionId, event.usageId]);
-                                        if (seenUsageIds.has(key))
-                                            return;
-                                        seenUsageIds.add(key);
+                        const steeringKey = `${shared.runId}:${stageCallPath ?? `${stage.id}#${attempt}`}:${randomUUID().slice(0, 8)}`;
+                        this.activeAgentRunCount += 1;
+                        this.activeSteeringTarget =
+                            this.activeParallelCount === 0 && this.activeAgentRunCount === 1
+                                ? { key: steeringKey, stageId: stage.id }
+                                : undefined;
+                        try {
+                            runtimeResponse = await this.runtime.executeStage({
+                                signal: options.signal,
+                                workflowId: workflow.id,
+                                stageId: stage.id,
+                                attempt,
+                                callPath: stageCallPath,
+                                rootWorkflowId: rootState.workflowId,
+                                prompt,
+                                captureSections: stage.outputs.find((out) => out.mode === "capture")?.required_sections,
+                                verdictSpec: stageVerdictSpec,
+                                askUser: stage.ask_user || undefined,
+                                onUserInputRequest,
+                                steeringKey,
+                                ...(effectiveMaxToolTurns !== undefined ? { maxToolTurns: effectiveMaxToolTurns } : {}),
+                                ...(options.infiniteSessions ? { infiniteSessions: options.infiniteSessions } : {}),
+                                resumeSessionId,
+                                agent: { ...primaryAgent, reasoning_effort: reasoningEffort },
+                                subagents: loadedSubagents,
+                                requiredSkills,
+                                optionalSkillIds: stage.optional_skills,
+                                skillProvider,
+                                customTools: loadedCustomTools.length > 0 ? loadedCustomTools : undefined,
+                                customToolScriptRoots: Object.keys(customToolScriptRoots).length > 0 ? customToolScriptRoots : undefined,
+                                mcpServers: Object.keys(loadedMcpServers).length > 0 ? loadedMcpServers : undefined,
+                                projectContext: shared.projectContext,
+                                scriptExecutor: this.scriptExecutor,
+                                sandbox: sandboxCtx,
+                                model: effectiveModel,
+                                reasoningEffort,
+                                emit: (event) => {
+                                    if (event.type === "usage.recorded") {
+                                        if (event.usageId) {
+                                            const key = JSON.stringify([event.sourceSessionId, event.usageId]);
+                                            if (seenUsageIds.has(key))
+                                                return;
+                                            seenUsageIds.add(key);
+                                        }
+                                        rootState.usage = accumulateUsage(rootState.usage ?? createEmptyUsageMetrics(), event);
                                     }
-                                    rootState.usage = accumulateUsage(rootState.usage ?? createEmptyUsageMetrics(), event);
-                                }
-                                const scoped = isRoot ? event : { ...event, ...stageScope };
-                                this.emit(scoped);
-                            },
-                        });
+                                    const scoped = isRoot ? event : { ...event, ...stageScope };
+                                    this.emit(scoped);
+                                },
+                            });
+                        }
+                        finally {
+                            if (this.activeSteeringTarget?.key === steeringKey) {
+                                const target = this.activeSteeringTarget;
+                                this.activeSteeringTarget = undefined;
+                                target.cancel?.();
+                                await target.tail;
+                            }
+                            this.activeAgentRunCount = Math.max(0, this.activeAgentRunCount - 1);
+                        }
                         if (runtimeResponse.userInputs?.length && stageUserInputs.length === 0) {
                             for (const rec of runtimeResponse.userInputs) {
                                 stageUserInputs.push(rec);
@@ -2904,6 +3090,14 @@ export class WorkflowEngine {
                             }
                         }
                         if (decision.action === "revise") {
+                            const limit = checkBudgetExceeded(shared);
+                            if (limit) {
+                                terminalFailure = true;
+                                frameStatus = "failed";
+                                stageStatuses[stage.id] = "failed";
+                                stageResult.status = "failed";
+                                lastStageError = stageResult.error = limit;
+                            }
                             stageResults.push(stageResult);
                             this.emit({
                                 type: "stage.completed",
@@ -2911,6 +3105,8 @@ export class WorkflowEngine {
                                 ...stageScope,
                                 result: stageResult,
                             });
+                            if (limit)
+                                break;
                             const targetId = stage.on_reject ?? stage.id;
                             const targetIdx = stageIndexById.get(targetId) ?? cursor;
                             feedbackByStage.set(targetId, decision.feedback?.trim() || "O desenvolvedor solicitou ajustes.");
@@ -2934,6 +3130,11 @@ export class WorkflowEngine {
                 }
                 // Handle failure transitions (on_fail jump or retry)
                 if (effectiveStatus === "failed") {
+                    const limit = checkBudgetExceeded(shared);
+                    if (limit && !terminalFailure) {
+                        terminalFailure = true;
+                        effectiveError = stageResult.error = [effectiveError, limit].filter(Boolean).join(" · ");
+                    }
                     // Legacy agent stages without declarative outputs still expose their output on failure
                     if (!terminalFailure && !stage.on && !resolvedOutputs.length && stage.kind === "agent" && runtimeResponse.status === "failed" && pendingPublish.length === 1) {
                         const legacy = pendingPublish[0];
@@ -3097,10 +3298,13 @@ export class WorkflowEngine {
                         const budgetExhausted = shared.totalStepsExecuted >= shared.maxTotalSteps;
                         const target = targetIdx === undefined ? undefined : workflow.stages[targetIdx];
                         const exhausted = target && (stageAttempts.get(target.id) ?? 0) >= target.max_attempts;
-                        if (targetIdx === undefined || budgetExhausted || exhausted || (targetIdx <= cursor && attempt >= stage.max_attempts)) {
-                            const limitMsg = targetIdx === undefined
+                        const limit = checkBudgetExceeded(shared);
+                        if (limit)
+                            terminalFailure = true;
+                        if (limit || targetIdx === undefined || budgetExhausted || exhausted || (targetIdx <= cursor && attempt >= stage.max_attempts)) {
+                            const limitMsg = limit ?? (targetIdx === undefined
                                 ? `Destino de veredito desconhecido "${resolvedVerdictTarget}" na etapa "${stage.id}".`
-                                : `A etapa "${stage.id}" atingiu o limite de tentativas/passos ao redirecionar o veredito "${resolvedVerdict}" para "${resolvedVerdictTarget}".`;
+                                : `A etapa "${stage.id}" atingiu o limite de tentativas/passos ao redirecionar o veredito "${resolvedVerdict}" para "${resolvedVerdictTarget}".`);
                             stageStatuses[stage.id] = "failed";
                             stageResult.status = "failed";
                             stageResult.error = limitMsg;
@@ -3180,6 +3384,21 @@ export class WorkflowEngine {
             artifactRecords,
         };
     }
+}
+function checkBudgetExceeded(shared) {
+    const budget = shared.budget;
+    if (!budget || !shared.rootState.usage)
+        return undefined;
+    const usage = budgetUsage(shared.rootState.usage, budget);
+    // Evita liberar outra chamada quando a soma decimal fica um ulp abaixo do teto.
+    if (budget.maxAiCredits !== undefined &&
+        budget.maxAiCredits - usage.aiCredits <= Number.EPSILON * budget.maxAiCredits) {
+        return `Orçamento excedido: ${formatPtBrNumber(usage.aiCredits, 3)} AI credits gastos >= limite de ${formatPtBrNumber(budget.maxAiCredits, 3)} AI credits.`;
+    }
+    if (budget.maxCalls !== undefined && usage.calls >= budget.maxCalls) {
+        return `Orçamento excedido: ${usage.calls} ${usage.calls === 1 ? "chamada realizada" : "chamadas realizadas"} >= limite de ${budget.maxCalls} ${budget.maxCalls === 1 ? "chamada" : "chamadas"}.`;
+    }
+    return undefined;
 }
 async function waitForApproval(handler, request, signal) {
     if (!signal)

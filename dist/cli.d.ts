@@ -28,6 +28,8 @@ export interface ParsedCliArgs {
     fromStage?: string;
     includeOptionalStages?: string[];
     skipOptionalStages?: string[];
+    maxAiCredits?: number;
+    maxCalls?: number;
     noProjectContext?: boolean;
     checkNetwork?: boolean;
     recordPath?: string;

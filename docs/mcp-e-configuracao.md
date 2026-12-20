@@ -58,6 +58,33 @@ A configuração local substitui apenas os campos presentes. A lista `files` loc
 
 Revise as instruções antes de executar agentes em um projeto desconhecido. Para desativar a inclusão em `run`, `tui` ou `resume`, use `--no-project-context`.
 
+### Orçamento de Execução (`[budget]`)
+Você pode definir um teto agregado de AI credits ou chamadas LLM em `config.toml` (global ou do projeto), em `workflow.toml` ou diretamente na CLI (`--max-credits <num>` e `--max-calls <int>` em `run`, `tui` e `resume`):
+
+```toml
+[budget]
+max_ai_credits = 2.5
+max_calls = 12
+```
+
+- **Ordem de precedência:** flag da CLI (`--max-credits` / `--max-calls`) > `config.toml` (projeto > global) > `[budget]` no `workflow.toml`.
+- Antes de iniciar qualquer nova etapa `agent` (incluindo retries, saltos, itens de `for_each`, sub-workflows filhos e branches de `parallel`), o motor verifica o consumo acumulado deduplicado da execução. Ao atingir ou ultrapassar o limite, a execução encerra de forma limpa e terminal (`failed`, sem disparar retry nem `on_fail`).
+- A retomada com `devx resume` inclui o consumo das sessões anteriores no orçamento. Cada limite segue a precedência acima e, se ausente nas três fontes, mantém o valor salvo. Para continuar após esgotar o orçamento, informe um teto maior. As estatísticas do histórico contam o consumo de cada sessão uma vez.
+- Em `parallel`, cada ramo em preparação reserva uma chamada até terminar.
+- **Nota sobre contabilização:** os créditos e chamadas são reportados ao fim de cada turno/chamada do provedor; portanto, em execução paralela ou durante um turno já em andamento pode haver um pequeno excedente antes de bloquear a próxima etapa.
+
+### Compactação e Sessões Infinitas (`[context]`)
+Por padrão, o Copilot SDK mantém sessões infinitas com compactação automática ativa. Só configure `[context]` em `config.toml` quando quiser ajustar esse comportamento (quando omitido, o `devx` preserva o padrão do SDK):
+
+```toml
+[context]
+infinite_sessions = true
+compaction_threshold = 0.80           # 0.50 a 0.95 (compactação em segundo plano)
+buffer_exhaustion_threshold = 0.95    # 0.50 a 0.99 (bloqueio até concluir compactação)
+```
+
+Quando definidos, `compaction_threshold` e `buffer_exhaustion_threshold` devem estar em ordem estritamente crescente, inclusive após combinar as configurações global e do projeto.
+
 ### Diagnóstico
 
 Execute `devx doctor [--workflow <id>] [--mock] [--check-network] [--json]`. Sem filtro, o diagnóstico inclui todos os servidores configurados. Com filtro, considera os servidores usados pelo workflow e suas dependências. O código de saída é 1 se houver erros e 0 se houver apenas avisos ou todas as verificações passarem.

@@ -69,6 +69,8 @@ export interface ScriptedStageBehavior {
     outputTokens?: number;
     /** Quando definido, simula falha ao tentar retomar sessão anterior (dispara fallback para sessão nova). */
     failResume?: string;
+    /** Callback opcional acionado quando steering imediato chega durante esta etapa no mock. */
+    onSteer?: (prompt: string) => void;
 }
 export type StageScriptHandler = ScriptedStageBehavior | ((request: StageRunRequest) => ScriptedStageBehavior | Promise<ScriptedStageBehavior>);
 export interface MockAgentRuntimeOptions {
@@ -83,12 +85,20 @@ export declare class MockAgentRuntime implements AgentRuntime {
     readonly name = "mock-deterministic";
     readonly scriptMode = "mock";
     readonly calls: StageRunRequest[];
+    readonly receivedSteerings: Array<{
+        targetKey: string;
+        prompt: string;
+        stageId: string;
+        attempt: number;
+    }>;
     private readonly scripts;
     private readonly defaultDelayMs;
     private readonly models;
     private readonly mockSessions;
+    private readonly activeStages;
     private sessionCounter;
     constructor(options?: MockAgentRuntimeOptions);
     listModels(): Promise<RuntimeModelInfo[]>;
+    steer(targetKey: string, prompt: string): Promise<boolean>;
     executeStage(request: StageRunRequest): Promise<StageRunResponse>;
 }

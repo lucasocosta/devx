@@ -41,6 +41,7 @@ export declare class RecordReplayRuntime implements AgentRuntime {
     constructor(options: RecordReplayRuntimeOptions);
     start(): Promise<void>;
     listModels(): Promise<RuntimeModelInfo[]>;
+    steer(targetKey: string, prompt: string): Promise<boolean>;
     executeStage(request: StageRunRequest): Promise<StageRunResponse>;
     stop(): Promise<void>;
 }
