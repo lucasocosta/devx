@@ -33,7 +33,7 @@ Para instalar uma versão específica, atualizar ou remover:
 
 ```bash
 # Fixar uma versão específica:
-npm install -g https://github.com/lucasocosta/devx/releases/download/v0.14.0/devx.tgz
+npm install -g https://github.com/lucasocosta/devx/releases/download/v1.0.0/devx.tgz
 
 # Atualizar para a versão mais recente:
 npm install -g https://github.com/lucasocosta/devx/releases/latest/download/devx.tgz
@@ -307,4 +307,4 @@ npm run test:live # Camada 4 opcional com teste real no Copilot SDK 2.0
 
 ## Estabilidade e licença
 
-A preparação da v1.0.0 estabelece estabilidade para a CLI e os contratos TOML documentados. `--sandbox`, `--track-changes` e `rewind` permanecem experimentais, sujeitos ao suporte do Copilot SDK/CLI. Veja o contrato completo e os marcos por versão no [CHANGELOG](CHANGELOG.md). O projeto é distribuído sob a [licença MIT](LICENSE).
+A v1.0.0 estabelece estabilidade para a CLI e os contratos TOML documentados. `--sandbox`, `--track-changes` e `rewind` permanecem experimentais, sujeitos ao suporte do Copilot SDK/CLI. Veja o contrato completo e os marcos por versão no [CHANGELOG](CHANGELOG.md). O projeto é distribuído sob a [licença MIT](LICENSE).

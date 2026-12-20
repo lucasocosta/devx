@@ -2,9 +2,8 @@
 
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
-Os marcos abaixo correspondem ao histórico Git do projeto; a versão do pacote permanece em 0.14.0 até a publicação.
 
-## [Unreleased]
+## [1.0.0] - 2026-12-20
 
 ### Adicionado
 
@@ -14,6 +13,7 @@ Os marcos abaixo correspondem ao histórico Git do projeto; a versão do pacote 
 ### Corrigido
 
 - `reuse_session = true` preserva o handle da sessão limpa após uma revisão humana sem reversão no gate, permitindo entregar o feedback na sessão retomada.
+- No Windows, a retomada de sessões reconhece caminhos equivalentes e a instalação de workflows via Git usa uma configuração global isolada.
 - Fixtures de testes com permissões POSIX, links simbólicos e URLs Git ajustados para execução multiplataforma.
 
 ### Contrato de estabilidade da v1.0.0
