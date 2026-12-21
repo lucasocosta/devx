@@ -3,6 +3,13 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [1.0.4] - Em preparação
+
+- O motor lista todas as seções obrigatórias de saída mesmo quando os títulos aparecem em documentos de entrada.
+- Quando falta uma seção obrigatória ou o hook de testes rejeita o formato do status, o agente pode corrigir a resposta uma vez dentro do limite da etapa. Se o formato continuar inválido, a execução para.
+- Superpowers 2.0.2, BMAD 2.0.1 e Spec Kit 2.0.1 distinguem pendências históricas resolvidas de lacunas atuais. O veredito `reverificar` devolve uma lacuna de evidência ao tester. Atualize os workflows instalados separadamente.
+- As avaliações offline dos três fluxos integram a CI. As rodadas com GPT-6 Luna são opcionais.
+
 ## [1.0.3] - 2026-12-21
 
 ### Corrigido

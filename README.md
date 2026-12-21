@@ -310,6 +310,19 @@ npm run typecheck # Verificação estrita de TypeScript
 npm run test:live # Camada 4 opcional com teste real no Copilot SDK 2.0
 ```
 
+### Atualizar os fluxos instalados
+
+Após atualizar o devx, use `devx workflow list` para conferir a origem e a versão. Para instalações do repositório oficial que acompanham a branch principal, execute apenas os comandos dos fluxos instalados.
+
+```bash
+devx workflow update superpowers-devx
+devx workflow update entrega-adaptativa
+devx workflow update spec-kit-devx
+devx workflow list
+```
+
+A rota de reverificação está disponível a partir de Superpowers 2.0.2, BMAD 2.0.1 e Spec Kit 2.0.1. Origens fixadas em tags ou commits antigos precisam apontar para uma revisão que inclua essas versões. Para instalações locais, atualize a pasta de origem antes do comando.
+
 ### Evals de Superpowers, BMAD e Spec Kit
 
 Na raiz do repositório, com Node.js 22 e Git instalados, execute `npm run build` antes de avaliar mudanças no motor.
@@ -334,6 +347,8 @@ Cada caso cria um repositório Git temporário com um perfil fictício, adia a v
 | `defeito` | Tester identifica a ausência de `description` | implementar |
 | `hook` (offline) | Relatório sem status corrigido pelo tester na segunda tentativa | entregar ou concluir |
 | `formato-invalido` (offline) | Segunda resposta sem status | parar |
+| `secao` (offline) | Reviewer completa uma seção ausente no próprio parecer | entregar ou concluir |
+| `evidencia` (offline) | O parecer chega ao tester e a nova revisão aprova | entregar ou concluir |
 | `fix` (offline) | Reviewer emite `fix`, `patch` ou `remediar` sem gate | implementar |
 | `gate` (offline) | O gate recebe `revise` após `decidir`, `intent_gap` ou `escalonar` | implementar |
 

@@ -36,6 +36,6 @@ progresso, peça decisão sobre arquitetura; não siga aplicando remendos.
 Na devolução por gate, trate feedback como portador dos achados explicitamente
 fornecidos pelo humano; review pode não estar publicado ou ainda conter uma versão anterior.
 Confira criticidade pelo impacto real, não só pela literalidade da especificação.
-Corrija bloqueantes com regressões; registre justificativas técnicas e pendências
+Preserve os relatórios do tester e os documentos aprovados. Corrija bloqueantes com regressões; registre justificativas técnicas e pendências
 menores. Execute suíte completa, build/lint/tipos aplicáveis e compare resultados
 esperados. Relate inclusive falhas preexistentes; não alegue sucesso sem evidências.

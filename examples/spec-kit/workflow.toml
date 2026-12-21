@@ -1,7 +1,7 @@
 id = "spec-kit-devx"
 name = "Spec Kit: desenvolvimento por especificação"
 description = "Especifica com entrevista interativa, clarifica, planeja e audita por veredito, decompõe, implementa com reuso de sessão, verifica e converge."
-version = "2.0.0"
+version = "2.0.1"
 
 [artifacts]
 dir = ".devx/specs/{{run_slug}}"
@@ -451,7 +451,10 @@ agent = "reviewer"
 skills = ["sdd-review"]
 prompt_template = """
 Confronte intenção (`spec`, `clarify`, `plan`, `tasks`), o diff pós-testes (`diff_evidencia`), o progresso da implementação e `test_report`. Não edite nada. Registre achados, métricas e, se houver lacunas reais, proponha SOMENTE delta de tarefas novas com IDs cumulativos após o maior T-ID já visto.
+Considere o plano como intenção aprovada e a implementação como registro do momento da alteração. Para cada critério, aceite evidência posterior do test_report atual que comprove o mesmo comportamento na versão em revisão, inclusive confirmação humana explícita. Uma pendência anterior assim resolvida não exige retrabalho. Registre a resolução na revisão. Não peça reescrita de registros históricos. Se houve mudança relevante ou falha ainda aberta, exija nova comprovação.
+tasks.md é o plano original. Verifique cada T-ID pelo progresso em implementation e pelo relatório atual. Uma caixa desmarcada sozinha não indica trabalho pendente. Só gere delta para lacunas reais da entrega.
 Encerre com uma linha isolada:
+- `VERDICT: reverificar` se faltar apenas evidência essencial. Indique o critério e a verificação necessária para o tester.
 - `VERDICT: convergido` somente sem lacunas e com testes comprovados;
 - `VERDICT: remediar` quando houver trabalho restante objetivo (os achados e o delta serão publicados e enviados ao implementador);
 - `VERDICT: escalonar` quando houver bloqueio ou desvio que exija decisão humana obrigatória no gate.
@@ -465,6 +468,7 @@ gate_message = "A convergência escalonou bloqueio que exige decisão humana obr
 on_reject = "implementation"
 
 [stages.on]
+reverificar = "verify"
 convergido = "next"
 remediar = "implementation"
 escalonar = "gate"

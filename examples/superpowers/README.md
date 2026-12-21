@@ -82,3 +82,5 @@ agentes ou scripts reais, nem comprova TDD ou qualidade de texto. Contratos dos
 hooks precisam de testes reais em projeto descartável; decisões e evidências
 continuam dependendo da execução real e revisão humana. Os relatórios de validação
 e feedback desta conversão são externos e não integram o pacote distribuível.
+
+Uma pendência histórica comprovadamente resolvida pelo relatório atual é registrada na revisão. Se faltar apenas evidência, `VERDICT: reverificar` encaminha o parecer para `verificar` e preserva a implementação. Falhas de código ou testes continuam voltando ao implementador.

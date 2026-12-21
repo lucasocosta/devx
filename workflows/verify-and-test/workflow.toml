@@ -25,7 +25,8 @@ Instruções obrigatórias de verificação:
 
 Termine com STATUS: FAIL se houver falha, cobertura relevante ausente ou verificação essencial bloqueada. Inclua diagnósticos reproduzíveis. Somente com todos os critérios e verificações essenciais comprovados, termine com STATUS: PASS.
 
-Se um critério depender de interação humana, use `ask_user` antes de concluir, conforme as instruções do tester. Registre a resposta como evidência humana apenas para o critério consultado. Em falha, inclua uma linha "MOTIVO: <causa concreta>" antes do STATUS final.
+Se receber um parecer de reverificação, confira a lacuna apontada e produza um relatório completo. Ao corrigir apenas o formato, preserve as evidências e respostas da tentativa imediatamente anterior sem repetir perguntas.
+Se um critério depender de interação humana, use `ask_user` antes de concluir, conforme as instruções do tester. Registre a resposta como evidência humana apenas para o critério consultado. Em falha, inclua uma linha "MOTIVO: <causa concreta>" antes do STATUS final. A última linha deve conter somente `STATUS: PASS` ou `STATUS: FAIL`, sem Markdown.
 """
 
 [[stages.inputs]]

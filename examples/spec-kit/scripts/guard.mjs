@@ -120,7 +120,7 @@ try {
   } else if (mode === "verdict") {
     const v = typeof data.verdict === "string" ? data.verdict.toLowerCase() : "";
     if (data.output !== undefined) assertVerdict(data.output, [v], "Convergência");
-    if (!["convergido", "remediar", "escalonar"].includes(v)) {
+    if (!["convergido", "reverificar", "remediar", "escalonar"].includes(v)) {
       throw new Error(`Convergência sem veredito válido (obtido: "${v || "ausente"}").`);
     }
   } else {

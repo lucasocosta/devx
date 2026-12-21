@@ -1,7 +1,7 @@
 id = "superpowers-devx"
 name = "Superpowers: desenvolvimento com evidências"
 description = "Desenho com entrevista interativa, plano verificável, TDD com reuso de sessão, diff quando houver Git, revisão por veredito e entrega preservada."
-version = "2.0.1"
+version = "2.0.2"
 
 [artifacts]
 dir = ".devx/specs/{{run_slug}}"
@@ -249,7 +249,9 @@ gate_message = "A revisão apontou dilema que exige decisão humana obrigatória
 prompt_template = """
 Tarefa: {{task}}
 Revise de forma independente o código e os testes em modo somente leitura. Leia `diff_evidencia`. Com Git, confira também o diff pós-testes. Com VCS: NO_VCS, revise diretamente os arquivos indicados na implementação, o plano e o relatório de testes. A ausência de Git, diff, inventário ou snapshots nesse modo não justifica fix ou decidir.
+Considere o plano como intenção aprovada e a implementação como registro do momento da alteração. Para cada critério, aceite evidência posterior do test_report atual que comprove o mesmo comportamento na versão em revisão, inclusive confirmação humana explícita. Uma pendência anterior assim resolvida não exige retrabalho. Registre a resolução na revisão. Não peça reescrita de registros históricos. Se houve mudança relevante ou falha ainda aberta, exija nova comprovação.
 Encerre com uma linha isolada:
+- `VERDICT: reverificar` se faltar apenas evidência essencial. Indique o critério e a verificação necessária para o tester.
 - `VERDICT: pass` apenas sem bloqueantes e com verificação comprovada;
 - `VERDICT: fix` quando houver bloqueantes objetivos de código/testes que o implementador deve corrigir;
 - `VERDICT: decidir` quando houver dilema de escopo/trade-off que exige aprovação humana obrigatória no gate.
@@ -258,6 +260,7 @@ Feedback anterior:
 """
 
 [stages.on]
+reverificar = "verificar"
 pass = "next"
 fix = "implementar"
 decidir = "gate"

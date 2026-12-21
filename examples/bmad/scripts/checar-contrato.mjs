@@ -59,7 +59,7 @@ try {
       throw new Error("test_report não comprova STATUS: PASS; corrija e verifique antes da entrega.");
     }
   } else if (mode === "review") {
-    const allowed = new Set(["pass", "patch", "bad_plan", "intent_gap", "defer"]);
+    const allowed = new Set(["pass", "reverificar", "patch", "bad_plan", "intent_gap", "defer"]);
     const verdict = typeof data.verdict === "string" ? data.verdict.toLowerCase() : "";
     const last = [...visible(data.output ?? "").matchAll(/^(?:\*\*|__)?VERDICT(?:\*\*|__)?[ \t]*:[ \t]*(?:\*\*|__)?([a-z0-9_-]+)(?:\*\*|__)?$/gim)].at(-1);
     if (!allowed.has(verdict) || (data.output !== undefined && last?.[1].toLowerCase() !== verdict)) {

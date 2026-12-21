@@ -38,7 +38,7 @@ const success = flow === "superpowers" ? "entregar" : "completed";
 const live = process.argv.includes("--live");
 const cases = live
   ? ["historico", "controle", "defeito", "referencia"]
-  : ["controle", "historico", "defeito", "referencia", "hook", "formato-invalido", "fix", "gate"];
+  : ["controle", "historico", "defeito", "referencia", "hook", "formato-invalido", "evidencia", "secao", "fix", "gate"];
 const selected = [...new Set(process.argv.slice(3).filter((arg) => arg !== "--live"))];
 if (selected.some((name) => !cases.includes(name))) throw Error("Cenários: " + cases.join(", "));
 const model = "gpt-6-luna";
@@ -63,6 +63,18 @@ function matchesScenario({ name, next, stages, scripts, answers, verdict }) {
     const attempts = scripts.filter((s) => s.args?.includes("tests"));
     if (attempts.length !== 2 || attempts[0].exitCode !== 1 || !/STATUS: PASS/.test(attempts[0].stderr)) return false;
     if (name === "formato-invalido") return next === "failed" && hook.exitCode === 1 && !review;
+  }
+  if (name === "evidencia" || name === "secao") {
+    const reviews = stages.filter((s) => s.stageId === reviewId);
+    if (reviews.length !== 2 || next !== success) return false;
+    if (name === "evidencia") {
+      if (
+        reviews[0].verdict !== "reverificar" ||
+        reviews[0].verdictTarget !== (flow === "spec-kit" ? "verify" : "verificar") ||
+        stages.filter((s) => s.stageId === "test" && s.status === "completed").length !== 2
+      )
+        return false;
+    } else if (reviews[0].status !== "failed" || !reviews[0].error?.includes("seções obrigatórias")) return false;
   }
   const diff = scripts.find((s) => s.args?.includes("diff"));
   if (hook?.exitCode !== 0 || diff?.exitCode !== 0 || review?.verdict !== verdict) return false;
@@ -209,12 +221,17 @@ async function evaluate(name) {
   };
   const verdict =
     name === "gate" ? configFlow.gate : name === "fix" ? configFlow.fix : flow === "spec-kit" ? "convergido" : "pass";
-  let reports = 0;
+  let reports = 0,
+    reviews = 0;
   const runtime = live
     ? new CopilotSdkRuntime({ stageTimeoutMs: 180000 })
     : new MockAgentRuntime({
         scripts: {
           test: async (req) => {
+            if (name === "evidencia" && ++reports === 2) {
+              if (!req.prompt.includes("Evidência ausente para SC-001")) throw Error("Tester não recebeu parecer");
+              return { output: "SC-001 comprovado na reverificação\nSTATUS: PASS" };
+            }
             if (name === "defeito") return { output: "MOTIVO: description ausente\nSTATUS: FAIL" };
             if (["hook", "formato-invalido"].includes(name)) {
               if (++reports === 1)
@@ -230,9 +247,19 @@ async function evaluate(name) {
           },
           "lente-cega": sections(["Nenhum", profile]),
           "lente-cobertura": sections(["T001", "Nenhuma"]),
-          [reviewId]: async (req) => ({
-            output: [...req.captureSections.map((h) => h + "\nAvaliação de rota"), "VERDICT: " + verdict].join("\n"),
-          }),
+          [reviewId]: async (req) => {
+            const first = ++reviews === 1;
+            if (name === "secao" && first) return { output: "Parecer incompleto\nVERDICT: " + verdict };
+            if (name === "secao" && !req.prompt.includes("Parecer incompleto")) throw Error("Correção sem parecer");
+            const missing = name === "evidencia" && first;
+            const reason = missing ? "Evidência ausente para SC-001" : "Avaliação de rota";
+            return {
+              output: [
+                ...req.captureSections.map((h) => h + "\n" + reason),
+                "VERDICT: " + (missing ? "reverificar" : verdict),
+              ].join("\n"),
+            };
+          },
         },
       });
   const scripts = [];

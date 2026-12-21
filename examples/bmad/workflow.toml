@@ -1,7 +1,7 @@
 id = "entrega-adaptativa"
 name = "Entrega Adaptativa"
 description = "Entrega uma story por execução com entrevista interativa, baseline fixa, reuso de sessão, lentes paralelas (revisor cego + cobertura) e triagem por causa; adaptação do BMAD-METHOD v7."
-version = "2.0.0"
+version = "2.0.1"
 
 [dependencies]
 verify-and-test = "builtin:verify-and-test"
@@ -324,7 +324,9 @@ gate_message = "A triagem detectou lacuna de intenção (intent_gap) ou dívida 
 prompt_template = """
 Tarefa: {{task}}
 Consolide os pareceres independentes (`parecer_cego` e `parecer_cobertura`), `plan`, `implementation` e `test_report`. Classifique cada achado em high/medium/low/false/maybe-false, agrupe por causa raiz e preserve instruções KEEP. Priorize intent_gap, bad_plan, patch e defer nessa ordem. Inclua no parecer as instruções KEEP e o progresso válido a preservar em qualquer retorno. Somente pendências preexistentes comprovadamente alheias podem ser propostas para `defer`.
+Considere o plano como intenção aprovada e a implementação como registro do momento da alteração. Para cada critério, aceite evidência posterior do test_report atual que comprove o mesmo comportamento na versão em revisão, inclusive confirmação humana explícita. Uma pendência anterior assim resolvida não exige retrabalho. Registre a resolução na revisão. Não peça reescrita de registros históricos. Se houve mudança relevante ou falha ainda aberta, exija nova comprovação.
 Encerre com uma linha isolada escolhendo exatamente um veredito:
+- `VERDICT: reverificar` se faltar apenas evidência essencial. Indique o critério e a verificação necessária para o tester.
 - `VERDICT: pass` — critérios e evidências satisfeitos, story marcada como built;
 - `VERDICT: patch` — correção objetiva de código/testes no implementador;
 - `VERDICT: bad_plan` — falha de planejamento/contrato que exige voltar ao plano;
@@ -335,6 +337,7 @@ Feedback desta tentativa:
 """
 
 [stages.on]
+reverificar = "verificar"
 pass = "next"
 patch = "implementar"
 bad_plan = "planejar"

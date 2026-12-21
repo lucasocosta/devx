@@ -78,3 +78,5 @@ As lentes paralelas não recebem anexos nem respostas anteriores. A lente cega r
 ### Evidência e limites
 
 O script compara o commit inicial com a árvore atual, mesmo sem novos commits. Inclui o efeito líquido de alterações preparadas e locais, lista arquivos não rastreados para leitura e sinaliza cortes por tamanho. Arquivos alterados antes da execução podem aparecer no diff. Confira a baseline para atribuir mudanças. O filtro por nome omite o conteúdo de `.devx/`, arquivos de ambiente e padrões sensíveis comuns. Nomes omitidos podem aparecer no inventário. Não há detecção de segredos embutidos em arquivos comuns. Sem Git ou com material truncado, registre a limitação e confira os arquivos necessários antes de aprovar. O mock simula scripts e hooks.
+
+Uma pendência histórica comprovadamente resolvida pelo relatório atual é registrada na revisão. Se faltar apenas evidência, `VERDICT: reverificar` encaminha o parecer para `verificar` e preserva a implementação. Falhas de código ou testes continuam voltando ao implementador.

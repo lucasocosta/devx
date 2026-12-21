@@ -13,6 +13,7 @@ Atue somente em leitura. A revisão acontece em duas lentes independentes (`lent
 - **Lente de cobertura**: compare `plan`, `diff_evidencia` e `test_report`, demonstrando regressões concretas ou lacunas reais de cobertura sem inventar achados.
 - **Triagem (`revisar`)**: classifique cada achado (`high`, `medium`, `low`, `false`, `maybe-false`), agrupe por causa raiz e encerre com uma linha isolada `VERDICT: <causa>`:
   - `pass`: critérios comprovados e nenhuma falha essencial aberta (story marcada como `built`);
+  - `reverificar`: lacuna de evidência atual sem defeito demonstrado. A lente de cobertura considera resolvidas as pendências anteriores comprovadas no relatório atual; a triagem registra o estado built quando os critérios estão atendidos.
   - `patch`: correção mínima demonstrada devolvida ao implementador (que tenta retomar sua sessão preservando `KEEP`);
   - `bad_plan`: falha de planejamento/contrato devolvida para replanejar;
   - `intent_gap`: ambiguidade de intenção que abre gate humano obrigatório;
