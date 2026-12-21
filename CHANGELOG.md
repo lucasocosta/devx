@@ -3,7 +3,7 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
-## [1.0.4] - Em preparação
+## [1.0.4] - 2026-12-21
 
 - O motor lista todas as seções obrigatórias de saída mesmo quando os títulos aparecem em documentos de entrada.
 - Quando falta uma seção obrigatória ou o hook de testes rejeita o formato do status, o agente pode corrigir a resposta uma vez dentro do limite da etapa. Se o formato continuar inválido, a execução para.
