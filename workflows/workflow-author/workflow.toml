@@ -87,6 +87,7 @@ id = "validate"
 title = "Validar Workflow"
 description = "Audita os arquivos gerados/alterados e executa validação real de schema, referências, doctor e execução simulada."
 agent = "tester"
+ask_user = true
 skills = ["devx-workflow-authoring"]
 gate = "none"
 max_attempts = 3
@@ -107,6 +108,8 @@ Instruções obrigatórias:
 5. Confira os privilégios de cada script, hook, ferramenta e servidor MCP, incluindo argumentos, variáveis, diretórios, escrita e rede. Registre a evidência de autorização e recusa em ambiente descartável quando aplicável. Para fluxos que dependam de --worktree, comprove checkpoints, reversão e retomada em Git descartável. Identifique o que foi simulado e o que foi executado de fato.
 
 Termine com STATUS: FAIL se houver erro de schema, referência quebrada, violação de segurança ou verificação essencial bloqueada/falhando (com diagnósticos reproduzíveis). Somente com todas as validações comprovadas, termine com STATUS: PASS.
+
+Se um critério depender de interação humana, use `ask_user` antes de concluir, conforme as instruções do tester. Registre a resposta como evidência humana apenas para o critério consultado. Em falha, inclua uma linha "MOTIVO: <causa concreta>" antes do STATUS final.
 """
 
 [[stages.inputs]]

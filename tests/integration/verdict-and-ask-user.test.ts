@@ -990,3 +990,69 @@ pass = "next"
   expect(next.calls[0]?.prompt).toContain("ACHADO importante");
   expect(result.resumedFromRunId).toBe(state.runId);
 });
+
+describe("validação humana no tester", () => {
+  const choices = ["Sim, validei e funciona", "Não, encontrei um problema", "Não consigo validar agora"];
+  const askUser = [{ question: "O agente está na lista e pode ser selecionado?", choices, allowFreeform: false }];
+  const approvalHandler = () => ({ action: "approve" as const });
+
+  it("adia sem reimplementar e retoma no tester mesmo com o piloto ligado", async () => {
+    const homeDir = await makeTempDir("manual-home-");
+    const workingDirectory = await makeTempDir("manual-work-");
+    const runtime = new MockAgentRuntime({ scripts: {
+      test: { askUser, output: "Evidência humana: {{ask_user_answers}}\nSTATUS: PASS" },
+    } });
+    const { engine, sessionStore } = createHarness({ homeDir, workingDirectory, runtime });
+    const options = { workingDirectory, task: "perfil", workflowId: "feature", approvalHandler,
+      isAutopilotEnabled: () => true };
+    const state = await engine.run({ ...options, userInputHandler: () => ({ answer: choices[2]!, wasFreeform: false }) });
+    expect(state.status).toBe("aborted");
+    expect(state.stopReason).toContain("Validação manual adiada");
+    expect(state.artifacts.test_report).toBeUndefined();
+    expect(runtime.calls.map(c => c.stageId)).toEqual(["plan", "implement", "test"]);
+    const saved = (await sessionStore.get(state.runId))!;
+    expect(saved.userInputs?.at(-1)?.answer).toBe(choices[2]);
+    const plan = await buildResumePlan(saved);
+    expect(plan.fromStage).toBe("test");
+    const done = await engine.run({ ...options, ...plan,
+      userInputHandler: () => ({ answer: choices[0]!, wasFreeform: false }) });
+    expect(done.status).toBe("completed");
+    expect(done.artifacts.test_report).toContain(choices[0]);
+    expect(runtime.calls.map(c => c.stageId)).toEqual(["plan", "implement", "test", "test", "review"]);
+  });
+
+  it("não libera uma reprovação manual mesmo se o agente responder PASS", async () => {
+    const homeDir = await makeTempDir("manual-home-");
+    const workingDirectory = await makeTempDir("manual-work-");
+    const runtime = new MockAgentRuntime({ scripts: { test: { askUser, output: "STATUS: PASS" } } });
+    const { engine } = createHarness({ homeDir, workingDirectory, runtime });
+    const result = await engine.run({ workingDirectory, task: "perfil", workflowId: "verify-and-test",
+      userInputHandler: () => ({ answer: choices[1]!, wasFreeform: false }) });
+    expect(result.status).toBe("failed");
+    expect(result.stopReason).toContain("reprovada");
+    expect(result.artifacts.test_report).toBeUndefined();
+  });
+
+  it("sem entrada não aprova nem volta à implementação", async () => {
+    const homeDir = await makeTempDir("manual-home-");
+    const workingDirectory = await makeTempDir("manual-work-");
+    const runtime = new MockAgentRuntime({ scripts: { test: { askUser, output: "STATUS: PASS" } } });
+    const { engine } = createHarness({ homeDir, workingDirectory, runtime });
+    const result = await engine.run({ workingDirectory, task: "perfil", workflowId: "feature", autoApprove: true });
+    expect(result.status).toBe("failed");
+    expect(result.stopReason).toContain("ask_user");
+    expect(runtime.calls.map(c => c.stageId)).toEqual(["plan", "implement", "test"]);
+  });
+
+  it("prioriza a causa concreta da falha no subworkflow", async () => {
+    const homeDir = await makeTempDir("manual-home-");
+    const workingDirectory = await makeTempDir("manual-work-");
+    const runtime = new MockAgentRuntime({ scripts: { test: {
+      output: "MOTIVO: perfil não aparece na lista\nSTATUS: FAIL", error: "STATUS: FAIL",
+    } } });
+    const { engine } = createHarness({ homeDir, workingDirectory, runtime });
+    const result = await engine.run({ workingDirectory, task: "perfil", workflowId: "feature", autoApprove: true });
+    expect(result.stopReason).toContain("perfil não aparece na lista");
+    expect(runtime.calls.filter(c => c.stageId === "implement")).toHaveLength(3);
+  });
+});

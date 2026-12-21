@@ -33,6 +33,7 @@ id = "test"
 title = "Verificar Correção"
 description = "Executa testes direcionados para validar a correção sem regressões."
 agent = "tester"
+ask_user = true
 skills = ["automated-testing"]
 artifact_key = "test_report"
 gate = "none"
@@ -46,6 +47,8 @@ Resumo da implementação:
 {{artifacts.implementation}}
 
 Inspecione a alteração e as asserções dos testes, execute as verificações da stack (testes/build/lint relevantes e checagem prática quando aplicável) e informe STATUS: PASS ou STATUS: FAIL com detalhes em português do Brasil (PT-BR).
+
+Se um critério depender de interação humana, use `ask_user` antes de concluir, conforme as instruções do tester. Registre a resposta como evidência humana apenas para o critério consultado. Em falha, inclua uma linha "MOTIVO: <causa concreta>" antes do STATUS final.
 """
 
 [[stages]]

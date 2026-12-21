@@ -489,6 +489,7 @@ export function describeSdkPermissionRequest(
 }
 
 export interface EvaluatePermissionInput {
+  protectedWrite?: boolean;
   redact?: (value: string) => string;
   policy: ResolvedPermissionPolicy;
   memory: PermissionSessionMemory;
@@ -630,6 +631,14 @@ export async function evaluatePermissionRequest(
     decision,
     ...(reason ? { reason } : {}),
   });
+
+  if (input.protectedWrite) {
+    const reason = "Artefato de outra etapa protegido contra escrita.";
+    const record = buildRecord("denied_by_rules", reason);
+    input.onDecisionRecorded?.(record);
+    return { approved: false, aborted: false, decision: record.decision,
+      sdkResult: { kind: "denied-by-rules", rules: [] }, record, reason };
+  }
 
   // 1. Verifica regras da política (incluindo Piloto automático dinâmico)
   const ruleCheck = isApprovedByPolicyRules(
@@ -773,6 +782,7 @@ export async function evaluatePermissionRequest(
 }
 
 export function createSdkPermissionHandler(options: {
+  readOnlyFiles?: readonly string[];
   redact?: (value: string) => string;
   policy: ResolvedPermissionPolicy;
   memory: PermissionSessionMemory;
@@ -792,7 +802,13 @@ export function createSdkPermissionHandler(options: {
       options.policy.workingDirectory,
       options.redact,
     );
+    const paths = request.kind === "write" ? [
+      request.fileName, request.resolvedPath,
+      ...(request.fileEdits ?? []).flatMap(edit => [edit.before?.path, edit.after?.path]),
+    ] : [];
     const evaluated = await evaluatePermissionRequest({
+      protectedWrite: options.readOnlyFiles?.some(file => paths.some(candidate =>
+        candidate && path.relative(file, path.resolve(options.policy.workingDirectory, candidate)) === "")),
       redact: options.redact,
       policy: options.policy,
       memory: options.memory,

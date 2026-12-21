@@ -499,8 +499,10 @@ export class WorkflowRegistry {
     if (visited.has(key)) return false;
     visited.add(key);
     for (const stage of entry.workflow.stages) {
+      // A preloaded report can satisfy the built-in verifier without starting its optional interview.
+      const verifier = entry.sourceKind === "builtin" && entry.workflow.id === "verify-and-test" && stage.id === "test";
       if (stage.kind === "script" || stage.before.length > 0 || stage.after.length > 0 ||
-          (includeDecisions && (!stage.gate_allow_skip || stage.on || stage.ask_user))) {
+          (includeDecisions && (!stage.gate_allow_skip || stage.on || (stage.ask_user && !verifier)))) {
         return true;
       }
       if (stage.kind === "workflow" && stage.workflow) {

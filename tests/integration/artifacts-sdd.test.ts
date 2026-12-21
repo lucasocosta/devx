@@ -508,3 +508,44 @@ it("does not publish failed runtime responses under undeclared stage keys", asyn
     expect(state.artifacts).toEqual({});
   } finally { await cleanup(); }
 });
+
+it("protege tasks e o relatório independente antes da publicação mesmo com piloto automático", async () => {
+  const workingDirectory = await mkdtemp(path.join(os.tmpdir(), "devx-protected-"));
+  try {
+    const runtime = new MockAgentRuntime({ scripts: {
+      implement: async req => {
+        const write = (fileName: string) => req.permissionHandler!({
+          kind: "write", fileName, intention: "test", diff: "", canOfferSessionApproval: true,
+        }, { sessionId: "s" });
+        expect((await write(".devx/specs/teste/tasks.md")).kind).toBe("denied-by-rules");
+        expect((await write(".devx/specs/teste/test-report.md")).kind).toBe("denied-by-rules");
+        expect((await write("src/app.ts")).kind).toBe("approved");
+        return { output: "Implementação" };
+      },
+    } });
+    const { engine } = createHarness({ workingDirectory, runtime });
+    const result = await engine.run({ workingDirectory, task: "teste", workflowId: "sdd",
+      isAutopilotEnabled: () => true, autoApprove: true });
+    expect(result.status).toBe("completed");
+    expect(result.permissionDecisions?.filter(p => p.decision === "denied_by_rules")).toHaveLength(2);
+  } finally {
+    await rm(workingDirectory, { recursive: true, force: true });
+  }
+});
+
+it("detecta escrita externa no relatório e identifica a etapa responsável", async () => {
+  const workingDirectory = await mkdtemp(path.join(os.tmpdir(), "devx-tamper-"));
+  try {
+    const runtime = new MockAgentRuntime({ scripts: {
+      implement: async () => {
+        await writeFile(path.join(workingDirectory, ".devx/specs/teste/test-report.md"), "STATUS: PASS");
+        return { output: "Implementação" };
+      },
+    } });
+    const { engine } = createHarness({ workingDirectory, runtime });
+    await expect(engine.run({ workingDirectory, task: "teste", workflowId: "sdd", autoApprove: true }))
+      .rejects.toThrow(/"implement".*protegido.*test-report.md/);
+  } finally {
+    await rm(workingDirectory, { recursive: true, force: true });
+  }
+});

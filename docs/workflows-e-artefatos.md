@@ -386,3 +386,15 @@ O `tester` deve ler as asserções, cobrir lacunas e registrar evidências por c
 - Em etapas `kind = "parallel"`, a restrição `readOnlyStrict` prevalece sobre qualquer modo de permissão (incluindo `--allow-all` e o **Piloto automático** da TUI).
 - Na TUI interativa, o **Piloto automático** (`Ctrl+Y`, `/piloto` ou `[p]` em pedidos elegíveis) mantém as confirmações humanas obrigatórias, aprova apenas permissões na sessão atual e nunca pula gates (`gate = "approval"` / `gate_allow_skip = false`), `ask_user`/`elicitation`, `ShellAuthPrompt` ou a finalização de `--worktree`.
 - Em etapas com `reuse_session = true`, o modo de permissão e a configuração de `--sandbox` fazem parte do fingerprint de reutilização de sessão; mudar esses parâmetros abre uma nova sessão limpa em vez de retomar uma sessão com outra política de segurança.
+
+### Verificação manual com o tester
+
+O `verify-and-test` compartilhado e as etapas de teste de `quick-fix`, `architecture` e `workflow-author` habilitam `ask_user`. Quando um critério só pode ser confirmado em uma interface externa, o tester deve explicar a ação esperada e pedir confirmação. Por exemplo, para validar um perfil no Copilot, abra o seletor e tente selecionar o perfil indicado antes de responder.
+
+- **Sim, validei e funciona** registra a resposta humana. As demais verificações continuam obrigatórias.
+- **Não, encontrei um problema** reprova o critério. Descreva o erro quando solicitado. O fluxo pode voltar à implementação conforme `on_fail`.
+- **Não consigo validar agora** interrompe a execução na verificação. Use `Ctrl+R` na tela final da TUI interativa ou `devx resume <runId>` para retomar com novas tentativas. A resposta fica registrada no histórico.
+
+O piloto automático não confirma critérios. Sem entrada humana, inclusive com `-y`, uma solicitação de resposta interrompe o fluxo. O teste usa o marcador `MOTIVO:` antes de `STATUS: FAIL` para explicar a falha. A decisão de pedir uma confirmação cabe ao agente.
+
+O motor recusa pedidos de escrita do SDK nos arquivos de tarefas e relatórios protegidos de outra etapa. Também verifica mudanças nos arquivos monitorados após a atuação do agente. Uma alteração externa interrompe a execução e exige conferir o arquivo em disco. Esse controle não isola processos de shell nem desfaz alterações automaticamente.

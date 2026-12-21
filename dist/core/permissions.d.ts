@@ -58,6 +58,7 @@ export interface PermissionEvaluationDescriptor {
 }
 export declare function describeSdkPermissionRequest(request: PermissionRequest, invocation: SdkPermissionInvocation, workingDirectory: string, redact?: (value: string) => string): PermissionEvaluationDescriptor;
 export interface EvaluatePermissionInput {
+    protectedWrite?: boolean;
     redact?: (value: string) => string;
     policy: ResolvedPermissionPolicy;
     memory: PermissionSessionMemory;
@@ -87,6 +88,7 @@ export interface EvaluatePermissionResult {
 }
 export declare function evaluatePermissionRequest(input: EvaluatePermissionInput): Promise<EvaluatePermissionResult>;
 export declare function createSdkPermissionHandler(options: {
+    readOnlyFiles?: readonly string[];
     redact?: (value: string) => string;
     policy: ResolvedPermissionPolicy;
     memory: PermissionSessionMemory;

@@ -8,6 +8,7 @@ id = "test"
 title = "Testar e Verificar"
 description = "Audita o código e as asserções, amplia testes determinísticos e executa build, testes e verificações práticas contra os critérios de aceite."
 agent = "tester"
+ask_user = true
 skills = ["automated-testing"]
 gate = "none"
 max_attempts = 1
@@ -23,6 +24,8 @@ Instruções obrigatórias de verificação:
 4. Registre as evidências desta etapa por critério, com comandos, resultados e códigos de saída. Justifique checagens inaplicáveis. Se não houver build, execute os testes aplicáveis diretamente. Para bibliotecas sem executável, valide a interface pública. Para alterações apenas de texto, confira o conteúdo e os links pertinentes.
 
 Termine com STATUS: FAIL se houver falha, cobertura relevante ausente ou verificação essencial bloqueada. Inclua diagnósticos reproduzíveis. Somente com todos os critérios e verificações essenciais comprovados, termine com STATUS: PASS.
+
+Se um critério depender de interação humana, use `ask_user` antes de concluir, conforme as instruções do tester. Registre a resposta como evidência humana apenas para o critério consultado. Em falha, inclua uma linha "MOTIVO: <causa concreta>" antes do STATUS final.
 """
 
 [[stages.inputs]]

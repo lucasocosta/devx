@@ -3,6 +3,15 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [1.0.3] - 2026-12-21
+
+### Corrigido
+
+- O tester pode pedir confirmação humana de critérios que exigem interação externa. Adiar interrompe a execução na verificação, sem repetir a implementação.
+- O diagnóstico apresenta a causa registrada pelo tester e as orientações priorizam ferramentas equivalentes disponíveis no ambiente.
+- O motor protege os arquivos de tarefas e relatórios independentes contra pedidos de edição do implementador e detecta alterações durante a etapa.
+- Superpowers, BMAD e Spec Kit recebem a correção pelo `verify-and-test` embutido. Não é necessário reinstalar esses workflows quando utilizam essa dependência.
+
 ## [1.0.2] - 2026-12-20
 
 ### Alterado

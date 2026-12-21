@@ -297,8 +297,9 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
       expect(installed.id).toBe(ex.id);
     }
 
+    const exampleRuntime = new MockAgentRuntime();
     const { workflowRegistry, agentRegistry, skillRegistry, toolRegistry, mcpRegistry, engine } =
-      createHarness({ workingDirectory, homeDir, mock: true, runtime: new MockAgentRuntime() });
+      createHarness({ workingDirectory, homeDir, mock: true, runtime: exampleRuntime });
     await workflowRegistry.discover();
 
     for (const ex of expectedExamples) {
@@ -314,6 +315,7 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
       expect(check.errors).toEqual([]);
       expect(check.valid).toBe(true);
 
+      exampleRuntime.calls.length = 0;
       const defaultRun = await engine.run({
         workingDirectory,
         task: `Validar exemplo ${ex.dir}`,
@@ -321,6 +323,7 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
         autoApprove: true,
       });
       expect(defaultRun.status).toBe("completed");
+      expect(exampleRuntime.calls.find(call => call.workflowId === "verify-and-test")?.askUser).toBe(true);
 
       const fullRun = await engine.run({
         workingDirectory,

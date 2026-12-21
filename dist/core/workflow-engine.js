@@ -9,7 +9,7 @@ import { budgetUsage, accumulateUsage, createEmptyUsageMetrics, formatPtBrNumber
 import { findMissingRequiredSections, formatRelativeArtifactPath, readArtifactFileIfExists, publishParallelArtifacts, resolveWorkspaceArtifactPath, slugifyTask, writeWorkspaceArtifact, } from "./artifacts.js";
 import { randomUUID } from "node:crypto";
 import { ArtifactKeySchema, READ_ONLY_BUILTIN_TOOLS } from "./schemas.js";
-import { RESERVED_TRANSITION_TARGETS, chooseDefaultMockVerdict, extractLegacyStatus, extractStageVerdict, } from "./verdict.js";
+import { RESERVED_TRANSITION_TARGETS, chooseDefaultMockVerdict, extractLegacyStatus, stripNonDirectiveLines, extractStageVerdict, } from "./verdict.js";
 import { aggregateForEachOutputs, computeForEachFingerprint, formatCompletedItemsSummary, parseAndOrderForEachItems, sha256Hex, } from "./for-each.js";
 import { createSdkPermissionHandler, evaluatePermissionRequest, PermissionSessionMemory, SecretFilter, resolvePermissionPolicy, resolveSandboxConfig, sanitizePermissionText, } from "./permissions.js";
 import { MAX_WORKFLOW_DEPTH } from "./workflow-registry.js";
@@ -20,6 +20,8 @@ import { LocalSandbox } from "../sandbox/local-sandbox.js";
 import { loadDevxConfig } from "./config.js";
 import { discoverProjectContext } from "./project-context.js";
 import { normalizeWorkingDirectory } from "./session-store.js";
+const DEFER_VALIDATION = "Não consigo validar agora";
+const REJECT_VALIDATION = "Não, encontrei um problema";
 // Check freshness without deleting pre-existing workspace files or rejected drafts.
 async function fileVersion(file) {
     try {
@@ -2757,6 +2759,7 @@ export class WorkflowEngine {
                                 ? { field: stageVerdictSpec.field, values: stageVerdictSpec.values }
                                 : undefined,
                         });
+                        const isTester = primaryAgent.role === "tester";
                         const askUserMode = stage.ask_user ? (stage.ask_user_mode ?? "legacy") : undefined;
                         const onUserInputRequest = stage.ask_user && askUserMode === "legacy"
                             ? async (runtimeReq) => {
@@ -2772,6 +2775,9 @@ export class WorkflowEngine {
                                 const choices = runtimeReq.choices?.map(value => clean(value).replace(/\s*\n\s*/g, " "));
                                 if (!question || choices?.some(value => !value) || (!runtimeReq.allowFreeform && !choices?.length)) {
                                     throw new Error("Pergunta ou opções inválidas para ask_user.");
+                                }
+                                if (isTester && choices?.length && !choices.includes(DEFER_VALIDATION)) {
+                                    choices.push(DEFER_VALIDATION);
                                 }
                                 const reqId = `ui-${randomUUID().slice(0, 8)}`;
                                 const userRequest = {
@@ -2832,6 +2838,9 @@ export class WorkflowEngine {
                                 // Persiste antes de devolver a resposta ao SDK para garantir durabilidade.
                                 await this.activeRecorder?.flush(true);
                                 signal?.throwIfAborted();
+                                if (isTester && cleanAnswer === DEFER_VALIDATION) {
+                                    return { answer: cleanAnswer, wasFreeform: response.wasFreeform, cancelled: true, record };
+                                }
                                 return {
                                     answer: cleanAnswer,
                                     wasFreeform: response.wasFreeform,
@@ -3013,7 +3022,30 @@ export class WorkflowEngine {
                                     resumeSessionId = existingHandle.sessionId;
                                 }
                             }
+                            // A failed verification may leave a report on disk before it is published.
+                            const protectedFiles = new Map();
+                            if (primaryAgent.role === "developer" || isTester) {
+                                for (const key of ["tasks", "test_report"]) {
+                                    const file = artifactRecords[key]?.path;
+                                    if (file && !resolvedOutputs.some(out => out.absolutePath === file)) {
+                                        protectedFiles.set(file, await fileVersion(file));
+                                    }
+                                }
+                                if (primaryAgent.role === "developer") {
+                                    for (const owner of workflow.stages) {
+                                        if (owner.id === stage.id)
+                                            continue;
+                                        for (const out of owner.outputs) {
+                                            if (out.key !== "test_report" || (!out.path && !frameArtifactsDir))
+                                                continue;
+                                            const { absolutePath } = await resolveWorkspaceArtifactPath(out.path ?? "{{artifacts_dir}}/test_report.md", { ...artifactPathCtx, stageId: owner.id });
+                                            protectedFiles.set(absolutePath, await fileVersion(absolutePath));
+                                        }
+                                    }
+                                }
+                            }
                             const sdkPermissionHandler = createSdkPermissionHandler({
+                                readOnlyFiles: [...protectedFiles.keys()],
                                 policy: shared.permissionPolicy,
                                 memory: shared.permissionMemory,
                                 context: {
@@ -3160,12 +3192,27 @@ export class WorkflowEngine {
                                 }
                                 this.activeAgentRunCount = Math.max(0, this.activeAgentRunCount - 1);
                             }
+                            // Shell commands can bypass per-file SDK permission requests.
+                            for (const [file, version] of protectedFiles) {
+                                if (await fileVersion(file) !== version) {
+                                    throw new Error(`Etapa "${stage.id}" alterou um artefato protegido: ${formatRelativeArtifactPath(file, sandboxCtx.workingDirectory)}. Restaure o arquivo antes de retomar.`);
+                                }
+                            }
                             if (runtimeResponse.userInputs?.length && stageUserInputs.length === 0) {
                                 for (const rec of runtimeResponse.userInputs) {
                                     stageUserInputs.push(rec);
                                     rootState.userInputs ??= [];
                                     rootState.userInputs.push(rec);
                                 }
+                            }
+                            if (isTester && stageUserInputs.some(input => input.answer === DEFER_VALIDATION)) {
+                                runtimeResponse.userInputFailure = "cancelled";
+                                runtimeResponse.error = "Validação manual adiada. Retome a verificação quando puder confirmar o resultado.";
+                            }
+                            else if (isTester && !runtimeResponse.userInputFailure &&
+                                stageUserInputs.some(input => input.answer === REJECT_VALIDATION)) {
+                                runtimeResponse.status = "failed";
+                                runtimeResponse.error = "Validação manual reprovada pelo usuário.";
                             }
                             if (stageUserInputs.length > 0 && !runtimeResponse.userInputs) {
                                 runtimeResponse = { ...runtimeResponse, userInputs: [...stageUserInputs] };
@@ -3213,6 +3260,14 @@ export class WorkflowEngine {
                     lastStageOutput = runtimeResponse.output;
                     lastStageError = runtimeResponse.error;
                     break;
+                }
+                if (runtimeResponse.status === "failed" && stage.agent === "tester" && !runtimeResponse.userInputFailure &&
+                    extractLegacyStatus(runtimeResponse.output) === "FAIL") {
+                    const lines = stripNonDirectiveLines(runtimeResponse.output);
+                    const reason = lines.findLast(line => /^MOTIVO:\s*\S/i.test(line))?.replace(/^MOTIVO:\s*/i, "")
+                        ?? lines.find(line => !/^(?:#|[*_]*STATUS\b)/i.test(line));
+                    if (reason)
+                        runtimeResponse.error = reason.slice(0, 500);
                 }
                 // Validate outputs (and write capture candidates to disk so HITL gate can inspect/edit them).
                 // State publication + artifact.saved happens only after approval (or immediately when gate="none").

@@ -54,6 +54,7 @@ id = "verify"
 title = "Verificação Abrangente"
 description = "Executa validações unitárias, de contrato e de integração."
 agent = "tester"
+ask_user = true
 skills = ["automated-testing"]
 artifact_key = "test_report"
 gate = "none"
@@ -71,6 +72,8 @@ Implementação:
 
 Não confie apenas no resumo da implementação nem nos nomes dos testes: inspecione o código e as asserções, adicione testes para lacunas encontradas e execute os testes, o build e as verificações práticas aplicáveis.
 Informe STATUS: FAIL em caso de falha, cobertura relevante ausente ou verificação essencial bloqueada. Só informe STATUS: PASS com evidências suficientes.
+
+Se um critério depender de interação humana, use `ask_user` antes de concluir, conforme as instruções do tester. Registre a resposta como evidência humana apenas para o critério consultado. Em falha, inclua uma linha "MOTIVO: <causa concreta>" antes do STATUS final.
 """
 
 [[stages]]
