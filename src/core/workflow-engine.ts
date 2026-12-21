@@ -347,12 +347,10 @@ export function renderPromptTemplate(
           `- Crie/atualize o arquivo \`${relativePath}\` (artefato \`${output.key}\`)${output.description ? `: ${output.description}` : ""}${sectionsHint}.`,
         );
       } else if (output.mode === "capture" && output.required_sections.length > 0) {
-        const missingFromPrompt = output.required_sections.filter((s) => !rendered.includes(s));
-        if (missingFromPrompt.length > 0) {
-          outputHints.push(
-            `- Inclua obrigatoriamente as seções na sua resposta (artefato \`${output.key}\`): ${missingFromPrompt.join(", ")}.`,
-          );
-        }
+        // Input artifacts can have the same headings as the requested response.
+        outputHints.push(
+          `- Inclua obrigatoriamente as seções na sua resposta (artefato \`${output.key}\`): ${output.required_sections.join(", ")}.`,
+        );
       }
     }
     if (outputHints.length > 0) {
@@ -1190,6 +1188,7 @@ export class WorkflowEngine {
         : undefined;
 
     const stageAttempts = new Map<string, number>();
+    const correctingFormat = new Set<string>();
     const feedbackByStage = new Map<string, string>();
     if (isRoot && options.fromStage && options.initialFeedback) {
       feedbackByStage.set(options.fromStage, options.initialFeedback);
@@ -1825,6 +1824,7 @@ export class WorkflowEngine {
           return { ok: true };
         };
 
+        let formatError = false;
         const runHooks = async (
           phase: "before" | "after",
           hooks: StageHookDefinition[],
@@ -1960,6 +1960,13 @@ export class WorkflowEngine {
               }
             }
             if (!ok) {
+              // Only retry a rejected report, never a permission denial or an explicit test failure.
+              const report = hookContext.artifacts.test_report;
+              if (phase === "after" && stage.kind === "workflow" && stage.workflow === "verify-and-test" &&
+                  execRes.exitCode === 1 && report && extractLegacyStatus(report) !== "FAIL" &&
+                  /STATUS: PASS/i.test(execRes.stderr)) {
+                formatError = true;
+              }
               return {
                 ok: false,
                 error: `Hook ${phase} "${hook.name}" falhou: ${execRes.error ?? `exit ${execRes.exitCode ?? "null"}`}`,
@@ -3859,11 +3866,13 @@ export class WorkflowEngine {
               const content = runtimeResponse.output;
               if (!out.required && !content.trim()) continue;
               if (out.required && !content.trim()) {
+                formatError = stage.kind === "agent";
                 contractErrors.push(`Artefato "${out.key}" veio vazio.`);
                 continue;
               }
               const missingSections = findMissingRequiredSections(content, out.required_sections);
               if (missingSections.length > 0) {
+                formatError = stage.kind === "agent";
                 contractErrors.push(
                   `Artefato "${out.key}" não contém as seções obrigatórias: ${missingSections.join(", ")}.`,
                 );
@@ -4144,6 +4153,8 @@ export class WorkflowEngine {
             });
           }
         };
+
+        if (!formatError) correctingFormat.delete(stage.id);
 
         // Handle Human-in-the-loop (HITL) approval gate BEFORE publishing artifacts into shared state
         const shouldOpenGate = effectiveStatus === "passed" && (stage.gate === "approval" || resolvedVerdictTarget === "gate");
@@ -4426,6 +4437,21 @@ export class WorkflowEngine {
           if (terminalFailure) {
             frameStatus = "failed";
             break;
+          }
+          if (formatError) {
+            if (budgetExhausted || attempt >= stage.max_attempts || correctingFormat.has(stage.id)) {
+              terminalFailure = true;
+              frameStatus = "failed";
+              break;
+            }
+            correctingFormat.add(stage.id);
+            feedbackByStage.set(stage.id, [
+              `Corrija somente o formato da resposta anterior. ${effectiveError}`,
+              "Preserve resultados, evidências e confirmações já registradas. Não repita ações ou perguntas. Não presuma aprovação.",
+              stage.kind === "workflow" ? "Termine com STATUS: PASS ou STATUS: FAIL em linha isolada. Na dúvida, use STATUS: FAIL." : "",
+              "Resposta anterior:", runtimeResponse.output,
+            ].join("\n"));
+            continue;
           }
           if (!budgetExhausted && stage.on_fail && attempt < stage.max_attempts) {
             const targetIdx = stageIndexById.get(stage.on_fail);

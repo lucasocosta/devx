@@ -523,7 +523,8 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
         "lentes-revisao#2/lente-cega#1": { output: "## Achados Cegos\nLimpo\n## Evidências\napp.ts" },
         "lentes-revisao#1/lente-cobertura#1": { output: "## Cobertura\nR1\n## Lacunas\nAjuste menor" },
         "lentes-revisao#2/lente-cobertura#1": { output: "## Cobertura\nR1\n## Lacunas\nNenhuma" },
-        revisar: async () => {
+        revisar: async (req) => {
+          expect(req.prompt.split("## Artefatos Esperados").at(-1)).toContain("## Evidências, ## Triagem, ## Aceite, ## Próximas Ações");
           bmadReviewCalls += 1;
           return {
             output:

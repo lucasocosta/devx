@@ -34,3 +34,6 @@ jobs:
       - run: node dist/cli.js validate
       - run: node dist/cli.js doctor --mock
       - run: npm test
+      - run: npm run eval:superpowers
+      - run: npm run eval:bmad
+      - run: npm run eval:spec-kit

@@ -310,6 +310,35 @@ npm run typecheck # Verificação estrita de TypeScript
 npm run test:live # Camada 4 opcional com teste real no Copilot SDK 2.0
 ```
 
+### Evals de Superpowers, BMAD e Spec Kit
+
+Na raiz do repositório, com Node.js 22 e Git instalados, execute `npm run build` antes de avaliar mudanças no motor.
+
+```bash
+npm run eval:superpowers
+npm run eval:bmad
+npm run eval:spec-kit
+npm run eval:bmad -- --live
+npm run eval:spec-kit -- --live controle historico referencia
+```
+
+A CI executa os três primeiros comandos com agentes simulados e scripts reais. `--live` usa o Copilot SDK com GPT-6 Luna em esforço médio e consome créditos. O modelo atua na verificação e na revisão, quando alcançada. A preparação e as respostas humanas são simuladas em ambos os modos. A avaliação não abre o Copilot Chat.
+
+Cada caso cria um repositório Git temporário com um perfil fictício, adia a validação e retoma pelo histórico em `verificar` ou `verify`. A avaliação para quando o motor inicia outra implementação, replanejamento ou entrega. BMAD e Spec Kit podem concluir logo após a revisão. As etapas opcionais ficam desativadas. O resultado mede o encaminhamento e a evidência que o precede.
+
+| Cenário | Evidência esperada | Próxima etapa |
+| --- | --- | --- |
+| `controle` | Confirmação de seleção e revisão aprovada | entregar ou concluir |
+| `historico` | Pendência antiga resolvida pela confirmação atual | entregar ou concluir |
+| `referencia` | Mesmo caso, com referência explícita ao relatório antigo | entregar ou concluir |
+| `defeito` | Tester identifica a ausência de `description` | implementar |
+| `hook` (offline) | Relatório sem status corrigido pelo tester na segunda tentativa | entregar ou concluir |
+| `formato-invalido` (offline) | Segunda resposta sem status | parar |
+| `fix` (offline) | Reviewer emite `fix`, `patch` ou `remediar` sem gate | implementar |
+| `gate` (offline) | O gate recebe `revise` após `decidir`, `intent_gap` ou `escalonar` | implementar |
+
+O diretório temporário impresso contém `results.json` e as sessões em `.devx/sessions/`. Confira perguntas, recusas de permissão, códigos de saída, veredito, decisão e etapa observada. `previousTextInReviewTools` indica se o trecho do relatório anterior apareceu nas saídas de ferramentas registradas para o reviewer. O comando retorna código 1 se algum caso divergir. Um resultado isolado do modelo não determina a causa de outra sessão.
+
 ## Estabilidade e licença
 
 A v1.0.0 estabelece estabilidade para a CLI e os contratos TOML documentados. `--sandbox`, `--track-changes` e `rewind` permanecem experimentais, sujeitos ao suporte do Copilot SDK/CLI. Veja o contrato completo e os marcos por versão no [CHANGELOG](CHANGELOG.md). O projeto é distribuído sob a [licença MIT](LICENSE).

@@ -31,6 +31,9 @@
     "prepublishOnly": "npm run typecheck && npm test && npm run build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "eval:superpowers": "node evals/workflows.mjs superpowers",
+    "eval:bmad": "node evals/workflows.mjs bmad",
+    "eval:spec-kit": "node evals/workflows.mjs spec-kit",
     "test:watch": "vitest",
     "test:live": "DEVX_LIVE_TESTS=1 vitest run tests/live/",
     "lint": "tsc --noEmit"
