@@ -918,3 +918,75 @@ prompt_template = "{{task}}"
     expect(runtime.calls.every(req => req.stageId === "review")).toBe(true);
   }
 });
+
+it("completa mais de 20 passos por padrão e respeita maxTotalSteps explícito", async () => {
+  const homeDir = await makeTempDir("long-home-");
+  const workingDirectory = await makeTempDir("long-work-");
+  const stages = Array.from({ length: 21 }, (_, i) => `
+[[stages]]
+id = "step-${i}"
+title = "Etapa ${i}"
+agent = "developer"
+prompt_template = "{{task}}"
+`).join("");
+  await installWorkflow(homeDir, "long-run", `id = "long-run"
+name = "Long run"
+description = "21 etapas"
+${stages}`);
+  const { engine, sessionStore } = createHarness({ homeDir, workingDirectory, runtime: new MockAgentRuntime() });
+  const options = { workingDirectory, task: "teste", workflowId: "long-run" };
+  const state = await engine.run(options);
+  expect(state.status).toBe("completed");
+  expect(state.stageResults).toHaveLength(21);
+  const capped = await engine.run({ ...options, maxTotalSteps: 2 });
+  expect(capped.status).toBe("failed");
+  expect(capped.stopReason).toContain("Limite global de etapas (2)");
+  expect((await sessionStore.get(capped.runId))?.error).toBe(capped.stopReason);
+});
+
+it("retoma o destino do veredito com tentativas novas, parecer e artefatos anteriores", async () => {
+  const homeDir = await makeTempDir("fix-home-");
+  const workingDirectory = await makeTempDir("fix-work-");
+  await installWorkflow(homeDir, "blocked-fix", `
+id = "blocked-fix"
+name = "Blocked fix"
+description = "Revisão com retorno bloqueado"
+[[stages]]
+id = "plan"
+title = "Planejar"
+agent = "planner"
+prompt_template = "{{task}}"
+[[stages]]
+id = "implement"
+title = "Implementar"
+agent = "developer"
+max_attempts = 1
+prompt_template = "{{task}} {{feedback}}"
+[[stages]]
+id = "review"
+title = "Revisar"
+agent = "reviewer"
+prompt_template = "{{task}}"
+[stages.on]
+fix = "implement"
+pass = "next"
+`);
+  const runtime = new MockAgentRuntime({ scripts: { review: { output: "ACHADO importante\nVERDICT: fix" } } });
+  const { engine, sessionStore } = createHarness({ homeDir, workingDirectory, runtime });
+  const state = await engine.run({ workingDirectory, task: "teste", workflowId: "blocked-fix" });
+  expect(state.stopReason).toContain('Limite de tentativas de "implement" (1/1)');
+  const saved = (await sessionStore.get(state.runId))!;
+  const plan = await buildResumePlan(saved);
+  expect(plan.fromStage).toBe("implement");
+  expect(plan.initialFeedback).toContain("ACHADO importante");
+  expect(plan.initialArtifacts.plan).toBeDefined();
+  expect(plan.initialArtifacts.implement).toBeUndefined();
+  expect(plan.initialArtifacts.review?.content).toContain("ACHADO");
+  const next = new MockAgentRuntime({ scripts: { review: { output: "VERDICT: pass" } } });
+  const resumed = createHarness({ homeDir, workingDirectory, runtime: next });
+  const result = await resumed.engine.run(plan);
+  expect(result.status).toBe("completed");
+  expect(next.calls[0]).toMatchObject({ stageId: "implement", attempt: 1 });
+  expect(next.calls[0]?.prompt).toContain("ACHADO importante");
+  expect(result.resumedFromRunId).toBe(state.runId);
+});

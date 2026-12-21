@@ -1,7 +1,7 @@
 import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
 import { useTerminalSize } from "../input.js";
 import { Box, Text } from "ink";
-export const InteractiveComposer = ({ mode, value, interactiveLoop = false, lastSentNote, hasArtifacts = false, activeTab = "feed", showDetails = false, mouseEnabled = true, autopilotEnabled = false, hasHistory = false, historySession = null, }) => {
+export const InteractiveComposer = ({ mode, value, interactiveLoop = false, lastSentNote, hasArtifacts = false, activeTab = "feed", showDetails = false, mouseEnabled = true, autopilotEnabled = false, hasHistory = false, canResume = false, resumeAdjustment, historySession = null, }) => {
     const isTyping = value.length > 0;
     const { columns } = useTerminalSize();
     const pilot = `[Ctrl+Y] Piloto:${autopilotEnabled ? "on" : "off"}`;
@@ -11,13 +11,14 @@ export const InteractiveComposer = ({ mode, value, interactiveLoop = false, last
         if (!interactiveLoop) {
             return null;
         }
-        return (_jsxs(Box, { flexDirection: "column", flexShrink: 0, marginTop: 1, width: "100%", children: [_jsxs(Box, { flexDirection: "column", borderStyle: "round", borderColor: isTyping ? "cyan" : "green", paddingX: 1, width: "100%", children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsx(Text, { bold: true, color: isTyping ? "cyan" : historySession ? "yellow" : "green", wrap: "truncate-end", children: historySession
+        return (_jsxs(Box, { flexDirection: "column", flexShrink: 0, marginTop: 1, width: "100%", children: [_jsxs(Box, { flexDirection: "column", borderStyle: "round", borderColor: isTyping ? "cyan" : "green", paddingX: 1, width: "100%", children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsx(Text, { bold: true, color: isTyping ? "cyan" : historySession ? "yellow" : "green", wrap: "truncate-end", children: resumeAdjustment ? `Retomar: ${resumeAdjustment}` : historySession
                                             ? `▸ Histórico (${historySession.runId}) — digite nova tarefa ou inspecione`
-                                            : "▸ Execução encerrada — nova tarefa" }) }), _jsx(Box, { flexShrink: 0, children: _jsx(Text, { dimColor: true, children: historySession?.resumableFromStage
-                                            ? `[Ctrl+R] retomar · [Ctrl+L] lista`
-                                            : "Enter inicia · [Ctrl+N] início · [Esc] sair" }) })] }), _jsxs(Box, { width: "100%", children: [_jsx(Text, { bold: true, color: isTyping ? "cyan" : historySession ? "yellow" : "green", children: "❯ " }), isTyping ? (_jsxs(Text, { color: "white", wrap: "truncate-start", children: [value.replace(/\s+/g, " "), _jsx(Text, { color: "cyan", children: "\u258C" })] })) : (_jsx(Text, { dimColor: true, wrap: "truncate-end", children: historySession?.resumableFromStage
-                                        ? `Pressione [Ctrl+R] para retomar em "${historySession.resumableFromStage}", ou digite nova tarefa...`
-                                        : "Digite uma nova tarefa direto aqui, ou [Ctrl+N] / [Esc]..." }))] })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: compact
+                                            : "▸ Execução encerrada — nova tarefa" }) }), _jsx(Box, { flexShrink: 0, children: _jsx(Text, { dimColor: true, children: resumeAdjustment ? "↑↓ etapa · Enter confirma · Esc cancela"
+                                            : canResume && !isTyping ? "[Ctrl+R] Retomar · [Ctrl+A] Ajustar"
+                                                : "Enter inicia · [Ctrl+N] início · [Esc] sair" }) })] }), _jsxs(Box, { width: "100%", children: [_jsx(Text, { bold: true, color: isTyping ? "cyan" : historySession ? "yellow" : "green", children: "❯ " }), isTyping ? (_jsxs(Text, { color: "white", wrap: "truncate-start", children: [value.replace(/\s+/g, " "), _jsx(Text, { color: "cyan", children: "\u258C" })] })) : (_jsx(Text, { dimColor: true, wrap: "truncate-end", children: resumeAdjustment ? "Orientação adicional para a etapa (opcional)..."
+                                        : historySession?.resumableFromStage
+                                            ? `Retomar em "${historySession.resumableFromStage}" com novas tentativas ou digitar nova tarefa...`
+                                            : "Digite uma nova tarefa direto aqui, ou [Ctrl+N] / [Esc]..." }))] })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: compact
                         ? `${pilot}  ${mouse}  [Ctrl+N] Início  [Esc] Sair`
                         : `[Enter] ${isTyping ? "Rodar" : "Abrir"} · [Ctrl+O] Agente${historySession?.resumableFromStage ? " · [Ctrl+R] Retomar" : ""}${hasHistory ? " · [Ctrl+L] Histórico" : ""} · [Ctrl+N] Início · [Esc] Sair${hasArtifacts ? " · [Tab]" : ""} · ${pilot} · ${mouse}` })] }));
     }

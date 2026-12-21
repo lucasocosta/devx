@@ -76,6 +76,7 @@ export interface WorkflowRunOptions {
     isAutopilotEnabled?: () => boolean;
     sandboxConfig?: RuntimeSandboxConfig;
     autoApprove?: boolean;
+    /** Teto opcional de etapas executadas, incluindo filhos, tentativas e ramos paralelos. */
     maxTotalSteps?: number;
     /** Orçamento agregado máximo de AI credits para esta execução (precedência sobre config.toml e workflow.toml). */
     maxAiCredits?: number;

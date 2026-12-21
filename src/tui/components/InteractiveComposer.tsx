@@ -19,6 +19,8 @@ export interface InteractiveComposerProps {
   mouseEnabled?: boolean;
   autopilotEnabled?: boolean;
   hasHistory?: boolean;
+  canResume?: boolean;
+  resumeAdjustment?: string | null;
   historySession?: {
     runId: string;
     resumableFromStage?: string;
@@ -36,6 +38,8 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
   mouseEnabled = true,
   autopilotEnabled = false,
   hasHistory = false,
+  canResume = false,
+  resumeAdjustment,
   historySession = null,
 }) => {
   const isTyping = value.length > 0;
@@ -60,15 +64,15 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
           <Box justifyContent="space-between" gap={2} width="100%">
             <Box flexShrink={1}>
               <Text bold color={isTyping ? "cyan" : historySession ? "yellow" : "green"} wrap="truncate-end">
-                {historySession
+                {resumeAdjustment ? `Retomar: ${resumeAdjustment}` : historySession
                   ? `▸ Histórico (${historySession.runId}) — digite nova tarefa ou inspecione`
                   : "▸ Execução encerrada — nova tarefa"}
               </Text>
             </Box>
             <Box flexShrink={0}>
               <Text dimColor>
-                {historySession?.resumableFromStage
-                  ? `[Ctrl+R] retomar · [Ctrl+L] lista`
+                {resumeAdjustment ? "↑↓ etapa · Enter confirma · Esc cancela"
+                  : canResume && !isTyping ? "[Ctrl+R] Retomar · [Ctrl+A] Ajustar"
                   : "Enter inicia · [Ctrl+N] início · [Esc] sair"}
               </Text>
             </Box>
@@ -84,8 +88,9 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
               </Text>
             ) : (
               <Text dimColor wrap="truncate-end">
-                {historySession?.resumableFromStage
-                  ? `Pressione [Ctrl+R] para retomar em "${historySession.resumableFromStage}", ou digite nova tarefa...`
+                {resumeAdjustment ? "Orientação adicional para a etapa (opcional)..."
+                  : historySession?.resumableFromStage
+                  ? `Retomar em "${historySession.resumableFromStage}" com novas tentativas ou digitar nova tarefa...`
                   : "Digite uma nova tarefa direto aqui, ou [Ctrl+N] / [Esc]..."}
               </Text>
             )}

@@ -1923,6 +1923,10 @@ export async function runCli(argv: string[]): Promise<number> {
           break;
         case "workflow.completed":
           console.log(`[fim] workflow ${statusLabels[event.state.status]} (${event.state.runId})`);
+          if (event.state.stopReason) {
+            console.error(`[parada] ${sanitizeTerminalDiffText(event.state.stopReason)}`);
+            console.log(`[retomada] devx resume ${event.state.runId} · novas tentativas`);
+          }
           if (event.state.usage && event.state.usage.calls > 0) {
             console.log(`[uso] ${formatUsageDetails(event.state.usage)}`);
           }

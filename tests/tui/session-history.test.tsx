@@ -6,7 +6,7 @@ import path from "node:path";
 import React from "react";
 import stringWidth from "string-width";
 import { render } from "ink-testing-library";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   GitWorktreeSandbox,
   MockAgentRuntime,
@@ -261,7 +261,7 @@ describe("TUI Session History modal, inspection, metrics, and resume", () => {
     }
   });
 
-  it.each(["r", "Ctrl+R", "worktree"])("retoma sessão interrompida com %s", async (key) => {
+  it.each(["r", "Ctrl+R", "Ctrl+A", "worktree"])("retoma sessão interrompida com %s", async (key) => {
     const store = new SessionStore({ homeDir: tmpHome });
     const failedSession: SessionRecord = {
       version: 1,
@@ -339,6 +339,7 @@ describe("TUI Session History modal, inspection, metrics, and resume", () => {
         review: { output: "Revisão aprovada." },
       },
     });
+    const executeStage = vi.spyOn(runtime, "executeStage");
     const harness = createHarness({
       workingDirectory: projectDir,
       homeDir: tmpHome,
@@ -358,11 +359,17 @@ describe("TUI Session History modal, inspection, metrics, and resume", () => {
         runtimeName={harness.runtime.name}
         sandboxKind={harness.sandbox.kind}
         interactiveLoop={true}
+        fullScreen={key === "Ctrl+A"}
         onComplete={(state) => {
           completedState = state;
         }}
       />,
     );
+
+    if (key === "Ctrl+A") {
+      Object.defineProperties(app.stdout, { rows: { value: 24, configurable: true }, columns: { value: 80, configurable: true } });
+      app.stdout.emit("resize");
+    }
 
     try {
       await waitForFrame(() => app.lastFrame(), (f) => f.includes("[Ctrl+L]"));
@@ -401,13 +408,24 @@ describe("TUI Session History modal, inspection, metrics, and resume", () => {
       } else {
         app.stdin.write("\r");
         await waitForFrame(() => app.lastFrame(), (f) => f.includes("[Ctrl+R]"));
-        app.stdin.write("\x12");
+        if (key === "Ctrl+A") {
+          app.stdin.write("\x01");
+          const adjustmentFrame = await waitForFrame(() => app.lastFrame(), f => f.includes("Retomar: test"));
+          checkViewport(adjustmentFrame, 80, 24);
+          app.stdin.write("Verifique os casos extremos");
+          await waitForFrame(() => app.lastFrame(), f => f.includes("Verifique os casos extremos"));
+          app.stdin.write("\r");
+        } else app.stdin.write("\x12");
       }
       await waitForFrame(
         () => app.lastFrame(),
         (f) => f.includes("CONCLUÍDO") && f.includes("Execução encerrada"),
       );
 
+      if (key === "Ctrl+A") {
+        expect(executeStage.mock.calls[0]?.[0].prompt).toContain("Verifique os casos extremos");
+        checkViewport(app.lastFrame() ?? "", 80, 24);
+      }
       expect(completedState?.status).toBe("completed");
       if (key === "worktree") {
         expect(completedState?.worktree?.worktreePath).toBe(failedSession.worktree?.worktreePath);
@@ -488,6 +506,33 @@ it("mantém o histórico fechado durante devx run e após o término sem laço i
     await new Promise((r) => setTimeout(r, 50));
     expect(app.lastFrame()).not.toContain("Histórico");
     expect((await store.list())[0]?.status).toBe("completed");
+  } finally {
+    app.unmount();
+  }
+});
+
+it("Ctrl+R retoma a execução recém-interrompida com novas tentativas sem abrir o histórico", async () => {
+  let attempts = 0;
+  const runtime = new MockAgentRuntime({ scripts: {
+    implement: async () => ++attempts <= 2
+      ? { status: "failed", output: "falhou", error: "serviço indisponível" }
+      : { status: "passed", output: "corrigido" },
+  } });
+  const { engine, sessionStore } = createHarness({ workingDirectory: projectDir, homeDir: tmpHome, runtime });
+  const completed: WorkflowRunState[] = [];
+  const app = render(<HarnessApp engine={engine} sessionStore={sessionStore} interactiveLoop fullScreen
+    runtimeName="mock" sandboxKind="local" onComplete={state => completed.push(state)}
+    runOptions={{ task: "teste", workflowId: "quick-fix", workingDirectory: projectDir, autoApprove: true }} />);
+  try {
+    Object.defineProperties(app.stdout, { rows: { value: 24 }, columns: { value: 80 } });
+    app.stdout.emit("resize");
+    const stopped = await waitForFrame(app.lastFrame, f => f.includes("[Ctrl+R]") && f.includes("(2/2)"));
+    checkViewport(stopped, 80, 24);
+    expect(stopped).toContain("[Ctrl+A]");
+    app.stdin.write("\x12");
+    await waitForFrame(app.lastFrame, f => f.includes("CONCLUÍDO") && f.includes("Execução encerrada"));
+    expect(completed[1]?.resumedFromRunId).toBe(completed[0]!.runId);
+    expect(runtime.calls.filter(c => c.stageId === "implement").map(c => c.attempt)).toEqual([1, 2, 1]);
   } finally {
     app.unmount();
   }

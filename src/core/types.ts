@@ -605,6 +605,7 @@ export interface WorkflowRunState {
   currentStageId?: string;
   stageStatuses: Record<string, StageStatus>;
   stageResults: StageExecutionResult[];
+  stopReason?: string;
   artifacts: Record<string, string>;
   artifactRecords?: Record<string, ArtifactRecord>;
   artifactsDir?: string;

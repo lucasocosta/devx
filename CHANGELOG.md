@@ -3,6 +3,15 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [1.0.2] - 2026-12-20
+
+### Alterado
+
+- O motor usa os limites de tentativas de cada etapa e os orçamentos configurados. A API mantém `maxTotalSteps` opcional e remove o teto padrão de 20 passos.
+- A CLI e a TUI informam o motivo da parada. Após uma interrupção, `Ctrl+R` retoma com novas tentativas e `Ctrl+A` permite escolher a etapa e incluir uma orientação.
+- Se um limite bloquear o retorno solicitado pelo revisor, a retomada recupera o destino e o parecer, inclusive em sessões da v1.0.0 e v1.0.1.
+- O Superpowers 2.0.1 dispensa o diff em projetos sem Git e revisa diretamente o código e os testes. Atualize a instalação do workflow com `devx workflow update superpowers-devx`.
+
 ## [1.0.1] - 2026-12-20
 
 ### Alterado

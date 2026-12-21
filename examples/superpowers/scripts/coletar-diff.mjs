@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync, realpathSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 // Filtre nomes antes de pedir conteúdo. Cabeçalhos de patch podem conter
 // aspas, escapes, renomes e prefixos configurados pelo projeto.
@@ -11,8 +11,23 @@ function excluded(name) {
 
 function git(...args) {
   return execFileSync("git", ["--literal-pathspecs", ...args], {
-    encoding: "utf8", maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"],
+    encoding: "utf8", env: { ...process.env, LC_ALL: "C" }, maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"],
   });
+}
+
+function insideWorkTree() {
+  // Não confunda Git ausente com uma árvore quebrada ou sem permissão.
+  try {
+    if (git("rev-parse", "--is-inside-work-tree").trim() === "true") return true;
+    throw Error("O diretório Git não possui árvore de trabalho.");
+  } catch (error) {
+    for (let dir = process.cwd(); ; dir = dirname(dir)) {
+      if (lstatSync(resolve(dir, ".git"), { throwIfNoEntry: false })) throw error;
+      if (dirname(dir) === dir) break;
+    }
+    if (error.code === "ENOENT" || /not a git repository/i.test(error.stderr ?? "")) return false;
+    throw error;
+  }
 }
 
 function optionalGit(...args) {
@@ -62,14 +77,14 @@ function parseGitBaseline(previous, head) {
 }
 
 function collect(payload, initial) {
-  const hasGit = optionalGit("rev-parse", "--is-inside-work-tree") === "true";
+  const hasGit = insideWorkTree();
   const previous = initial ? "" : baseline(payload).replace(/\r\n/g, "\n");
   if (!initial && !hasGit && previous.trimEnd() !== NO_VCS) {
     throw Error("Baseline inválida ou repositório Git indisponível. Confira o diretório da execução.");
   }
   if (!hasGit) {
     return initial ? NO_VCS :
-      "## Resumo do Diff\nVCS: NO_VCS\n\n## Diff Completo\n(sem Git disponível)\n\n## Arquivos Novos\n(indisponível)\n\n## Arquivos Omitidos\n(inventário indisponível)";
+      "## Resumo do Diff\nVCS: NO_VCS\nDiff dispensado · projeto sem Git. Revise diretamente os arquivos, a implementação e os testes.";
   }
   const head = optionalGit("rev-parse", "--verify", "HEAD") || "UNBORN";
   const branch = optionalGit("symbolic-ref", "--short", "HEAD") || "detached";

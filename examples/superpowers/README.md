@@ -69,11 +69,11 @@ usa o caminho executing-plans e não reproduz todo o harness nem a variante cara
 
 O desenho é um rascunho até a aprovação após a revisão opcional. Rejeite com orientações para voltar ao desenho. Só a versão aprovada segue como `spec`. A rota Native é fixa. O agente deixa integração e limpeza para decisão humana na finalização ou depois dela.
 
-São 9 etapas raiz por padrão e 10 com revisão do desenho. Com o tester filho, o percurso custa 10 ou 11 dos 20 passos. Cada volta por `fix` custa mais 5 passos. Sem outros retornos cabem duas voltas no padrão e uma com revisão do desenho.
+São 9 etapas raiz por padrão e 10 com revisão do desenho. Com o tester filho, o percurso custa 10 ou 11 passos. Cada volta por `fix` custa mais 5 passos. Implementação, verificação, coleta e revisão permitem até quatro tentativas cada.
 
 ### Evidência e limites
 
-O script compara o commit inicial com a árvore atual, mesmo sem novos commits. Inclui o efeito líquido de alterações preparadas e locais, lista arquivos não rastreados para leitura e sinaliza cortes por tamanho. Arquivos alterados antes da execução podem aparecer no diff. Confira a baseline para atribuir mudanças. O filtro por nome omite o conteúdo de `.devx/`, arquivos de ambiente e padrões sensíveis comuns. Nomes omitidos podem aparecer no inventário. Não há detecção de segredos embutidos em arquivos comuns. Sem Git ou com material truncado, registre a limitação e confira os arquivos necessários antes de aprovar. O mock simula scripts e hooks.
+O script compara o commit inicial com a árvore atual, mesmo sem novos commits. Inclui o efeito líquido de alterações preparadas e locais, lista arquivos não rastreados para leitura e sinaliza cortes por tamanho. Arquivos alterados antes da execução podem aparecer no diff. Confira a baseline para atribuir mudanças. O filtro por nome omite o conteúdo de `.devx/`, arquivos de ambiente e padrões sensíveis comuns. Nomes omitidos podem aparecer no inventário. Não há detecção de segredos embutidos em arquivos comuns. Fora de um repositório, o script registra `VCS: NO_VCS` e dispensa o diff. O revisor inspeciona diretamente o código e os testes, sem exigir inventário ou snapshots. Falhas do Git em um repositório continuam interrompendo a coleta. O mock simula scripts e hooks.
 
 ## Limites da validação
 

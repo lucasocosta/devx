@@ -187,6 +187,7 @@ export interface WorkflowRunOptions {
   isAutopilotEnabled?: () => boolean;
   sandboxConfig?: RuntimeSandboxConfig;
   autoApprove?: boolean;
+  /** Teto opcional de etapas executadas, incluindo filhos, tentativas e ramos paralelos. */
   maxTotalSteps?: number;
   /** Orçamento agregado máximo de AI credits para esta execução (precedência sobre config.toml e workflow.toml). */
   maxAiCredits?: number;
@@ -714,15 +715,9 @@ export class WorkflowEngine {
       return false;
     };
 
-    const extraBudget = (wf: WorkflowDefinition, entry?: ResolvedWorkflowEntry, depth = 0): number =>
-      wf.stages.reduce((sum, stage) => {
-        if (stage.for_each) return sum + (stage.max_items ?? 20) * (stage.max_item_steps ?? 10);
-        if (!stage.workflow || depth >= MAX_WORKFLOW_DEPTH) return sum;
-        const child = this.workflowRegistry.resolveChildWorkflowEntry(entry, stage.workflow);
-        return child ? sum + extraBudget(child.workflow, child, depth + 1) : sum;
-      }, 0);
-    const forEachBudgetExtra = extraBudget(workflow, workflowEntry);
-    const defaultMaxTotalSteps = forEachBudgetExtra > 0 ? Math.min(200, 20 + forEachBudgetExtra) : 20;
+    if (options.maxTotalSteps !== undefined && (!Number.isSafeInteger(options.maxTotalSteps) || options.maxTotalSteps <= 0)) {
+      throw new Error("maxTotalSteps deve ser um número inteiro positivo.");
+    }
 
     const resolvedMaxAiCredits = options.maxAiCredits ?? workflow.budget?.max_ai_credits ?? previous?.budget?.maxAiCredits;
     const resolvedMaxCalls = options.maxCalls ?? workflow.budget?.max_calls ?? previous?.budget?.maxCalls;
@@ -836,7 +831,7 @@ export class WorkflowEngine {
       rootState: state,
       budget: resolvedBudget,
       runtimeStarted: false,
-      maxTotalSteps: options.maxTotalSteps ?? defaultMaxTotalSteps,
+      maxTotalSteps: options.maxTotalSteps ?? Infinity,
       totalStepsExecuted: 0,
       activeStack: [workflowEntry?.nodeKey ?? workflowEntry?.filePath ?? workflow.id],
     };
@@ -996,6 +991,9 @@ export class WorkflowEngine {
       });
 
       state.status = rootResult.status;
+      if (state.status !== "completed") {
+        state.stopReason = rootResult.error || (state.status === "aborted" ? "Execução interrompida." : "Execução sem conclusão.");
+      }
 
       // Finalização explícita da worktree apenas quando o workflow concluir com sucesso.
       // Em falha, aborto ou exceção, a worktree permanece intacta ("active") para inspeção ou `devx resume`.
@@ -1598,7 +1596,7 @@ export class WorkflowEngine {
         if (attempt > stage.max_attempts) {
           frameStatus = "failed";
           stageStatuses[stage.id] = "failed";
-          lastStageError = `Etapa "${stage.id}" excedeu max_attempts (${stage.max_attempts}).`;
+          lastStageError = `Etapa "${stage.id}" atingiu o limite de tentativas (${stage.max_attempts}/${stage.max_attempts}).`;
           break;
         }
         stageAttempts.set(stage.id, attempt);
@@ -4398,6 +4396,12 @@ export class WorkflowEngine {
             continue;
           }
 
+          if (budgetExhausted || attempt >= stage.max_attempts) {
+            const reason = budgetExhausted
+              ? `Limite global de etapas (${shared.totalStepsExecuted}/${shared.maxTotalSteps}).`
+              : `Limite de tentativas de "${stage.id}" (${attempt}/${stage.max_attempts}).`;
+            lastStageError = [lastStageError, reason].filter(Boolean).join(" · ");
+          }
           frameStatus = "failed";
           break;
         }
@@ -4517,13 +4521,21 @@ export class WorkflowEngine {
             const targetIdx = stageIndexById.get(resolvedVerdictTarget);
             const budgetExhausted = shared.totalStepsExecuted >= shared.maxTotalSteps;
             const target = targetIdx === undefined ? undefined : workflow.stages[targetIdx];
-            const exhausted = target && (stageAttempts.get(target.id) ?? 0) >= target.max_attempts;
+            const feedback = `A etapa "${stage.id}" retornou o veredito "${resolvedVerdict}" (${stageVerdictField}: ${resolvedVerdict}) na tentativa ${attempt}:\n${runtimeResponse.output}`;
             const limit = checkBudgetExceeded(shared);
             if (limit) terminalFailure = true;
-            if (limit || targetIdx === undefined || budgetExhausted || exhausted || (targetIdx <= cursor && attempt >= stage.max_attempts)) {
-              const limitMsg = limit ?? (targetIdx === undefined
-                ? `Destino de veredito desconhecido "${resolvedVerdictTarget}" na etapa "${stage.id}".`
-                : `A etapa "${stage.id}" atingiu o limite de tentativas/passos ao redirecionar o veredito "${resolvedVerdict}" para "${resolvedVerdictTarget}".`);
+            const attempts = stageAttempts.get(resolvedVerdictTarget) ?? 0;
+            let reason = limit;
+            if (!reason && budgetExhausted) {
+              reason = `Limite global de etapas (${shared.totalStepsExecuted}/${shared.maxTotalSteps}).`;
+            } else if (!reason && target && attempts >= target.max_attempts) {
+              reason = `Limite de tentativas de "${target.id}" (${attempts}/${target.max_attempts}).`;
+            } else if (!reason && targetIdx !== undefined && targetIdx <= cursor && attempt >= stage.max_attempts) {
+              reason = `Limite de tentativas de "${stage.id}" (${attempt}/${stage.max_attempts}).`;
+            }
+            if (reason || targetIdx === undefined) {
+              reason ??= `Destino de veredito desconhecido "${resolvedVerdictTarget}".`;
+              const limitMsg = `${reason} Veredito "${resolvedVerdict}" de "${stage.id}" para "${resolvedVerdictTarget}".`;
               stageStatuses[stage.id] = "failed";
               stageResult.status = "failed";
               stageResult.error = limitMsg;
@@ -4533,6 +4545,9 @@ export class WorkflowEngine {
                 timestamp: new Date().toISOString(),
                 ...stageScope,
                 result: stageResult,
+                ...(targetIdx !== undefined && targetIdx <= cursor ? {
+                  transition: { statuses: { ...stageStatuses }, invalidated: [], feedback, target: resolvedVerdictTarget },
+                } : {}),
               });
               lastStageError = limitMsg;
               frameStatus = "failed";
@@ -4542,7 +4557,6 @@ export class WorkflowEngine {
             await commitStageCheckpoint();
             saveCleanSession();
             stageStatuses[stage.id] = "completed";
-            const feedback = `A etapa "${stage.id}" retornou o veredito "${resolvedVerdict}" (${stageVerdictField}: ${resolvedVerdict}) na tentativa ${attempt}:\n${runtimeResponse.output}`;
             feedbackByStage.set(resolvedVerdictTarget, feedback);
             const invalidated: string[] = [];
             if (targetIdx <= cursor) {

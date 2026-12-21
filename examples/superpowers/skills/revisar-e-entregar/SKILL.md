@@ -4,7 +4,8 @@ description: Revisa diff real, impacto, evidências e prepara entrega preservand
 ---
 
 # Revisão e entrega
-Revise o diff completo fornecido em `diff_evidencia` (incluindo arquivos novos e alterações pós-testes) e compare com desenho, plano e `test_report`.
+Com Git, revise o diff completo fornecido em `diff_evidencia` (incluindo arquivos novos e alterações pós-testes) e compare com desenho, plano e `test_report`.
+Com `VCS: NO_VCS`, o diff é dispensado. Inspecione diretamente código, implementação e testes. Não solicite snapshots, inventário ou criação de repositório. Na entrega, informe o diretório de trabalho e dispense ações de branch ou PR.
 A revisão é somente leitura e sem outros revisores. Verifique interfaces, erros, segurança, compatibilidade, migrações, testes reais e classes de entrada ausentes. A ausência de um caso no desenho não autoriza quebrar expectativas razoáveis.
 Liste forças, achados por gravidade (crítico/importante/menor), arquivo:linha, impacto e ação, além do que decidiu não julgar e por quê.
 Encerre a revisão com uma linha isolada `VERDICT: pass` (apenas sem bloqueantes e com verificação comprovada), `VERDICT: fix` (quando houver bloqueantes objetivos para devolver à implementação) ou `VERDICT: decidir` (quando houver dilema que exija aprovação humana obrigatória). Um waiver exige decisão humana explícita, nunca silencia falha de testes.

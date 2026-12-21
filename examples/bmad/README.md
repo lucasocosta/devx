@@ -69,9 +69,9 @@ Dúvidas de produto/UX/arquitetura/plano são respondidas via `ask_user` na pró
 
 O retorno por veredito preserva a triagem e invalida as saídas desde o destino. Registre progresso e KEEP na triagem e confira o histórico de implementation.md em disco antes de gerar novas notas. Uma story termina como built, nunca altera done automaticamente. A retrospectiva publica um relatório; sua aprovação não muda verdict rejected nem fecha tickets. Commit, push, publicação e governança permanecem ações posteriores da pessoa.
 
-### Orçamento de 20 passos
+### Custo por percurso
 
-O padrão custa 10 passos e o percurso amplo custa 14. A conta inclui o contêiner de testes e seu filho, o paralelo e suas duas lentes. Uma volta por `patch` custa 8 passos e por `bad_plan` custa 9. Para reservar uma correção, execute até duas opcionais para patch ou uma para replanejamento. A rota com todas as opcionais exige 22 ou 23 passos se houver retorno. Use a API com `maxTotalSteps` suficiente nesse caso ou separe a retrospectiva e análises dispensáveis. Novas falhas também consomem passos. O pacote limita a triagem a duas tentativas.
+O padrão custa 10 passos e o percurso amplo custa 14. A conta inclui o contêiner de testes e seu filho, o paralelo e suas duas lentes. Uma volta por `patch` custa 8 passos e por `bad_plan` custa 9. A rota com todas as opcionais exige 22 ou 23 passos se houver retorno. Novas falhas também consomem passos. O pacote limita a triagem a duas tentativas.
 
 As lentes paralelas não recebem anexos nem respostas anteriores. A lente cega recebe apenas o diff como artefato, sem pedido ou plano no corpo do prompt. O contexto de projeto e o sistema de arquivos continuam compartilhados. O isolamento de leitura depende também das instruções do papel.
 

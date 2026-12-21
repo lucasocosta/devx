@@ -58,7 +58,7 @@ Responda às perguntas na própria sessão. No gate, edite o candidato antes de 
 
 O checklist opcional exige itens CHK001 a CHK040 únicos e avaliados ou uma dispensa individual `WAIVER: CHK001 | motivo` por item pendente. O hook confere formato e referências. A autoria da decisão depende da revisão humana. O pacote não lê todos os checklists externos de uma árvore .specify.
 
-A convergência conserva tasks.md e publica o delta para a implementação com `remediar`. O progresso acumulado deve acompanhar as notas e os novos IDs. Não há append automático. A rota custa 9 passos por padrão e 13 com todas as opcionais, contando o tester. Cada remediação custa mais 5. Sem outras repetições cabem duas no padrão ou uma na rota completa, sob o teto de 20.
+A convergência conserva tasks.md e publica o delta para a implementação com `remediar`. O progresso acumulado deve acompanhar as notas e os novos IDs. Não há append automático. A rota custa 9 passos por padrão e 13 com todas as opcionais, contando o tester. Cada remediação custa mais 5. Os limites de tentativas das etapas controlam as repetições.
 
 ### Evidência e limites
 

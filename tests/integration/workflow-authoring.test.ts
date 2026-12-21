@@ -367,7 +367,17 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
       cwd, encoding: "utf8", input: JSON.stringify({ artifacts: { baseline } }),
     });
     const semGit = run("baseline").stdout;
-    expect(run("diff", semGit).stdout).toContain("VCS: NO_VCS");
+    const bypass = run("diff", semGit);
+    expect(bypass.status).toBe(0);
+    expect(bypass.stdout).toContain("VCS: NO_VCS");
+    if (dir === "superpowers") {
+      expect(bypass.stdout).toContain("Diff dispensado");
+      expect(bypass.stdout).not.toContain("indisponível");
+      await writeFile(path.join(cwd, ".git"), "gitdir: nao-existe\n");
+      expect(run("baseline").status).toBe(1);
+      expect(run("diff", semGit).status).toBe(1);
+      await rm(path.join(cwd, ".git"));
+    }
     execFileSync("git", ["init", "-q"], { cwd });
     const unborn = run("baseline").stdout;
     expect(unborn).toContain("BASE_HEAD: UNBORN");

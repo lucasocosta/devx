@@ -1,7 +1,7 @@
 id = "superpowers-devx"
 name = "Superpowers: desenvolvimento com evidências"
-description = "Desenho com entrevista interativa, plano verificável, TDD com reuso de sessão, diff real, revisão por veredito e entrega preservada."
-version = "2.0.0"
+description = "Desenho com entrevista interativa, plano verificável, TDD com reuso de sessão, diff quando houver Git, revisão por veredito e entrega preservada."
+version = "2.0.1"
 
 [artifacts]
 dir = ".devx/specs/{{run_slug}}"
@@ -108,7 +108,7 @@ on_reject = "planejar"
 gate_message = "Revise o plano e confirme a execução sequencial proposta; rejeite com correções para regenerar."
 prompt_template = """
 Tarefa: {{task}}
-Crie plano operacional conciso, com tarefas, interfaces, comandos/Expected e foco da revisão. Leia o desenho por caminho (e as decisões coletadas em {{user_inputs}}). Considere a revisão opcional se presente; não copie seu texto nem reempacote artefatos. Método escolhido: execução sequencial nativa, com verificação independente e revisão de diff ao final.
+Crie plano operacional conciso, com tarefas, interfaces, comandos/Expected e foco da revisão. Leia o desenho por caminho (e as decisões coletadas em {{user_inputs}}). Considere a revisão opcional se presente; não copie seu texto nem reempacote artefatos. Método escolhido: execução sequencial nativa, com verificação independente e revisão de código ao final.
 Feedback de devolução:
 {{feedback}}
 """
@@ -157,7 +157,7 @@ reuse_session = true
 max_attempts = 4
 prompt_template = """
 Tarefa: {{task}}
-Leia plano, desenho e baseline. Implemente todas as tarefas com TDD e registro recuperável em {{artifacts_dir}}/progresso.md. Produza resumo completo com arquivos alterados, verificações reais, decisões e pendências. Em retorno de verificação ou revisão, corrija apenas os bloqueantes fundamentados preservando progresso já concluído e arquivos alheios listados na baseline.
+Leia plano, desenho e baseline. Com VCS: NO_VCS, ignore pedidos de gerar diff, inventário ou snapshots e preserve a verificação de código e testes. Implemente todas as tarefas com TDD e registro recuperável em {{artifacts_dir}}/progresso.md. Produza resumo completo com arquivos alterados, verificações reais, decisões e pendências. Em retorno de verificação ou revisão, corrija apenas os bloqueantes fundamentados preservando progresso já concluído e arquivos alheios listados na baseline.
 Feedback de verificação ou revisão (se houver):
 {{feedback}}
 """
@@ -234,7 +234,7 @@ required = true
 key = "diff_evidencia"
 mode = "capture"
 path = "{{artifacts_dir}}/diff-evidencia.md"
-required_sections = ["## Resumo do Diff", "## Diff Completo", "## Arquivos Novos", "## Arquivos Omitidos"]
+required_sections = ["## Resumo do Diff"]
 
 [[stages]]
 id = "revisar"
@@ -248,7 +248,7 @@ on_reject = "implementar"
 gate_message = "A revisão apontou dilema que exige decisão humana obrigatória antes de prosseguir ou corrigir."
 prompt_template = """
 Tarefa: {{task}}
-Revise de forma independente o diff real pós-testes (`diff_evidencia`), o código referenciado e as evidências de teste, em modo somente leitura. Não modifique arquivos.
+Revise de forma independente o código e os testes em modo somente leitura. Leia `diff_evidencia`. Com Git, confira também o diff pós-testes. Com VCS: NO_VCS, revise diretamente os arquivos indicados na implementação, o plano e o relatório de testes. A ausência de Git, diff, inventário ou snapshots nesse modo não justifica fix ou decidir.
 Encerre com uma linha isolada:
 - `VERDICT: pass` apenas sem bloqueantes e com verificação comprovada;
 - `VERDICT: fix` quando houver bloqueantes objetivos de código/testes que o implementador deve corrigir;

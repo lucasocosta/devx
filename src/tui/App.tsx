@@ -191,6 +191,10 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [complexity, setComplexity] = useState<TaskComplexity | undefined>(
     runOptions.complexityOverride,
   );
+  const [lastVerdict, setLastVerdict] = useState<string | null>(null);
+  const currentRunIdRef = useRef<string>();
+  const resumeAdjustmentRef = useRef<{ session: SessionRecord; stageIndex: number } | null>(null);
+  const [resumeAdjustment, setResumeAdjustment] = useState<string | null>(null);
   const [status, setStatus] = useState<string>(hasInitialTask ? "running" : "idle");
   const [stages, setStages] = useState<StageSummaryItem[]>([]);
   const [loadedAgents, setLoadedAgents] = useState<string[]>([]);
@@ -356,8 +360,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   }, [mouseEnabled, stdout]);
 
   const bounded = Boolean(termRows && termColumns);
+  const showVerdict = mode === "finished" && status !== "completed" && lastVerdict;
   const layout = feedLayout(
-    (termRows || 24) - (isFullScreen ? 0 : 2),
+    (termRows || 24) - (isFullScreen ? 0 : 2) - (showVerdict ? 1 : 0),
     stages.length,
     showDetails,
     activeTab === "feed" && !!streamingText,
@@ -866,6 +871,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         : controller.signal;
       const firstRun = !runController.current;
       runController.current = controller;
+      currentRunIdRef.current = undefined;
+      setLastVerdict(null);
       if (viewingHistorySessionRef.current) {
         viewingHistorySessionRef.current = null;
         setViewingHistorySession(null);
@@ -1193,6 +1200,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     setWorkflowName(session.workflowName);
     setComplexity(session.complexity);
     setStatus(session.status);
+    const review = session.stageRuns.findLast(run => run.verdict);
+    setLastVerdict(review ? `${review.verdict}${review.verdictTarget ? ` → ${review.verdictTarget}` : ""}` : null);
     setActiveTask(session.task);
     setActiveAgent(undefined);
     setActiveStageModel(session.modelsUsed.at(-1));
@@ -1318,13 +1327,15 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   }, []);
 
   const resumeHistoricalSession = useCallback(
-    async (session: SessionRecord) => {
+    async (session: SessionRecord, fromStage?: string, guidance?: string) => {
       if (normalizeWorkingDirectory(session.workingDirectory) !== normalizeWorkingDirectory(runOptions.workingDirectory)) {
         throw new Error(`Outro projeto. Use devx resume ${session.runId} no terminal.`);
       }
-      const plan = await buildResumePlan(session, { workingDirectory: runOptions.workingDirectory, homeDir: sessionStore?.homeDir });
-      if (!historyOpenRef.current && viewingHistorySessionRef.current !== session) return;
-      if (modeRef.current === "running") return;
+      const sourceRunId = currentRunIdRef.current;
+      const sourceHistory = viewingHistorySessionRef.current;
+      const sourceHistoryOpen = historyOpenRef.current;
+      const plan = await buildResumePlan(session, { workingDirectory: runOptions.workingDirectory, homeDir: sessionStore?.homeDir, fromStage });
+      if (modeRef.current === "running" || (sourceHistoryOpen && !historyOpenRef.current) || currentRunIdRef.current !== sourceRunId || viewingHistorySessionRef.current !== sourceHistory) return;
       attachmentsRef.current = [];
       setAttachments([]);
       setAttachmentNote(null);
@@ -1336,7 +1347,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         initialForEachCheckpoints: plan.initialForEachCheckpoints,
         initialUsageKeys: plan.initialUsageKeys,
         initialReusableSessions: plan.initialReusableSessions,
-        initialFeedback: plan.initialFeedback,
+        initialFeedback: [plan.initialFeedback, guidance].filter(Boolean).join("\n\n") || undefined,
         complexityOverride: plan.complexityOverride,
         resumedFromRunId: plan.resumedFromRunId,
         workingDirectory: plan.workingDirectory,
@@ -1382,6 +1393,31 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         return;
       }
 
+      const adjustment = resumeAdjustmentRef.current;
+      if (adjustment) {
+        if (key.escape || (key.ctrl && (input === "n" || input === "l"))) {
+          resumeAdjustmentRef.current = null;
+          setResumeAdjustment(null);
+          composerInputRef.current = "";
+          setComposerInput("");
+          if (key.escape) return;
+        } else if (key.upArrow || key.downArrow) {
+          const last = adjustment.session.stages.length - 1;
+          adjustment.stageIndex = Math.max(0, Math.min(last, adjustment.stageIndex + (key.downArrow ? 1 : -1)));
+          setResumeAdjustment(adjustment.session.stages[adjustment.stageIndex]!.id);
+          return;
+        } else if (key.return) {
+          const stageId = adjustment.session.stages[adjustment.stageIndex]!.id;
+          const guidance = composerInputRef.current.trim();
+          void resumeHistoricalSessionRef.current(adjustment.session, stageId, guidance)
+            .then(() => {
+              resumeAdjustmentRef.current = null;
+              setResumeAdjustment(null);
+            })
+            .catch((err) => setErrorMessage(String(err)));
+          return;
+        }
+      }
       if (modeRef.current === "compose") {
         if (key.ctrl && input === "l" && sessionStore) {
           historyOpenRef.current = true;
@@ -1638,15 +1674,21 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           setHistoryOpen(true);
           return;
         }
-        if (key.ctrl && input === "r" && viewingHistorySessionRef.current) {
-          const hist = viewingHistorySessionRef.current;
-          const rp = computeResumePoint(hist);
-          if (rp) {
-            void resumeHistoricalSessionRef.current(hist).catch((err) =>
-              setErrorMessage(err instanceof Error ? err.message : String(err)),
-            );
-            return;
-          }
+        if (!adjustment && sessionStore && key.ctrl && (input === "r" || input === "a") && !composerInputRef.current) {
+          const adjust = input === "a";
+          void (async () => {
+            const runId = currentRunIdRef.current;
+            const session = viewingHistorySessionRef.current ?? (runId ? await sessionStore.get(runId) : undefined);
+            if (modeRef.current !== "finished" || runId !== currentRunIdRef.current || historyOpenRef.current) return;
+            if (!session?.stages.length) throw new Error("Sessão indisponível para retomada. Abra o histórico com Ctrl+L.");
+            if (adjust) {
+              const point = computeResumePoint(session);
+              const stageIndex = Math.max(0, session.stages.findIndex((stage) => stage.id === point?.fromStage));
+              resumeAdjustmentRef.current = { session, stageIndex };
+              setResumeAdjustment(session.stages[stageIndex]!.id);
+            } else await resumeHistoricalSessionRef.current(session);
+          })().catch((err) => setErrorMessage(err instanceof Error ? err.message : String(err)));
+          return;
         }
         if (key.escape) {
           if (composerInputRef.current.length > 0) {
@@ -1785,6 +1827,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     const unsubscribe = engine.subscribe((event: HarnessEvent) => {
       switch (event.type) {
         case "workflow.started":
+          currentRunIdRef.current = event.runId;
           seenUsage.current.clear();
           activeAgentKeys.current.clear();
           activeStageKeys.current.clear();
@@ -2334,6 +2377,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         }
 
         case "stage.completed": {
+          if (event.result.verdict) setLastVerdict(`${event.result.verdict}${event.result.verdictTarget ? ` → ${event.result.verdictTarget}` : ""}`);
+          if (/^## Resumo do Diff\r?\nVCS: NO_VCS\s*$/m.test(event.result.output)) pushTimelineEvent("info", "diff", "Diff dispensado · projeto sem Git.");
           const isChild = Boolean(event.parentStageKey ?? event.result.parentStageKey);
           const nextStatus =
             event.result.status === "passed"
@@ -2422,12 +2467,13 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
 
         case "workflow.completed":
           setStatus(event.state.status);
-          if (event.state.status === "failed") {
+          if (event.state.status === "failed" || event.state.status === "aborted") {
             const last = event.state.stageResults.at(-1);
             setErrorMessage(
+              event.state.stopReason ||
               last?.error ||
-                (last?.status === "failed" && last.output) ||
-                "Limite de etapas ou tentativas atingido. Revise o workflow e tente novamente.",
+              (last?.status === "failed" && last.output) ||
+              "Execução interrompida. Consulte a última etapa no histórico.",
             );
           }
           setStages((prev) =>
@@ -2976,6 +3022,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             />
           </Box>
 
+          {showVerdict ? <Text dimColor wrap="truncate-end">Último parecer: {lastVerdict}</Text> : null}
           {errorMessage ? (
             <Box borderStyle="round" borderColor="red" paddingX={1} marginTop={1} width="100%">
               <Text color="red" wrap="truncate-end">
@@ -2995,6 +3042,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             mouseEnabled={mouseEnabled}
             autopilotEnabled={autopilotEnabled}
             hasHistory={Boolean(sessionStore)}
+            resumeAdjustment={resumeAdjustment}
+            canResume={Boolean(sessionStore && (viewingHistorySession ? activeHistoryResumePoint : currentRunIdRef.current && status !== "completed"))}
             historySession={
               viewingHistorySession
                 ? {

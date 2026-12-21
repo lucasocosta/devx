@@ -563,7 +563,7 @@ export function resolveSessionsDir(homeDir = os.homedir()): string {
 }
 
 export function computeResumePoint(
-  record: Pick<SessionRecord, "status" | "stages" | "artifactRecords" | "artifacts" | "worktree">,
+  record: Pick<SessionRecord, "status" | "stages" | "artifactRecords" | "artifacts" | "worktree" | "pendingJump">,
 ): SessionResumePoint | undefined {
   if (record.status === "completed" || (record.worktree && record.worktree.status !== "active")) return undefined;
   if (record.stages.length === 0) return undefined;
@@ -573,8 +573,14 @@ export function computeResumePoint(
   );
   if (targetIdx === -1) return undefined;
 
-  const target = record.stages[targetIdx]!;
-  const priorStageIds = new Set(record.stages.slice(0, targetIdx).map((s) => s.id));
+  // A blocked return keeps the failed review visible but resumes at its requested correction.
+  const jump = record.pendingJump;
+  const jumpIdx = jump && jump.source === record.stages[targetIdx]!.id
+    ? record.stages.findIndex(stage => stage.id === jump.target) : -1;
+  const resumeIdx = jumpIdx >= 0 && jumpIdx <= targetIdx ? jumpIdx : targetIdx;
+  const target = record.stages[resumeIdx]!;
+  const priorStageIds = new Set(record.stages.slice(0, resumeIdx).map((s) => s.id));
+  if (jump?.target === target.id && jump.source) priorStageIds.add(jump.source);
   const availableArtifacts: string[] = [];
 
   for (const [key, artifact] of Object.entries(record.artifactRecords ?? {})) {
@@ -590,8 +596,9 @@ export function computeResumePoint(
     }
   }
 
-  const reason =
-    target.status === "failed"
+  const reason = resumeIdx < targetIdx
+    ? `Retorno de "${jump!.source}" para "${target.id}" com novas tentativas`
+    : target.status === "failed"
       ? `Etapa "${target.id}" falhou`
       : target.status === "awaiting_approval"
         ? `Interrompida aguardando aprovação em "${target.id}"`
@@ -1640,7 +1647,7 @@ export class SessionRecorder {
         if (event.state.status === "failed" || event.state.status === "aborted") {
           const last = event.state.stageResults.at(-1);
           rec.error =
-            truncateText(last?.error, MAX_TOOL_SUMMARY_CHARS) ||
+            truncateText(event.state.stopReason || last?.error, MAX_TOOL_SUMMARY_CHARS) ||
             (last?.status === "failed" ? summarizeOutput(last.output) : undefined) ||
             (event.state.status === "aborted"
               ? "Execução abortada."
@@ -1940,6 +1947,13 @@ export class SessionStore {
       const raw = await this.readJsonFile(this.sessionFilePath(resolvedId));
       const parsed = JSON.parse(raw) as SessionRecord;
       if (!recordSchema.safeParse(parsed).success || parsed.runId !== resolvedId) return undefined;
+      // v1.0.0–1.0.1 kept the blocked verdict on the stage, without a pending jump.
+      const last = parsed.stageRuns.at(-1);
+      if (!parsed.pendingJump && parsed.status === "failed" && last?.status === "failed" &&
+          !last.parentStageKey && last.verdictTarget && last.verdict && last.output &&
+          last.error?.includes("atingiu o limite de tentativas/passos ao redirecionar o veredito")) {
+        parsed.pendingJump = { target: last.verdictTarget, source: last.stageId, feedback: last.output };
+      }
       parsed.resumePoint = computeResumePoint(parsed);
       return parsed;
     } catch (error) {

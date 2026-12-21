@@ -100,6 +100,7 @@ A TUI roda em tela cheia (*alternate screen buffer*) e restaura o terminal autom
 | `Ctrl+L` | Abre o **Histórico de Sessões e Métricas** (inspecionar sessões passadas, ver gastos agregados, excluir ou retomar com `r` / `Ctrl+R`) |
 | `Tab` | Na tela inicial: troca o workflow. Em execução: alterna entre `Atividade` e `Artefatos` |
 | `↑` / `↓` / `PgUp` / `PgDn` | Seleciona etapas/ações e rola o feed, artefatos ou modal |
+| `Ctrl+R` / `Ctrl+A` | Com a entrada vazia após uma interrupção, retoma ou permite escolher a etapa com ↑/↓ e digitar uma orientação. Enter confirma e Esc cancela. |
 | `End` | Volta ao fim da atividade e retoma a rolagem automática |
 | `Enter` (no feed, com o campo de mensagem vazio) | Expande ou recolhe o accordion da etapa ou os detalhes da chamada |
 | `Ctrl+O` | Abre a **Modal do Agente** da etapa selecionada (ou da etapa em andamento) |
@@ -149,7 +150,7 @@ O `SessionRecorder` começa em `workflow.started`. Erros de configuração anter
 
 As métricas somam o uso registrado por sessão e por modelo. O par `sourceSessionId` e `usageId` identifica chamadas repetidas. A taxa de sucesso considera apenas sessões concluídas, abortadas ou com falha. Gravações reais com `--record` entram nos totais. Simulações com `--mock` e reproduções com `--replay` exigem `history stats --include-simulated`.
 
-A retomada cria uma sessão com `resumedFromRunId`. O plano reaproveita entradas pré-carregadas e saídas das etapas anteriores. Arquivos válidos no projeto têm preferência sobre a cópia do histórico. Uma cópia truncada exige substituição por `--artifact` se o arquivo não estiver disponível. A TUI permite consultar outros projetos e restringe a retomada ao projeto aberto. A CLI usa o diretório original ou `--cwd` para um projeto movido. A listagem e as métricas também estão disponíveis por `devx sessions`.
+A retomada cria uma sessão com `resumedFromRunId` e reinicia as tentativas. Quando um limite impede o retorno solicitado por um veredito, a retomada propõe a etapa de destino com o parecer. Os orçamentos configurados continuam considerando o uso anterior. O plano reaproveita entradas pré-carregadas e saídas das etapas anteriores. Arquivos válidos no projeto têm preferência sobre a cópia do histórico. Uma cópia truncada exige substituição por `--artifact` se o arquivo não estiver disponível. A TUI permite consultar outros projetos e restringe a retomada ao projeto aberto. A CLI usa o diretório original ou `--cwd` para um projeto movido. A listagem e as métricas também estão disponíveis por `devx sessions`.
 
 ## 7. Controle do motor, entradas e limites
 

@@ -33,7 +33,7 @@ Para instalar uma versão específica, atualizar ou remover:
 
 ```bash
 # Fixar uma versão específica:
-npm install -g https://github.com/lucasocosta/devx/releases/download/v1.0.1/devx.tgz
+npm install -g https://github.com/lucasocosta/devx/releases/download/v1.0.2/devx.tgz
 
 # Atualizar para a versão mais recente:
 npm install -g https://github.com/lucasocosta/devx/releases/latest/download/devx.tgz
@@ -210,6 +210,8 @@ devx worktree discard <runId> --yes
 `devx sessions` é um alias de `devx history`. A lista mostra as 20 sessões mais recentes do projeto. Use `--limit N`, `--status` ou `--real-only` para ajustar a lista. Tanto a lista quanto `stats` aceitam `--days N`, `--workflow ID` e `--all`. As métricas ignoram `--mock` e `--replay` por padrão. Use `--include-simulated` para incluí-los. Os subcomandos de consulta e limpeza aceitam `--json`.
 
 Na TUI interativa, abra o histórico com **Ctrl+L** antes ou depois de uma execução. Use **Tab** para alternar entre sessões e métricas, **a** para mudar o escopo e **m** para incluir simulações nas métricas. **Enter** abre a sessão, **r** retoma a etapa pendente e **Ctrl+R** retoma durante a inspeção. Para excluir, pressione **d** e confirme com **d**, **s** ou **Enter**. **Esc** cancela a confirmação ou fecha a janela.
+
+Após uma interrupção, use `Ctrl+R` na TUI para retomar com novas tentativas. Com `Ctrl+A`, escolha a etapa com ↑/↓ e inclua uma orientação. A entrada deve estar vazia ao usar esses atalhos.
 
 `devx resume <runId>` aceita um prefixo único e cria outra execução. Para reexecutar uma sessão concluída, informe `--from-stage <etapa>`. Se o projeto mudou de lugar, use `--cwd <diretório>`. Para substituir um artefato, use `--artifact chave=caminho`. Confira se a execução anterior parou antes de retomar uma sessão marcada como em andamento.
 
