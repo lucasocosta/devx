@@ -100,9 +100,10 @@ A TUI roda em tela cheia (*alternate screen buffer*) e restaura o terminal autom
 | `Ctrl+L` | Abre o **Histórico de Sessões e Métricas** (inspecionar sessões passadas, ver gastos agregados, excluir ou retomar com `r` / `Ctrl+R`) |
 | `Tab` | Na tela inicial: troca o workflow. Em execução: alterna entre `Atividade` e `Artefatos` |
 | `↑` / `↓` / `PgUp` / `PgDn` | Seleciona etapas/ações e rola o feed, artefatos ou modal |
+| `End` | Volta ao fim da atividade e retoma a rolagem automática |
 | `Enter` (no feed, com o campo de mensagem vazio) | Expande ou recolhe o accordion da etapa ou os detalhes da chamada |
 | `Ctrl+O` | Abre a **Modal do Agente** da etapa selecionada (ou da etapa em andamento) |
-| `Ctrl+D` | Abre/fecha o drawer de detalhes de uso, tokens e recursos carregados |
+| `Ctrl+D` | Mostra ou oculta permissões individuais, uso, tokens e recursos carregados |
 | `Ctrl+T` | Pausa/reativa captura de cliques do mouse SGR (útil para selecionar texto nativamente no terminal) |
 | `Ctrl+N` | Após a execução interativa, volta para a tela inicial |
 | `Esc` / `Ctrl+C` | `Esc` fecha o painel aberto ou limpa a mensagem durante a execução. `Ctrl+C` encerra a TUI |

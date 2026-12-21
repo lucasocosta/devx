@@ -1565,3 +1565,39 @@ it("mantém a tarefa e a rolagem quando nem os cartões compactos cabem", async 
     await waitForFrame(app.lastFrame, f => !f.includes("1. Fase 1") && f.includes("verificação"));
   } finally { app.unmount(); }
 });
+
+it("mantém a leitura pausada e volta a seguir o final com mouse, PgDn ou End", async () => {
+  const { engine } = createHarness({ workingDirectory: process.cwd(), runtime: new MockAgentRuntime() });
+  const subscribe = vi.spyOn(engine, "subscribe");
+  const app = render(<HarnessApp engine={engine} runtimeName="mock" sandboxKind="local" interactiveLoop fullScreen
+    runOptions={{ workingDirectory: process.cwd(), task: "teste", workflowId: "quick-fix", autoApprove: true }} />);
+  const wait = (text: string) => waitForFrame(app.lastFrame, frame => frame.includes(text));
+  try {
+    await wait("CONCLUÍDO");
+    Object.defineProperties(app.stdout, { rows: { value: 24 }, columns: { value: 80 } });
+    app.stdout.emit("resize");
+    const emit = subscribe.mock.calls[0]![0];
+    const append = (n: number) => emit({ type: "runtime.warning", timestamp: new Date().toISOString(), message: `Linha-${n}!` });
+    app.stdin.write("\x1b[A");
+    for (let i = 1; i <= 18; i++) append(i);
+    await wait("Linha-18!");
+    app.stdin.write("\x1b[<64;5;12M");
+    const paused = await wait("pausado");
+    append(19);
+    const updated = await wait("↓ 4");
+    expect(updated.match(/Linha-\d+!/g)).toEqual(paused.match(/Linha-\d+!/g));
+    app.stdin.write("\x1b[<65;5;12M");
+    app.stdin.write("\x1b[<65;5;12M");
+    await wait("Linha-19!");
+    append(20);
+    expect(await wait("Linha-20!")).not.toContain("pausado");
+    for (const key of ["\x1b[6~", "\x1b[F"]) {
+      app.stdin.write("\x1b[5~");
+      await wait("pausado");
+      app.stdin.write(key);
+      expect(await wait("Linha-20!")).not.toContain("pausado");
+    }
+  } finally {
+    app.unmount();
+  }
+});

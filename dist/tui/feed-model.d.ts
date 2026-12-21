@@ -1,4 +1,4 @@
-import type { ContextWindowUsage, GateMode, ProducedArtifactRef, StageExecutionKind, StageStatus, ToolFileEdit, UsageMetrics } from "../core/types.js";
+import type { ContextWindowUsage, GateMode, PermissionDecisionRecord, ProducedArtifactRef, StageExecutionKind, StageStatus, ToolFileEdit, UsageMetrics } from "../core/types.js";
 import type { StageSummaryItem } from "./components/StagePipeline.js";
 export interface ToolCallRecord {
     toolCallId: string;
@@ -66,6 +66,10 @@ export interface StageRunRecord {
     contextWindow?: ContextWindowUsage;
 }
 export type FeedTimelineItem = {
+    kind: "permission";
+    id: string;
+    record: PermissionDecisionRecord;
+} | {
     kind: "stage";
     id: string;
     stageKey: string;
@@ -148,7 +152,8 @@ export declare function createStageRunRecord(params: {
 export declare function buildFeedRows(params: {
     timeline: FeedTimelineItem[];
     stageRuns: Record<string, StageRunRecord>;
-    expandedStages: ReadonlySet<string>;
+    expandedStages: ReadonlyMap<string, boolean>;
+    showDetails?: boolean;
     expandedTools: ReadonlySet<string>;
     workingDirectory?: string;
     nowMs?: number;

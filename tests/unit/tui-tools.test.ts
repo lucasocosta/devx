@@ -217,7 +217,7 @@ it("isolates the same tool ID across retries and bounds retained payloads", () =
   const rows = buildFeedRows({
     timeline: stages.map((stage) => ({ kind: "stage", id: stage.key, stageKey: stage.key })),
     stageRuns: Object.fromEntries(stages.map((stage) => [stage.key, stage])),
-    expandedStages: new Set(["a#1", "a#2"]), expandedTools: new Set(["tool:a#2:same"]),
+    expandedStages: new Map([["a#1", true], ["a#2", true]]), expandedTools: new Set(["tool:a#2:same"]),
   });
   expect(new Set(rows.map((row) => row.id)).size).toBe(rows.length);
   expect(rows.filter((row) => row.kind === "tool").map((row) => row.expanded)).toEqual([false, true]);
@@ -258,7 +258,7 @@ describe("Collapsed stage accordion", () => {
     return buildFeedRows({
       timeline: [{ kind: "stage", id: "tl-1", stageKey: stage.key }],
       stageRuns: { [stage.key]: { ...stage, tools: [failed], ...overrides } },
-      expandedStages: new Set(expanded ? [stage.key] : []),
+      expandedStages: new Map([[stage.key, expanded]]),
       expandedTools: new Set(),
     }).slice(1);
   }
@@ -418,4 +418,35 @@ it("contabiliza continuações de títulos e preserva o badge de aprovação", (
   expect(viewport.firstVisibleStage).toBe(1);
   expect(viewport.maxScrollOffset).toBe(lines.length - 1);
   expect(computeComposeStageViewport({ stages }).hasOverflow).toBe(false);
+});
+
+it("agrupa só aprovações por regra por tentativa e preserva recusas e decisões manuais", () => {
+  const record = { id: "p", timestamp: "", workflowId: "w", stageId: "a", attempt: 1,
+    category: "read", source: "sdk", target: process.cwd(), decision: "approved_by_rule" } as const;
+  const events = [record, { ...record, reason: "piloto automático" }, { ...record, attempt: 2 },
+    { ...record, decision: "approved" }, { ...record, decision: "denied_by_rules" }] as const;
+  const rows = (showDetails: boolean) => buildFeedRows({
+    timeline: events.map((record, i) => ({ kind: "permission", id: String(i), record })),
+    stageRuns: {}, expandedStages: new Map(), expandedTools: new Set(), workingDirectory: process.cwd(), showDetails,
+  });
+  expect(rows(false)).toMatchObject([
+    { detail: "a · 2 automáticas" }, { detail: "a · 1 automática" },
+    { entryKind: "decision" }, { entryKind: "error" },
+  ]);
+  expect(rows(true)).toHaveLength(5);
+  expect(rows(true)[1]).toMatchObject({ detail: "Piloto automático · Leitura de arquivo: . → aprovada por regra" });
+});
+
+it("abre a etapa em execução e respeita a escolha manual ao concluir", () => {
+  const stage = createStageRunRecord({ stageId: "a", stageTitle: "A", agentId: "dev", attempt: 1,
+    gate: "none", requiredSkills: [], optionalSkills: [] });
+  const render = (expandedStages = new Map<string, boolean>()) => buildFeedRows({
+    timeline: [{ kind: "stage", id: "a", stageKey: stage.key }],
+    stageRuns: { [stage.key]: stage }, expandedStages, expandedTools: new Set(),
+  })[0];
+  expect(render()).toMatchObject({ expanded: true });
+  expect(render(new Map([[stage.key, false]]))).toMatchObject({ expanded: false });
+  stage.status = "completed";
+  expect(render()).toMatchObject({ expanded: false });
+  expect(render(new Map([[stage.key, true]]))).toMatchObject({ expanded: true });
 });

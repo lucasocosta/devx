@@ -341,7 +341,7 @@ const UiPreviewApp: React.FC = () => {
       buildFeedRows({
         timeline: MOCK_TIMELINE,
         stageRuns: MOCK_STAGE_RUNS,
-        expandedStages: new Set(["implement#1"]),
+        expandedStages: new Map([["implement#1", true]]),
         expandedTools: new Set(["tool:implement#1:tc-4"]),
       }),
     [],
@@ -355,7 +355,7 @@ const UiPreviewApp: React.FC = () => {
           { kind: "event", id: "ev-done", entryKind: "decision", label: "workflow", detail: "Finalizado com status: concluído" },
         ],
         stageRuns: MOCK_STAGE_RUNS,
-        expandedStages: new Set(),
+        expandedStages: new Map(),
         expandedTools: new Set(),
       }),
     [],

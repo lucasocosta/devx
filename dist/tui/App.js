@@ -4,7 +4,7 @@ import { statusLabels, decisionLabels, optionalDecisionLabels } from "../core/la
 import { accumulateUsage, createEmptyUsageMetrics, formatAiCreditsBadge } from "../core/usage.js";
 import { useCallback, useEffect, useMemo, useLayoutEffect, useRef, useState } from "react";
 import stringWidth from "string-width";
-import { Box, Text, useApp, useInput, useStdout } from "ink";
+import { Box, Text, useApp, useInput, useStdin, useStdout } from "ink";
 import { buildResumePlan, computeResumePoint, normalizeWorkingDirectory, } from "../core/session-store.js";
 import { classifyTaskComplexity } from "../core/workflow-registry.js";
 import { FALLBACK_COPILOT_MODELS } from "../runtime/copilot-runtime.js";
@@ -22,7 +22,7 @@ import { ElicitationPrompt } from "./components/ElicitationPrompt.js";
 import { PermissionPrompt } from "./components/PermissionPrompt.js";
 import { ShellAuthPrompt } from "./components/ShellAuthPrompt.js";
 import { MAX_ATTACHMENTS_PER_RUN, checkAttachmentLimits, resolveRunAttachment, toAttachmentMetadata, } from "../core/attachments.js";
-import { permissionCategoryLabel, permissionDecisionLabel, resolveFallbackPermissionMode, resolvePermissionPolicy, } from "../core/permissions.js";
+import { resolveFallbackPermissionMode, resolvePermissionPolicy, } from "../core/permissions.js";
 import { ComposeView, computeComposeStageViewport, resolveComposeMatchedWorkflow, } from "./components/ComposeView.js";
 import { InteractiveComposer } from "./components/InteractiveComposer.js";
 import { ModelPicker } from "./components/ModelPicker.js";
@@ -74,7 +74,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const [projectContextSources, setProjectContextSources] = useState([]);
     const [recordedRuns, setStageRuns] = useState({});
     const [timeline, setTimeline] = useState([]);
-    const [expandedStages, setExpandedStages] = useState(() => new Set());
+    const [expandedStages, setExpandedStages] = useState(() => new Map());
     const [expandedTools, setExpandedTools] = useState(() => new Set());
     const [selectedRowId, setSelectedRowId] = useState(undefined);
     const [inspectedAgent, setInspectedAgent] = useState(null);
@@ -202,10 +202,11 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         timeline,
         stageRuns,
         expandedStages,
+        showDetails,
         expandedTools,
         workingDirectory: displayedDirectory,
         nowMs,
-    }), [timeline, stageRuns, expandedStages, expandedTools, displayedDirectory, nowMs]);
+    }), [timeline, stageRuns, showDetails, expandedStages, expandedTools, displayedDirectory, nowMs]);
     const artifactLines = useMemo(() => artifacts.reduce((count, item) => count + item.content.split("\n").length + 2, 0), [artifacts]);
     const maxOffset = Math.max(0, (activeTab === "feed" ? feedRows.length : artifactLines) - visibleRows);
     const maxOffsetRef = useRef(maxOffset);
@@ -383,15 +384,9 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     }, [drainPendingPermissionsForAutopilot, fallbackPolicyMode, pushTimelineEvent]);
     const setAutopilotStateRef = useRef(setAutopilotState);
     setAutopilotStateRef.current = setAutopilotState;
-    const toggleStageExpanded = useCallback((stageKey) => {
-        setExpandedStages((prev) => {
-            const next = new Set(prev);
-            if (next.has(stageKey))
-                next.delete(stageKey);
-            else
-                next.add(stageKey);
-            return next;
-        });
+    const toggleStageExpanded = useCallback((stageKey, expanded) => {
+        const running = stageRunsRef.current[stageKey]?.status === "running";
+        setExpandedStages((prev) => new Map(prev).set(stageKey, expanded ?? !(prev.get(stageKey) ?? running)));
     }, []);
     const toggleToolExpanded = useCallback((toolCallId) => {
         setExpandedTools((prev) => {
@@ -459,12 +454,31 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             return clamped;
         });
     }, []);
-    // Keep a selected row in view when expansion, telemetry or resizing moves it.
-    const selectedIndex = feedRows.findIndex((row) => row.id === selectedRowId);
+    // While paused, keep the first visible row stable as the feed changes.
+    const anchor = useRef();
     useLayoutEffect(() => {
-        if (activeTab === "feed" && selectedIndex >= 0)
-            ensureRowVisible(selectedIndex, feedRows.length);
-    }, [activeTab, selectedIndex, selectedRowId, feedRows.length, visibleRows, ensureRowVisible]);
+        const previous = anchor.current;
+        anchor.current = undefined;
+        if (activeTab !== "feed" || !scrollOffset)
+            return;
+        const index = previous?.offset === scrollOffset
+            ? feedRows.findIndex(row => row.id === previous.id) : -1;
+        const start = index >= 0 ? index : Math.max(0, feedRows.length - scrollOffset - visibleRows);
+        const offset = Math.max(0, feedRows.length - start - visibleRows);
+        if (offset !== scrollOffset)
+            setScrollOffset(offset);
+        if (offset)
+            anchor.current = { id: feedRows[start].id, offset };
+    }, [activeTab, feedRows, visibleRows, scrollOffset]);
+    // Explicit navigation and resizing can reveal a selection. New events must not.
+    useLayoutEffect(() => {
+        if (activeTab !== "feed" || !selectedRowId)
+            return;
+        const rows = feedRowsRef.current;
+        const index = rows.findIndex(row => row.id === selectedRowId);
+        if (index >= 0)
+            ensureRowVisible(index, rows.length);
+    }, [activeTab, selectedRowId, termRows, ensureRowVisible]);
     const tracking = useRef(mouseEnabled);
     tracking.current = mouseEnabled;
     const handleMouseEvent = useCallback((ev) => {
@@ -625,7 +639,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         setProjectContextSources([]);
         setStageRuns({});
         setTimeline([]);
-        setExpandedStages(new Set());
+        setExpandedStages(new Map());
         setExpandedTools(new Set());
         setSelectedRowId(undefined);
         selectedRowIdRef.current = undefined;
@@ -980,17 +994,25 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         }
         latestStageKeyByIdRef.current = latestMap;
         setStageRuns(hydratedRuns);
+        let permissionIndex = 0;
         const hydratedTimeline = session.timeline.length > 0
-            ? session.timeline.map((item) => item.kind === "stage"
-                ? { kind: "stage", id: item.id, stageKey: item.stageKey }
-                : {
-                    kind: "event",
-                    id: item.id,
-                    entryKind: item.entryKind,
-                    label: item.label,
-                    detail: item.detail,
-                    meta: item.meta,
-                })
+            ? session.timeline.map((item) => {
+                if (item.kind === "event" && item.label === "permissão") {
+                    const record = session.permissionDecisions?.[permissionIndex++];
+                    if (record)
+                        return { kind: "permission", id: item.id, record };
+                }
+                return item.kind === "stage"
+                    ? { kind: "stage", id: item.id, stageKey: item.stageKey }
+                    : {
+                        kind: "event",
+                        id: item.id,
+                        entryKind: item.entryKind,
+                        label: item.label,
+                        detail: item.detail,
+                        meta: item.meta,
+                    };
+            })
             : session.stageRuns.map((run, idx) => ({
                 kind: "stage",
                 id: `hist-st-${idx}`,
@@ -1012,7 +1034,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             });
         }
         setArtifacts(hydratedArtifacts);
-        setExpandedStages(new Set());
+        setExpandedStages(new Map());
         setExpandedTools(new Set());
         setSelectedRowId(undefined);
         selectedRowIdRef.current = undefined;
@@ -1280,21 +1302,12 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                     if (lastStage && key.rightArrow) {
                         selectedRowIdRef.current = lastStage.id;
                         setSelectedRowId(lastStage.id);
-                        setExpandedStages((prev) => new Set(prev).add(lastStage.stageKey));
+                        toggleStageExpanded(lastStage.stageKey, true);
                     }
                     return;
                 }
                 if (selected.kind === "stage") {
-                    if (key.rightArrow) {
-                        setExpandedStages((prev) => new Set(prev).add(selected.stageKey));
-                    }
-                    else {
-                        setExpandedStages((prev) => {
-                            const next = new Set(prev);
-                            next.delete(selected.stageKey);
-                            return next;
-                        });
-                    }
+                    toggleStageExpanded(selected.stageKey, key.rightArrow);
                     return;
                 }
                 if (selected.kind === "tool") {
@@ -1309,11 +1322,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                         });
                     }
                     else {
-                        setExpandedStages((prev) => {
-                            const next = new Set(prev);
-                            next.delete(selected.stageKey);
-                            return next;
-                        });
+                        toggleStageExpanded(selected.stageKey, false);
                         const parentId = `stage:${selected.stageKey}`;
                         selectedRowIdRef.current = parentId;
                         setSelectedRowId(parentId);
@@ -1471,6 +1480,18 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const mouseInput = useMemo(() => createMouseInput(handleGlobalInput, handleMouseEvent), [handleGlobalInput, handleMouseEvent]);
     useEffect(() => mouseInput.dispose, [mouseInput]);
     useInput(mouseInput.handle);
+    // Ink 5 discards End in useInput, so read just that key before normalization.
+    const { internal_eventEmitter } = useStdin();
+    useEffect(() => {
+        const onEnd = (data) => {
+            if (/^\x1b(?:\[F|OF|\[[48]~)$/.test(data) && !modalInput.current &&
+                modeRef.current !== "compose" && activeTabRef.current === "feed") {
+                setScrollOffset(0);
+            }
+        };
+        internal_eventEmitter.on("input", onEnd);
+        return () => { internal_eventEmitter.off("input", onEnd); };
+    }, [internal_eventEmitter]);
     useEffect(() => {
         const unsubscribe = engine.subscribe((event) => {
             switch (event.type) {
@@ -1947,7 +1968,8 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                     break;
                 }
                 case "permission.resolved": {
-                    pushTimelineEvent("decision", "permissão", `${event.record.reason === "piloto automático" ? "Piloto automático · " : ""}${permissionCategoryLabel(event.record.category)}: ${event.record.target} → ${permissionDecisionLabel(event.record.decision)}`);
+                    const id = `ev-${++entryCounterRef.current}`;
+                    setTimeline((prev) => [...prev.slice(-199), { kind: "permission", id, record: event.record }]);
                     break;
                 }
                 case "runtime.warning": {

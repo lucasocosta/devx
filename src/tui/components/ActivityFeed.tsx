@@ -180,7 +180,7 @@ export const ActivityFeed: React.FC<ActivityFeedProps> = ({
         <Box flexShrink={0}>
           <Text dimColor>
             {totalRows > 0
-              ? `${startIdx + 1}-${endIdx} / ${totalRows}${clampedOffset > 0 ? " (pausado ▲▼)" : " ▲▼"}`
+              ? `${startIdx + 1}-${endIdx} / ${totalRows}${clampedOffset > 0 ? ` (pausado · ↓ ${clampedOffset} · End)` : " ▲▼"}`
               : "aguardando..."}
           </Text>
         </Box>

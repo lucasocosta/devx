@@ -33,7 +33,7 @@ Para instalar uma versão específica, atualizar ou remover:
 
 ```bash
 # Fixar uma versão específica:
-npm install -g https://github.com/lucasocosta/devx/releases/download/v1.0.0/devx.tgz
+npm install -g https://github.com/lucasocosta/devx/releases/download/v1.0.1/devx.tgz
 
 # Atualizar para a versão mais recente:
 npm install -g https://github.com/lucasocosta/devx/releases/latest/download/devx.tgz
@@ -91,6 +91,7 @@ npm link                 # opcional: aponta o comando global `devx` para este re
   - **Modal do Agente (`[Ctrl+O]` ou clique no indicador `[XX% ctx]`)** com 3 abas (`Visão Geral`, `Ações`, `Saída`), barra e detalhamento da **janela de contexto real** (`session.usage_info` / `session.compaction_complete`), consumo isolado da etapa, skills carregadas e arquivos modificados.
   - **Suporte a cliques e rolagem de mouse SGR** (com `[Ctrl+T]` para pausar/reativar captura de mouse e restauração garantida ao sair).
   - Stepper horizontal em 1 linha com spinner e tempo por etapa, drawer expansível de detalhes (`[Ctrl+D]`), streaming ao vivo, abas `[Tab]` (`Atividade` / `Artefatos`) com scroll real (`↑/↓`, `PgUp/PgDn`).
+  - A etapa em execução abre automaticamente e se recolhe ao terminar, respeitando escolhas manuais. O feed agrupa permissões automáticas por etapa. Use `Ctrl+D` para ver cada decisão. Role para cima para pausar e volte ao fim com o mouse, `PgDn` ou `End` para acompanhar a execução.
   - **Canal interativo fixo** na base para enviar ajustes/orientações durante a execução (`Enter`), com **steering imediato no meio do turno** quando há uma etapa `agent` ativa (e fallback automático para fila quando em `parallel`, `script`, gate ou fim de turno), indicando claramente `ao vivo` vs `enfileirado`.
   - **Controle de Orçamento e Turnos**: teto agregado por execução via `[budget]` (`max_ai_credits` / `max_calls`) em `workflow.toml`, `config.toml` ou flags `--max-credits` / `--max-calls` (precedência CLI > config > workflow), limite de turnos de ferramentas por etapa/agente (`max_tool_turns`), progresso em custom script tools e configuração opcional de compactação (`[context]`).
   - **Anexos Nativos (`--attach` e `/attach`)**: anexe arquivos, diretórios, trechos de linhas (`src/app.ts:10-42`) e imagens (`png`/`jpeg`/`webp`/`gif` validadas por magic bytes) diretamente nas etapas `agent` via CLI (`run`, `tui`, `resume`) ou na tela inicial da TUI (`/attach`), com badge `📎` no cabeçalho e apenas metadados enxutos no histórico (sem base64).

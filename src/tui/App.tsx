@@ -5,7 +5,7 @@ import { accumulateUsage, createEmptyUsageMetrics, formatAiCreditsBadge } from "
 import React, { useCallback, useEffect, useMemo, useLayoutEffect, useRef, useState } from "react";
 import stringWidth from "string-width";
 import type { ReasoningEffort } from "../core/schemas.js";
-import { Box, Text, useApp, useInput, useStdout, type Key } from "ink";
+import { Box, Text, useApp, useInput, useStdin, useStdout, type Key } from "ink";
 import type { WorkflowEngine, WorkflowRunOptions } from "../core/workflow-engine.js";
 import {
   buildResumePlan,
@@ -77,8 +77,6 @@ import {
   toAttachmentMetadata,
 } from "../core/attachments.js";
 import {
-  permissionCategoryLabel,
-  permissionDecisionLabel,
   resolveFallbackPermissionMode,
   resolvePermissionPolicy,
 } from "../core/permissions.js";
@@ -200,7 +198,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [projectContextSources, setProjectContextSources] = useState<ProjectContextSourceRef[]>([]);
   const [recordedRuns, setStageRuns] = useState<Record<string, StageRunRecord>>({});
   const [timeline, setTimeline] = useState<FeedTimelineItem[]>([]);
-  const [expandedStages, setExpandedStages] = useState<ReadonlySet<string>>(() => new Set());
+  const [expandedStages, setExpandedStages] = useState<ReadonlyMap<string, boolean>>(() => new Map());
   const [expandedTools, setExpandedTools] = useState<ReadonlySet<string>>(() => new Set());
   const [selectedRowId, setSelectedRowId] = useState<string | undefined>(undefined);
   const [inspectedAgent, setInspectedAgent] = useState<InspectedAgentState | null>(null);
@@ -389,11 +387,12 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         timeline,
         stageRuns,
         expandedStages,
+        showDetails,
         expandedTools,
         workingDirectory: displayedDirectory,
         nowMs,
       }),
-    [timeline, stageRuns, expandedStages, expandedTools, displayedDirectory, nowMs],
+    [timeline, stageRuns, showDetails, expandedStages, expandedTools, displayedDirectory, nowMs],
   );
 
   const artifactLines = useMemo(
@@ -600,13 +599,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const setAutopilotStateRef = useRef(setAutopilotState);
   setAutopilotStateRef.current = setAutopilotState;
 
-  const toggleStageExpanded = useCallback((stageKey: string) => {
-    setExpandedStages((prev) => {
-      const next = new Set(prev);
-      if (next.has(stageKey)) next.delete(stageKey);
-      else next.add(stageKey);
-      return next;
-    });
+  const toggleStageExpanded = useCallback((stageKey: string, expanded?: boolean) => {
+    const running = stageRunsRef.current[stageKey]?.status === "running";
+    setExpandedStages((prev) => new Map(prev).set(stageKey, expanded ?? !(prev.get(stageKey) ?? running)));
   }, []);
 
   const toggleToolExpanded = useCallback((toolCallId: string) => {
@@ -681,11 +676,27 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     });
   }, []);
 
-  // Keep a selected row in view when expansion, telemetry or resizing moves it.
-  const selectedIndex = feedRows.findIndex((row) => row.id === selectedRowId);
+  // While paused, keep the first visible row stable as the feed changes.
+  const anchor = useRef<{ id: string; offset: number }>();
   useLayoutEffect(() => {
-    if (activeTab === "feed" && selectedIndex >= 0) ensureRowVisible(selectedIndex, feedRows.length);
-  }, [activeTab, selectedIndex, selectedRowId, feedRows.length, visibleRows, ensureRowVisible]);
+    const previous = anchor.current;
+    anchor.current = undefined;
+    if (activeTab !== "feed" || !scrollOffset) return;
+    const index = previous?.offset === scrollOffset
+      ? feedRows.findIndex(row => row.id === previous.id) : -1;
+    const start = index >= 0 ? index : Math.max(0, feedRows.length - scrollOffset - visibleRows);
+    const offset = Math.max(0, feedRows.length - start - visibleRows);
+    if (offset !== scrollOffset) setScrollOffset(offset);
+    if (offset) anchor.current = { id: feedRows[start]!.id, offset };
+  }, [activeTab, feedRows, visibleRows, scrollOffset]);
+
+  // Explicit navigation and resizing can reveal a selection. New events must not.
+  useLayoutEffect(() => {
+    if (activeTab !== "feed" || !selectedRowId) return;
+    const rows = feedRowsRef.current;
+    const index = rows.findIndex(row => row.id === selectedRowId);
+    if (index >= 0) ensureRowVisible(index, rows.length);
+  }, [activeTab, selectedRowId, termRows, ensureRowVisible]);
 
   const tracking = useRef(mouseEnabled);
   tracking.current = mouseEnabled;
@@ -881,7 +892,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       setProjectContextSources([]);
       setStageRuns({});
       setTimeline([]);
-      setExpandedStages(new Set());
+      setExpandedStages(new Map());
       setExpandedTools(new Set());
       setSelectedRowId(undefined);
       selectedRowIdRef.current = undefined;
@@ -1248,10 +1259,15 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     latestStageKeyByIdRef.current = latestMap;
     setStageRuns(hydratedRuns);
 
+    let permissionIndex = 0;
     const hydratedTimeline: FeedTimelineItem[] =
       session.timeline.length > 0
-        ? session.timeline.map((item) =>
-            item.kind === "stage"
+        ? session.timeline.map((item): FeedTimelineItem => {
+            if (item.kind === "event" && item.label === "permissão") {
+              const record = session.permissionDecisions?.[permissionIndex++];
+              if (record) return { kind: "permission", id: item.id, record };
+            }
+            return item.kind === "stage"
               ? { kind: "stage", id: item.id, stageKey: item.stageKey }
               : {
                   kind: "event",
@@ -1260,8 +1276,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
                   label: item.label,
                   detail: item.detail,
                   meta: item.meta,
-                },
-          )
+                };
+          })
         : session.stageRuns.map((run, idx) => ({
             kind: "stage",
             id: `hist-st-${idx}`,
@@ -1284,7 +1300,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     }
     setArtifacts(hydratedArtifacts);
 
-    setExpandedStages(new Set());
+    setExpandedStages(new Map());
     setExpandedTools(new Set());
     setSelectedRowId(undefined);
     selectedRowIdRef.current = undefined;
@@ -1566,20 +1582,12 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             if (lastStage && key.rightArrow) {
               selectedRowIdRef.current = lastStage.id;
               setSelectedRowId(lastStage.id);
-              setExpandedStages((prev) => new Set(prev).add(lastStage.stageKey));
+              toggleStageExpanded(lastStage.stageKey, true);
             }
             return;
           }
           if (selected.kind === "stage") {
-            if (key.rightArrow) {
-              setExpandedStages((prev) => new Set(prev).add(selected.stageKey));
-            } else {
-              setExpandedStages((prev) => {
-                const next = new Set(prev);
-                next.delete(selected.stageKey);
-                return next;
-              });
-            }
+            toggleStageExpanded(selected.stageKey, key.rightArrow);
             return;
           }
           if (selected.kind === "tool") {
@@ -1592,11 +1600,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
                 return next;
               });
             } else {
-              setExpandedStages((prev) => {
-                const next = new Set(prev);
-                next.delete(selected.stageKey);
-                return next;
-              });
+              toggleStageExpanded(selected.stageKey, false);
               const parentId = `stage:${selected.stageKey}`;
               selectedRowIdRef.current = parentId;
               setSelectedRowId(parentId);
@@ -1764,6 +1768,18 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     [handleGlobalInput, handleMouseEvent]);
   useEffect(() => mouseInput.dispose, [mouseInput]);
   useInput(mouseInput.handle);
+  // Ink 5 discards End in useInput, so read just that key before normalization.
+  const { internal_eventEmitter } = useStdin();
+  useEffect(() => {
+    const onEnd = (data: string) => {
+      if (/^\x1b(?:\[F|OF|\[[48]~)$/.test(data) && !modalInput.current &&
+          modeRef.current !== "compose" && activeTabRef.current === "feed") {
+        setScrollOffset(0);
+      }
+    };
+    internal_eventEmitter.on("input", onEnd);
+    return () => { internal_eventEmitter.off("input", onEnd); };
+  }, [internal_eventEmitter]);
 
   useEffect(() => {
     const unsubscribe = engine.subscribe((event: HarnessEvent) => {
@@ -2277,11 +2293,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         }
 
         case "permission.resolved": {
-          pushTimelineEvent(
-            "decision",
-            "permissão",
-            `${event.record.reason === "piloto automático" ? "Piloto automático · " : ""}${permissionCategoryLabel(event.record.category)}: ${event.record.target} → ${permissionDecisionLabel(event.record.decision)}`,
-          );
+          const id = `ev-${++entryCounterRef.current}`;
+          setTimeline((prev) => [...prev.slice(-199), { kind: "permission", id, record: event.record }]);
           break;
         }
 

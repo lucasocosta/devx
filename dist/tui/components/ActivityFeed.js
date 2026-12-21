@@ -78,7 +78,7 @@ export const ActivityFeed = ({ rows, selectedRowId, streamingText, activeAgent, 
     const startIdx = Math.max(0, endIdx - maxVisible);
     const visible = rows.slice(startIdx, endIdx);
     return (_jsxs(Box, { flexDirection: "column", flexGrow: 1, overflow: "hidden", marginTop: 1, paddingX: 1, width: "100%", children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, marginBottom: 1, width: "100%", children: [_jsx(Box, { gap: 2, flexShrink: 1, children: showTabs ? (_jsxs(_Fragment, { children: [_jsx(Text, { bold: true, color: "black", backgroundColor: "cyanBright", children: labels[0] }), _jsx(Text, { dimColor: true, children: labels[1] })] })) : (_jsx(Text, { bold: true, dimColor: true, children: "Atividade por agente" })) }), _jsx(Box, { flexShrink: 0, children: _jsx(Text, { dimColor: true, children: totalRows > 0
-                                ? `${startIdx + 1}-${endIdx} / ${totalRows}${clampedOffset > 0 ? " (pausado ▲▼)" : " ▲▼"}`
+                                ? `${startIdx + 1}-${endIdx} / ${totalRows}${clampedOffset > 0 ? ` (pausado · ↓ ${clampedOffset} · End)` : " ▲▼"}`
                                 : "aguardando..." }) })] }), visible.length === 0 && !streamingText ? (_jsx(Text, { dimColor: true, children: "Aguardando eventos do workflow..." })) : (visible.map((row) => {
                 const isSelected = Boolean(selectedRowId && row.id === selectedRowId);
                 if (row.kind === "stage") {

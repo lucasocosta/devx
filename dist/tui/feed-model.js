@@ -1,6 +1,7 @@
+import { permissionCategoryLabel, permissionDecisionLabel } from "../core/permissions.js";
 import stringWidth from "string-width";
 import { createEmptyUsageMetrics } from "../core/usage.js";
-import { buildToolPreviewLines, formatContextBadge, formatDurationMs, formatToolAction, summarizeToolCounts, } from "./tool-format.js";
+import { buildToolPreviewLines, formatContextBadge, formatDurationMs, formatToolAction, relativizePath, summarizeToolCounts, } from "./tool-format.js";
 export function createStageRunRecord(params) {
     return {
         key: params.key ?? `${params.stageId}#${params.attempt}`,
@@ -40,7 +41,34 @@ function collapsedToolError(stage) {
 export function buildFeedRows(params) {
     const { timeline, stageRuns, expandedStages, expandedTools, workingDirectory, nowMs } = params;
     const rows = [];
+    const automatic = new Map();
     for (const item of timeline) {
+        if (item.kind === "permission") {
+            const { record } = item;
+            const key = record.callPath ?? `${record.stageId}#${record.attempt}`;
+            if (!params.showDetails && record.decision === "approved_by_rule") {
+                let group = automatic.get(key);
+                if (!group) {
+                    const row = { id: item.id, kind: "event", entryKind: "info", label: "permissões",
+                        detail: "", selectable: false };
+                    group = { count: 0, row };
+                    automatic.set(key, group);
+                    rows.push(row);
+                }
+                const count = ++group.count;
+                group.row.detail = `${stageRuns[key]?.stageTitle ?? record.stageId} · ${count} ${count === 1 ? "automática" : "automáticas"}`;
+                continue;
+            }
+            const target = record.category === "read" || record.category === "write"
+                ? relativizePath(record.target, workingDirectory) : record.target;
+            const pilot = record.reason === "piloto automático" ? "Piloto automático · " : "";
+            rows.push({
+                id: item.id, kind: "event", selectable: false, label: "permissão",
+                entryKind: record.decision.startsWith("approved") ? "decision" : "error",
+                detail: `${pilot}${permissionCategoryLabel(record.category)}: ${target} → ${permissionDecisionLabel(record.decision)}`,
+            });
+            continue;
+        }
         if (item.kind === "event") {
             rows.push({
                 id: item.id,
@@ -56,7 +84,7 @@ export function buildFeedRows(params) {
         const stage = stageRuns[item.stageKey];
         if (!stage)
             continue;
-        const expanded = expandedStages.has(stage.key);
+        const expanded = expandedStages.get(stage.key) ?? (stage.status === "running");
         const badge = formatContextBadge(stage.contextWindow);
         const elapsedMs = typeof stage.durationMs === "number"
             ? stage.durationMs

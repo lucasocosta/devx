@@ -316,7 +316,7 @@ const UiPreviewApp = () => {
     const runningRows = useMemo(() => buildFeedRows({
         timeline: MOCK_TIMELINE,
         stageRuns: MOCK_STAGE_RUNS,
-        expandedStages: new Set(["implement#1"]),
+        expandedStages: new Map([["implement#1", true]]),
         expandedTools: new Set(["tool:implement#1:tc-4"]),
     }), []);
     const doneRows = useMemo(() => buildFeedRows({
@@ -325,7 +325,7 @@ const UiPreviewApp = () => {
             { kind: "event", id: "ev-done", entryKind: "decision", label: "workflow", detail: "Finalizado com status: concluído" },
         ],
         stageRuns: MOCK_STAGE_RUNS,
-        expandedStages: new Set(),
+        expandedStages: new Map(),
         expandedTools: new Set(),
     }), []);
     useInput((input, key) => {

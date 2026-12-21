@@ -3,6 +3,14 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [1.0.1] - 2026-12-20
+
+### Alterado
+
+- A TUI agrupa aprovações automáticas por etapa e tentativa. `Ctrl+D` exibe cada decisão com caminhos relativos ao projeto. Recusas e aprovações manuais continuam visíveis.
+- A etapa em execução abre automaticamente e se recolhe ao terminar, respeitando a escolha manual.
+- Rolar para cima pausa o acompanhamento. Voltar ao final com o mouse, `PgDn` ou `End` retoma a rolagem automática.
+
 ## [1.0.0] - 2026-12-20
 
 ### Adicionado
