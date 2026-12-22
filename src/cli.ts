@@ -1533,10 +1533,20 @@ export async function runCli(argv: string[]): Promise<number> {
             return 1;
           }
           const rl = createInterface({ input: inputStream, output: outputStream });
+          let interrupted = false;
+          rl.on("SIGINT", () => {
+            interrupted = true;
+            rl.close();
+          });
+          // Ctrl+D e Ctrl+C fecham a leitura sem resposta.
+          const closed = new Promise<string>((resolve) => rl.once("close", () => resolve("")));
           try {
-            const answer = (
-              await rl.question(`Descartar worktree e branch "${sanitizeTerminalDiffText(latest.worktree.branch)}"? [s/N]: `)
-            ).trim().toLowerCase();
+            const question = rl.question(`Descartar worktree e branch "${sanitizeTerminalDiffText(latest.worktree.branch)}"? [s/N]: `);
+            const answer = (await Promise.race([question.catch(() => ""), closed])).trim().toLowerCase();
+            if (interrupted) {
+              print("\nDescarte cancelado.");
+              return 130;
+            }
             if (answer !== "s" && answer !== "sim" && answer !== "y" && answer !== "yes") {
               print("Descarte cancelado.");
               return 0;

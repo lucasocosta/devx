@@ -341,10 +341,18 @@ command = ["node", "-e", "require('fs').writeFileSync('novo.txt', 'x')"]
   expect(session).toMatchObject({ status: "aborted" });
   expect(out.stdout + out.stderr).not.toContain("devx resume");
   expect(out.stderr).toContain(`devx worktree apply ${session!.runId}`);
+
+  const discard = start(withTerminal(["worktree", "discard", session!.runId, "--cwd", project]));
+  await discard.see("[s/N]");
+  discard.child.stdin.write("\x03");
+  expect(await discard.closed).toBe(130);
+  expect(discard.out.stdout).toContain("Descarte cancelado.");
+  expect(discard.out.stdout + discard.out.stderr).not.toContain("Aborted");
+
   const apply = spawnSync(process.execPath, cli("worktree", "apply", session!.runId), { encoding: "utf8", env: env(), timeout: 20_000 });
   expect(apply.status, apply.stderr).toBe(0);
   expect(await files()).toContain("novo.txt");
-}, 60_000);
+}, 90_000);
 
 // Zumbi conta como encerrado: em contêineres, o PID 1 pode não recolhê-lo.
 const alive = async (pid: number) => {
