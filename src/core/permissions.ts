@@ -1,7 +1,6 @@
 import { lstatSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
-import { stripVTControlCharacters } from "node:util";
 import type {
   PermissionHandler,
   PermissionRequest,
@@ -21,6 +20,9 @@ import type {
   RuntimeSandboxConfig,
   SandboxMode,
 } from "./types.js";
+import { sanitizePermissionText } from "./permission-text.js";
+
+export { sanitizePermissionText };
 
 export interface ResolvedPermissionPolicy {
   mode: PermissionPolicyMode;
@@ -117,17 +119,6 @@ export class SecretFilter {
       typeof value === "string" && !["type", "status", "kind", "sessionMode"].includes(key)
         ? this.redact(value) : value));
   }
-}
-
-export function sanitizePermissionText(text: string, redact?: (value: string) => string): string {
-  const cleaned = stripVTControlCharacters(redact ? redact(text) : text)
-    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/gu, "")
-    .replace(/(https?:\/\/)[^/\s@]+@/gi, "$1[oculto]@")
-    .replace(/(\bBearer\s+)\S+/gi, "$1[oculto]")
-    .replace(/(\b(?:access[_-]?token|token|password|passwd|secret|api[_-]?key)\s*(?:[=:]\s*|\s+))(?:"[^"]*"|'[^']*'|[^&\s]+)/gi, "$1[oculto]")
-    .replace(/\s+/g, " ")
-    .trim();
-  return redact ? redact(cleaned) : cleaned;
 }
 
 export function permissionCategoryLabel(category: PermissionCategory): string {
@@ -305,7 +296,7 @@ export function describeSdkPermissionRequest(
   workingDirectory: string,
   redact?: (value: string) => string,
 ): PermissionEvaluationDescriptor {
-  const clean = (value: string) => sanitizePermissionText(value, redact);
+  const clean = (value: string) => sanitizePermissionText(value, redact, "text");
   const promptManaged =
     invocation.promptRequest && ["commands", "read", "write", "url", "workflow"].includes(invocation.promptRequest.kind) &&
       "managedApprovalRequired" in invocation.promptRequest
@@ -363,7 +354,7 @@ export function describeSdkPermissionRequest(
       };
     }
     case "shell": {
-      const cmd = clean(request.fullCommandText || "(comando)");
+      const cmd = sanitizePermissionText(request.fullCommandText || "(comando)", redact);
       const candidates = [request.fullCommandText];
       return {
         category: "shell",

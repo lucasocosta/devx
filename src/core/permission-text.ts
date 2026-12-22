@@ -1,0 +1,170 @@
+const MASK = "[oculto]";
+/** Quebras de linha ficam visíveis e em uma só linha, para não imitar outra parte do prompt. */
+const NEWLINE = "⏎";
+
+// Aspas tipográficas também abrem e fecham texto no PowerShell.
+const SMART_QUOTES = "\\u2018-\\u201f";
+const MASKED = "\\[oculto\\]";
+const UNQUOTED_RUN = new RegExp(`(?:${MASKED}|[^\\s"'\`$;|&<>(){}*?[\\]\\\\${SMART_QUOTES}${NEWLINE}])+`, "y");
+const TEXT_RUN = new RegExp(`(?:${MASKED}|[^\\s"'\`$;|&<>\\\\${SMART_QUOTES}${NEWLINE}])+`, "y");
+const DOUBLE_RUN = new RegExp(`[^"\`$;|&<>\\\\${SMART_QUOTES}${NEWLINE}]+`, "y");
+// Entre aspas simples, "$x" e "\\" são literais, salvo se outra parte do comando os reinterpretar.
+const SINGLE_RUN = new RegExp(`(?:\\$(?![({])|[^'\`$;|&<>${SMART_QUOTES}${NEWLINE}])+`, "y");
+const REINTERPRETED_RUN = new RegExp(`[^'\`$;|&<>\\\\${SMART_QUOTES}${NEWLINE}]+`, "y");
+
+const CREDENTIAL_NAME = /\b(?:access[_-]?token|token|password|passwd|secret|api[_-]?key)(?=\s*[=:]|\s)/gi;
+const BEARER = /\bBearer(?=\s)/gi;
+const SEPARATOR = /\s*[=:]\s*|\s+/y;
+
+/** Construções que executam o conteúdo de um texto, e não só o programa visível. */
+const REINTERPRETS = new RegExp(
+  "\\$\\(|`|[<>]\\(|(?:^|[\\s;|&({\"'/\\\\])(?:eval|iex|invoke-expression|source|ssh|xargs|parallel|" +
+  "(?:ba|z|da|k|fi|c|tc)?sh|cmd(?=(?:\\.exe)?\\s+/)|pwsh|powershell)(?:\\.exe)?(?=$|[\\s;|&)\"'])", "i");
+const INTERPRETER = /(?:^|[\s;|&({"'/\\])(?:python[\d.]*|node|perl|ruby|php|bun|deno)(?:\.exe)?\s/i;
+const INLINE_CODE = /\s(?:-[a-z]*[cepr]\b|--eval\b|--print\b|eval\b)/i;
+/** Programas cujos argumentos incluem outro comando. */
+const LAUNCHES = new RegExp(
+  "(?:^|[\\s;|&({\"'/\\\\])(?:env|exec|sudo|doas|su|nohup|time|nice|ionice|command|builtin|timeout|stdbuf|setsid|" +
+  "watch|find|runuser|chroot|unshare|busybox|start|start-process)(?:\\.exe)?(?=$|\\s)", "i");
+const PLAIN_URL = new RegExp(`^[a-z][a-z0-9+.-]*://[^\\s;|<>$\`(){}\\\\${NEWLINE}]+$`, "i");
+
+/** Forma típica de credencial, que não se confunde com um programa, caminho ou palavra. */
+function looksLikeCredential(value: string): boolean {
+  if (value.includes(MASK)) value = value.replaceAll(MASK, "");
+  if (!value) return true;
+  if (value.length < 8 || /\s/.test(value) || !/\d/.test(value) || !/[a-z]/i.test(value)) return false;
+  if (/^[a-z][a-z_+-]*\d*(?:\.\d+)+$/i.test(value) || /^[.~]/.test(value)) return false;
+  if (/\.(?:[cm]?[jt]s|py|sh|rb|pl|ps1|bat|cmd|exe|com)$/i.test(value)) return false;
+  return !/[/\\]/.test(value) ||
+    (value.length >= 20 && !/^(?:[/\\]|[a-z]:)/i.test(value) && /[a-z]/.test(value) && /[A-Z]/.test(value));
+}
+
+type QuoteState = "none" | "single" | "double" | "unknown";
+
+/** Acompanha as aspas da esquerda para a direita. O que não for trivial vira "unknown". */
+function quoteTracker(text: string): (end: number) => QuoteState {
+  let state: QuoteState = "none";
+  let index = 0;
+  return end => {
+    for (; index < end && state !== "unknown"; index++) {
+      const char = text[index]!;
+      if (state === "single") {
+        if (char === "'") state = "none";
+      } else if (/[\\`\u2018-\u201f]/.test(char) || (char === "$" && /[({'"]/.test(text[index + 1] ?? "")) ||
+          (state === "none" && ((char === "<" && text[index + 1] === "<") ||
+            (char === "#" && /^$|[\s;|&(]/.test(text[index - 1] ?? ""))))) {
+        state = "unknown";
+      } else if (char === '"') {
+        state = state === "double" ? "none" : "double";
+      } else if (char === "'" && state === "none") {
+        state = "single";
+      }
+    }
+    return state;
+  };
+}
+
+function runAt(pattern: RegExp, text: string, index: number): string {
+  pattern.lastIndex = index;
+  return pattern.exec(text)?.[0] ?? "";
+}
+
+/**
+ * Oculta só o trecho literal da credencial. A partir da primeira construção que o shell
+ * possa executar ou expandir, o texto fica visível. Na dúvida entre credencial e comando, mostra.
+ */
+function maskAfterNames(text: string, names: RegExp, command: boolean): string {
+  const matches = [...text.matchAll(names)];
+  if (!matches.length) return text;
+  const keyOf = (name: string) => name.toLowerCase().replace(/[_-]/g, "");
+  const seen = new Map<string, number>();
+  if (command) {
+    for (const [name] of text.matchAll(/\b(?:access[_-]?token|token|password|passwd|secret|api[_-]?key)\b/gi)) {
+      seen.set(keyOf(name), (seen.get(keyOf(name)) ?? 0) + 1);
+    }
+  }
+  const reinterprets = command && (REINTERPRETS.test(text) || (INTERPRETER.test(text) && INLINE_CODE.test(text)));
+  const launches = command && LAUNCHES.test(text);
+  const stateAt = quoteTracker(text);
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const match of matches) {
+    const nameEnd = match.index + match[0].length;
+    if (nameEnd < cursor) continue;
+    const separator = runAt(SEPARATOR, text, nameEnd);
+    let start = nameEnd + separator.length;
+    const state = stateAt(start);
+    const quoted = state === "single" || state === "double";
+    const wordStart = text.lastIndexOf(" ", match.index - 1) + 1;
+    const variable = /\$\{?(?:\w+:)?$/.test(text.slice(Math.max(0, match.index - 40), match.index));
+    const spaced = /\s/.test(separator);
+    // Em "exec -a --token programa", a opção é valor de "-a" e a palavra seguinte é o comando.
+    const flag = /^\s+$/.test(separator) && /^--?[\w-]*$/.test(text.slice(wordStart, match.index)) &&
+      !(launches && text[text.lastIndexOf(" ", wordStart - 2) + 1] === "-");
+    // Se o nome reaparece, o valor pode ser usado como comando (por exemplo, $token).
+    const risky = reinterprets || (seen.get(keyOf(match[0])) ?? 0) > 1;
+
+    const quote = text[start] === '"' || text[start] === "'" ? text[start]! : undefined;
+    // Uma aspa só abre o valor quando se sabe que ela não está fechando outro texto.
+    const opens = quote !== undefined && (!command || state === "none" ||
+      (state === "single" && quote === '"') || (state === "double" && quote === "'"));
+    let run = "";
+    if (quote) start++;
+    if (quote && opens) {
+      run = runAt(quote === '"' ? DOUBLE_RUN : risky ? REINTERPRETED_RUN : SINGLE_RUN, text, start);
+      const outer = state === "double" ? run.search(/["\\$]/) : state === "single" ? run.indexOf("'") : -1;
+      if (outer >= 0) run = run.slice(0, outer);
+      // Sem a aspa final, só a primeira palavra pertence com certeza ao valor.
+      if (text[start + run.length] !== quote) run = runAt(command ? UNQUOTED_RUN : TEXT_RUN, text, start);
+    } else {
+      run = runAt(!command || quoted ? TEXT_RUN : UNQUOTED_RUN, text, start);
+    }
+    if (!run) continue;
+
+    if (command) {
+      const strong = looksLikeCredential(run);
+      if (variable && !(quote && opens && /=/.test(separator))) continue;
+      if (!quoted && !variable && /=\s+$/.test(separator)) continue;
+      const attached = quoted || variable || !spaced;
+      if (!strong && (risky || !(attached || flag))) continue;
+    }
+    parts.push(text.slice(cursor, start), MASK);
+    cursor = start + run.length;
+  }
+  return parts.length ? parts.join("") + text.slice(cursor) : text;
+}
+
+function maskUrlCredentials(text: string): string {
+  return text.replace(/(https?:\/\/)([^/\s?#]+)@/gi, (match, scheme: string, user: string) => {
+    const run = runAt(UNQUOTED_RUN, user, 0);
+    if (!run || user[run.length] === "\\") return match;
+    return `${scheme}${MASK}${user.slice(run.length)}@`;
+  });
+}
+
+function showInvisible(char: string): string {
+  const code = char.codePointAt(0)!;
+  return code <= 0xff ? `\\x${code.toString(16).padStart(2, "0")}` : `\\u{${code.toString(16)}}`;
+}
+
+/**
+ * Prepara textos de permissão para tela, eventos e histórico.
+ * `kind: "command"` nunca oculta algo que o shell possa executar ou expandir.
+ * `kind: "text"` serve a caminhos, URLs e descrições, que não são executados.
+ */
+export function sanitizePermissionText(
+  text: string,
+  redact?: (value: string) => string,
+  kind: "command" | "text" = "command",
+): string {
+  let cleaned = (redact ? redact(text) : text)
+    // Removê-los esconderia texto que o shell recebe, como o conteúdo de uma sequência de escape.
+    .replace(/(?![\t\r\n])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, showInvisible)
+    .trim()
+    .replace(/\s+/g, space => /[\r\n]/.test(space) ? ` ${NEWLINE} ` : " ");
+  const command = kind === "command" && !PLAIN_URL.test(cleaned);
+  cleaned = maskUrlCredentials(cleaned);
+  cleaned = maskAfterNames(cleaned, BEARER, command);
+  cleaned = maskAfterNames(cleaned, CREDENTIAL_NAME, command);
+  return redact ? redact(cleaned) : cleaned;
+}
