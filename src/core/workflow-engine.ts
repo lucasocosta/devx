@@ -1707,6 +1707,7 @@ export class WorkflowEngine {
 
         const interventionsSnapshot =
           stage.kind === "workflow" || stage.kind === "parallel" ? [] : this.pendingInterventions.splice(0);
+        let interventionsSent = false;
         const feedback = [frame.feedback, feedbackByStage.get(stage.id)].filter(Boolean).join("\n\n") || undefined;
         feedbackByStage.delete(stage.id);
 
@@ -2601,6 +2602,7 @@ export class WorkflowEngine {
             });
 
             options.signal?.throwIfAborted();
+            interventionsSent = true;
             const execRes = secrets.payload(await this.scriptExecutor.execute({
               label: `${stage.id}#${attempt}`,
               command: stage.command,
@@ -3704,6 +3706,7 @@ export class WorkflowEngine {
               this.activeParallelCount === 0 && this.activeAgentRunCount === 1
                 ? { key: steeringKey, stageId: stage.id }
                 : undefined;
+            interventionsSent = true;
             try {
               runtimeResponse = await this.runtime.executeStage({
                 signal: stageSignal,
@@ -3809,6 +3812,9 @@ export class WorkflowEngine {
             }
           }
         }
+
+        // Hook before, entrada ausente ou recusa de confiança: a orientação segue para a próxima tentativa.
+        if (!interventionsSent) this.pendingInterventions.unshift(...interventionsSnapshot);
 
         if (permissionAborted) {
           childAborted = true;

@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, expect, it } from "vitest";
 import {
   MockAgentRuntime,
+  MockScriptExecutor,
   WorkflowStore,
   buildResumePlan,
   createHarness,
@@ -18,7 +19,7 @@ afterEach(async () => {
   while (tempDirs.length > 0) await rm(tempDirs.pop()!, { recursive: true, force: true });
 });
 
-async function setup(workflows: Record<string, string>, options: Partial<CreateHarnessOptions> = {}) {
+async function setup(workflows: Record<string, string>, options: (root: string) => Partial<CreateHarnessOptions> = () => ({})) {
   const root = await mkdtemp(path.join(os.tmpdir(), "devx-gates-"));
   tempDirs.push(root);
   const homeDir = path.join(root, "home");
@@ -32,7 +33,7 @@ async function setup(workflows: Record<string, string>, options: Partial<CreateH
   for (const id of Object.keys(workflows)) await store.add(path.join(root, id));
   const scripts: NonNullable<MockAgentRuntimeOptions["scripts"]> = {};
   const runtime = new MockAgentRuntime({ scripts });
-  const harness = createHarness({ homeDir, workingDirectory, runtime, ...options });
+  const harness = createHarness({ homeDir, workingDirectory, runtime, ...options(root) });
   return { root, homeDir, workingDirectory, scripts, runtime, ...harness };
 }
 
@@ -195,4 +196,48 @@ it("permite o salto quando a aprovação do sub-workflow não vale para a comple
   expect((await engine.run({ ...base, fromStage: "tri", complexityOverride: "simple" })).status).toBe("completed");
   expect(runtime.calls.map(call => call.stageId)).toEqual(["tri", "deploy"]);
   await expect(engine.run({ ...base, fromStage: "tri", complexityOverride: "complex" })).rejects.toThrow(/obrigatória/);
+});
+
+it("devolve à fila a orientação de uma tentativa que falhou antes de chegar ao agente ou ao script", async () => {
+  let hookRuns = 0;
+  const stdins: string[] = [];
+  const { engine, runtime, workingDirectory } = await setup({
+    p: stage("um") + stage("dois", '[[stages.before]]\nname = "pre"\ncommand = ["pre"]') + stage("tres") +
+      `[[stages]]\nid = "quatro"\ntitle = "quatro"\nkind = "script"\ncommand = ["exec"]\n[[stages.before]]\nname = "pre"\ncommand = ["pre"]\n`,
+  }, () => ({ scriptExecutor: new MockScriptExecutor({
+    pre: () => ++hookRuns % 2 ? { exitCode: 1, stderr: "instável" } : { exitCode: 0 },
+    exec: request => { stdins.push(request.stdin ?? ""); return { exitCode: 0 }; },
+  }) }));
+  let duringHook: string | undefined;
+  engine.subscribe(event => {
+    if (event.type === "stage.completed" && event.result.stageId === "um") void engine.intervene("PRIMEIRA");
+    if (event.type === "tool.started" && event.toolName === "hook" && !duringHook) void engine.intervene(duringHook = "SEGUNDA");
+    if (event.type === "stage.completed" && event.result.stageId === "tres") void engine.intervene("PARA O SCRIPT");
+  });
+  const state = await engine.run({ workingDirectory, task: "t", workflowId: "p", autoApprove: true });
+  expect(state.status).toBe("completed");
+  const prompt = (id: string) => runtime.calls.filter(call => call.stageId === id).map(call => call.prompt);
+  expect(prompt("dois")).toHaveLength(1);
+  expect(prompt("dois")[0]).toContain("dois|PRIMEIRA\n- SEGUNDA|");
+  expect(prompt("tres")[0]).not.toContain("PRIMEIRA");
+  expect(stdins.map(text => JSON.parse(text).interventions)).toEqual([["PARA O SCRIPT"]]);
+});
+
+it("devolve à fila a orientação quando a ferramenta é recusada, sem repetir o que o agente já recebeu", async () => {
+  const { root, engine, runtime, scripts, workingDirectory } = await setup({
+    p: stage("um") + stage("dois", 'custom_tools = ["ferramenta"]\nmax_attempts = 3'),
+  }, root => ({ toolDirs: [path.join(root, "tools")] }));
+  await mkdir(path.join(root, "tools"));
+  await writeFile(path.join(root, "tools", "ferramenta.toml"),
+    'id = "ferramenta"\nname = "Ferramenta"\ndescription = "teste"\ncommand = ["x"]\n');
+  engine.subscribe(event => {
+    if (event.type === "stage.completed" && event.result.stageId === "um") void engine.intervene("ORIENTAÇÃO");
+  });
+  scripts["dois#2"] = { status: "failed", output: "", error: "falhou depois de receber" };
+  let prompts = 0;
+  const state = await engine.run({ workingDirectory, task: "t", workflowId: "p", permissions: { mode: "ask" },
+    permissionHandler: () => ({ action: ++prompts === 1 ? "deny" : "approve_session" }) });
+  expect(state.status).toBe("completed");
+  expect(runtime.calls.filter(call => call.stageId === "dois").map(call => [call.attempt, call.prompt.includes("ORIENTAÇÃO")]))
+    .toEqual([[2, true], [3, false]]);
 });
