@@ -157,6 +157,7 @@ describe("texto exibido para aprovação", () => {
     ["aspas que não fecham", "token=\""],
     ["atribuições encadeadas", "x=; "],
     ["atribuições sem espaço", "a=;"],
+    ["valores com muitos campos", "password:a,b@"],
   ])("processa um texto muito longo em tempo proporcional ao tamanho: %s", (_name, unit) => {
     const command = `${unit.repeat(Math.ceil(300_000 / unit.length))}; reboot`;
     const startedAt = performance.now();

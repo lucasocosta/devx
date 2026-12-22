@@ -171,6 +171,9 @@ function maskAfterNames(text: string, names: RegExp, use?: DataUse): string {
   const parts: string[] = [];
   let cursor = 0;
   let budget = analysisBudget(text, 300_000_000);
+  /** Fim do último valor em que nenhum campo foi oculto e posição do último dígito dele. */
+  let checkedEnd = -1;
+  let checkedDigit = -1;
   for (const match of matches) {
     if (budget < 0) break;
     const nameEnd = match.index + match[0].length;
@@ -215,7 +218,21 @@ function maskAfterNames(text: string, names: RegExp, use?: DataUse): string {
       const invoked = !attached &&
         (wordStart === 0 || /[;|&({\u23ce] ?$/.test(text.slice(Math.max(0, wordStart - 2), wordStart)));
       const mayRun = risky || invoked || (launches && !attached);
-      const shown = use.slices ? run : mayRun ? maskParts(run) : looksLikeCredential(run) ? MASK : run;
+      let shown = run;
+      if (!use.slices && mayRun) {
+        // Um valor que termina no mesmo ponto só traz de novo o primeiro campo: relê-los seria quadrático.
+        const end = start + run.length;
+        if (end !== checkedEnd || start <= checkedDigit) {
+          const first = end === checkedEnd ? run.search(/[:@,]/) : -1;
+          shown = first < 0 ? maskParts(run) : maskParts(run.slice(0, first)) + run.slice(first);
+        }
+        if (shown === run && end !== checkedEnd) {
+          checkedEnd = end;
+          for (checkedDigit = end - 1; checkedDigit >= start && !/\d/.test(text[checkedDigit]!);) checkedDigit--;
+        }
+      } else if (!use.slices && looksLikeCredential(run)) {
+        shown = MASK;
+      }
       if (shown !== run) masked = shown;
       else if (risky || !(attached || flag)) continue;
     }
