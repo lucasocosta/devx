@@ -1,5 +1,7 @@
 import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
+import { sanitizeTerminalDiffText } from "../../sandbox/git-worktree-sandbox.js";
 import wrapAnsi from "wrap-ansi";
 import { eraseLast, useModalInput, usePasteGuard, useTerminalSize, type ModalInput } from "../input.js";
 import {
@@ -347,7 +349,7 @@ export const ElicitationPrompt: React.FC<ElicitationPromptProps> = ({
   const { columns, rows } = useTerminalSize();
   const width = Math.max(24, (columns || 80) - 8);
   const messageLines = useMemo(
-    () => wrapAnsi(request.message.replaceAll("\t", "    "), width, { hard: true, trim: false }).split("\n"),
+    () => wrapAnsi(sanitizeTerminalDiffText(request.message).replaceAll("\t", "    "), width, { hard: true, trim: false }).split("\n"),
     [request.message, width],
   );
 

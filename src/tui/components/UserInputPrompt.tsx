@@ -1,5 +1,7 @@
 import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
+import { sanitizeTerminalDiffText } from "../../sandbox/git-worktree-sandbox.js";
 import wrapAnsi from "wrap-ansi";
 import { eraseLast, useModalInput, usePasteGuard, useTerminalSize, type ModalInput } from "../input.js";
 import type { UserInputRequest, UserInputResponse } from "../../core/types.js";
@@ -52,7 +54,7 @@ export const UserInputPrompt: React.FC<UserInputPromptProps> = ({
   const { columns, rows } = useTerminalSize();
   const width = Math.max(20, (columns || 80) - 8);
   const questionLines = useMemo(
-    () => wrapAnsi(request.question.replaceAll("\t", "    "), width, { hard: true, trim: false }).split("\n"),
+    () => wrapAnsi(sanitizeTerminalDiffText(request.question).replaceAll("\t", "    "), width, { hard: true, trim: false }).split("\n"),
     [request.question, width],
   );
 

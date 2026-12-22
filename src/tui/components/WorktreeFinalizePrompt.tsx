@@ -1,6 +1,7 @@
 import { sanitizeTerminalDiffText } from "../../sandbox/git-worktree-sandbox.js";
 import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
 import wrapAnsi from "wrap-ansi";
 import { useModalInput, usePasteGuard, useTerminalSize, type ModalInput } from "../input.js";
 import type {

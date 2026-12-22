@@ -542,6 +542,11 @@ Confirmações obrigatórias são mantidas. Ctrl+Y fica inativo na autenticaçã
 `);
 }
 
+// Texto de agentes, ferramentas, arquivos e workflows só chega ao terminal sem controles.
+const print = (text: string) => console.log(sanitizeTerminalDiffText(text));
+const printError = (text: string) => console.error(sanitizeTerminalDiffText(text));
+const printWarning = (text: string) => console.warn(sanitizeTerminalDiffText(text));
+
 export function createApprovalPrompt() {
   let rl: ReturnType<typeof createInterface> | undefined;
   let lines: AsyncIterator<string> | undefined;
@@ -551,7 +556,7 @@ export function createApprovalPrompt() {
       rl.on("SIGINT", () => rl?.close());
       lines = rl[Symbol.asyncIterator]();
     }
-    outputStream.write(prompt);
+    outputStream.write(sanitizeTerminalDiffText(prompt));
     const line = await lines!.next();
     return line.done ? undefined : line.value.trim();
   }
@@ -559,9 +564,9 @@ export function createApprovalPrompt() {
     close: () => rl?.close(),
     async ask(request: HumanApprovalRequest): Promise<GateDecision> {
       if (request.kind === "optional_stage") {
-        console.log(`\n=== Etapa opcional: ${request.stageTitle} ===`);
-        console.log(request.summary);
-        if (request.output) console.log(sanitizeTerminalDiffText(request.output));
+        print(`\n=== Etapa opcional: ${request.stageTitle} ===`);
+        print(request.summary);
+        if (request.output) print(request.output);
         const answer = (await read("[e] Executar / [n] Executar com orientação / [s] Pular / [q] Abortar: "))?.toLowerCase();
         if (answer === "e" || answer === "executar" || answer === "run" || answer === "a") {
           return { action: "approve" };
@@ -574,31 +579,31 @@ export function createApprovalPrompt() {
         if (answer === "s" || answer === "pular" || answer === "skip") return { action: "skip" };
         return { action: "abort", feedback: "Execução encerrada na etapa opcional." };
       }
-      console.log(`\n=== Aprovação: ${request.stageTitle} ===`);
-      console.log(request.summary);
+      print(`\n=== Aprovação: ${request.stageTitle} ===`);
+      print(request.summary);
       if (request.verdict) {
-        console.log(`Veredito: ${request.verdict.field}=${request.verdict.value} -> ${request.verdict.target}`);
+        print(`Veredito: ${request.verdict.field}=${request.verdict.value} -> ${request.verdict.target}`);
       }
       if (request.diffSummary) {
-        console.log(
+        print(
           `Diff da etapa: ${request.diffSummary.filesChanged} arquivo(s) (+${request.diffSummary.insertions} -${request.diffSummary.deletions})`,
         );
         if (request.cumulativeDiffSummary) {
-          console.log(
+          print(
             `Diff acumulado: ${request.cumulativeDiffSummary.filesChanged} arquivo(s) (+${request.cumulativeDiffSummary.insertions} -${request.cumulativeDiffSummary.deletions})`,
           );
         }
         if (request.diffSummary.statText) {
-          console.log(request.diffSummary.statText);
+          print(request.diffSummary.statText);
         }
       } else if (request.changePreview) {
         const src =
           request.changePreview.source === "sdk-experimental"
             ? "SDK experimental"
             : "Git sem preparação (alternativa)";
-        console.log(`Alterações (${src}): ${sanitizeTerminalDiffText(request.changePreview.statText)}`);
+        print(`Alterações (${src}): ${request.changePreview.statText}`);
       }
-      console.log(sanitizeTerminalDiffText(request.output));
+      print(request.output);
       const allowSkip = request.allowSkip !== false;
       const revertOpt = request.canRevertStage ? " / [x] Revisar e reverter etapa" : "";
       const promptText = allowSkip
@@ -619,7 +624,7 @@ export function createApprovalPrompt() {
         }
         if (answer === "s" || answer === "pular" || answer === "skip") {
           if (allowSkip) return { action: "skip" };
-          console.log("Esta etapa tem aprovação obrigatória (gate_allow_skip = false) e não pode ser pulada.");
+          print("Esta etapa tem aprovação obrigatória (gate_allow_skip = false) e não pode ser pulada.");
           continue;
         }
         return { action: "abort", feedback: "Execução encerrada sem aprovação." };
@@ -628,17 +633,17 @@ export function createApprovalPrompt() {
     async askWorktreeFinalize(
       request: WorktreeFinalizeRequest,
     ): Promise<WorktreeFinalizeDecision> {
-      console.log(`\n=== Finalização da Worktree (${sanitizeTerminalDiffText(request.branch)}) ===`);
-      console.log(
+      print(`\n=== Finalização da Worktree (${request.branch}) ===`);
+      print(
         `Diff acumulado: ${request.diffSummary.filesChanged} arquivo(s), +${request.diffSummary.insertions} -${request.diffSummary.deletions}`,
       );
       if (request.diffSummary.statText) {
-        console.log(request.diffSummary.statText);
+        print(request.diffSummary.statText);
       }
       if (request.lastApplyError?.reason) {
-        console.error(`Não foi possível aplicar: ${sanitizeTerminalDiffText(request.lastApplyError.reason)}`);
+        printError(`Não foi possível aplicar: ${request.lastApplyError.reason}`);
         if (request.lastApplyError.conflicts?.length) {
-          console.error(`Conflitos: ${sanitizeTerminalDiffText(request.lastApplyError.conflicts.join(", "))}`);
+          printError(`Conflitos: ${request.lastApplyError.conflicts.join(", ")}`);
         }
       }
       while (true) {
@@ -675,9 +680,9 @@ export function createApprovalPrompt() {
       signal?.throwIfAborted();
       signal?.addEventListener("abort", close, { once: true });
       try {
-        console.log(`\n=== Formulário do agente: ${request.stageTitle} (${request.agentId}) ===`);
-        console.log(request.message);
-        console.log('(Digite "cancel" para cancelar ou "decline" para recusar o formulário)');
+        print(`\n=== Formulário do agente: ${request.stageTitle} (${request.agentId}) ===`);
+        print(request.message);
+        print('(Digite "cancel" para cancelar ou "decline" para recusar o formulário)');
         const requiredSet = new Set(request.requestedSchema.required ?? []);
         const content: Record<string, ElicitationFieldValue | undefined> = {};
 
@@ -688,11 +693,11 @@ export function createApprovalPrompt() {
           const arrayOpts = getArrayEnumOptions(field);
 
           if (enumOpts) {
-            console.log(`\n${label}${isRequired ? " *" : ""}${field.description ? ` — ${field.description}` : ""}:`);
-            enumOpts.forEach((opt, idx) => console.log(`  [${idx + 1}] ${opt.label} (${opt.value})`));
+            print(`\n${label}${isRequired ? " *" : ""}${field.description ? ` — ${field.description}` : ""}:`);
+            enumOpts.forEach((opt, idx) => print(`  [${idx + 1}] ${opt.label} (${opt.value})`));
           } else if (arrayOpts) {
-            console.log(`\n${label}${isRequired ? " *" : ""}${field.description ? ` — ${field.description}` : ""} (separe por vírgula):`);
-            arrayOpts.forEach((opt, idx) => console.log(`  [${idx + 1}] ${opt.label} (${opt.value})`));
+            print(`\n${label}${isRequired ? " *" : ""}${field.description ? ` — ${field.description}` : ""} (separe por vírgula):`);
+            arrayOpts.forEach((opt, idx) => print(`  [${idx + 1}] ${opt.label} (${opt.value})`));
           }
 
           while (true) {
@@ -727,7 +732,7 @@ export function createApprovalPrompt() {
                 { type: "object", properties: { [key]: field }, required: isRequired ? [key] : [] },
                 { action: "accept", content: { [key]: value } },
               );
-              if (!result.ok) console.log(result.error);
+              if (!result.ok) print(result.error);
               return result.ok;
             };
             if (field.type === "boolean") {
@@ -743,7 +748,7 @@ export function createApprovalPrompt() {
                 content[key] = false;
                 break;
               }
-              console.log('Resposta inválida. Informe "s" (sim) ou "n" (não).');
+              print('Resposta inválida. Informe "s" (sim) ou "n" (não).');
               continue;
             }
 
@@ -757,20 +762,20 @@ export function createApprovalPrompt() {
                   content[key] = undefined;
                   break;
                 }
-                console.log(`O campo "${label}" é obrigatório.`);
+                print(`O campo "${label}" é obrigatório.`);
                 continue;
               }
               const parsedNum = Number(raw.replace(",", "."));
               if (!Number.isFinite(parsedNum) || (field.type === "integer" && !Number.isInteger(parsedNum))) {
-                console.log(`Valor inválido para "${label}". Informe um número${field.type === "integer" ? " inteiro" : ""}.`);
+                print(`Valor inválido para "${label}". Informe um número${field.type === "integer" ? " inteiro" : ""}.`);
                 continue;
               }
               if (field.minimum !== undefined && parsedNum < field.minimum) {
-                console.log(`O valor deve ser >= ${field.minimum}.`);
+                print(`O valor deve ser >= ${field.minimum}.`);
                 continue;
               }
               if (field.maximum !== undefined && parsedNum > field.maximum) {
-                console.log(`O valor deve ser <= ${field.maximum}.`);
+                print(`O valor deve ser <= ${field.maximum}.`);
                 continue;
               }
               content[key] = parsedNum;
@@ -796,7 +801,7 @@ export function createApprovalPrompt() {
                 content[key] = exact.value;
                 break;
               }
-              console.log(`Opção inválida. Informe um número de 1 a ${enumOpts.length} ou um dos valores listados.`);
+              print(`Opção inválida. Informe um número de 1 a ${enumOpts.length} ou um dos valores listados.`);
               continue;
             }
 
@@ -806,7 +811,7 @@ export function createApprovalPrompt() {
                   content[key] = field.default;
                   break;
                 }
-                console.log(`O campo "${label}" exige ao menos uma opção.`);
+                print(`O campo "${label}" exige ao menos uma opção.`);
                 continue;
               }
               const parts = raw.split(",").map((p) => p.trim()).filter(Boolean);
@@ -826,7 +831,7 @@ export function createApprovalPrompt() {
                 }
               }
               if (invalid) {
-                console.log("Uma ou mais opções são inválidas.");
+                print("Uma ou mais opções são inválidas.");
                 continue;
               }
               if (!valid(selected)) continue;
@@ -844,7 +849,7 @@ export function createApprovalPrompt() {
                 content[key] = undefined;
                 break;
               }
-              console.log(`O campo obrigatório "${label}" não pode ficar vazio.`);
+              print(`O campo obrigatório "${label}" não pode ficar vazio.`);
               continue;
             }
             if (!valid(raw)) continue;
@@ -858,7 +863,7 @@ export function createApprovalPrompt() {
           content,
         });
         if (!validation.ok) {
-          console.log(`Formulário inválido: ${validation.error}`);
+          print(`Formulário inválido: ${validation.error}`);
           return { action: "cancel" };
         }
         return {
@@ -874,10 +879,10 @@ export function createApprovalPrompt() {
       signal?.throwIfAborted();
       signal?.addEventListener("abort", close, { once: true });
       try {
-        console.log(`\n=== Permissão (${permissionCategoryLabel(request.category)}): ${request.stageTitle} ===`);
-        console.log(request.summary);
+        print(`\n=== Permissão (${permissionCategoryLabel(request.category)}): ${request.stageTitle} ===`);
+        print(request.summary);
         for (const detail of request.details ?? []) {
-          console.log(`  ${detail}`);
+          print(`  ${detail}`);
         }
         const onceOnly = request.managedApprovalRequired || request.noSession;
         const promptText = onceOnly
@@ -910,9 +915,9 @@ export function createApprovalPrompt() {
         rl = undefined;
         lines = undefined;
       }
-      console.log(`\n=== Autenticação de shell (${request.program}) ===`);
-      console.log(`Comando: ${request.command}`);
-      outputStream.write(`${request.prompt} ${request.inputKind === "confirm" ? "[s/n]" : "(entrada oculta)"}: `);
+      print(`\n=== Autenticação de shell (${request.program}) ===`);
+      print(`Comando: ${request.command}`);
+      outputStream.write(`${sanitizeTerminalDiffText(request.prompt)} ${request.inputKind === "confirm" ? "[s/n]" : "(entrada oculta)"}: `);
       return new Promise<ShellAuthResponse>((resolve) => {
         let buffer = "";
         let settled = false;
@@ -975,11 +980,11 @@ export function createApprovalPrompt() {
   };
 
   async function askUser(request: UserInputRequest): Promise<UserInputResponse> {
-    console.log(`\n=== Pergunta do agente: ${request.stageTitle} (${request.agentId}) ===`);
-    console.log(request.question);
+    print(`\n=== Pergunta do agente: ${request.stageTitle} (${request.agentId}) ===`);
+    print(request.question);
     const choices = request.choices ?? [];
     if (choices.length > 0) {
-      choices.forEach((choice, idx) => console.log(`  ${idx + 1}. ${choice}`));
+      choices.forEach((choice, idx) => print(`  ${idx + 1}. ${choice}`));
     }
     while (true) {
       const promptLabel = choices.length > 0
@@ -998,7 +1003,7 @@ export function createApprovalPrompt() {
           return { answer: choices[idx]!, wasFreeform: false };
         }
         if (!request.allowFreeform) {
-          console.log(`Opção inválida. Escolha entre 1 e ${choices.length}.`);
+          print(`Opção inválida. Escolha entre 1 e ${choices.length}.`);
           continue;
         }
       }
@@ -1006,7 +1011,7 @@ export function createApprovalPrompt() {
         return { answer: raw, wasFreeform: false };
       }
       if (!request.allowFreeform && choices.length > 0) {
-        console.log(`Resposta livre não permitida. Escolha entre 1 e ${choices.length}.`);
+        print(`Resposta livre não permitida. Escolha entre 1 e ${choices.length}.`);
         continue;
       }
       return { answer: raw, wasFreeform: true };
@@ -1902,21 +1907,21 @@ export async function runCli(argv: string[]): Promise<number> {
 
   if (useHeadless) {
     if (resumeBanner) {
-      console.log(resumeBanner);
+      print(resumeBanner);
     }
     const unsubscribe = harness.engine.subscribe((event) => {
       const indent = "callPath" in event && event.callPath ? "  ".repeat(Math.floor(event.callPath.split("/").length / 2)) : "";
       switch (event.type) {
         case "workflow.started": {
-          console.log(
+          print(
             `[workflow] ${event.workflowName} (${event.workflowId}) | complexidade=${complexityLabels[event.complexity]}`,
           );
           const budgetSummary = formatBudgetLimit(event.budget);
           if (budgetSummary) {
-            console.log(`[orçamento] limite de ${budgetSummary}`);
+            print(`[orçamento] limite de ${budgetSummary}`);
           }
           if (event.projectContextSources && event.projectContextSources.length > 0) {
-            console.log(
+            print(
               `[contexto] ${event.projectContextSources.map((s) => `${s.relativePath} (${s.chars} chars${s.truncated ? ", truncado" : ""})`).join(", ")}`,
             );
           }
@@ -1924,11 +1929,11 @@ export async function runCli(argv: string[]): Promise<number> {
         }
         case "stage.started": {
           if (event.stageKind === "script") {
-            console.log(`${indent}[etapa] ${event.stageId} (script, tentativa=${event.attempt})`);
+            print(`${indent}[etapa] ${event.stageId} (script, tentativa=${event.attempt})`);
           } else if (event.stageKind === "workflow") {
-            console.log(`${indent}[etapa] ${event.stageId} (workflow=${event.childWorkflowId ?? event.agentId}, tentativa=${event.attempt})`);
+            print(`${indent}[etapa] ${event.stageId} (workflow=${event.childWorkflowId ?? event.agentId}, tentativa=${event.attempt})`);
           } else {
-            console.log(
+            print(
               `${indent}[etapa] ${event.stageId} (agente=${event.agentId}, modelo=${event.model ?? "auto"}, effort=${event.reasoningEffort ?? "auto"}, tentativa=${event.attempt}, skills=[${event.requiredSkills.join(",")}])`,
             );
           }
@@ -1943,59 +1948,59 @@ export async function runCli(argv: string[]): Promise<number> {
                 : event.resource.kind === "mcp"
                   ? "mcp"
                   : "skill";
-          console.log(
+          print(
             `${indent}  [sob demanda] ${kindLabel} "${event.resource.id}" (${triggerLabel(event.resource.trigger)})`,
           );
           break;
         }
         case "skill.invoked":
-          console.log(`${indent}  [skill] invocada "${event.skillName}" (${triggerLabel(event.trigger)})`);
+          print(`${indent}  [skill] invocada "${event.skillName}" (${triggerLabel(event.trigger)})`);
           break;
         case "artifact.saved":
-          console.log(
+          print(
             `  [artefato] ${event.key}${event.relativePath ? ` -> ${event.relativePath}` : ""}${event.source === "preloaded" ? " (pré-carregado)" : ""}`,
           );
           break;
         case "permission.resolved":
-          console.log(
+          print(
             `${indent}  [permissão] ${permissionCategoryLabel(event.record.category)}: ${event.record.target} -> ${permissionDecisionLabel(event.record.decision)}`,
           );
           break;
         case "runtime.warning":
-          console.warn(`${indent}  [aviso] ${event.message}`);
+          printWarning(`${indent}  [aviso] ${event.message}`);
           break;
         case "worktree.checkpoint":
-          console.log(
+          print(
             `${indent}  [checkpoint] ${event.checkpoint.stageId} -> ${event.headCommit.slice(0, 8)} (${event.checkpoint.filesChanged} arq, +${event.checkpoint.insertions} -${event.checkpoint.deletions})`,
           );
           break;
         case "worktree.reverted":
-          console.log(
+          print(
             `${indent}  [reversão] ${event.stageId} revertida para ${event.targetCommit.slice(0, 8)}${event.reason ? ` (${event.reason})` : ""}`,
           );
           break;
         case "worktree.finalized":
-          console.log(
-            `[worktree] ${event.action === "apply" ? "aplicada" : event.action === "discard" ? "descartada" : "mantida"}${event.reason ? ` · ${sanitizeTerminalDiffText(event.reason)}` : ""}`,
+          print(
+            `[worktree] ${event.action === "apply" ? "aplicada" : event.action === "discard" ? "descartada" : "mantida"}${event.reason ? ` · ${event.reason}` : ""}`,
           );
           break;
         case "stage.completed":
-          console.log(
+          print(
             `${indent}[etapa:${event.result.stageId}] ${statusLabels[event.result.status]} (${event.result.durationMs}ms)`,
           );
-          if (event.result.error) console.error(event.result.error);
+          if (event.result.error) printError(event.result.error);
           break;
         case "workflow.completed":
-          console.log(`[fim] workflow ${statusLabels[event.state.status]} (${event.state.runId})`);
+          print(`[fim] workflow ${statusLabels[event.state.status]} (${event.state.runId})`);
           if (event.state.stopReason) {
-            console.error(`[parada] ${sanitizeTerminalDiffText(event.state.stopReason)}`);
-            console.log(`[retomada] devx resume ${event.state.runId} · novas tentativas`);
+            printError(`[parada] ${event.state.stopReason}`);
+            print(`[retomada] devx resume ${event.state.runId} · novas tentativas`);
           }
           if (event.state.usage && event.state.usage.calls > 0) {
-            console.log(`[uso] ${formatUsageDetails(event.state.usage)}`);
+            print(`[uso] ${formatUsageDetails(event.state.usage)}`);
           }
           if (event.state.usage && event.state.budget?.previousUsage) {
-            console.log(`[uso acumulado] ${formatUsageDetails(budgetUsage(event.state.usage, event.state.budget))}`);
+            print(`[uso acumulado] ${formatUsageDetails(budgetUsage(event.state.usage, event.state.budget))}`);
           }
           break;
       }

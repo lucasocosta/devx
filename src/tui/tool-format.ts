@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { ContextWindowUsage, ToolFileEdit } from "../core/types.js";
 import { formatCompactTokens, formatPtBrNumber } from "../core/usage.js";
+import { sanitizeTerminalDiffText } from "../sandbox/git-worktree-sandbox.js";
 
 export type ToolCategory = "read" | "search" | "edit" | "command" | "other";
 
@@ -371,9 +372,9 @@ export function buildToolPreviewLines(
     lines.push(`erro: ${tool.error.replace(/\s+/g, " ").trim()}`);
   }
   if (tool.detailedOutput) {
-    const bodyLines = tool.detailedOutput
+    const bodyLines = sanitizeTerminalDiffText(tool.detailedOutput)
       .split("\n")
-      .map((l) => l.replaceAll("\t", "  ").replaceAll("\r", ""))
+      .map((l) => l.replaceAll("\t", "  "))
       .filter((l) => l.trim().length > 0);
     const remaining = Math.max(1, maxLines - lines.length);
     lines.push(...bodyLines.slice(0, remaining));

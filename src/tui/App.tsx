@@ -5,7 +5,8 @@ import { accumulateUsage, createEmptyUsageMetrics, formatAiCreditsBadge } from "
 import React, { useCallback, useEffect, useMemo, useLayoutEffect, useRef, useState } from "react";
 import stringWidth from "string-width";
 import type { ReasoningEffort } from "../core/schemas.js";
-import { Box, Text, useApp, useInput, useStdin, useStdout, type Key } from "ink";
+import { Box, useApp, useInput, useStdin, useStdout, type Key } from "ink";
+import { Text } from "./components/Text.js";
 import type { WorkflowEngine, WorkflowRunOptions } from "../core/workflow-engine.js";
 import {
   buildResumePlan,
@@ -142,7 +143,7 @@ export function parseAutopilotCommand(raw: string): "toggle" | "on" | "off" | nu
 }
 
 function summarizeMessageText(content: string): string | undefined {
-  const cleaned = content
+  const cleaned = sanitizeTerminalDiffText(content)
     .split("\n")
     .map((l) => l.trim().replace(/^#+\s*/, ""))
     .find((l) => l.length > 0);

@@ -1,7 +1,8 @@
 import { decisionLabels } from "../core/labels.js";
 import type { ReasoningEffort } from "../core/schemas.js";
 import React, { useEffect, useMemo, useState } from "react";
-import { Box, Text, useApp, useInput } from "ink";
+import { Box, useApp, useInput } from "ink";
+import { Text } from "./components/Text.js";
 import type { HumanApprovalRequest, UsageMetrics } from "../core/types.js";
 import { Header } from "./components/Header.js";
 import { StagePipeline, type StageSummaryItem } from "./components/StagePipeline.js";

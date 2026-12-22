@@ -1,5 +1,7 @@
 import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
+import { sanitizeTerminalDiffText } from "../../sandbox/git-worktree-sandbox.js";
 import wrapAnsi from "wrap-ansi";
 import { eraseLast, useModalInput, usePasteGuard, useTerminalSize, type ModalInput } from "../input.js";
 import type { ShellAuthRequest, ShellAuthResponse } from "../../core/types.js";
@@ -34,11 +36,11 @@ export const ShellAuthPrompt: React.FC<ShellAuthPromptProps> = ({
   const { columns } = useTerminalSize();
   const width = Math.max(24, (columns || 80) - 8);
   const promptLines = useMemo(
-    () => wrapAnsi(request.prompt || "Informe a credencial solicitada.", width, { hard: true, trim: false }).split("\n").slice(0, 3),
+    () => wrapAnsi(sanitizeTerminalDiffText(request.prompt) || "Informe a credencial solicitada.", width, { hard: true, trim: false }).split("\n").slice(0, 3),
     [request.prompt, width],
   );
   const commandLine = useMemo(
-    () => wrapAnsi(request.command || request.program, width, { hard: true, trim: false }).split("\n")[0] ?? request.program,
+    () => wrapAnsi(sanitizeTerminalDiffText(request.command || request.program), width, { hard: true, trim: false }).split("\n")[0] ?? request.program,
     [request.command, request.program, width],
   );
 

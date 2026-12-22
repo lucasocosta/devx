@@ -1,6 +1,7 @@
 import { sanitizeTerminalDiffText } from "../../sandbox/git-worktree-sandbox.js";
 import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
 import wrapAnsi from "wrap-ansi";
 import { eraseLast, useTerminalSize, useModalInput, usePasteGuard, type ModalInput } from "../input.js";
 import type { ModalMouseHandler } from "./AgentModal.js";

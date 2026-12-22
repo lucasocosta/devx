@@ -1,6 +1,7 @@
 import React from "react";
 import { useTerminalSize } from "../input.js";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
 import type { InterventionDelivery } from "../../core/types.js";
 
 export interface SentNoteInfo {

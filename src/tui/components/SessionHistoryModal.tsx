@@ -1,7 +1,8 @@
 import { sanitizeTerminalDiffText } from "../../sandbox/git-worktree-sandbox.js";
 import path from "node:path";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
 import { statusLabels } from "../../core/labels.js";
 import {
   formatSessionDuration,

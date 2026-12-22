@@ -1,5 +1,7 @@
 import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
+import { sanitizeTerminalDiffText } from "../../sandbox/git-worktree-sandbox.js";
 import wrapAnsi from "wrap-ansi";
 import { useModalInput, usePasteGuard, useTerminalSize, type ModalInput } from "../input.js";
 import { permissionCategoryLabel } from "../../core/permissions.js";
@@ -74,7 +76,7 @@ export const PermissionPrompt: React.FC<PermissionPromptProps> = ({
   const { columns } = useTerminalSize();
   const width = Math.max(24, (columns || 80) - 8);
   const lines = useMemo(() => [request.summary, ...(request.details ?? [])].flatMap(
-    (text, index) => wrapAnsi(text, width, { hard: true, trim: false }).split("\n")
+    (text, index) => wrapAnsi(sanitizeTerminalDiffText(text), width, { hard: true, trim: false }).split("\n")
       .map(line => ({ line, detail: index > 0 })),
   ), [request.summary, request.details, width]);
   const pageSize = 6;
