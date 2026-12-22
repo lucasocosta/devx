@@ -35,11 +35,12 @@ function extractStrictJsonPayload(rawText: string, artifactKey: string): string 
     return trimmed;
   }
 
-  const fenceRe = /```json\s*\r?\n([\s\S]*?)```/gi;
-  const matches = [...trimmed.matchAll(fenceRe)];
-  if (matches.length === 1 && matches[0]![0] === trimmed) {
-    return matches[0]![1]!.trim();
+  // Strings JSON não têm quebra de linha crua: só uma cerca de verdade começa a linha dentro do bloco.
+  const fenced = /^```json\s*\r?\n([\s\S]*)```$/i.exec(trimmed);
+  if (fenced && !/^[^\S\n]*```/m.test(fenced[1]!)) {
+    return fenced[1]!.trim();
   }
+  const matches = [...trimmed.matchAll(/```json\s*\r?\n[\s\S]*?```/gi)];
   if (matches.length > 1) {
     throw new Error(
       `Artefato "${artifactKey}" usado em for_each contém múltiplos blocos \`\`\`json; forneça JSON estrito único.`,

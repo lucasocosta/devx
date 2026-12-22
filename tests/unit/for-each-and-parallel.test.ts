@@ -38,6 +38,22 @@ describe("P1.2: Parser estrito e ordenação topológica de for_each", () => {
     expect(JSON.parse(jsonStr)).toHaveLength(3);
   });
 
+  it("aceita crases dentro de strings do bloco json e continua rejeitando mais de um bloco", () => {
+    const itens = [{ id: "T1", nota: "rode ```npm test``` e ```json\n[1]\n```" }, { id: "T2" }];
+    for (const texto of [JSON.stringify(itens), JSON.stringify(itens, null, 2)]) {
+      const ordered = parseAndOrderForEachItems(`\`\`\`json\n${texto}\n\`\`\``, { artifactKey: "tasks", maxItems: 5 });
+      expect(ordered.map((i) => i.raw)).toEqual(itens);
+    }
+    expect(parseAndOrderForEachItems('```json\r\n["a"]```', { artifactKey: "tasks", maxItems: 5 })).toHaveLength(1);
+    for (const [texto, erro] of [
+      ['```json\n["a"]\n```\n\n```json\n["b"]\n```', /múltiplos blocos/],
+      ['```json\n["a"]\n```\ntexto\n```', /array JSON estrito/],
+      ['```json\n["a"]\n``` texto ```', /array JSON estrito/],
+    ] as const) {
+      expect(() => parseAndOrderForEachItems(texto, { artifactKey: "tasks", maxItems: 5 })).toThrow(erro);
+    }
+  });
+
   it("rejeita lista vazia, múltiplos blocos json, excesso de itens, ID inseguro/duplicado, dependência ausente e ciclo", () => {
     for (const invalid of ['texto ```json\n["x"]\n```', '```json\n["x"]\n``` lixo',
       '[{"id":"a","depends_on":null}]', '[{"id":" a "}]']) {
