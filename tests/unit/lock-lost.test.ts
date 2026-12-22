@@ -1,7 +1,7 @@
 import { AsyncResource } from "node:async_hooks";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -209,5 +209,100 @@ describe("worktree", () => {
     expect(await readFile(path.join(repo, "app.txt"), "utf8")).toBe("dois\n");
     expect(existsSync(dir)).toBe(true);
     expect(context.worktree!.status).toBe("active");
+  });
+
+  describe("com --include-nested", () => {
+    const include = { includeNested: true };
+    const prepareNested = async () => {
+      const prepared = await prepare();
+      const inner = path.join(prepared.dir, "interno");
+      await mkdir(inner);
+      git(inner, "init", "-q");
+      await writeFile(path.join(inner, "a.txt"), "a\n");
+      const saved = path.join(`${prepared.dir}.git-internos`, "interno", ".git");
+      const loseLocks = async () => {
+        await prepared.loseRunLock();
+        await writeFile(path.join(prepared.dir, "..", ".apply.lock"), OTHER);
+      };
+      /** Quem assumiu as travas já terminou. */
+      const releaseLocks = async () => {
+        await rm(path.join(prepared.dir, "..", ".apply.lock"), { force: true });
+        await rm(path.join(prepared.dir, "..", "..", ".locks"), { recursive: true });
+      };
+      return { ...prepared, inner, saved, loseLocks, releaseLocks };
+    };
+
+    it("quem perdeu a trava não guarda nem devolve o .git interno", async () => {
+      const { repo, sandbox, context, inner, saved, loseLocks, releaseLocks } = await prepareNested();
+      await sandbox.withRunLock(async () => {
+        suspended.at = (name, target) => name === "lstat" && target === saved;
+        suspended.takeover = loseLocks;
+        const result = await sandbox.applyToOriginal(context, include);
+        expect(result).toMatchObject({ applied: false, reason: expect.stringMatching(LOST) });
+      }, repo);
+      expect(suspended.at).toBeUndefined();
+      expect(existsSync(path.join(inner, ".git", "HEAD"))).toBe(true);
+      expect(existsSync(path.dirname(path.dirname(saved)))).toBe(false);
+
+      // Uma tentativa anterior foi interrompida, e a trava se perde antes de o .git ser devolvido.
+      await releaseLocks();
+      await mkdir(path.dirname(saved), { recursive: true });
+      await rename(path.join(inner, ".git"), saved);
+      await expect(sandbox.withRunLock(async () => {
+        suspended.at = (name, target) => name === "lstat" && target === path.join(inner, ".git");
+        suspended.takeover = loseLocks;
+        await sandbox.applyToOriginal(context, include);
+      }, repo)).rejects.toThrow(LOST);
+      expect(suspended.at).toBeUndefined();
+      expect(existsSync(path.join(saved, "HEAD"))).toBe(true);
+      expect(existsSync(path.join(inner, ".git"))).toBe(false);
+      expect(await readFile(path.join(repo, "app.txt"), "utf8")).toBe("um\n");
+    });
+
+    it("perder a trava com o .git guardado não o tira de quem a assumiu, e a próxima aplicação o recupera", async () => {
+      const { repo, sandbox, context, dir, inner, saved, loseLocks, releaseLocks } = await prepareNested();
+      await sandbox.withRunLock(async () => {
+        suspended.at = (name, target) => name === "rename" && target === path.join(inner, ".git");
+        suspended.takeover = async () => {
+          // A trava se perde depois de o .git ser guardado e antes de o patch ser gravado.
+          suspended.at = (name, target) => name === "lstat" && path.basename(target) === "locked";
+          suspended.takeover = loseLocks;
+        };
+        await expect(sandbox.applyToOriginal(context, include)).rejects.toThrow(saved);
+      }, repo);
+      expect(suspended.at).toBeUndefined();
+      expect(existsSync(path.join(saved, "HEAD"))).toBe(true);
+      expect(existsSync(path.join(inner, ".git"))).toBe(false);
+      expect(await readFile(path.join(repo, "app.txt"), "utf8")).toBe("um\n");
+
+      await releaseLocks();
+      const next = await sandbox.withRunLock(() => sandbox.applyToOriginal(context, include), repo);
+      expect(next).toEqual({ applied: true, nestedBackup: `${dir}.git-internos` });
+      expect(await readFile(path.join(repo, "interno", "a.txt"), "utf8")).toBe("a\n");
+      expect(existsSync(path.join(saved, "HEAD"))).toBe(true);
+    });
+
+    it("perder a trava depois de gravar o patch informa as duas coisas, e uma reversão posterior não apaga o .git", async () => {
+      const { repo, sandbox, context, inner, saved, loseLocks, releaseLocks } = await prepareNested();
+      await sandbox.withRunLock(async () => {
+        suspended.at = (name, target) => name === "lstat" && target.endsWith("packed-refs.lock");
+        suspended.takeover = loseLocks;
+        const { applied, reason } = await sandbox.applyToOriginal(context, include);
+        expect(applied).toBe(false);
+        expect(reason).toMatch(/gravadas no repositório original, mas a worktree foi mantida/);
+        expect(reason).toContain(saved);
+      }, repo);
+      expect(await readFile(path.join(repo, "interno", "a.txt"), "utf8")).toBe("a\n");
+      expect(existsSync(path.join(saved, "HEAD"))).toBe(true);
+      expect(existsSync(path.join(inner, ".git"))).toBe(false);
+
+      await releaseLocks();
+      await sandbox.withRunLock(async () => {
+        expect((await sandbox.applyToOriginal(context, include)).reason).toMatch(/alterações locais não commitadas/);
+        expect(existsSync(path.join(inner, ".git", "HEAD"))).toBe(true);
+        await sandbox.restoreCheckpoint(context, context.worktree!.headCommit);
+      }, repo);
+      expect(existsSync(path.join(inner, ".git", "HEAD"))).toBe(true);
+    });
   });
 });

@@ -326,9 +326,13 @@ const nestedBackupPath = (wt: SessionWorktreeState) => `${wt.worktreePath}.git-i
 
 async function restoreNestedGit(wt: SessionWorktreeState, name: string): Promise<void> {
   const backup = nestedBackupPath(wt);
-  await moveDirectory(path.join(backup, name, ".git"), path.join(wt.worktreePath, name, ".git")).catch((error: Error) => {
-    throw new Error(`O histórico de "${displayPath(name)}" não voltou à worktree e está em ${path.join(backup, name, ".git")}: ${sanitizeTerminalDiffText(error.message)}`);
-  });
+  try {
+    // Quem assumiu a trava pode ter guardado este mesmo .git para remover a worktree em seguida.
+    await assertLockHeld();
+    await moveDirectory(path.join(backup, name, ".git"), path.join(wt.worktreePath, name, ".git"));
+  } catch (error) {
+    throw new Error(`O histórico de "${displayPath(name)}" não voltou à worktree e está em ${path.join(backup, name, ".git")}: ${sanitizeTerminalDiffText((error as Error).message)}`);
+  }
   for (let dir = path.join(backup, name); dir.startsWith(backup); dir = path.dirname(dir)) await rmdir(dir).catch(() => {});
 }
 
@@ -363,17 +367,18 @@ async function detachNestedRepositories(wt: SessionWorktreeState, tree: string):
   const checkpoints = wt.checkpoints.length;
   const moved: string[] = [];
   const restore = async () => {
+    // Uma reversão a um checkpoint criado nesse meio-tempo não pode apagar o .git, devolvido agora ou na próxima aplicação.
+    for (const checkpoint of wt.checkpoints.slice(checkpoints)) checkpoint.nestedGitDirs = [...new Set([...checkpoint.nestedGitDirs ?? [], ...names])];
     for (const name of [...moved].reverse()) {
       await restoreNestedGit(wt, name);
       moved.pop();
     }
-    // Uma reversão a um checkpoint criado nesse meio-tempo não pode apagar o .git devolvido.
-    for (const checkpoint of wt.checkpoints.slice(checkpoints)) checkpoint.nestedGitDirs = [...new Set([...checkpoint.nestedGitDirs ?? [], ...names])];
   };
   try {
     for (const name of names) {
       const target = path.join(backup, name, ".git");
       if (await inspectPath(target)) throw new Error(`Já existe um histórico guardado em ${target}. Mova-o para outro lugar e tente novamente.`);
+      await assertLockHeld();
       await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
       await moveDirectory(path.join(wt.worktreePath, name, ".git"), target);
       moved.push(name);
@@ -1272,14 +1277,16 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     } catch (error) {
       return { applied: false, reason: error instanceof Error ? error.message : String(error) };
     }
-    let applied = false;
+    let result: WorktreeApplyResult;
     try {
-      const result = await this.applyTree(context, wt, nested.tree);
-      applied = result.applied;
-      return result;
-    } finally {
-      if (!applied) await nested.restore();
+      result = await this.applyTree(context, wt, nested.tree);
+    } catch (error) {
+      await nested.restore();
+      throw error;
     }
+    if (result.applied) return result;
+    // O motivo informa se o patch já foi gravado: não o troque pela falha ao devolver o .git.
+    return nested.restore().then(() => result, (error: Error) => ({ ...result, reason: `${result.reason} ${error.message}` }));
   }
 
   private async applyTree(context: SandboxContext, wt: SessionWorktreeState, tree: string): Promise<WorktreeApplyResult> {
