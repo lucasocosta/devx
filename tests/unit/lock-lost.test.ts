@@ -236,6 +236,25 @@ describe("worktree", () => {
     expect(context.worktree!.status).toBe("active");
   });
 
+  it("perder a trava antes de gravar o patch não desfaz o que o novo dono já aplicou", async () => {
+    const { repo, sandbox, context, dir, loseRunLock } = await prepare();
+    await writeFile(path.join(dir, "novo.txt"), "novo\n");
+    await sandbox.withRunLock(async () => {
+      // app.txt já foi guardado para uma eventual restauração.
+      suspended.at = (name, target) => name === "lstat" && target === path.join(repo, "novo.txt");
+      suspended.takeover = async () => {
+        await loseRunLock();
+        await writeFile(path.join(repo, "app.txt"), "dois\n");
+        await writeFile(path.join(repo, "novo.txt"), "novo\n");
+      };
+      const result = await sandbox.applyToOriginal(context);
+      expect(result).toMatchObject({ applied: false, reason: expect.stringMatching(LOST) });
+    }, repo);
+    expect(suspended.at).toBeUndefined();
+    expect(await readFile(path.join(repo, "app.txt"), "utf8")).toBe("dois\n");
+    expect(await readFile(path.join(repo, "novo.txt"), "utf8")).toBe("novo\n");
+  });
+
   describe("com --include-nested", () => {
     const include = { includeNested: true };
     const prepareNested = async () => {

@@ -507,6 +507,8 @@ async function protectPatchTargets<T>(wt: SessionWorktreeState, operation: () =>
     try {
       return await operation();
     } catch (error) {
+      // O novo dono da trava pode já ter gravado o mesmo patch e removido a worktree.
+      await assertLockHeld();
       // Tire tudo o que o patch criou antes de restaurar: um arquivo pode estar no lugar de uma pasta, e vice-versa.
       for (const remove of undo) await remove();
       for (const folder of [...newDirs].reverse()) await rmdir(folder).catch(() => {});
