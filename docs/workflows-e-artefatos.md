@@ -286,7 +286,7 @@ prompt_template = "Implemente seguindo a spec."
 - **`file`**: o agente (ou script) cria/atualiza o arquivo diretamente no disco. O motor verifica que o arquivo foi efetivamente criado/atualizado nesta tentativa, não está vazio, está dentro do workspace (sem symlinks) e cumpre `required_sections`.
 
 ### Edição manual durante o Gate de Aprovação
-Quando uma etapa com `gate = "approval"` salva artefatos em disco, você pode editar o arquivo no seu editor antes de aprovar. Ao pressionar **Aprovar**, o motor relê o arquivo do disco, revalida `required_sections` e reexecuta os hooks `[[stages.after]]`. Se algo ficou inválido, a aprovação é bloqueada com o diagnóstico claro.
+Quando uma etapa com `gate = "approval"` salva artefatos em disco, você pode editar o arquivo no seu editor antes de aprovar. Ao pressionar **Aprovar**, o motor relê o arquivo do disco, revalida `required_sections` e reexecuta os hooks `[[stages.after]]`. Se algo ficou inválido, a aprovação é bloqueada com o diagnóstico claro. Em uma saída `mode = "file"`, o veredito da resposta do agente continua valendo, a menos que você altere ou acrescente a linha do marcador no arquivo.
 
 ---
 

@@ -241,3 +241,46 @@ it("devolve à fila a orientação quando a ferramenta é recusada, sem repetir 
   expect(runtime.calls.filter(call => call.stageId === "dois").map(call => [call.attempt, call.prompt.includes("ORIENTAÇÃO")]))
     .toEqual([[2, true], [3, false]]);
 });
+
+const report = (extra = "") => stage("review", `max_attempts = 1\n[[stages.outputs]]\nkey = "rep"\nmode = "file"\npath = "rep.md"\n[stages.on]\npass = "next"\npatch = "corrigir"\n${extra}`) +
+  stage("fim", "\n") + stage("corrigir", "\n");
+
+it.each([
+  { name: "mantém o veredito da resposta", file: "# Achados\n", edited: "# Achados revisados\n", verdict: "pass", next: "fim" },
+  { name: "mantém o veredito se o arquivo só o repete", file: "R\nVERDICT: pass\n", edited: "R2\nVERDICT: pass\n", verdict: "pass", next: "fim" },
+  { name: "mantém o veredito se o marcador do arquivo for removido", file: "R\nVERDICT: pass\n", edited: "R2\n", verdict: "pass", next: "fim" },
+  { name: "adota o veredito alterado no arquivo", file: "R\nVERDICT: pass\n", edited: "R\nVERDICT: patch\n", verdict: "patch", next: "corrigir" },
+  { name: "adota o veredito acrescentado ao arquivo", file: "R\n", edited: "R\nVERDICT: patch\n", verdict: "patch", next: "corrigir" },
+  { name: "recusa um veredito inválido no arquivo", file: "R\n", edited: "R\nVERDICT: talvez\n", verdict: undefined, next: undefined },
+])("edição no gate de relatório mode=file: $name", async ({ file, edited, verdict, next }) => {
+  const { engine, runtime, scripts, workingDirectory } = await setup({ p: report().replace("max_attempts = 1", 'max_attempts = 1\ngate = "approval"') });
+  const target = path.join(workingDirectory, "rep.md");
+  scripts.review = async () => { await writeFile(target, file); return { output: "Relatório pronto.\nVERDICT: pass" }; };
+  const state = await engine.run({ workingDirectory, task: "t", workflowId: "p", approvalHandler: async () => {
+    await writeFile(target, edited);
+    return { action: "approve" };
+  } });
+  expect(state.stageResults[0]?.verdict).toBe(verdict);
+  expect(runtime.calls[1]?.stageId).toBe(next);
+  if (verdict) expect(state.artifacts.rep).toBe(edited);
+  else expect(state.stopReason).toContain('Veredito inválido "talvez"');
+});
+
+it("hook after que reformata o relatório mode=file não perde o veredito, mas não pode alterá-lo", async () => {
+  for (const [formatted, status] of [["# R", "completed"], ["# R\nVERDICT: patch", "failed"]] as const) {
+    const { engine, scripts, workingDirectory } = await setup(
+      { p: report('[[stages.after]]\nname = "fmt"\ncommand = ["fmt"]') },
+      root => ({ scriptExecutor: new MockScriptExecutor({ fmt: async () => {
+        await writeFile(path.join(root, "proj", "rep.md"), formatted);
+        return { exitCode: 0 };
+      } }) }));
+    scripts.review = async () => {
+      await writeFile(path.join(workingDirectory, "rep.md"), "# R  ");
+      return { output: "Pronto.\nVERDICT: pass" };
+    };
+    const state = await engine.run({ workingDirectory, task: "t", workflowId: "p", autoApprove: true });
+    expect(state.status).toBe(status);
+    if (status === "failed") expect(state.stopReason).toContain("alterou o veredito");
+    else expect(state.stageResults[0]?.verdict).toBe("pass");
+  }
+});

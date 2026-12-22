@@ -2011,7 +2011,7 @@ export class WorkflowEngine {
               if (refreshed.error) return { ok: false, error: refreshed.error };
               if (stage.on && refreshed.changed) {
                 const before = resolvedVerdict;
-                const verdict = evaluateVerdict(runtimeResponse.output);
+                const verdict = evaluateVerdict(verdictText);
                 if (!verdict.ok) return verdict;
                 if (before !== resolvedVerdict) {
                   return { ok: false, error: `Hook after "${hook.name}" alterou o veredito da etapa "${stage.id}".` };
@@ -4054,6 +4054,9 @@ export class WorkflowEngine {
             }
           }
         }
+        // O marcador do veredito fica na resposta. Editar um arquivo só o substitui se mudar o marcador nele.
+        let verdictText = runtimeResponse.output;
+        const verdictMarker = (text: string) => extractStageVerdict(text, stageVerdictField, stageVerdictKeys)?.raw.toLowerCase();
         const refreshCandidates = async (origin: string) => {
           const errors: string[] = [];
           let changed = false;
@@ -4085,9 +4088,12 @@ export class WorkflowEngine {
               continue;
             }
             changed ||= item.content !== updated;
+            const marker = verdictMarker(updated);
+            const markerEdited = marker !== undefined && marker !== verdictMarker(item.content);
             item.content = updated;
             if (item.source === "stage-capture" || (stage.kind === "agent" && producedArtifacts.length === 1)) {
               runtimeResponse.output = updated;
+              if (item.source === "stage-capture" || markerEdited) verdictText = updated;
             }
           }
           if (stage.kind === "parallel") {
@@ -4319,7 +4325,7 @@ export class WorkflowEngine {
                 if (refreshed.changed && stage.on) {
                   delete stageResult.verdict;
                   delete stageResult.verdictTarget;
-                  const reVerdict = evaluateVerdict(runtimeResponse.output);
+                  const reVerdict = evaluateVerdict(verdictText);
                   if (!reVerdict.ok) {
                     effectiveStatus = stageResult.status = "failed";
                     effectiveError = stageResult.error = reVerdict.error;
