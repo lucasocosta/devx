@@ -43,6 +43,7 @@ import { FALLBACK_COPILOT_MODELS } from "../runtime/copilot-runtime.js";
 import { feedLayout, frameHeight, eraseLast, useTerminalSize, type ModalInput } from "./input.js";
 import {
   activeStageIndex,
+  appendTimelineItem,
   buildFeedRows,
   computeStagePipelineHitRegions,
   stagePipelineWidth,
@@ -550,7 +551,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       meta?: string,
     ) => {
       const id = `ev-${++entryCounterRef.current}`;
-      setTimeline((prev) => [...prev.slice(-199), { kind: "event", id, entryKind, label, detail, meta }]);
+      setTimeline((prev) => appendTimelineItem(prev, { kind: "event", id, entryKind, label, detail, meta }));
     },
     [],
   );
@@ -1912,7 +1913,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           }
           setStageRuns((prev) => ({ ...prev, [stageKey]: record }));
           const tlId = `tl-${++entryCounterRef.current}`;
-          setTimeline((prev) => [...prev.slice(-199), { kind: "stage", id: tlId, stageKey }]);
+          setTimeline((prev) => appendTimelineItem(prev, { kind: "stage", id: tlId, stageKey }));
           break;
         }
 
@@ -2337,7 +2338,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
 
         case "permission.resolved": {
           const id = `ev-${++entryCounterRef.current}`;
-          setTimeline((prev) => [...prev.slice(-199), { kind: "permission", id, record: event.record }]);
+          setTimeline((prev) => appendTimelineItem(prev, { kind: "permission", id, record: event.record }));
           break;
         }
 
