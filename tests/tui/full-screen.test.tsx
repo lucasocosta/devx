@@ -14,7 +14,7 @@ describe("tela alternativa do Ink", () => {
     expect(write.mock.calls.flat()).toEqual(["\x1b[?1049h\x1b[2J\x1b[H", "\x1b[?1049l"]);
   });
 
-  it.each(["SIGINT", "SIGTERM", "normal", "erro", "Esc", "Ctrl+C"])("restaura a tela no encerramento por %s", (reason) => {
+  it.each(["SIGINT", "SIGTERM", "SIGHUP", "normal", "erro", "Esc", "Ctrl+C"])("restaura a tela no encerramento por %s", (reason) => {
     // Isolate Ink's process-wide console and signal handlers from Vitest.
     const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
       import { renderTui } from "./src/tui/run-tui.tsx";
@@ -43,7 +43,7 @@ describe("tela alternativa do Ink", () => {
         process.stdout.write("falha capturada");
       }
     `], { encoding: "utf8", timeout: 7000 });
-    expect(child.status, child.stderr).toBe(reason === "SIGINT" ? 130 : reason === "SIGTERM" ? 143 : 0);
+    expect(child.status, child.stderr).toBe(reason === "SIGINT" ? 130 : reason === "SIGTERM" ? 143 : reason === "SIGHUP" ? 129 : 0);
     expect(child.stdout).toContain("\x1b[?1049h");
     expect(child.stdout.split("\x1b[2J")).toHaveLength(2);
     expect(child.stdout.split("\x1b[?1049l")).toHaveLength(2);

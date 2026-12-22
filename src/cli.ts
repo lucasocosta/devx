@@ -74,6 +74,7 @@ import {
 } from "./index.js";
 import { statusLabels, complexityLabels, triggerLabel } from "./core/labels.js";
 import { runHarnessTui } from "./tui/run-tui.js";
+import { isHangupIgnored } from "./core/hangup.js";
 
 export interface ParsedCliArgs {
   command: "tui" | "run" | "list" | "validate" | "doctor" | "models" | "workflow" | "history" | "resume" | "worktree" | "help";
@@ -555,9 +556,14 @@ const SAME_INTERRUPT_MS = 250;
 const isClosedOutput = (error: NodeJS.ErrnoException) =>
   ["EPIPE", "EOF", "ERR_STREAM_DESTROYED"].includes(error.code ?? "");
 
+/** Terminal que deixou de existir. O SIGHUP pode chegar só depois da primeira escrita que falha. */
+const isClosedTerminal = (error: NodeJS.ErrnoException, stream: { isTTY?: boolean }) =>
+  Boolean(stream.isTTY) && error.code === "EIO";
+
 /**
  * Interrupção da execução headless: a primeira aborta o motor, que grava a sessão;
- * um Ctrl+C ou SIGTERM seguinte encerra o processo na hora.
+ * um Ctrl+C ou SIGTERM seguinte encerra o processo na hora. Um SIGHUP seguinte não muda nada:
+ * o shell e o sistema podem enviar um cada ao fechar o terminal.
  */
 function watchInterruptions() {
   const controller = new AbortController();
@@ -575,13 +581,18 @@ function watchInterruptions() {
   };
   const interrupt = () => abort(130, "Ctrl+C");
   const terminate = () => abort(143, "SIGTERM");
+  const hangup = () => {
+    if (exitCode === undefined) abort(129, "Terminal fechado");
+  };
   // Sem leitor, ninguém vê os pedidos nem o gasto: a execução para e pode ser retomada.
   const outputError = (error: NodeJS.ErrnoException) => {
-    if (exitCode === undefined && isClosedOutput(error)) abort(141, "Saída fechada pelo leitor");
+    if (isClosedTerminal(error, outputStream)) hangup();
+    else if (exitCode === undefined && isClosedOutput(error)) abort(141, "Saída fechada pelo leitor");
   };
   outputStream.on("error", outputError);
   process.on("SIGINT", interrupt);
   process.on("SIGTERM", terminate);
+  if (!isHangupIgnored()) process.on("SIGHUP", hangup);
   return {
     signal: controller.signal,
     interrupt,
@@ -589,6 +600,7 @@ function watchInterruptions() {
     dispose() {
       process.off("SIGINT", interrupt);
       process.off("SIGTERM", terminate);
+      if (exitCode !== 129) process.off("SIGHUP", hangup);
       outputStream.off("error", outputError);
     },
   };
@@ -598,6 +610,9 @@ function watchInterruptions() {
 function exitOnNextSignal() {
   process.on("SIGINT", () => process.exit(130));
   process.on("SIGTERM", () => process.exit(143));
+  process.on("SIGHUP", () => {
+    if (process.exitCode !== 129) process.exit(129);
+  });
 }
 
 /** `onInterrupt` recebe o Ctrl+C digitado em um pedido, quando o terminal não gera SIGINT. */
@@ -2181,9 +2196,10 @@ const isDirectExecution =
 if (isDirectExecution) {
   for (const stream of [process.stdout, process.stderr]) {
     stream.on("error", (error) => {
-      if (!isClosedOutput(error)) throw error;
+      if (!isClosedOutput(error) && !isClosedTerminal(error, stream)) throw error;
     });
   }
+  if (isHangupIgnored()) process.on("SIGHUP", () => {});
   runCli(process.argv.slice(2))
     .then((code) => {
       process.exitCode ??= code;

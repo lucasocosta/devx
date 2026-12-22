@@ -145,8 +145,8 @@ command = ["node", "-e", "require('fs').writeFileSync('tres.txt', '')"]
 }
 
 /** Processo real da CLI; `until` espera um texto na saída ou um arquivo do projeto. */
-function start(args: string[]) {
-  const child = spawn(process.execPath, args, { env: env(), stdio: "pipe" });
+function start(args: string[], program = process.execPath) {
+  const child = spawn(program, args, { env: env(), stdio: "pipe" });
   const out = { stdout: "", stderr: "" };
   child.stdout.on("data", (data) => (out.stdout += String(data)));
   child.stderr.on("data", (data) => (out.stderr += String(data)));
@@ -168,7 +168,8 @@ const withTerminal = (args: string[]) => ["--import", "tsx", "--input-type=modul
 Object.assign(process.stdin, { isTTY: true, setRawMode: () => process.stdin });
 process.stdout.isTTY = true;
 const { runCli } = await import(${JSON.stringify(pathToFileURL(path.resolve("src/cli.ts")).href)});
-process.exitCode = await runCli(${JSON.stringify(args)});
+const code = await runCli(${JSON.stringify(args)});
+process.exitCode ??= code;
 process.stdin.destroy();
 `];
 
@@ -272,13 +273,97 @@ command = ["node", "-e", "require('fs').writeFileSync('novo.txt', 'x')"]
   expect(await files()).toContain("novo.txt");
 }, 60_000);
 
-describe.skipIf(process.platform === "win32")("scripts que ignoram SIGTERM", () => {
-  // Zumbi conta como encerrado: em contêineres, o PID 1 pode não recolhê-lo.
-  const alive = async (pid: number) => {
-    const stat = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim();
-    return stat !== "" && !stat.startsWith("Z");
-  };
+// Zumbi conta como encerrado: em contêineres, o PID 1 pode não recolhê-lo.
+const alive = async (pid: number) => {
+  const stat = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim();
+  return stat !== "" && !stat.startsWith("Z");
+};
 
+// Fora do Linux, a execução sem terminal nenhum é tratada como se estivesse sob nohup.
+describe.skipIf(process.platform !== "linux")("SIGHUP", () => {
+  /** Script que registra os PIDs do devx e dele próprio e espera o arquivo "siga". */
+  const waiting = "const fs = require('fs'); fs.writeFileSync('pids.tmp', process.ppid + ' ' + process.pid); " +
+    "fs.renameSync('pids.tmp', 'pids.txt'); setInterval(() => { if (fs.existsSync('siga')) process.exit(0); }, 20)";
+  const args = ["run", "teste", "-w", "lento", "--allow-all", "-y"];
+  async function pids(file: (name: string) => Promise<void>) {
+    await file("pids.txt");
+    const [devx, script] = (await readFile(path.join(project, "pids.txt"), "utf8")).split(" ").map(Number);
+    onTestFinished(() => { try { process.kill(-script!, "SIGKILL"); } catch { /* já encerrado */ } });
+    return { devx: devx!, script: script! };
+  }
+
+  it.each([
+    ["--headless", () => cli(...args, "--headless")],
+    ["a TUI", () => withTerminal([...args, "--cwd", project])],
+  ] as const)("encerra %s com 129, junto com o script da etapa", async (_name, command) => {
+    vi.stubEnv("_", "");
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    await slowWorkflow(waiting);
+    const { child, out, closed, file } = start(command());
+    const { script } = await pids(file);
+    // O shell e o sistema podem enviar um sinal cada.
+    child.kill("SIGHUP");
+    setTimeout(() => child.kill("SIGHUP"), 400);
+    expect(await closed, out.stderr).toBe(129);
+    await vi.waitFor(async () => expect(await alive(script)).toBe(false));
+    expect(await sessions()).toMatchObject([{ status: "aborted" }]);
+    expect(await files()).not.toContain("tres.txt");
+  }, 30_000);
+
+  // Com o terminal fechado, escrever nele falha com EIO, antes ou depois do sinal.
+  const hasPython = spawnSync("python3", ["-c", "import pty"]).status === 0;
+  it.skipIf(!hasPython).each([["--headless", ["--headless"]], ["a TUI", []]] as const)(
+    "o fechamento de um terminal real encerra %s com 129 e grava a sessão", async (_name, extra) => {
+      vi.stubEnv("_", "");
+      onTestFinished(() => { vi.unstubAllEnvs(); });
+      await slowWorkflow(waiting);
+      const terminal = `
+import os, pty, select, sys, time
+pid, fd = pty.fork()
+if pid == 0: os.execvp(sys.argv[2], sys.argv[2:])
+limit = time.time() + 20
+while not os.path.exists(sys.argv[1]) and time.time() < limit:
+    if select.select([fd], [], [], 0.05)[0]: os.read(fd, 65536)
+os.close(fd)
+status = os.waitpid(pid, 0)[1]
+sys.exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1)`;
+      const { out, closed, file } = start(
+        ["-c", terminal, path.join(project, "pids.txt"), process.execPath, ...cli(...args, ...extra)], "python3");
+      const { script } = await pids(file);
+      expect(await closed, out.stderr).toBe(129);
+      await vi.waitFor(async () => expect(await alive(script)).toBe(false));
+      expect(await sessions()).toMatchObject([{ status: "aborted" }]);
+    }, 30_000,
+  );
+
+  it.each([
+    ["nohup", "bash", 'nohup "$@"; exit $?'],
+    ["nohup em um script", "sh", `nohup sh -c '"$@"; exit $?' sh "$@"; exit $?`],
+    ["trap '' HUP", "sh", `trap '' HUP; "$@"; exit $?`],
+  ])("não interrompe a execução sob %s", async (_name, shell, line) => {
+    vi.stubEnv("_", "");
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    await slowWorkflow(waiting);
+    const child = spawn(shell, ["-c", line, shell, process.execPath, ...cli(...args, "--headless")], { env: env(), stdio: "pipe" });
+    const output: string[] = [];
+    for (const stream of [child.stdout, child.stderr]) stream.on("data", data => output.push(String(data)));
+    const closed = new Promise<number | null>(resolve => child.on("close", resolve));
+    onTestFinished(() => { child.kill("SIGKILL"); });
+    const { devx, script } = await pids(name => vi.waitFor(() => access(path.join(project, name)), { timeout: 20_000, interval: 20 }));
+    onTestFinished(() => { try { process.kill(devx, "SIGKILL"); } catch { /* já encerrado */ } });
+    process.kill(devx, "SIGHUP");
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(await alive(devx), output.join("")).toBe(true);
+    expect(await alive(script)).toBe(true);
+    process.kill(devx, "SIGHUP");
+    await writeFile(path.join(project, "siga"), "");
+    expect(await closed, output.join("")).toBe(0);
+    expect(await sessions()).toMatchObject([{ status: "completed" }]);
+    expect(await files()).toContain("tres.txt");
+  }, 30_000);
+});
+
+describe.skipIf(process.platform === "win32")("scripts que ignoram SIGTERM", () => {
   it("não sobrevivem ao sinal recebido depois que a TUI fecha", async () => {
     await slowWorkflow("process.on('SIGTERM', () => {}); require('fs').writeFileSync('pid.txt', String(process.pid)); setTimeout(() => {}, 25000)");
     const { child, out, closed, file, see } = start(withTerminal(["run", "teste", "-w", "lento", "--allow-all", "-y", "--cwd", project]));

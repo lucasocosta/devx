@@ -79,7 +79,7 @@ Cada workflow em pasta (`<id>/workflow.toml`) resolve seus recursos primeiro na 
 
 ## 5. Interface TUI e Atalhos
 
-A TUI roda em tela cheia (*alternate screen buffer*) e restaura o terminal automaticamente em qualquer caminho de saída (normal, erro, `Esc`, `Ctrl+C`, `SIGINT`, `SIGTERM`).
+A TUI roda em tela cheia (*alternate screen buffer*) e restaura o terminal automaticamente em qualquer caminho de saída (normal, erro, `Esc`, `Ctrl+C`, `SIGINT`, `SIGTERM`, `SIGHUP`).
 
 O texto de agentes, ferramentas, arquivos, workflows e issues é exibido sem sequências de controle do terminal, tanto na TUI quanto em `--headless`. O histórico e os artefatos guardam o conteúdo original.
 
@@ -144,6 +144,8 @@ Quando um pedido (gate, permissão, pergunta, formulário, senha ou finalizaçã
 ### Interrupção em `--headless`
 
 Um `Ctrl+C`, em um pedido (inclusive de senha) ou entre pedidos, aborta a execução: a etapa ativa é cancelada, a sessão é gravada como abortada e a CLI mostra em stderr o comando `devx resume <runId>`. Se só faltava finalizar a worktree, mostra `devx worktree apply <runId>` e `devx worktree discard <runId>`. O código de saída é 130. `SIGTERM` faz o mesmo e termina com 143. Um segundo `Ctrl+C` encerra o processo e os scripts em execução na hora, sem esperar a gravação.
+
+Fechar o terminal (`SIGHUP`) também aborta a execução, na TUI e em `--headless`, encerra o script da etapa e termina com 129. Para manter a execução, use `nohup devx run ... --headless &`. O Node não informa se herdou o sinal ignorado, por isso a CLI reconhece o `nohup` pela variável `_` do Bash e do Zsh, por um shell pai que ignora `SIGHUP` ou, no Linux, pela entrada que o `nohup` desvia do terminal. Fora do Linux e do Windows, também continua quando nem entrada nem saída são um terminal. No Linux, com outro shell e a entrada já redirecionada, prefira `setsid`.
 
 Quando quem lê a saída fecha o pipe (`devx run ... --headless | head -2`), a CLI aborta a execução na próxima linha que escrever, grava a sessão e termina com 141. Sem leitor, ninguém veria os pedidos nem o gasto de créditos. Para continuar, use `devx resume <runId>`. Para manter a execução, grave tudo em um arquivo e leia o arquivo. Os outros comandos terminam o trabalho, param de escrever e mantêm o código de saída normal.
 
