@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertLockHeld, LockLostError, withFileLock } from "../../src/core/file-lock.js";
 
 // Executa uma ação de outro processo no instante em que a trava seria removida.
-const race = vi.hoisted((): { guard?: () => Promise<void>; opened: string[] } => ({ opened: [] }));
+const race = vi.hoisted((): { guard?: () => Promise<void>; opened: string[]; read: string[] } => ({ opened: [], read: [] }));
 vi.mock("node:fs/promises", async (original) => {
   const fs = await original<typeof import("node:fs/promises")>();
   const link = async (...args: Parameters<typeof fs.link>) => {
@@ -23,7 +23,11 @@ vi.mock("node:fs/promises", async (original) => {
     race.opened.push(String(args[0]));
     return fs.open(...args);
   };
-  return { ...fs, link, open, default: { ...fs, link, open } };
+  const readFile = async (...args: Parameters<typeof fs.readFile>) => {
+    race.read.push(String(args[0]));
+    return fs.readFile(...args);
+  };
+  return { ...fs, link, open, readFile, default: { ...fs, link, open, readFile } };
 });
 
 const LOCK_MODULE = pathToFileURL(path.resolve("src/core/file-lock.ts")).href;
@@ -279,6 +283,24 @@ describe("fila de espera", () => {
     expect(waited).toBeGreaterThan(900);
     expect(waited).toBeLessThan(4_000);
     expect(await readdir(dir)).toEqual([]);
+  });
+
+  it("não relê a fila inteira a cada consulta", async () => {
+    // Com muitos processos, só essas leituras já ocupavam a máquina e as esperas passavam de 5 s.
+    const size = 60;
+    await mkdir(`${lock}.queue`);
+    for (let n = 1; n <= size; n++) {
+      await writeFile(path.join(`${lock}.queue`, `${String(n).padStart(12, "0")}-00000000-0000-4000-8000-000000000000`),
+        JSON.stringify({ pid: process.pid, host: os.hostname() }));
+    }
+    race.read = [];
+    const operation = withFileLock(lock, "teste", async () => {});
+    await pause(700);
+    const reads = race.read.length;
+    await rm(`${lock}.queue`, { recursive: true });
+    await operation;
+    expect(reads).toBeGreaterThanOrEqual(size);
+    expect(reads).toBeLessThan(size * 3);
   });
 
   it("continua funcionando se a pasta da fila não puder ser usada", async () => {

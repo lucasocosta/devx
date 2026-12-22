@@ -11,7 +11,9 @@ const LOCK_STALE_MS = 60_000;
 const LOCK_RENEW_MS = 15_000;
 /** O primeiro da fila consulta a trava sem folga: versões até a 1.2.0 não conhecem a fila e a retomam em seguida. */
 const FIRST_POLL_MS = 2;
-const QUEUE_POLL_MS = 10;
+/** Quem está mais atrás consulta menos: com muitos processos, só as consultas já ocupariam a máquina. */
+const QUEUE_POLL_MS = 5;
+const QUEUE_POLL_MAX_MS = 100;
 const INSPECT_MS = 40;
 /** Quem espera renova a própria senha. Parada por TICKET_STALL_MS, ela deixa de segurar a fila. */
 const TICKET_RENEW_MS = 200;
@@ -108,13 +110,18 @@ async function inspect(lockPath: string): Promise<LockSnapshot | undefined> {
   return { ino: stat.ino, mtimeMs: stat.mtimeMs, data: await readFile(lockPath, "utf8") };
 }
 
-function isAbandoned({ data, mtimeMs }: LockSnapshot): boolean {
+/** Dono cujo PID pode ser consultado daqui. */
+function localOwner(data: string): LockOwner | undefined {
   let owner: LockOwner | undefined;
   try { owner = JSON.parse(data); } catch { /* o dono pode estar no meio da escrita */ }
-  const known = Number.isSafeInteger(owner?.pid) && owner!.pid! > 0 &&
-    (owner!.host ?? os.hostname()) === os.hostname() && (owner!.ns ?? PID_SPACE) === PID_SPACE;
+  return Number.isSafeInteger(owner?.pid) && owner!.pid! > 0 &&
+    (owner!.host ?? os.hostname()) === os.hostname() && (owner!.ns ?? PID_SPACE) === PID_SPACE ? owner : undefined;
+}
+
+function isAbandoned({ data, mtimeMs }: LockSnapshot): boolean {
+  const owner = localOwner(data);
   // Sem um PID que possa ser consultado daqui, só o tempo indica o abandono.
-  return known ? !isLiveOwner(owner!) : Date.now() - mtimeMs > LOCK_STALE_MS;
+  return owner ? !isLiveOwner(owner) : Date.now() - mtimeMs > LOCK_STALE_MS;
 }
 
 /**
@@ -149,7 +156,7 @@ class LockQueue {
   private name?: string;
   private written = false;
   private renewedAt = 0;
-  private readonly seen = new Map<string, { mtimeMs: number; since: number }>();
+  private readonly seen = new Map<string, { mtimeMs: number; since: number; local: boolean }>();
 
   constructor(lockPath: string, private readonly owner: string, private readonly token: string) {
     this.dir = `${lockPath}.queue`;
@@ -195,23 +202,27 @@ class LockQueue {
     }
   }
 
-  /** Remove as senhas abandonadas à frente e diz se não resta nenhuma. */
-  async isFirst(): Promise<boolean> {
-    if (!this.written) return true;
-    const ahead = (await this.names()).filter((name) => name < this.name!);
-    const waiting = await Promise.all(ahead.map(async (name) => {
+  /** Remove as senhas abandonadas à frente e devolve quantas restam. */
+  async ahead(): Promise<number> {
+    if (!this.written) return 0;
+    const names = (await this.names()).filter((name) => name < this.name!);
+    let waiting = false;
+    // Da mais próxima para a mais antiga. Quem espera logo à frente já descarta as mortas anteriores à dele.
+    for (const name of names.reverse()) {
+      const last = this.seen.get(name);
+      if (waiting && last?.local) continue;
       const file = path.join(this.dir, name);
       const ticket = await inspect(file).catch(() => undefined);
-      if (!ticket) return false;
-      const last = this.seen.get(name);
+      if (!ticket) continue;
       const now = performance.now();
-      if (last?.mtimeMs !== ticket.mtimeMs) this.seen.set(name, { mtimeMs: ticket.mtimeMs, since: now });
+      if (last?.mtimeMs !== ticket.mtimeMs) {
+        this.seen.set(name, { mtimeMs: ticket.mtimeMs, since: now, local: !!localOwner(ticket.data) });
+      }
       const stalled = last?.mtimeMs === ticket.mtimeMs && now - last.since > TICKET_STALL_MS;
-      if (!stalled && !isAbandoned(ticket)) return true;
-      await rm(file, { force: true }).catch(() => {});
-      return false;
-    }));
-    return !waiting.includes(true);
+      if (stalled || isAbandoned(ticket)) await rm(file, { force: true }).catch(() => {});
+      else waiting = true;
+    }
+    return waiting ? names.length : 0;
   }
 
   async leave(): Promise<void> {
@@ -265,8 +276,8 @@ export async function withFileLock<T>(lockPath: string, label: string, operation
   try {
     while (true) {
       await queue.enter();
-      const first = await queue.isFirst();
-      if (first) {
+      const ahead = await queue.ahead();
+      if (!ahead) {
         try {
           await claim(lockPath, owner, queue.ticket);
           break;
@@ -297,7 +308,7 @@ export async function withFileLock<T>(lockPath: string, label: string, operation
           `Outra operação de ${label} já está em andamento (trava em ${lockPath}). Tente novamente.`,
         );
       }
-      await new Promise((r) => setTimeout(r, first ? FIRST_POLL_MS : QUEUE_POLL_MS));
+      await new Promise((r) => setTimeout(r, ahead ? Math.min(ahead * QUEUE_POLL_MS, QUEUE_POLL_MAX_MS) : FIRST_POLL_MS));
     }
   } finally {
     await queue.leave();
