@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { lstat, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -8,18 +8,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { withFileLock } from "../../src/core/file-lock.js";
 
 // Executa uma ação de outro processo no instante em que a trava seria removida.
-const race = vi.hoisted((): { guard?: () => Promise<void> } => ({}));
+const race = vi.hoisted((): { guard?: () => Promise<void>; opened: string[] } => ({ opened: [] }));
 vi.mock("node:fs/promises", async (original) => {
   const fs = await original<typeof import("node:fs/promises")>();
-  const open = async (...args: Parameters<typeof fs.open>) => {
+  const link = async (...args: Parameters<typeof fs.link>) => {
     const action = race.guard;
-    if (action && String(args[0]).endsWith(".reap")) {
+    if (action && String(args[1]).endsWith(".reap")) {
       race.guard = undefined;
       await action();
     }
+    return fs.link(...args);
+  };
+  const open = async (...args: Parameters<typeof fs.open>) => {
+    race.opened.push(String(args[0]));
     return fs.open(...args);
   };
-  return { ...fs, open, default: { ...fs, open } };
+  return { ...fs, link, open, default: { ...fs, link, open } };
 });
 
 const LOCK_MODULE = pathToFileURL(path.resolve("src/core/file-lock.ts")).href;
@@ -238,3 +242,77 @@ it("serializa muitos candidatos à mesma trava abandonada", async () => {
   }
   expect(await readdir(dir)).toEqual([]);
 }, 30_000);
+
+describe("fila de espera", () => {
+  const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+  it("atende por ordem de chegada, mesmo quem acabou de soltar a trava e já a quer de novo", async () => {
+    const order: string[] = [];
+    const waiting: Promise<void>[] = [];
+    await withFileLock(lock, "teste", async () => {
+      for (const name of ["a", "b", "c"]) {
+        waiting.push(withFileLock(lock, "teste", async () => {
+          order.push(name);
+          await pause(5);
+        }));
+        await vi.waitFor(async () => expect(await readdir(`${lock}.queue`)).toHaveLength(waiting.length));
+      }
+    });
+    await withFileLock(lock, "teste", async () => { order.push("de novo"); });
+    await Promise.all(waiting);
+    expect(order).toEqual(["a", "b", "c", "de novo"]);
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it("não espera por quem morreu ou foi suspenso na fila", async () => {
+    await mkdir(`${lock}.queue`);
+    const ticket = (n: number) => path.join(`${lock}.queue`, `00000000000${n}-0000000${n}-0000-4000-8000-000000000000`);
+    await writeFile(ticket(1), dead());
+    expect(await elapsed(() => withFileLock(lock, "teste", async () => {}))).toBeLessThan(900);
+    expect(await readdir(dir)).toEqual([]);
+
+    await mkdir(`${lock}.queue`);
+    await writeFile(ticket(1), JSON.stringify({ pid: process.pid, host: os.hostname() }));
+    await writeFile(ticket(2), JSON.stringify({ pid: 1, host: "outra-maquina.invalid" }));
+    await writeFile(ticket(3), "");
+    const waited = await elapsed(() => withFileLock(lock, "teste", async () => {}));
+    expect(waited).toBeGreaterThan(900);
+    expect(waited).toBeLessThan(4_000);
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it("continua funcionando se a pasta da fila não puder ser usada", async () => {
+    await writeFile(`${lock}.queue`, "");
+    await withFileLock(lock, "teste", async () => {});
+    expect(await readdir(dir)).toEqual([".lock.queue"]);
+  });
+
+  it("consegue a trava entre gravações seguidas de uma versão que não conhece a fila", async () => {
+    let stop = false;
+    let written = 0;
+    const old = (async () => {
+      while (!stop) {
+        // Como a v1.1.0 e a v1.2.0: cria, grava, remove e já tenta de novo.
+        try {
+          await writeFile(lock, JSON.stringify({ pid: process.pid, token: "antigo" }), { flag: "wx" });
+        } catch {
+          await pause(40);
+          continue;
+        }
+        await pause(5);
+        await rm(lock);
+        written++;
+      }
+    })();
+    for (let round = 0; round < 5; round++) await withFileLock(lock, "teste", async () => {});
+    stop = true;
+    await old;
+    expect(written).toBeGreaterThan(0);
+  });
+});
+
+it("publica a trava já com o conteúdo, sem deixá-la vazia se o processo cair", async () => {
+  race.opened = [];
+  await withFileLock(lock, "teste", async () => expect(JSON.parse(await readFile(lock, "utf8")).pid).toBe(process.pid));
+  expect(race.opened).not.toContain(lock);
+});

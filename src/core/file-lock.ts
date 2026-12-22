@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync, readlinkSync } from "node:fs";
-import { constants, lstat, mkdir, open, readFile, rm, utimes } from "node:fs/promises";
+import { constants, link, lstat, mkdir, open, readdir, readFile, rm, rmdir, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -8,6 +8,13 @@ const LOCK_WAIT_MS = 5_000;
 const LOCK_STALE_MS = 60_000;
 /** O dono renova a data da trava: quem não pode consultar o PID dele só a descarta sem renovação. */
 const LOCK_RENEW_MS = 15_000;
+/** O primeiro da fila consulta a trava sem folga: versões até a 1.2.0 não conhecem a fila e a retomam em seguida. */
+const FIRST_POLL_MS = 2;
+const QUEUE_POLL_MS = 10;
+const INSPECT_MS = 40;
+/** Quem espera renova a própria senha. Parada por TICKET_STALL_MS, ela deixa de segurar a fila. */
+const TICKET_RENEW_MS = 200;
+const TICKET_STALL_MS = 1_000;
 
 interface LockOwner { pid?: number; host?: string; ns?: string; start?: string }
 
@@ -64,8 +71,18 @@ const errorCode = (error: unknown) => (error as NodeJS.ErrnoException).code;
 /** Trava de outro usuário ou, no Windows, em exclusão ou aberta por outro processo. */
 const isBusy = (error: unknown) => ["EPERM", "EACCES", "EBUSY"].includes(errorCode(error) ?? "");
 
-/** Falha com EEXIST se a trava já tiver dono. */
-async function claim(lockPath: string, owner: string): Promise<void> {
+/**
+ * Falha com EEXIST se a trava já tiver dono. Ligar a senha, já escrita, publica a trava com o conteúdo:
+ * uma queda não deixa uma trava vazia. Sem senha ou sem suporte a links, o arquivo é criado e depois escrito.
+ */
+async function claim(lockPath: string, owner: string, ticket?: string): Promise<void> {
+  if (ticket) {
+    try {
+      return await link(ticket, lockPath);
+    } catch (err) {
+      if (errorCode(err) === "EEXIST") throw err;
+    }
+  }
   const handle = await open(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
   try {
     await handle.writeFile(owner, "utf8");
@@ -104,14 +121,14 @@ function isAbandoned({ data, mtimeMs }: LockSnapshot): boolean {
  * confere de novo o conteúdo antes: outro pode ter assumido a trava desde a primeira leitura.
  * A guarda é uma trava como as outras e também é recuperada se quem a criou for encerrado.
  */
-async function reap(lockPath: string, owner: string, seen: LockSnapshot): Promise<boolean> {
+async function reap(lockPath: string, owner: string, seen: LockSnapshot, ticket?: string): Promise<boolean> {
   const guard = `${lockPath}.${seen.ino}.reap`;
   try {
-    await claim(guard, owner);
+    await claim(guard, owner, ticket);
   } catch (err) {
     if (errorCode(err) !== "EEXIST") throw err;
     const other = await inspect(guard);
-    return !!other && isAbandoned(other) && reap(guard, owner, other);
+    return !!other && isAbandoned(other) && reap(guard, owner, other, ticket);
   }
   try {
     const current = await inspect(lockPath);
@@ -122,35 +139,137 @@ async function reap(lockPath: string, owner: string, seen: LockSnapshot): Promis
   }
 }
 
+/**
+ * Fila de quem espera a trava: um arquivo por processo, em ordem de chegada. Ela só decide quem tenta primeiro.
+ * Quem garante um dono por vez continua sendo a trava, e um erro na fila apenas volta à disputa sem ordem.
+ */
+class LockQueue {
+  private readonly dir: string;
+  private name?: string;
+  private written = false;
+  private renewedAt = 0;
+  private readonly seen = new Map<string, { mtimeMs: number; since: number }>();
+
+  constructor(lockPath: string, private readonly owner: string, private readonly token: string) {
+    this.dir = `${lockPath}.queue`;
+  }
+
+  /** Caminho da senha, se ela existir. */
+  get ticket(): string | undefined {
+    return this.written ? path.join(this.dir, this.name!) : undefined;
+  }
+
+  private async names(): Promise<string[]> {
+    const names = await readdir(this.dir).catch(() => [] as string[]);
+    return names.filter((name) => /^\d{12}-[0-9a-f-]{36}$/.test(name)).sort();
+  }
+
+  /** Pega a senha, ou a renova. Quem a perdeu por ficar suspenso volta ao mesmo lugar. */
+  async enter(): Promise<void> {
+    if (this.written) {
+      if (performance.now() - this.renewedAt < TICKET_RENEW_MS) return;
+      const now = new Date();
+      this.renewedAt = performance.now();
+      this.written = await utimes(this.ticket!, now, now).then(() => true, (err) => errorCode(err) !== "ENOENT");
+      if (this.written) return;
+    }
+    // Quem sai remove a pasta vazia, talvez entre a criação dela e a da senha.
+    for (let attempt = 0; attempt < 20 && !this.written; attempt++) {
+      try {
+        const created = await mkdir(this.dir, { mode: 0o700 }).then(() => true, (err) => {
+          if (errorCode(err) !== "EEXIST") throw err;
+          return false;
+        });
+        if (!created && !(await lstat(this.dir)).isDirectory()) return;
+        const last = created ? undefined : (await this.names()).at(-1);
+        this.name ??= `${String(Number(last?.slice(0, 12) ?? 0) + 1).padStart(12, "0")}-${this.token}`;
+        await writeFile(path.join(this.dir, this.name), this.owner, { flag: "wx", mode: 0o600 });
+        this.written = true;
+        this.renewedAt = performance.now();
+      } catch (err) {
+        if (errorCode(err) === "ENOENT" || (process.platform === "win32" && isBusy(err))) continue;
+        await this.leave();
+        return;
+      }
+    }
+  }
+
+  /** Remove as senhas abandonadas à frente e diz se não resta nenhuma. */
+  async isFirst(): Promise<boolean> {
+    if (!this.written) return true;
+    const ahead = (await this.names()).filter((name) => name < this.name!);
+    const waiting = await Promise.all(ahead.map(async (name) => {
+      const file = path.join(this.dir, name);
+      const ticket = await inspect(file).catch(() => undefined);
+      if (!ticket) return false;
+      const last = this.seen.get(name);
+      const now = performance.now();
+      if (last?.mtimeMs !== ticket.mtimeMs) this.seen.set(name, { mtimeMs: ticket.mtimeMs, since: now });
+      const stalled = last?.mtimeMs === ticket.mtimeMs && now - last.since > TICKET_STALL_MS;
+      if (!stalled && !isAbandoned(ticket)) return true;
+      await rm(file, { force: true }).catch(() => {});
+      return false;
+    }));
+    return !waiting.includes(true);
+  }
+
+  async leave(): Promise<void> {
+    if (this.name) await rm(path.join(this.dir, this.name), { force: true }).catch(() => {});
+    this.written = false;
+    // Falha enquanto houver outra senha.
+    await rmdir(this.dir).catch(() => {});
+  }
+}
+
 export async function withFileLock<T>(lockPath: string, label: string, operation: () => Promise<T>): Promise<T> {
   await mkdir(path.dirname(lockPath), { recursive: true, mode: 0o700 });
   const deadline = Date.now() + LOCK_WAIT_MS;
+  const token = randomUUID();
   const owner = JSON.stringify({
     pid: process.pid, host: os.hostname(), ns: PID_SPACE, start: processStat(process.pid).start,
-    token: randomUUID(), createdAt: Date.now(),
+    token, createdAt: Date.now(),
   });
-  while (true) {
-    try {
-      await claim(lockPath, owner);
-      break;
-    } catch (err) {
-      const transient = process.platform === "win32" && isBusy(err) && Date.now() < deadline;
-      if (errorCode(err) !== "EEXIST" && !transient) throw err;
+  const queue = new LockQueue(lockPath, owner, token);
+  let inspectAt = 0;
+  try {
+    while (true) {
+      await queue.enter();
+      const first = await queue.isFirst();
+      if (first) {
+        try {
+          await claim(lockPath, owner, queue.ticket);
+          break;
+        } catch (err) {
+          const transient = process.platform === "win32" && isBusy(err) && Date.now() < deadline;
+          if (errorCode(err) !== "EEXIST" && !transient) throw err;
+        }
+        if (performance.now() >= inspectAt) {
+          inspectAt = performance.now() + INSPECT_MS;
+          try {
+            const seen = await inspect(lockPath);
+            if (!seen) throw new Error(`Trava de ${label} inválida.`);
+            if (isAbandoned(seen) && await reap(lockPath, owner, seen, queue.ticket)) {
+              inspectAt = 0;
+              continue;
+            }
+          } catch (err) {
+            if (errorCode(err) === "ENOENT") {
+              inspectAt = 0;
+              continue;
+            }
+            if (!isBusy(err)) throw err;
+          }
+        }
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `Outra operação de ${label} já está em andamento (trava em ${lockPath}). Tente novamente.`,
+        );
+      }
+      await new Promise((r) => setTimeout(r, first ? FIRST_POLL_MS : QUEUE_POLL_MS));
     }
-    try {
-      const seen = await inspect(lockPath);
-      if (!seen) throw new Error(`Trava de ${label} inválida.`);
-      if (isAbandoned(seen) && await reap(lockPath, owner, seen)) continue;
-    } catch (err) {
-      if (errorCode(err) === "ENOENT") continue;
-      if (!isBusy(err)) throw err;
-    }
-    if (Date.now() >= deadline) {
-      throw new Error(
-        `Outra operação de ${label} já está em andamento (trava em ${lockPath}). Tente novamente.`,
-      );
-    }
-    await new Promise((r) => setTimeout(r, 40));
+  } finally {
+    await queue.leave();
   }
 
   const renewal = setInterval(() => {
