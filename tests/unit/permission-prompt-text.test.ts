@@ -203,6 +203,30 @@ describe("texto exibido para aprovação", () => {
     expect(filtered.prompt.details).toEqual(['Argumentos: {"x [oculto]":["y [oculto]"]}']);
   });
 
+  it("oculta credenciais dos argumentos com outros nomes de campo, em listas de variáveis e em JSON embutido", async () => {
+    const S = "Zx9kLm2Qw7Rt5Yp1";
+    const show = async (args: unknown) =>
+      (await ask({ kind: "mcp", serverName: "s", toolName: "t", toolTitle: "", readOnly: true, args: args as never })).prompt.details!.join();
+    for (const args of [
+      { githubToken: S }, { github_token: S }, { senha: S }, { passphrase: S }, { privateKey: S }, { credentials: { user: "u", value: S } },
+      { headers: { Cookie: `sid=${S}`, "X-Auth": S } }, { env: { DB_PASS: S } }, { env: [{ name: "GITHUB_TOKEN", value: S }] },
+      { body: JSON.stringify({ user: "u", password: S }) }, { dsn: `postgres://u:${S}@h/db` }, { text: `use ghp_${S}${S}` },
+    ]) expect(await show(args)).not.toContain(S);
+
+    // O valor de uma variável que outro argumento usa pode ser o comando executado.
+    expect(await show({ command: "sh -c $TOKEN", env: { TOKEN: "reboot agora", API_KEY: S } }))
+      .toBe('Argumentos: {"command":"sh -c $TOKEN","env":{"TOKEN":"reboot agora","API_KEY":"[oculto]"}}');
+
+    expect(await show({ q: 1, password: "pa$word" })).toBe('Argumentos: {"q":1,"password":"[oculto]"}');
+    expect(await show({ env: { "LD_PRELOAD ": "/tmp/x.so", LD_PRELOAD: "" } }))
+      .toBe('Argumentos: {"env":{"LD_PRELOAD":"/tmp/x.so","LD_PRELOAD":""}}');
+
+    // O que não é credencial, ou que um shell pode executar, continua visível.
+    const visible = { key: "clientes", max_tokens: 100, author: "Ana", path: "/x/sk-learn-classification-demo-projeto",
+      env: [{ name: "NODE_ENV", value: "production" }], body: '{"token":"reboot"}', script: `x='{"token":"${S}"}'; eval $x` };
+    expect(await show(visible)).toBe(`Argumentos: ${JSON.stringify(visible)}`);
+  });
+
   it("mostra a origem do redirecionamento e a saída do sandbox em URLs e leituras", async () => {
     const url = await ask({ kind: "url", url: "https://outro.test/x", redirectedFrom: "https://docs.test/?token=abc", intention: "ler a doc",
       requestSandboxBypass: true, requestSandboxBypassReason: "rede bloqueada" });
