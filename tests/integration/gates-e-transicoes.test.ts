@@ -312,12 +312,13 @@ it("hook after que reformata o relatório mode=file não perde o veredito, mas n
   }
 });
 
-async function worktreeSetup(body: string) {
-  const env = await setup({ p: body });
+async function worktreeSetup(body: string | Record<string, string>, ignore = "") {
+  const env = await setup(typeof body === "string" ? { p: body } : body);
   const git = (...args: string[]) => execFileSync("git", args, { cwd: env.workingDirectory, encoding: "utf8" });
   git("init", "-q");
   git("config", "core.autocrlf", "false");
   await writeFile(path.join(env.workingDirectory, "README.md"), "projeto\n");
+  if (ignore) await writeFile(path.join(env.workingDirectory, ".gitignore"), ignore);
   git("add", ".");
   git("-c", "user.name=t", "-c", "user.email=t@local", "-c", "commit.gpgsign=false", "commit", "-qm", "inicial");
   const sandboxOverride = new GitWorktreeSandbox({ homeDir: env.homeDir, runSlug: "p", runId: "gates" });
@@ -566,4 +567,72 @@ it("--worktree: a especificação aprovada volta ao disco e nenhuma cópia dela 
   expect(state.status).toBe("completed");
   expect(diffs).toEqual([["docs/spec.md"], ["docs/spec.md"]]);
   expect(await readFile(path.join(state.worktree!.worktreePath, "docs", "spec.md"), "utf8")).toBe("v1");
+});
+
+const wrapper = (extra: string) =>
+  `[dependencies]\nfilho = "../filho"\n[[stages]]\nid = "spec"\ntitle = "spec"\nkind = "workflow"\nworkflow = "filho"\n${extra}\n`;
+
+for (const ignore of ["", "docs/\n.devx/\n"]) {
+  const place = ignore ? "ignorado pelo Git" : "no Git";
+  it.each([
+    ["capture", { p: specFlow("capture") }],
+    ["file", { p: specFlow("file") }],
+    ["sub-workflow", {
+      filho: stage("escrever", '[[stages.outputs]]\nkey = "texto"\nmode = "capture"'),
+      p: wrapper('gate = "approval"\nmax_attempts = 5\n[[stages.outputs]]\nkey = "spec"\nfrom = "texto"\npath = "docs/spec.md"') +
+        stage("plan", 'gate = "approval"\non_reject = "spec"\nmax_attempts = 5\n[[stages.inputs]]\nkey = "spec"\ninject = "path"'),
+    }],
+  ])(`--worktree: reverter a segunda versão (%s, ${place}) mantém a aprovada em memória, no disco e na retomada`, async (kind, workflows) => {
+    const { engine, scripts, runtime, homeDir, sessionStore, base } = await worktreeSetup(workflows, ignore);
+    let version = 0;
+    scripts[kind === "sub-workflow" ? "escrever" : "spec"] = async req => {
+      const output = `v${++version}`;
+      if (kind === "file") {
+        await mkdir(path.join(req.sandbox.workingDirectory, "docs"), { recursive: true });
+        await writeFile(path.join(req.sandbox.workingDirectory, "docs", "spec.md"), output);
+      }
+      return { output };
+    };
+    let runId = "";
+    let recorded: SessionRecord | undefined;
+    engine.subscribe(event => { if (event.type === "workflow.started") runId = event.runId; });
+    const reply = answers({ action: "approve" }, again, revert, { action: "skip" }, { action: "abort" });
+    let gates = 0;
+    const state = await engine.run({ ...base, approvalHandler: async () => {
+      // No gate da terceira versão, a reversão da segunda já foi registrada.
+      if (++gates === 4) recorded = structuredClone(await sessionStore!.get(runId));
+      return reply();
+    } });
+    const read = () => readFile(path.join(state.worktree!.worktreePath, "docs", "spec.md"), "utf8");
+    expect(state.stopReason).not.toContain("ausente");
+    expect(state).toMatchObject({ status: "aborted", artifacts: { spec: "v1" }, stageStatuses: { spec: "skipped", plan: "failed" } });
+    expect(await read()).toBe("v1");
+    expect(recorded?.artifactRecords.spec).toMatchObject({ content: "v1", relativePath: "docs/spec.md" });
+
+    const plan = await buildResumePlan((await sessionStore!.get(state.runId))!, { homeDir });
+    expect(plan).toMatchObject({ fromStage: "plan", initialArtifacts: { spec: { path: "docs/spec.md" } } });
+    runtime.calls.length = 0;
+    const resumed = await engine.run({ ...plan, approvalHandler: answers(),
+      sandboxOverride: new GitWorktreeSandbox({ homeDir, existingWorktree: plan.worktree }) });
+    expect(resumed).toMatchObject({ status: "completed", artifacts: { spec: "v1" } });
+    expect(runtime.calls.map(call => call.stageId)).toEqual(["plan"]);
+    expect(await read()).toBe("v1");
+  });
+}
+
+it("--worktree: a reversão descarta o que só o trabalho rejeitado produziu", async () => {
+  // Sem saídas declaradas, a tentativa que falha expõe a resposta como artefato.
+  const { engine, scripts, homeDir, base } = await worktreeSetup(
+    stage("spec", gate) + stage("plan", `${gate}\non_reject = "spec"`));
+  for (const approvedFirst of [false, true]) {
+    let version = 0;
+    const failing = approvedFirst ? 2 : 1;
+    scripts.spec = () => ++version === failing
+      ? { status: "failed", output: `falha ${version}`, error: "rede" } : { output: `v${version}` };
+    const state = await engine.run({ ...base,
+      sandboxOverride: new GitWorktreeSandbox({ homeDir, runSlug: "p", runId: `r${failing}` }),
+      approvalHandler: answers(...(approvedFirst ? [{ action: "approve" as const }, again] : []), revert, { action: "skip" }) });
+    expect(state.status).toBe("completed");
+    expect(state.artifacts.spec).toBe(approvedFirst ? "v1" : undefined);
+  }
 });

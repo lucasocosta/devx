@@ -1713,12 +1713,8 @@ export class SessionRecorder {
 
       case "worktree.reverted": {
         if (rec.worktree) {
+          // Os artefatos só são registrados depois da aprovação, e a reversão descarta apenas trabalho não aprovado.
           rec.worktree.headCommit = event.targetCommit;
-          for (const [key, record] of Object.entries(rec.artifactRecords)) {
-            if (record.stageId !== event.stageId || record.source === "preloaded") continue;
-            delete rec.artifactRecords[key];
-            delete rec.artifacts[key];
-          }
         }
         this.pushTimelineEvent(
           "decision",

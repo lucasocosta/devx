@@ -1377,6 +1377,8 @@ export class WorkflowEngine {
     const autoSkippedStages = new Set<string>();
     const producedKeys = new Set<string>();
     const outputOwners = new Map<string, string>();
+    // Resposta de uma tentativa que falhou, exposta como artefato, e o registro aprovado que ela substituiu.
+    const failureOutputs = new Map<ArtifactRecord, ArtifactRecord | undefined>();
     const claimOutput = (absolutePath: string, stageId: string, key: string) => {
       if (frameArtifactsDir) {
         const relative = path.relative(frameArtifactsDir, absolutePath);
@@ -4620,11 +4622,21 @@ export class WorkflowEngine {
                 await checkpointSandbox.restoreCheckpoint(sandboxCtx, stageBeforeCommit);
                 delete stageResult.producedArtifacts;
                 delete stageResult.artifactContents;
+                // O Git não restaura arquivos ignorados: o conteúdo aprovado deles volta aqui, sem guardar cópia do rejeitado.
+                await publishedFiles.discard(() => undefined);
+                // A versão rejeitada não chegou aos registros. Os que existem são de versões já aprovadas,
+                // exceto a resposta de uma tentativa que falhou.
                 for (const [key, record] of Object.entries(artifactRecords)) {
-                  if (record.stageId !== stage.id || record.source === "preloaded") continue;
-                  delete artifacts[key];
-                  delete artifactRecords[key];
-                  producedKeys.delete(key);
+                  if (record.stageId !== stage.id || !failureOutputs.has(record)) continue;
+                  const approved = failureOutputs.get(record);
+                  if (approved) {
+                    artifacts[key] = approved.content;
+                    artifactRecords[key] = approved;
+                  } else {
+                    delete artifacts[key];
+                    delete artifactRecords[key];
+                    producedKeys.delete(key);
+                  }
                 }
                 if (sandboxCtx.worktree) {
                   rootState.worktree = structuredClone(sandboxCtx.worktree);
@@ -4729,13 +4741,16 @@ export class WorkflowEngine {
           // Legacy agent stages without declarative outputs still expose their output on failure
           if (!terminalFailure && !stage.on && !resolvedOutputs.length && stage.kind === "agent" && runtimeResponse.status === "failed" && pendingPublish.length === 1) {
             const legacy = pendingPublish[0]!;
-            artifacts[legacy.key] = legacy.content;
-            artifactRecords[legacy.key] = {
+            const replaced = artifactRecords[legacy.key];
+            const record: ArtifactRecord = {
               key: legacy.key,
               content: legacy.content,
               stageId: stage.id,
               source: "stage-capture",
             };
+            artifacts[legacy.key] = legacy.content;
+            artifactRecords[legacy.key] = record;
+            failureOutputs.set(record, replaced && failureOutputs.has(replaced) ? failureOutputs.get(replaced) : replaced);
             producedKeys.add(legacy.key);
           }
           const budgetExhausted = shared.totalStepsExecuted >= shared.maxTotalSteps;
