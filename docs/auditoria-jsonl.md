@@ -71,6 +71,8 @@ A conversão ocorre em lotes de 50 para não reter a trava do histórico. Com 1.
 | Evals `superpowers`, `bmad`, `spec-kit` e `sessions`, com runtime simulado | não medido | 4 de 4 com saída 0 |
 | Matriz da CLI | 273 de 273 | 273 de 273 |
 
+A cobertura da suíte é de 88,1% das linhas, 80,2% dos desvios e 87,5% das funções. Em `src/core/jsonl.ts` é de 100% nos três, e em `src/core/session-store.ts`, de 97,5% das linhas.
+
 A matriz executa a CLI compilada como um processo separado, sem importar código do projeto, e confere o comportamento documentado. A coluna "Esta branch" se refere à versão final, já com a v1.2.0. Na v1.1.0, duas rodadas seguidas foram idênticas. Nove defeitos inseridos de propósito em cópias da CLI foram todos detectados. O script não faz parte deste repositório.
 
 | Área | Casos | Área | Casos | Área | Casos |
@@ -172,7 +174,7 @@ As falhas altas e o que passou a valer:
 
 ### Como as correções foram verificadas
 
-1. **Contraprova.** Para cada commit de correção, os testes rodaram com e sem a mudança em `src/`. Os 41 commits de código da primeira rodada com teste reprovam sem ela, sempre por asserção. `RT-11`, que corrige a documentação, reprova com os documentos antigos. Os testes das rodadas seguintes também foram executados sem a correção pelos autores.
+1. **Contraprova.** Para cada commit de correção, os testes rodaram com e sem a mudança em `src/`. Os 41 commits de código com teste da primeira rodada, os 45 das rodadas seguintes e os 4 ajustes feitos ao incorporar a v1.2.0 reprovam sem ela. `RT-11`, que corrige a documentação, reprova com os documentos antigos.
 2. **Revisão independente.** Quem não escreveu as correções repetiu a reprodução original de cada achado e tentou variantes: queda do processo em cada comando Git, comandos gerados e executados de verdade, disputa de travas entre processos e contêineres. As correções dos revisores também foram revisadas por outros.
 3. **Fluxos aleatórios.** Na versão final, 250 fluxos com sub-workflows, `for_each`, rejeições, 271 quedas simuladas e retomadas, conferidos por um oráculo independente, e 250 aplicações de worktree com falhas injetadas. Nenhuma violação.
 4. **Compatibilidade.** Sessões, travas e cassettes gravados pela v1.1.0 continuam sendo lidos.
