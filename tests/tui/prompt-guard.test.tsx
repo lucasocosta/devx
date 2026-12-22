@@ -266,6 +266,81 @@ it("o fim do login de um ramo não fecha o pedido de login de outro", async () =
   expect(answers).toHaveBeenLastCalledWith(true);
 });
 
+describe("outro pedido durante a espera do login no navegador", () => {
+  async function waiting() {
+    const session = await start();
+    const done = new AbortController();
+    const login = vi.fn();
+    void session.handlers.mcpLoginHandler("jira", "https://jira.example.org", done.signal).then(login);
+    await vi.waitFor(() => expect(session.app.lastFrame()).toContain("Abrir navegador"));
+    await session.press("\r");
+    await vi.waitFor(() => expect(session.app.lastFrame()).toContain("Conclua o login"));
+    expect(login).toHaveBeenCalledWith(true);
+    return { ...session, done };
+  }
+  const others = Object.keys(prompts).filter((name) => name !== "login MCP");
+
+  it.each(others)("mostra, responde e volta à espera: %s", async (name) => {
+    const { app, press, open, handlers, done } = await waiting();
+    wait(1001);
+    const decided = await open(name);
+    await vi.waitFor(() => expect(app.lastFrame()).not.toContain("Conclua o login"));
+    if (name !== "finalização da worktree") expect(app.lastFrame()).toContain("Login MCP · jira no navegador");
+    frameFits(app.lastFrame()!);
+    await press(prompts[name]!.key);
+    await vi.waitFor(() => expect(decided).toHaveBeenCalledWith(prompts[name]!.expected));
+    await vi.waitFor(() => expect(app.lastFrame()).toContain("Conclua o login"));
+    // Um Esc repetido ao responder não cancela a execução; um intencional, sim.
+    await press("\x1b");
+    await sleep(60);
+    expect(handlers.signal!.aborted).toBe(false);
+    wait(QUIET_MS);
+    done.abort();
+    await vi.waitFor(() => expect(app.lastFrame()).toContain("Comunicação"));
+  });
+
+  it("Esc na tela de espera continua cancelando a execução", async () => {
+    const { type, handlers } = await waiting();
+    await type("\x1b");
+    await vi.waitFor(() => expect(handlers.signal!.aborted).toBe(true));
+  });
+
+  it.each(others)("teclas em andamento não decidem o pedido que aparece: %s", async (name) => {
+    const { type, press, open } = await waiting();
+    // Enter repetido ao abrir o navegador e texto digitado na tela de espera.
+    const decided = await open(name);
+    await type("\r", "\r");
+    expect(decided).not.toHaveBeenCalled();
+    wait(QUIET_MS);
+    await press(prompts[name]!.key);
+    await vi.waitFor(() => expect(decided).toHaveBeenCalledWith(prompts[name]!.expected));
+    await type("n", "o", "t", "a");
+    const second = await open(name);
+    await type("a", "1", "s", "\r");
+    expect(second).not.toHaveBeenCalled();
+  });
+
+  it("um login novo não toma o lugar do pedido que já está na tela", async () => {
+    const { app, press, open, handlers, done } = await waiting();
+    wait(1001);
+    const decided = await open("permissão");
+    const wiki = vi.fn();
+    void handlers.mcpLoginHandler("wiki", "https://wiki.example.org", new AbortController().signal).then(wiki);
+    await sleep(20);
+    expect(app.lastFrame()).not.toContain("https://wiki.example.org");
+    await press("a");
+    await vi.waitFor(() => expect(decided).toHaveBeenCalledWith({ action: "approve_once" }));
+    expect(wiki).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(app.lastFrame()).toContain("https://wiki.example.org"));
+    await press("\r");
+    await vi.waitFor(() => expect(wiki).toHaveBeenCalledWith(true));
+    // O fim de um login mantém a espera do outro.
+    done.abort();
+    await sleep(20);
+    expect(app.lastFrame()).toContain("https://wiki.example.org");
+  });
+});
+
 describe("Ctrl+C com pedido aberto", () => {
   it.each([false, true])("encerra a TUI e aborta a execução em um gate (rascunho aberto: %s)", async (draft) => {
     const { type, open, handlers } = await start();

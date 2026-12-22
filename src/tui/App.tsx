@@ -269,9 +269,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [pendingUserInput, setPendingUserInput] = useState<UserInputRequest | null>(null);
   const [pendingElicitation, setPendingElicitation] = useState<ElicitationRequest | null>(null);
   const [pendingPermission, setPendingPermission] = useState<PermissionPromptRequest | null>(null);
-  const [login, setLogin] = useState<{server:string; origin:string; confirm?:()=>void} | null>(null);
-  const loginRef = useRef(login);
-  loginRef.current = login;
+  /** Logins ainda sem conclusão. Sem `confirm`, o navegador já foi aberto. */
+  const [logins, setLogins] = useState<Array<{server:string; origin:string; confirm?:()=>void}>>([]);
   const [pendingShellAuth, setPendingShellAuth] = useState<ShellAuthRequest | null>(null);
   const [autopilotEnabled, setAutopilotEnabled] = useState<boolean>(
     () => runOptions.permissions?.mode === "approve-all",
@@ -1101,16 +1100,16 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
               const asking = {
                 ...waiting,
                 confirm: () => {
-                  setLogin(waiting);
+                  setLogins((current) => current.map((item) => (item === asking ? waiting : item)));
                   resolve(true);
                 },
               };
               // O login de um ramo paralelo não fecha o pedido aberto por outro.
               signal.addEventListener("abort", () => {
-                setLogin((current) => (current === asking || current === waiting ? null : current));
+                setLogins((current) => current.filter((item) => item !== asking && item !== waiting));
                 resolve(false);
               }, { once: true });
-              setLogin(asking);
+              setLogins((current) => [...current, asking]);
             });
           },
           shellAuthHandler: runOptions.autoApprove
@@ -1395,15 +1394,24 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const resumeHistoricalSessionRef = useRef(resumeHistoricalSession);
   resumeHistoricalSessionRef.current = resumeHistoricalSession;
 
-  const activePrompt = (login?.confirm && login) ?? pendingShellAuth ?? pendingPermission ?? pendingElicitation ?? pendingUserInput
+  const otherPrompt = pendingShellAuth ?? pendingPermission ?? pendingElicitation ?? pendingUserInput
     ?? pendingGate ?? pendingWorktreeFinalize;
-  const activePromptRef = useRef(activePrompt);
+  const askingLogin = logins.find((item) => item.confirm);
+  const activePromptRef = useRef<typeof askingLogin | typeof otherPrompt>(null);
+  // Quem chegou antes continua na tela: a tecla de um pedido não pode responder ao outro.
+  const activePrompt = askingLogin && (!otherPrompt || activePromptRef.current === askingLogin) ? askingLogin : otherPrompt;
   activePromptRef.current = activePrompt;
+  // A espera pelo navegador só ocupa a tela sem outro pedido aberto.
+  const waitingLogin = logins.findLast((item) => !item.confirm);
+  const login = !activePrompt ? waitingLogin : activePrompt === askingLogin ? askingLogin : undefined;
+  const loginRef = useRef(login);
+  loginRef.current = login;
   // O rascunho aberto quando um pedido chega fica com o teclado até Enter ou Esc.
   const [draftHold, setDraftHold] = useState(false);
   const draftHoldRef = useRef(draftHold);
   const lastTyping = useRef({ at: 0, onlyEnter: false });
   const ignoredTyping = useRef({ until: 0, onlyEnter: false });
+  const lastPromptAt = useRef(0);
   // Fora da execução, Enter inicia a tarefa e já encerra a digitação.
   const noteTyping = useCallback(() => {
     if (modeRef.current === "running") lastTyping.current = { at: Date.now(), onlyEnter: false };
@@ -1415,6 +1423,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       ignoredTyping.current = { until: Date.now() + IGNORED_TYPING_MS, onlyEnter: lastTyping.current.onlyEnter };
     }
     setDraftHold(draftHoldRef.current);
+    // Um Esc repetido no pedido que acabou de sair não pode cancelar a execução na tela de espera.
+    if (activePrompt) lastPromptAt.current = loginRef.current ? 0 : Infinity;
+    else if (lastPromptAt.current === Infinity) lastPromptAt.current = Date.now();
   }, [activePrompt]);
 
   /** Edita a mensagem ao vivo. Retorna `true` quando Enter ou Esc encerra o rascunho. */
@@ -1481,10 +1492,13 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         if (interrupt) {
           exit();
         } else if (key.escape) {
+          if (!loginRef.current.confirm && Date.now() - lastPromptAt.current < IGNORED_TYPING_MS) return;
           cancelledAtLogin.current = runController.current;
           runController.current?.abort();
-        } else if (key.return) {
-          loginRef.current.confirm?.();
+        } else if (key.return && loginRef.current.confirm) {
+          // O pedido seguinte abre logo depois e não pode receber um Enter repetido.
+          lastTyping.current = { at: Date.now(), onlyEnter: true };
+          loginRef.current.confirm();
         }
         return;
       }
@@ -2742,7 +2756,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
 
   const promptNotice = (text: string) => draftHold
     ? <HeldDraft value={composerInput} />
-    : <Text dimColor wrap="truncate-end">{text}</Text>;
+    : <Text dimColor wrap="truncate-end">{!login && waitingLogin ? `Login MCP · ${waitingLogin.server} no navegador · ` : ""}{text}</Text>;
 
   if (login) {
     return (
