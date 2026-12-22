@@ -216,7 +216,7 @@ Os limites da primeira versão deste relatório e os quatro defeitos do login MC
 
 - Se o processo for morto entre a resposta do servidor e a gravação no cofre, ou se um cancelamento passar de 2 s nesse ponto, a credencial renovada se perde e é preciso novo login.
 - Cada novo login pelo navegador registra outro cliente no servidor de autorização. O devx não apaga os anteriores.
-- No Windows, se o processo for morto enquanto grava uma credencial dividida, a anterior continua válida, mas partes sem uso podem ficar no Gerenciador de Credenciais. `devx mcp logout` não as remove.
+- No Windows, se o processo for morto enquanto grava uma credencial dividida, vale a anterior ou a nova, conforme o instante, mas partes sem uso podem ficar no Gerenciador de Credenciais. `devx mcp logout` não as remove.
 - Com o cofre sem resposta e sem cancelamento, a primeira consulta espera até 60 s, tempo reservado para desbloqueá-lo.
 
 **Worktree e retomada**

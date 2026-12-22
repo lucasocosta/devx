@@ -584,5 +584,5 @@ console.log(JSON.stringify({ status: state.status, userInputs: state.userInputs 
     expect(eofRes.stdout).toContain('"status":"failed"');
     expect(eofRes.stdout).not.toContain('"action":"accept"');
     expect((await runChild("decline\n")).stdout).toContain('"action":"decline"');
-  });
+  }, 30_000); // Abre o devx três vezes.
 });

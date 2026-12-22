@@ -105,6 +105,7 @@ As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang
 - Execuções simultâneas renovam a mesma credencial uma de cada vez, sem invalidar uma à outra. Um cancelamento durante a renovação espera até 2 segundos para gravá-la, mesmo que o Ctrl+C chegue quando a gravação começa.
 - Um cofre ou D-Bus que não responde não bloqueia mais o devx: o acesso roda em um processo auxiliar, com limite de tempo. No Windows, isso inclui as credenciais divididas em várias entradas.
 - Outros pedidos aparecem e podem ser respondidos enquanto a TUI espera o navegador.
+- No Windows, um `devx mcp logout` interrompido não impede mais um novo login.
 
 ### Dependências
 

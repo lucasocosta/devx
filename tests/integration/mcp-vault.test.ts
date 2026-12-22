@@ -99,6 +99,14 @@ it("no Windows, divide credenciais grandes com um só processo auxiliar por oper
   await writeFile(path.join(root, "troca"), "");
   expect(await vault.getPassword()).toBe("nova");
   await vault.setPassword(grant);
+
+  // Um logout interrompido deixa o índice sem as partes: conta como falta de credencial, e um novo login a refaz.
+  const partial = await stored();
+  delete partial[Object.keys(partial).find((key) => key.endsWith(".0"))!];
+  await writeFile(path.join(root, "dados"), JSON.stringify(partial));
+  expect(await vault.getPassword()).toBeNull();
+  await vault.setPassword(grant);
+  expect(await vault.getPassword()).toBe(grant);
   expect(await vault.deleteCredential()).toBe(true);
   expect(await stored()).toEqual({});
   await writeFile(path.join(root, "bloqueado"), "");
@@ -164,26 +172,55 @@ it.runIf(process.platform === "linux")("um Ctrl+C encerra o devx com o D-Bus mud
   expect(code).toBe(1);
 }, 20_000);
 
-it.runIf(process.platform !== "win32")("um Ctrl+C no instante em que o processo auxiliar nasce não perde a gravação", async () => {
-  const { root, file } = await library(`
-    exports.Entry = class { setPassword(value) { fs.appendFileSync(root + "/gravado", value); } };`);
+/** Executa uma gravação em um processo cujo `spawn` foi trocado por `fake` e devolve o que ele imprimiu. */
+async function saveWith(fake: string, library: string) {
   const module = new URL("../../src/runtime/vault.ts", import.meta.url).href;
-  // Mata o primeiro auxiliar antes de ele executar qualquer coisa, como o sinal pendente no nascimento.
   const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
     import cp from "node:child_process";
     import { syncBuiltinESMExports } from "node:module";
     const { spawn } = cp;
     let births = 0;
-    cp.spawn = (...args) => { const helper = spawn(...args); if (births++ === 0) helper.kill("SIGINT"); return helper; };
+    cp.spawn = (...args) => { births++; ${fake} };
     syncBuiltinESMExports();
     const { openVault } = await import(${JSON.stringify(module)});
-    await openVault("servico", "conta", { library: ${JSON.stringify(file)} }).setPassword("novo")
-      .then(() => console.log("gravou", births), (error) => console.log(error.message));
+    const controller = new AbortController();
+    const result = await openVault("servico", "conta", { library: ${JSON.stringify(library)}, timeoutMs: 8_000 })
+      .setPassword("novo", controller.signal).then(() => "gravou", (error) => error.message);
+    controller.abort();
+    console.log(result, births);
   `], { stdio: ["ignore", "pipe", "ignore"] });
   onTestFinished(() => { child.kill("SIGKILL"); });
-  const [result] = await once(child.stdout, "data", { signal: AbortSignal.timeout(10_000) });
-  expect(String(result).trim()).toBe("gravou 2");
+  let output = "";
+  child.stdout.on("data", (chunk) => { output += chunk; });
+  const [code] = await once(child, "close", { signal: AbortSignal.timeout(15_000) });
+  return `${output.trim()} ${code}`;
+}
+
+/** O primeiro auxiliar termina como no Windows quando um Ctrl+C o encerra. */
+const interrupted = `const helper = spawn(...args);
+  if (births === 1) {
+    const { emit } = helper;
+    helper.emit = (name, ...rest) => emit.call(helper, name, ...(name === "exit" ? [0xc000013a, null] : rest));
+    helper.kill("SIGKILL");
+  }
+  return helper;`;
+
+it.each([
+  // No Windows, o sinal não aparece no fim do processo, só o código.
+  ...(process.platform === "win32" ? [] : [["Linux e macOS",
+    `const helper = spawn(...args); if (births === 1) helper.kill("SIGINT"); return helper;`]]),
+  ["Windows", interrupted],
+])("um Ctrl+C no instante em que o processo auxiliar nasce não perde a gravação (%s)", async (_system, fake) => {
+  const { root, file } = await library(`
+    exports.Entry = class { setPassword(value) { fs.appendFileSync(root + "/gravado", value); } };`);
+  expect(await saveWith(fake, file)).toBe("gravou 2 0");
   expect(await readFile(path.join(root, "gravado"), "utf8")).toBe("novo");
+}, 20_000);
+
+it("não derruba o devx quando o sistema não consegue criar o processo auxiliar", async () => {
+  const refuse = `throw new Error("spawn ENOMEM");`;
+  expect(await saveWith(refuse, "nenhuma")).toBe("spawn ENOMEM 1 0");
+  expect(await saveWith(`if (births > 1) ${refuse} ${interrupted}`, "nenhuma")).toBe("spawn ENOMEM 2 0");
 }, 20_000);
 
 it.runIf(process.platform !== "win32")("Ctrl+C do terminal não interrompe uma gravação que o devx decidiu concluir", async () => {

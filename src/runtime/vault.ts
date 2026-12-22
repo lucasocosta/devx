@@ -41,6 +41,9 @@ type Reply = { id: number; value?: unknown; failed?: boolean };
 type Entry = ReturnType<typeof windowsMcpStore>;
 export type VaultOptions = { library?: string; timeoutMs?: number; platform?: NodeJS.Platform };
 
+/** Código de saída de um processo encerrado por Ctrl+C no Windows (STATUS_CONTROL_C_EXIT). */
+const WINDOWS_CTRL_C = 0xc000013a;
+
 class VaultRefusal extends Error {}
 
 let mute = false;
@@ -59,15 +62,15 @@ function withHelper<T>(
     const pending = new Map<number, { request: Request; resolve: (value: unknown) => void; reject: (reason: unknown) => void }>();
     let ended: { reason: unknown } | undefined;
     let requests = 0;
-    let child: ChildProcess;
+    let child: ChildProcess | undefined;
     const settle = (reason: unknown, finish: () => void) => {
       if (ended) return;
       ended = { reason };
       clearTimeout(timer);
       signal?.removeEventListener("abort", abort);
-      child.kill("SIGKILL");
-      if (child.connected) child.disconnect();
-      child.unref();
+      child?.kill("SIGKILL");
+      if (child?.connected) child.disconnect();
+      child?.unref();
       finish();
       for (const { reject: refuse } of pending.values()) refuse(reason);
     };
@@ -79,19 +82,24 @@ function withHelper<T>(
     }, options.timeoutMs ?? (mute ? MUTE_VAULT_TIMEOUT_MS : VAULT_TIMEOUT_MS));
     signal?.addEventListener("abort", abort, { once: true });
     // Uma falha de envio significa que o auxiliar morreu, e "exit" diz como.
-    const send = (message: object) => child.send(message, () => {});
+    const send = (message: object) => child?.send?.(message, () => {});
     const launch = () => {
-      child = spawn(process.execPath, ["--input-type=commonjs", "-e", HELPER], {
-        stdio: ["ignore", "ignore", "ignore", "ipc"],
-        env: { ...process.env, NODE_OPTIONS: "" },
-        windowsHide: true,
-        // Fora do grupo do terminal: um Ctrl+C antes de o auxiliar tratar o sinal interromperia uma gravação.
-        detached: process.platform !== "win32",
-      });
+      try {
+        child = spawn(process.execPath, ["--input-type=commonjs", "-e", HELPER], {
+          stdio: ["ignore", "ignore", "ignore", "ipc"],
+          env: { ...process.env, NODE_OPTIONS: "" },
+          windowsHide: true,
+          // Fora do grupo do terminal: um Ctrl+C antes de o auxiliar tratar o sinal interromperia uma gravação.
+          detached: process.platform !== "win32",
+        });
+      } catch (error) {
+        // Falta de memória ou de permissão: sem auxiliar, o cofre está indisponível.
+        return fail(error);
+      }
       child.on("error", fail);
-      child.once("exit", (_code, killedBy) => {
-        // O auxiliar ignora SIGINT desde que começa: morrer por ele é ter nascido durante um Ctrl+C, sem executar nada.
-        if (killedBy === "SIGINT" && !ended) launch();
+      child.once("exit", (code, killedBy) => {
+        // O auxiliar ignora o Ctrl+C desde que começa: morrer por ele é ter nascido durante um, sem executar nada.
+        if ((killedBy === "SIGINT" || code === WINDOWS_CTRL_C) && !ended) launch();
         else fail(new Error("O acesso ao cofre foi interrompido."));
       });
       child.on("message", ({ id, value, failed }: Reply) => {
@@ -132,12 +140,20 @@ export function openVault(service: string, account: string, options: VaultOption
     withHelper(service, signal, options, (entry) =>
       operation(split ? windowsMcpStore((suffix) => entry(account + suffix)) : entry(account)));
   return {
-    getPassword: (signal?: AbortSignal) => run(signal, (store) => store.getPassword().catch((error) => {
-      // Outro processo pode ter trocado a credencial entre a leitura do índice e a das partes.
-      // Uma recusa é erro: repeti-la poderia fazer o cofre indisponível parecer vazio.
-      if (!split || error instanceof VaultRefusal) throw error;
-      return store.getPassword();
-    })),
+    getPassword: (signal?: AbortSignal) => run(signal, async (store) => {
+      if (!split) return store.getPassword();
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          return await store.getPassword();
+        } catch (error) {
+          // Uma recusa é erro: tratá-la como falta de credencial esconderia um cofre indisponível.
+          if (error instanceof VaultRefusal) throw error;
+          // Falta uma parte: outro processo pode ter trocado a credencial entre a leitura do índice e a das partes.
+        }
+      }
+      // Um logout interrompido deixou só o índice. O próximo login grava outra e remove as partes restantes.
+      return null;
+    }),
     setPassword: (value: string, signal?: AbortSignal) => run(signal, (store) => store.setPassword(value)),
     deleteCredential: (signal?: AbortSignal) => run(signal, (store) => store.deleteCredential()),
   };
