@@ -1079,6 +1079,7 @@ export class WorkflowEngine {
         timestamp: startedAt,
         runId,
         ...(options.resumedFromRunId ? { resumedFromRunId: options.resumedFromRunId } : {}),
+        ...(options.fromStage ? { fromStage: options.fromStage } : {}),
         usageKeys: initialUsageKeys,
         userInputs: state.userInputs?.slice(),
         ...(state.forEachCheckpoints ? { forEachCheckpoints: structuredClone(state.forEachCheckpoints) } : {}),
@@ -1116,6 +1117,18 @@ export class WorkflowEngine {
         })),
       });
 
+      for (const item of preloadedEvents) {
+        this.emit({
+          type: "artifact.saved",
+          timestamp: new Date().toISOString(),
+          key: item.key,
+          path: item.path,
+          relativePath: item.relativePath,
+          source: "preloaded",
+          content: state.artifacts[item.key],
+        });
+      }
+
       // Trabalho deixado por outra etapa na sessão anterior não pertence à etapa que vai começar.
       if (checkpointSandbox && sandboxCtx.worktree && previous?.worktree?.pendingTree) {
         const owner = previous.stageRuns.findLast(run => !run.parentStageKey);
@@ -1130,18 +1143,6 @@ export class WorkflowEngine {
             type: "worktree.checkpoint", timestamp: checkpoint.createdAt, checkpoint, headCommit: checkpoint.afterCommit,
           });
         }
-      }
-
-      for (const item of preloadedEvents) {
-        this.emit({
-          type: "artifact.saved",
-          timestamp: new Date().toISOString(),
-          key: item.key,
-          path: item.path,
-          relativePath: item.relativePath,
-          source: "preloaded",
-          content: state.artifacts[item.key],
-        });
       }
 
       const publishedFiles = new PublishedFiles(sandboxCtx.workingDirectory, async drafts => {

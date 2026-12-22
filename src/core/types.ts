@@ -638,6 +638,8 @@ export interface PendingReview {
 export type HarnessEvent =
   | {
       type: "workflow.started";
+      /** Etapa inicial de uma retomada. As anteriores não rodam. */
+      fromStage?: string;
       pendingJump?: { target: string; feedback: string };
       pendingReviews?: PendingReview[];
       userInputs?: UserInputRecord[];

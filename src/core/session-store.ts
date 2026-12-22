@@ -1123,6 +1123,7 @@ export class SessionRecorder {
         this.stageTitles.set(st.id, st.title);
       }
 
+      const fromIdx = event.stages.findIndex((s) => s.id === event.fromStage);
       this.record = {
         version: SESSION_RECORD_VERSION,
         runId: event.runId,
@@ -1143,7 +1144,7 @@ export class SessionRecorder {
         ...(event.budget ? { budget: event.budget } : {}),
         modelsUsed: [],
         usageByModel: Object.create(null),
-        stages: event.stages.map((s) => ({
+        stages: event.stages.map((s, idx) => ({
           id: s.id,
           title: s.title,
           agent: s.agent,
@@ -1151,7 +1152,8 @@ export class SessionRecorder {
           gateAllowSkip: s.gateAllowSkip,
           kind: s.kind,
           ...(s.optional ? { optional: true, optionalDefault: s.optionalDefault } : {}),
-          status: "pending",
+          // Interrompida antes da primeira etapa, a sessão ainda deve continuar deste ponto, com o parecer dele.
+          status: idx < fromIdx ? "skipped" : "pending",
         })),
         stageRuns: [],
         ...(event.pendingJump ? { pendingJump: event.pendingJump } : {}),

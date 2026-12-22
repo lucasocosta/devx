@@ -1037,3 +1037,35 @@ it("qualquer gravação da sessão tem o parecer pendente uma única vez, até a
     expect(checked).toBeGreaterThan(3);
   }
 });
+
+it("uma retomada interrompida antes da primeira etapa mantém o ponto, o parecer e os artefatos recebidos", async () => {
+  const capture = (key: string) => `[[stages.outputs]]\nkey = "${key}"\nmode = "capture"\n`;
+  const { engine, runtime, sessionStore, workingDirectory } = await setup({
+    p: stage("spec", capture("spec")) + stage("a", `max_attempts = 1\n${capture("ak")}[[stages.inputs]]\nkey = "spec"`) + stage("b", `${gate}\non_reject = "a"`),
+  });
+  const first = await engine.run({ workingDirectory, task: "t", workflowId: "p", approvalHandler: answers({ action: "revise", feedback: "PARECER" }) });
+  expect(first.status).toBe("failed");
+  const plan = await buildResumePlan((await sessionStore!.get(first.runId))!);
+  expect(plan).toMatchObject({ fromStage: "a" });
+
+  // Queda logo depois da primeira gravação e Ctrl+C antes da primeira etapa.
+  const save = sessionStore!.save.bind(sessionStore);
+  const saved: SessionRecord[] = [];
+  sessionStore!.save = async record => { saved.push(structuredClone(record)); await save(record); };
+  const controller = new AbortController();
+  const unsubscribe = engine.subscribe(event => { if (event.type === "workflow.started") controller.abort(); });
+  runtime.calls.length = 0;
+  await engine.run({ ...plan, approvalHandler: answers(), signal: controller.signal }).catch(() => {});
+  unsubscribe();
+  sessionStore!.save = save;
+  expect(runtime.calls).toEqual([]);
+  expect(saved.at(-1)!.status).toBe("aborted");
+  for (const session of [saved[0]!, saved.at(-1)!]) {
+    await save(session);
+    const next = await buildResumePlan((await sessionStore!.get(session.runId))!);
+    expect(next).toMatchObject({ fromStage: "a", initialArtifacts: { spec: {} } });
+    runtime.calls.length = 0;
+    expect((await engine.run({ ...next, approvalHandler: answers() })).status).toBe("completed");
+    expect(withParecer(runtime.calls)).toEqual(["a!", "b"]);
+  }
+});
