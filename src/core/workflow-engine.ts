@@ -997,6 +997,22 @@ export class WorkflowEngine {
         })),
       });
 
+      // Trabalho deixado por outra etapa na sessão anterior não pertence à etapa que vai começar.
+      if (checkpointSandbox && sandboxCtx.worktree && previous?.worktree?.pendingTree) {
+        const owner = previous.stageRuns.findLast(run => !run.parentStageKey);
+        if (owner?.stageId !== options.fromStage) {
+          const checkpoint = await checkpointSandbox.createCheckpoint(sandboxCtx, {
+            stageId: owner?.stageId ?? "retomada",
+            stageName: owner?.stageTitle ?? "Alterações da sessão anterior",
+            attempt: owner?.attempt ?? 1,
+          });
+          state.worktree = structuredClone(sandboxCtx.worktree);
+          if (checkpoint) this.emit({
+            type: "worktree.checkpoint", timestamp: checkpoint.createdAt, checkpoint, headCommit: checkpoint.afterCommit,
+          });
+        }
+      }
+
       for (const item of preloadedEvents) {
         this.emit({
           type: "artifact.saved",
@@ -4199,6 +4215,31 @@ export class WorkflowEngine {
           error: effectiveError,
         };
 
+        // Todo avanço para outra etapa passa por aqui: uma reversão posterior só pode descartar a etapa seguinte.
+        const commitStageCheckpoint = async () => {
+          if (!checkpointSandbox || !stageBeforeCommit) return;
+          const cp = await checkpointSandbox.createCheckpoint(sandboxCtx, {
+            stageId: stage.id,
+            stageName: displayTitle,
+            callPath: stageCallPath,
+            attempt,
+            beforeCommit: stageBeforeCommit,
+          });
+          if (cp) {
+            stageResult.worktreeCheckpoint = cp;
+            if (sandboxCtx.worktree) {
+              rootState.worktree = structuredClone(sandboxCtx.worktree);
+            }
+            this.emit({
+              type: "worktree.checkpoint",
+              timestamp: cp.createdAt,
+              ...stageScope,
+              checkpoint: cp,
+              headCommit: cp.afterCommit,
+            });
+          }
+        };
+
         const saveCleanSession = () => {
           // Salva handle de sessão reutilizável SOMENTE após êxito limpo e detach confirmado.
           if (
@@ -4376,6 +4417,7 @@ export class WorkflowEngine {
                   `A etapa "${stage.id}" possui aprovação obrigatória (gate_allow_skip = false) e não pode ser pulada.`;
               } else {
                 if (stage.for_each) clearCheckpoint(checkpointKey);
+                await commitStageCheckpoint();
                 stageStatuses[stage.id] = "skipped";
                 const skippedResult: StageExecutionResult = {
                   ...stageResult,
@@ -4419,6 +4461,7 @@ export class WorkflowEngine {
               const targetId = stage.on_reject ?? stage.id;
               const targetIdx = stageIndexById.get(targetId) ?? cursor;
               const reviewFeedback = decision.feedback?.trim() || "O desenvolvedor solicitou ajustes.";
+              if (targetIdx !== cursor && !decision.revertChanges) await commitStageCheckpoint();
               const budgetLimit = checkBudgetExceeded(shared);
               const limit = budgetLimit ?? jumpLimit(targetIdx);
               if (limit) {
@@ -4523,6 +4566,8 @@ export class WorkflowEngine {
               : effectiveError ?? runtimeResponse.output}`;
           const failJumpLimit = failTargetIdx === undefined ? undefined : jumpLimit(failTargetIdx, cursor);
           if (failJumpLimit) effectiveError = stageResult.error = [effectiveError, failJumpLimit].filter(Boolean).join(" · ");
+          // O bloco paralelo já foi restaurado acima.
+          if (failTargetIdx !== undefined && failTargetIdx !== cursor && stage.kind !== "parallel") await commitStageCheckpoint();
           stageStatuses[stage.id] = "failed";
           stageResults.push(stageResult);
           this.emit({
@@ -4625,30 +4670,6 @@ export class WorkflowEngine {
           );
         }
 
-        const commitStageCheckpoint = async () => {
-          if (!checkpointSandbox || !stageBeforeCommit) return;
-          const cp = await checkpointSandbox.createCheckpoint(sandboxCtx, {
-            stageId: stage.id,
-            stageName: displayTitle,
-            callPath: stageCallPath,
-            attempt,
-            beforeCommit: stageBeforeCommit,
-          });
-          if (cp) {
-            stageResult.worktreeCheckpoint = cp;
-            if (sandboxCtx.worktree) {
-              rootState.worktree = structuredClone(sandboxCtx.worktree);
-            }
-            this.emit({
-              type: "worktree.checkpoint",
-              timestamp: cp.createdAt,
-              ...stageScope,
-              checkpoint: cp,
-              headCommit: cp.afterCommit,
-            });
-          }
-        };
-
         if (stage.for_each) clearCheckpoint(checkpointKey);
 
         lastStageOutput = runtimeResponse.output;
@@ -4705,6 +4726,7 @@ export class WorkflowEngine {
             }
             if (reason || targetIdx === undefined) {
               reason ??= `Destino de veredito desconhecido "${resolvedVerdictTarget}".`;
+              if (targetIdx !== undefined && targetIdx !== cursor) await commitStageCheckpoint();
               const limitMsg = `${reason} Veredito "${resolvedVerdict}" de "${stage.id}" para "${resolvedVerdictTarget}".`;
               stageStatuses[stage.id] = "failed";
               stageResult.status = "failed";

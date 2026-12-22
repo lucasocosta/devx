@@ -1,8 +1,11 @@
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it } from "vitest";
 import {
+  GitWorktreeSandbox,
   MockAgentRuntime,
   MockScriptExecutor,
   WorkflowStore,
@@ -12,6 +15,7 @@ import {
   type CreateHarnessOptions,
   type MockAgentRuntimeOptions,
   type SessionRecord,
+  type WorkflowRunState,
 } from "../../src/index.js";
 
 const tempDirs: string[] = [];
@@ -283,4 +287,77 @@ it("hook after que reformata o relatório mode=file não perde o veredito, mas n
     if (status === "failed") expect(state.stopReason).toContain("alterou o veredito");
     else expect(state.stageResults[0]?.verdict).toBe("pass");
   }
+});
+
+async function worktreeSetup(body: string) {
+  const env = await setup({ p: body });
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: env.workingDirectory, encoding: "utf8" });
+  git("init", "-q");
+  git("config", "core.autocrlf", "false");
+  await writeFile(path.join(env.workingDirectory, "README.md"), "projeto\n");
+  git("add", ".");
+  git("-c", "user.name=t", "-c", "user.email=t@local", "-c", "commit.gpgsign=false", "commit", "-qm", "inicial");
+  const sandboxOverride = new GitWorktreeSandbox({ homeDir: env.homeDir, runSlug: "p", runId: "gates" });
+  for (const id of ["um", "dois", "tres"]) {
+    env.scripts[id] = async req => {
+      await writeFile(path.join(req.sandbox.workingDirectory, `${id}-${req.attempt}.txt`), id);
+      return { output: "ok" };
+    };
+  }
+  return { ...env, base: { workingDirectory: env.workingDirectory, task: "t", workflowId: "p", sandboxOverride } };
+}
+const gate = 'gate = "approval"\nmax_attempts = 5';
+const revert = { action: "revise" as const, feedback: "refazer", revertChanges: true };
+const files = (state: WorkflowRunState, ...names: string[]) =>
+  names.filter(name => existsSync(path.join(state.worktree!.worktreePath, `${name}.txt`)));
+
+it.each([
+  ["pular no gate", stage("um", gate), [{ action: "skip" as const }]],
+  ["on_reject", stage("um", `${gate}\non_reject = "dois"`), [{ action: "revise" as const, feedback: "x" }]],
+  ["on_fail", stage("um", 'on_fail = "dois"'), []],
+  ["veredito", stage("um", '[stages.on]\nok = "dois"'), []],
+])("--worktree: depois de %s, reverter a etapa seguinte preserva o trabalho anterior", async (kind, first, decisions) => {
+  const { engine, scripts, base } = await worktreeSetup(first + stage("dois", gate));
+  scripts.um = async req => {
+    await writeFile(path.join(req.sandbox.workingDirectory, "um-1.txt"), "um");
+    return kind === "on_fail" ? { status: "failed", output: "", error: "x" } : { output: "VERDICT: ok" };
+  };
+  const diffs: string[][] = [];
+  const reply = answers(...decisions, revert);
+  const state = await engine.run({ ...base, approvalHandler: request => {
+    if (request.stageId === "dois") diffs.push(request.diffSummary!.files.map(file => file.path));
+    return reply();
+  } });
+  expect(state.status).toBe("completed");
+  expect(diffs).toEqual([["dois-1.txt"], ["dois-2.txt"]]);
+  expect(files(state, "um-1", "dois-1", "dois-2")).toEqual(["um-1", "dois-2"]);
+  expect(state.worktree?.checkpoints.map(cp => cp.stageId)).toEqual(["um", "dois"]);
+});
+
+it("--worktree: a falha de um bloco paralelo preserva a etapa pulada antes dele", async () => {
+  const branch = (id: string) => `[[stages.branches]]\nid = "${id}"\ntitle = "${id}"\nagent = "reviewer"\nprompt_template = "x"\n[[stages.branches.outputs]]\nkey = "${id}"\n`;
+  const { engine, scripts, base } = await worktreeSetup(stage("um", gate) +
+    `[[stages]]\nid = "rev"\ntitle = "rev"\nkind = "parallel"\nmax_attempts = 1\n${branch("r1")}${branch("r2")}`);
+  scripts.r1 = { status: "failed", output: "", error: "timeout" };
+  const state = await engine.run({ ...base, approvalHandler: answers({ action: "skip" }) });
+  expect(state.status).toBe("failed");
+  expect(files(state, "um-1")).toEqual(["um-1"]);
+});
+
+it("--worktree: a revisão da mesma etapa continua revertendo todas as tentativas dela", async () => {
+  const { engine, base } = await worktreeSetup(stage("um") + stage("dois", gate));
+  const state = await engine.run({ ...base, approvalHandler: answers({ action: "revise", feedback: "x" }, revert) });
+  expect(files(state, "um-1", "dois-1", "dois-2", "dois-3")).toEqual(["um-1", "dois-3"]);
+});
+
+it("--worktree: retomar depois de uma etapa interrompida preserva o trabalho pendente dela", async () => {
+  const { engine, homeDir, sessionStore, base } = await worktreeSetup(stage("um", gate) + stage("dois", gate));
+  const first = await engine.run({ ...base, approvalHandler: answers({ action: "abort" }) });
+  expect(first.status).toBe("aborted");
+  const plan = await buildResumePlan((await sessionStore!.get(first.runId))!, { homeDir, fromStage: "dois" });
+  const state = await engine.run({ ...plan, approvalHandler: answers(revert),
+    sandboxOverride: new GitWorktreeSandbox({ homeDir, existingWorktree: plan.worktree }) });
+  expect(state.status).toBe("completed");
+  expect(files(state, "um-1", "dois-1", "dois-2")).toEqual(["um-1", "dois-2"]);
+  expect((await sessionStore!.get(state.runId))?.worktree?.checkpoints.map(cp => cp.stageId)).toEqual(["um", "dois"]);
 });
