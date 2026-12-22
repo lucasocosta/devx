@@ -365,6 +365,8 @@ export interface PermissionEvaluationDescriptor {
 
 const SECRET_ARG = new RegExp("passw(?:or)?d|passphrase|passcode|senha|secret|(?:^|[_-])segredo|credential|credencia|authorization|bearer|cookie|jwt|" +
   "(?:api|access|private|signing|encryption)[_-]?key|(?:^|[_-])(?:auth|pass)$|[_-]pwd$|token$|^tokens$", "i");
+/** Um campo de credencial também pode guardar o programa que a fornece, como credential.helper e credential_process. */
+const PROGRAM_ARG = /(?:helper|process|command|cmd|exec|executable|program|script)$|^arg[sv]$/i;
 /** O valor pode chegar a um shell; nesse caso ele aparece mesmo em um campo de senha. */
 const ACTIVE_ARG = /\$[({]|[<>]\(|&&|[`;|\r\n]/;
 /** Outro argumento lê variáveis: um campo com nome de segredo, como em env, pode guardar o comando que ele executa. */
@@ -386,32 +388,36 @@ function maskKnownCredentials(text: string): string {
 /** Mostra os argumentos por inteiro: é por eles que se sabe o que a chamada fará. */
 function describeArgs(label: string, args: unknown, redact?: (value: string) => string): string[] {
   if (args === undefined || args === null) return [];
-  const isSecretEntry = (entry: object, key: string) => {
+  const isNamed = (names: RegExp, entry: object, key: string) => {
     // Variáveis e cabeçalhos também vêm como { name: "GITHUB_TOKEN", value: "..." }.
     const { name, key: label } = entry as { name?: unknown; key?: unknown };
-    return SECRET_ARG.test(key) ||
-      (key === "value" && [name, label].some(item => typeof item === "string" && SECRET_ARG.test(item)));
+    return names.test(key) ||
+      (key === "value" && [name, label].some(item => typeof item === "string" && names.test(item)));
   };
   const reads = (value: unknown): boolean => typeof value === "string" ? READS_VARIABLE.test(value)
     : typeof value === "object" && value !== null &&
-      Object.entries(value).some(([key, item]) => !isSecretEntry(value, key) && reads(item));
+      Object.entries(value).some(([key, item]) => !isNamed(SECRET_ARG, value, key) && reads(item));
   const readsVariable = reads(args);
   // Texto, e não um objeto: duas chaves que só diferem em espaços ficariam iguais e uma esconderia a outra.
-  const render = (value: unknown, secret: boolean): string => {
+  const render = (value: unknown, secret: boolean, runs: boolean): string => {
     if (typeof value === "string") {
       if (secret && value && !ACTIVE_ARG.test(value)) {
-        const masked = readsVariable ? maskParts(value) : "[oculto]";
-        if (masked !== value) return JSON.stringify(masked);
+        const known = redact ? redact(value) : value;
+        const masked = runs ? maskParts(known) : "[oculto]";
+        if (masked !== known) return JSON.stringify(sanitizePermissionText(masked, redact));
       }
       return JSON.stringify(sanitizePermissionText(maskKnownCredentials(value), redact));
     }
     if (typeof value === "number" && secret) return '"[oculto]"';
-    if (Array.isArray(value)) return `[${value.map(item => render(item, secret)).join()}]`;
+    if (Array.isArray(value)) return `[${value.map(item => render(item, secret, runs)).join()}]`;
     if (typeof value !== "object" || value === null) return JSON.stringify(value) ?? "null";
-    return `{${Object.entries(value).filter(([, item]) => item !== undefined).map(([key, item]) =>
-      `${JSON.stringify(sanitizePermissionText(key, redact))}:${render(item, secret || isSecretEntry(value, key))}`).join()}}`;
+    return `{${Object.entries(value).filter(([, item]) => item !== undefined).map(([key, item]) => {
+      const named = isNamed(SECRET_ARG, value, key);
+      const program = readsVariable || ((secret || named) && isNamed(PROGRAM_ARG, value, key)) || (runs && !named);
+      return `${JSON.stringify(sanitizePermissionText(key, redact))}:${render(item, secret || named, program)}`;
+    }).join()}}`;
   };
-  const shown = render(args, false);
+  const shown = render(args, false, readsVariable);
   return shown === "{}" ? [] : [`${label}: ${shown}`];
 }
 

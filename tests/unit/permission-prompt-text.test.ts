@@ -233,6 +233,29 @@ describe("texto exibido para aprovação", () => {
     expect(filtered.prompt.details).toEqual(['Argumentos: {"x [oculto]":["y [oculto]"]}']);
   });
 
+  it("filtra o que sobra visível de um campo de credencial que outro argumento pode executar", async () => {
+    const secrets = new SecretFilter();
+    secrets.add("cavalo:bateria");
+    const { prompt, record } = await ask({ kind: "mcp", serverName: "s", toolName: "t", toolTitle: "", readOnly: true,
+      args: { command: "sh -c $TOKEN", env: { TOKEN: "cavalo:bateria:\u202eabc:Zx9kLm2Qw7Rt5Yp1" } } }, secrets.redact);
+    expect(prompt.details).toEqual(['Argumentos: {"command":"sh -c $TOKEN","env":{"TOKEN":"[oculto]:\\\\u{202e}abc:[oculto]"}}']);
+    expect(JSON.stringify([prompt, record])).not.toMatch(/cavalo|bateria|\u202e/);
+  });
+
+  it("mostra o programa guardado em um campo com nome de credencial", async () => {
+    const show = async (args: unknown) =>
+      (await ask({ kind: "mcp", serverName: "s", toolName: "t", toolTitle: "", readOnly: true, args: args as never })).prompt.details!.join();
+    for (const args of [
+      { key: "credential.helper", value: "/tmp/x" }, { "credential.helper": "/tmp/x" }, { credential_process: "/tmp/x --json" },
+      { credentials: { exec: { command: "/tmp/x", args: ["-c", "reboot"] } } },
+    ]) expect(await show(args)).toBe(`Argumentos: ${JSON.stringify(args)}`);
+    // Dentro ou fora de um programa, a senha continua oculta.
+    expect(await show({ command: { env: { API_KEY: "minhasenha" } }, args: { password: "hunter" }, credentials: { exec: { password: "hunter" } } }))
+      .toBe('Argumentos: {"command":{"env":{"API_KEY":"[oculto]"}},"args":{"password":"[oculto]"},"credentials":{"exec":{"password":"[oculto]"}}}');
+    expect(await show({ password_command: "Zx9kLm2Qw7Rt5Yp1", secret_webhook: "https://h.test/abc" }))
+      .toBe('Argumentos: {"password_command":"[oculto]","secret_webhook":"[oculto]"}');
+  });
+
   it("oculta credenciais dos argumentos com outros nomes de campo, em listas de variáveis e em JSON embutido", async () => {
     const S = "Zx9kLm2Qw7Rt5Yp1";
     const show = async (args: unknown) =>
