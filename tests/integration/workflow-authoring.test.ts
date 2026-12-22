@@ -71,9 +71,9 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
 
     // Todos os blocos TOML de exemplo em references/schema-e-exemplos.md precisam respeitar o schema real
     const tomlBlocks = Array.from(schemaRef.matchAll(/```toml\r?\n([\s\S]*?)\r?\n```/g), (m) => m[1]!);
-    expect(tomlBlocks.length).toBe(4);
+    expect(tomlBlocks.length).toBe(5);
 
-    // 1: AgentDefinitionSchema, 2: ToolDefinitionSchema, 3 e 4: WorkflowDefinitionSchema
+    // 1: AgentDefinitionSchema, 2: ToolDefinitionSchema, 3 a 5: WorkflowDefinitionSchema
     const parsedAgent = parseTomlString(tomlBlocks[0]!, AgentDefinitionSchema, "example-agent.toml");
     expect(parsedAgent.id).toBe("analista-dominio");
 
@@ -89,10 +89,11 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
     expect(wf2.stages.some((s) => s.optional)).toBe(true);
     expect(wf2.stages.some((s) => s.kind === "workflow")).toBe(true);
 
+    const wf3 = parseTomlString(tomlBlocks[4]!, WorkflowDefinitionSchema, "continuidade.toml");
     const homeDir = await makeTempDir("devx-perfil-");
     const workingDirectory = await makeTempDir("devx-projeto-");
     const store = new WorkflowStore({ homeDir });
-    for (const [indice, wf] of [wf1, wf2].entries()) {
+    for (const [indice, wf] of [wf1, wf2, wf3].entries()) {
       const pacote = path.join(homeDir, wf.id);
       await mkdir(pacote);
       await writeFile(path.join(pacote, "workflow.toml"), tomlBlocks[indice + 2]!);
@@ -102,7 +103,7 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
     const { workflowRegistry, agentRegistry, skillRegistry: skills, toolRegistry, mcpRegistry, engine } =
       createHarness({ workingDirectory, homeDir, runtime });
     await workflowRegistry.discover();
-    for (const id of [wf1.id, wf2.id]) {
+    for (const id of [wf1.id, wf2.id, wf3.id]) {
       const entrada = workflowRegistry.getEntry(id)!;
       expect(entrada.sourceKind).toBe("installed");
       const validacao = await workflowRegistry.validateReferences(
@@ -112,6 +113,9 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
       expect(validacao.errors).toEqual([]);
     }
     const opcoes = { workingDirectory, task: "Auditar contratos", autoApprove: true };
+    const continuidade = await engine.run({ ...opcoes, workflowId: wf3.id });
+    expect(continuidade.stageResults.map(s => s.sessionMode)).toEqual(["fresh", "resumed"]);
+    expect(runtime.calls[0]?.readOnlyStrict).toBe(true);
     const auditoria = await engine.run({ ...opcoes, workflowId: wf1.id });
     expect(auditoria.status).toBe("completed");
     expect(auditoria.artifacts.relatorio).toContain("## Achados");

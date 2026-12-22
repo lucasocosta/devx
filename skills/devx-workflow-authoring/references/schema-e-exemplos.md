@@ -56,23 +56,6 @@ Esta referência resume o contrato validado por `src/core/schemas.ts`, `src/core
 - No devx 1.1+, `session_group` aceita um nome iniciado por letra ou número, seguido de letras, números, hífens ou sublinhados. Use apenas em etapas sequenciais `agent` com o mesmo agente, sem `isolated = true` e sem declarar `reuse_session`. A conversa fica restrita à execução, invocação e item. O histórico inicia um grupo novo ao retomar. Mudanças de modelo, política ou ferramentas externas podem abrir outra sessão.
 - `read_only = true` limita uma etapa de agente a `view`, `grep`, `glob` dentro das ferramentas permitidas, mais perguntas explicitamente habilitadas. O histórico compartilhado continua visível. Preserve independência em revisões.
 
-```toml
-[[stages]]
-id = "analisar"
-title = "Analisar"
-agent = "developer"
-session_group = "principal"
-read_only = true
-prompt_template = "Analise {{task}} e identifique riscos."
-
-[[stages]]
-id = "executar"
-title = "Executar"
-agent = "developer"
-session_group = "principal"
-prompt_template = "Implemente {{task}} e teste."
-```
-
 - O fingerprint de `reuse_session` inclui diretório, etapa/item, agente, modelo, esforço, skills, ferramentas, MCP, turnos, modo de perguntas, metadados de anexos, permissões, sandbox e rastreamento. Mudanças podem exigir sessão nova. A gravação usa cassette v3 para anexos, eventos de resposta ou reuso de sessão. Proteja as gravações que contenham respostas.
 
 ### Placeholders em `prompt_template`
@@ -416,4 +399,27 @@ key = "review"
 path = "{{artifacts_dir}}/review.md"
 mode = "capture"
 required = true
+```
+
+### Continuidade entre análise e implementação (devx 1.1+)
+
+```toml
+id = "continuidade"
+name = "Análise e implementação"
+description = "Analisa com ferramentas de leitura e retoma a conversa para implementar."
+
+[[stages]]
+id = "analisar"
+title = "Analisar"
+agent = "developer"
+session_group = "principal"
+read_only = true
+prompt_template = "Analise {{task}} e identifique riscos."
+
+[[stages]]
+id = "executar"
+title = "Executar"
+agent = "developer"
+session_group = "principal"
+prompt_template = "Implemente {{task}} e teste."
 ```
