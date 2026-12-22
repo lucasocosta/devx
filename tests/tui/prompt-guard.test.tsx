@@ -132,6 +132,17 @@ describe("digitação de orientações não decide pedidos", () => {
     await vi.waitFor(() => expect(decided).toHaveBeenCalledWith(prompts[name]!.expected));
   });
 
+  it.each([72, 50, 40])("mantém o rascunho à vista em %i colunas", async (columns) => {
+    const { app, type, open } = await start();
+    Object.defineProperty(app.stdout, "columns", { value: columns, configurable: true });
+    app.stdout.emit("resize");
+    await type("use a pasta nova");
+    await open("gate de aprovação");
+    const line = app.lastFrame()!.split("\n").find((text) => text.includes("Enter envia · Esc descarta"))!;
+    expect(line).toMatch(/nova▌/);
+    expect(stringWidth(line)).toBeLessThanOrEqual(columns);
+  });
+
   it("Esc descarta o rascunho sem abortar a permissão e libera os atalhos", async () => {
     const { app, type, open, intervene } = await start();
     await type("aprove");

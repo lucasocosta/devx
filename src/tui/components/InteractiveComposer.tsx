@@ -169,13 +169,16 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
 };
 
 /** Rascunho que segura o teclado enquanto um pedido aguarda resposta. */
-export const HeldDraft: React.FC<{ value: string }> = ({ value }) => (
-  <Box justifyContent="space-between" gap={2} width="100%">
-    <Box flexShrink={1}>
-      <Text color="cyan" bold wrap="truncate-start">❯ {value.replace(/\s+/g, " ")}▌</Text>
+export const HeldDraft: React.FC<{ value: string }> = ({ value }) => {
+  const { columns } = useTerminalSize();
+  return (
+    <Box justifyContent="space-between" gap={2} width="100%">
+      <Box flexShrink={1}>
+        <Text color="cyan" bold wrap="truncate-start">❯ {value.replace(/\s+/g, " ")}▌</Text>
+      </Box>
+      <Box flexShrink={0}>
+        <Text color="yellow">{(columns || 80) < 72 ? "" : "Conclua a mensagem: "}Enter envia · Esc descarta</Text>
+      </Box>
     </Box>
-    <Box flexShrink={0}>
-      <Text color="yellow">Conclua a mensagem: Enter envia · Esc descarta</Text>
-    </Box>
-  </Box>
-);
+  );
+};
