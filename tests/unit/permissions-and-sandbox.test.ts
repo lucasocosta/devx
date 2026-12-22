@@ -761,3 +761,109 @@ describe("escrita, raiz por link e exemplos documentados", () => {
     expect(await run(write(path.join(real, "src", "protegido.md")))).toEqual({ kind: "denied-by-rules", rules: [] });
   });
 });
+
+describe("criação de sessão pendente", () => {
+  const pendingClient = () => {
+    const opening = Promise.withResolvers<never>();
+    const disconnect = vi.fn(async () => {});
+    const client = {
+      start: vi.fn(async () => {}), stop: vi.fn(async () => []),
+      createSession: vi.fn(() => opening.promise), resumeSession: vi.fn(() => opening.promise),
+    };
+    const runtime = new CopilotSdkRuntime({ clientFactory: () => client as unknown as CopilotClient });
+    return { client, disconnect, opening, runtime, session: { sessionId: "tardia", disconnect } as never };
+  };
+  const cases = [["createSession", {}], ["resumeSession", { resumeSessionId: "anterior" }]] as const;
+
+  it.each(cases)("abort libera %s, desconecta a sessão tardia e não tenta outra", async (method, extra) => {
+    const { client, disconnect, opening, runtime, session } = pendingClient();
+    const controller = new AbortController();
+    const stage = runtime.executeStage(makeStageRequest({ ...extra, signal: controller.signal }));
+    await vi.waitFor(() => expect(client[method]).toHaveBeenCalledOnce());
+    controller.abort(new Error("cancelado pelo usuário"));
+    expect(await stage).toMatchObject({ status: "failed", error: "cancelado pelo usuário" });
+    expect(client.createSession.mock.calls.length + client.resumeSession.mock.calls.length).toBe(1);
+    expect(disconnect).not.toHaveBeenCalled();
+    opening.resolve(session);
+    await vi.waitFor(() => expect(disconnect).toHaveBeenCalledOnce());
+    await runtime.stop();
+  });
+
+  it.each(cases)("o limite da etapa vale durante %s e uma rejeição tardia não escapa", async (method, extra) => {
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    try {
+      const { client, opening, runtime } = pendingClient();
+      const response = await runtime.executeStage(makeStageRequest({ ...extra, timeoutMs: 20 }));
+      expect(response).toMatchObject({ status: "failed" });
+      expect(response.error).toContain("Tempo limite de 20 ms");
+      expect(client[method]).toHaveBeenCalledOnce();
+      opening.reject(new Error("tarde demais"));
+      await new Promise(resolve => setImmediate(resolve));
+      expect(unhandled).not.toHaveBeenCalled();
+      await runtime.stop();
+    } finally {
+      process.off("unhandledRejection", unhandled);
+    }
+  });
+
+  it.each(cases)("stop() libera %s e encerra o cliente", async (method, extra) => {
+    const { client, disconnect, opening, runtime, session } = pendingClient();
+    const stage = runtime.executeStage(makeStageRequest(extra));
+    await vi.waitFor(() => expect(client[method]).toHaveBeenCalledOnce());
+    await runtime.stop();
+    expect(client.stop).toHaveBeenCalledOnce();
+    expect((await stage).error).toContain("Runtime encerrado");
+    opening.resolve(session);
+    await vi.waitFor(() => expect(disconnect).toHaveBeenCalledOnce());
+    await runtime.start();
+    await runtime.stop();
+    expect(client.stop).toHaveBeenCalledTimes(2);
+  });
+
+  it("stop() libera o rewind à espera da retomada", async () => {
+    const { client, runtime } = pendingClient();
+    const rewind = runtime.experimentalRewindSession({
+      sessionId: "s", workingDirectory: "/workspace/repo", confirmed: true, confirmRewind: () => true,
+    });
+    const rejected = expect(rewind).rejects.toThrow("Runtime encerrado");
+    await vi.waitFor(() => expect(client.resumeSession).toHaveBeenCalledOnce());
+    await runtime.stop();
+    await rejected;
+  });
+
+  it("soma criação e execução em um só limite e desconta a espera humana", async () => {
+    vi.useFakeTimers();
+    try {
+      const disconnect = vi.fn(async () => {});
+      const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+      const run = async (creation: number, human: number, work: number) => {
+        const client = {
+          start: async () => {}, stop: async () => [],
+          createSession: async (opts: ReturnType<typeof buildCopilotSessionOptions>) => {
+            await wait(creation);
+            // Pedido feito antes de a sessão ser entregue também pausa o relógio.
+            await opts.permissions!.onRequest!({ kind: "url", url: "https://x.test" } as PermissionRequest, { sessionId: "s" });
+            return {
+              sessionId: "s", on: () => () => {}, abort: async () => {}, disconnect,
+              sendAndWait: async () => { await wait(work); return { data: { content: "ok" } }; },
+            };
+          },
+        };
+        const stage = new CopilotSdkRuntime({ clientFactory: () => client as unknown as CopilotClient })
+          .executeStage(makeStageRequest({
+            timeoutMs: 1_000, userInputTimeoutMs: 60_000, interactiveHumanWait: true,
+            permissionHandler: async () => { await wait(human); return { kind: "approved" }; },
+          }));
+        await vi.advanceTimersByTimeAsync(120_000);
+        return stage;
+      };
+      expect(await run(600, 30_000, 300)).toMatchObject({ status: "passed" });
+      const late = await run(600, 0, 600);
+      expect(late.error).toContain("Tempo limite de 1000 ms");
+      expect(disconnect).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
