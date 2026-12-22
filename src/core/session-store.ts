@@ -1041,6 +1041,8 @@ export class SessionRecorder {
   }
 
   private async writeCheckpoints(): Promise<void> {
+    // Eventos emitidos em sequência descrevem uma só mudança e vão na mesma gravação.
+    await Promise.resolve();
     // Coalesce events received during disk I/O instead of retaining one full copy per event.
     let retried = false;
     while (this.dirty) {

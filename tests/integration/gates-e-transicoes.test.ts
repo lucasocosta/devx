@@ -1003,3 +1003,37 @@ it("a sessão já tem os artefatos recebidos quando a primeira etapa começa", a
   await engine.run({ workingDirectory, task: "t", workflowId: "p", initialArtifacts: { itens: { content: "RECEBIDO" } }, approvalHandler: answers() });
   expect(content).toBe("RECEBIDO");
 });
+
+it("qualquer gravação da sessão tem o parecer pendente uma única vez, até a etapa que o atende concluir", async () => {
+  const body = (output: string) => stage("z", "max_attempts = 5") +
+    stage("a", `max_attempts = 5\non_fail = "z"\n[[stages.outputs]]\nkey = "ak"\nmode = "capture"\n${output}`) +
+    stage("b", `${gate}\non_reject = "a"`);
+  const { engine, runtime, scripts, sessionStore, workingDirectory } = await setup({
+    filho: body(""), raiz: body('path = "a.md"'), pai: `[dependencies]\nfilho = "../filho"\n[[stages]]\nid = "externo"\ntitle = "externo"\nkind = "workflow"\nworkflow = "filho"\n`,
+  });
+  const save = sessionStore!.save.bind(sessionStore);
+  for (const workflowId of ["raiz", "pai"]) {
+    // Uma queda deixa em disco a última gravação feita.
+    const saved: SessionRecord[] = [];
+    sessionStore!.save = async record => { saved.push(structuredClone(record)); };
+    let runs = 0;
+    scripts.a = () => ++runs === 2 ? { status: "failed", output: "", error: "rede" } : { output: "ok" };
+    const state = await engine.run({ workingDirectory, task: "t", workflowId, approvalHandler: answers({ action: "revise", feedback: "PARECER" }) });
+    expect(state.status).toBe("completed");
+    sessionStore!.save = save;
+    let checked = 0;
+    for (const [idx, session] of saved.entries()) {
+      if (!session.stages.some(item => !["completed", "skipped"].includes(item.status))) continue;
+      const rejected = session.stageRuns.findIndex(run => run.gateAction === "revise");
+      const pending = rejected >= 0 && !session.stageRuns.slice(rejected).some(run => run.stageId === "a" && run.status === "completed");
+      await save(session);
+      runtime.calls.length = 0;
+      const plan = await buildResumePlan((await sessionStore!.get(session.runId))!);
+      expect((await engine.run({ ...plan, approvalHandler: answers() })).status).toBe("completed");
+      const received = runtime.calls.filter(call => call.stageId === "a").map(call => call.prompt.split("PARECER").length - 1);
+      expect(received, `${workflowId}, gravação ${idx} de ${saved.length}`).toEqual(pending ? [1] : received.map(() => 0));
+      if (pending) checked += 1;
+    }
+    expect(checked).toBeGreaterThan(3);
+  }
+});

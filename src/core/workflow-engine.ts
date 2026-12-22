@@ -1517,6 +1517,7 @@ export class WorkflowEngine {
       reviews = next;
       frame.onReviews(isRoot ? next.filter(review => review !== jump) : next);
     };
+    // Chamada junto do evento que conclui a etapa: se o processo cair antes dele, ela será refeita com o parecer.
     const settleReview = (stageId: string) => {
       reviewFeedback.delete(stageId);
       if (reviews.some(review => review.path[0]!.stage === stageId)) {
@@ -4755,9 +4756,9 @@ export class WorkflowEngine {
                   `A etapa "${stage.id}" possui aprovação obrigatória (gate_allow_skip = false) e não pode ser pulada.`;
               } else {
                 if (stage.kind === "workflow") clearStageCheckpoints(stage.id);
-                settleReview(stage.id);
                 await discardDrafts();
                 await commitStageCheckpoint();
+                settleReview(stage.id);
                 stageStatuses[stage.id] = "skipped";
                 const skippedResult: StageExecutionResult = {
                   ...stageResult,
@@ -4990,7 +4991,6 @@ export class WorkflowEngine {
 
         // Publish approved/completed artifacts into frame state (promoting staged workflow exports on approval)
         await publishedFiles.approve();
-        settleReview(stage.id);
         for (const key of keysToClearOnPublish) {
           delete artifacts[key];
           delete artifactRecords[key];
@@ -5048,6 +5048,7 @@ export class WorkflowEngine {
         if (resolvedVerdict && resolvedVerdictTarget) {
           if (resolvedVerdictTarget === "fail") {
             const failMsg = `A etapa "${stage.id}" encerrou com veredito "${resolvedVerdict}" (${stageVerdictField}: ${resolvedVerdict} -> fail).`;
+            settleReview(stage.id);
             stageStatuses[stage.id] = "failed";
             stageResult.status = "failed";
             stageResult.error = failMsg;
@@ -5066,6 +5067,7 @@ export class WorkflowEngine {
           if (resolvedVerdictTarget === "complete") {
             await commitStageCheckpoint();
             saveCleanSession();
+            settleReview(stage.id);
             stageStatuses[stage.id] = "completed";
             stageResults.push(stageResult);
             this.emit({
@@ -5097,6 +5099,7 @@ export class WorkflowEngine {
             if (reason || targetIdx === undefined) {
               reason ??= `Destino de veredito desconhecido "${resolvedVerdictTarget}".`;
               if (targetIdx !== undefined && targetIdx !== cursor) await commitStageCheckpoint();
+              settleReview(stage.id);
               if (targetIdx !== undefined && targetIdx <= cursor) requireReview(resolvedVerdictTarget, feedback);
               const limitMsg = `${reason} Veredito "${resolvedVerdict}" de "${stage.id}" para "${resolvedVerdictTarget}".`;
               stageStatuses[stage.id] = "failed";
@@ -5119,6 +5122,7 @@ export class WorkflowEngine {
 
             await commitStageCheckpoint();
             saveCleanSession();
+            settleReview(stage.id);
             stageStatuses[stage.id] = "completed";
             const invalidated: string[] = [];
             if (targetIdx <= cursor) {
@@ -5154,6 +5158,7 @@ export class WorkflowEngine {
         // Stage passed & approved (or no gate / verdict "next" or "gate")
         await commitStageCheckpoint();
         saveCleanSession();
+        settleReview(stage.id);
         stageStatuses[stage.id] = "completed";
         stageResults.push(stageResult);
         this.emit({
