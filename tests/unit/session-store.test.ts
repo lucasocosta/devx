@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, symlink, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, stat, symlink, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -636,4 +636,50 @@ it("preserva identificadores e caminhos que lembram uma chave, sem deixar de red
     artifactRecords: { spec: { ...record.artifactRecords.spec, content: "[REDACTED]" } },
     userInputs: [{ stageId: id, answer: "[REDACTED]", fields: { workingDirectory: "[REDACTED]", branch: "[REDACTED]", path: "[REDACTED]" } }],
   });
+});
+
+it("mantém o índice válido com registros ilegíveis, tenta de novo se mudarem e só os exclui a pedido", async () => {
+  const store = new SessionStore({ homeDir: tmpHome });
+  for (const runId of ["run-ok", "run-ruim", "run-parcial"]) await store.save(makeSyntheticSession({ runId }));
+  const file = (runId: string, ext = "jsonl") => path.join(store.sessionsDir, `${runId}.${ext}`);
+  const good = await readFile(file("run-ruim"), "utf8");
+  await writeFile(file("run-ruim"), "{");
+  await writeFile(file("run-parcial"), good.slice(0, good.length / 2));
+  await writeFile(file("run-legado", "json"), "{");
+  await rm(path.join(store.sessionsDir, "index.jsonl"));
+
+  const ids = async (s = store) => (await s.list({ all: true })).map((item) => item.runId);
+  expect(await ids()).toEqual(["run-ok"]);
+  expect(await store.listUnreadable()).toEqual(["run-legado", "run-parcial", "run-ruim"]);
+  // Um índice válido é usado como está, sem nova publicação.
+  expect(await store.inspectIndex(projectA)).toBe(1);
+  const index = await stat(path.join(store.sessionsDir, "index.jsonl"));
+  await ids();
+  expect((await stat(path.join(store.sessionsDir, "index.jsonl"))).ino).toBe(index.ino);
+
+  // Salvar e limpar outras sessões não toca nos ilegíveis.
+  await store.save(makeSyntheticSession({ runId: "run-novo" }));
+  expect((await store.prune({ all: true })).removed.map((s) => s.runId).sort()).toEqual(["run-novo", "run-ok"]);
+  expect(await store.listUnreadable()).toEqual(["run-legado", "run-parcial", "run-ruim"]);
+
+  // Restaurado por fora, o registro volta ao histórico.
+  await writeFile(file("run-ruim"), good);
+  expect(await ids()).toEqual(["run-ruim"]);
+  // Uma nova gravação substitui o registro ilegível.
+  await store.save(makeSyntheticSession({ runId: "run-parcial" }));
+  expect((await ids()).sort()).toEqual(["run-parcial", "run-ruim"]);
+
+  expect(await store.delete("lega")).toEqual({ runId: "run-legado" });
+  expect(await store.listUnreadable()).toEqual([]);
+  expect(await readdir(store.sessionsDir)).toEqual(["index.jsonl", "run-parcial.jsonl", "run-ruim.jsonl"]);
+});
+
+it("não esconde um registro que outra versão do devx recusou", async () => {
+  const store = new SessionStore({ homeDir: tmpHome });
+  await store.save(makeSyntheticSession({ runId: "run-a1" }));
+  const file = path.join(store.sessionsDir, "run-a1.jsonl");
+  const info = await stat(file);
+  await writeFile(path.join(store.sessionsDir, "index.jsonl"), encodeJsonl({ version: 1, sessions: [],
+    unreadable: [{ runId: "run-a1", signature: `0.0.1/${info.ino}:${info.size}:${info.ctimeMs}/-` }] }, INDEX_LAYOUT));
+  expect((await store.list({ all: true })).map((s) => s.runId)).toEqual(["run-a1"]);
 });

@@ -1,6 +1,7 @@
 import { redactSecrets, redactSecretsInPayload, type KeepFields } from "./redact.js";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
+import { createRequire } from "node:module";
 import { constants, lstat, mkdir, open, readdir, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -262,9 +263,24 @@ export interface SessionSummary {
   error?: string;
 }
 
+const DEVX_VERSION: string = createRequire(import.meta.url)("../../package.json").version;
+
+/** Registro que não pôde ser lido. A assinatura do arquivo indica quando tentar de novo. */
+interface UnreadableRecord {
+  runId: string;
+  /** Vazia se a falha foi de E/S e pode ser passageira: nesse caso o índice não vale como cache. */
+  signature: string;
+}
+
+interface SessionIndex {
+  sessions: SessionSummary[];
+  unreadable: UnreadableRecord[];
+}
+
 interface SessionIndexFile {
   version: typeof SESSION_RECORD_VERSION;
   sessions: SessionSummary[];
+  unreadable?: UnreadableRecord[];
 }
 
 /** Uma linha por etapa, passo, evento, artefato e decisão. O cabeçalho guarda os demais campos. */
@@ -1837,9 +1853,10 @@ export class SessionStore {
     }
   }
 
-  private async writeIndex(sessions: SessionSummary[]): Promise<void> {
+  private async writeIndex({ sessions, unreadable }: SessionIndex): Promise<void> {
     const index: SessionIndexFile = redactSecretsInPayload(
-      { version: SESSION_RECORD_VERSION, sessions }, { sessions: { "*": SUMMARY_STRUCTURE } });
+      { version: SESSION_RECORD_VERSION, sessions, ...(unreadable.length ? { unreadable } : {}) },
+      { sessions: { "*": SUMMARY_STRUCTURE }, unreadable: { "*": { runId: true } } });
     await this.atomicWrite(this.indexPath, encodeJsonl(index, INDEX_JSONL));
     await rm(path.join(this.sessionsDir, ".index-dirty"), { force: true });
     await rm(path.join(this.sessionsDir, "index.json"), { force: true });
@@ -1916,7 +1933,19 @@ export class SessionStore {
     return { all, legacy, dirty };
   }
 
-  private async cachedIndex(): Promise<SessionSummary[] | undefined> {
+  /**
+   * Muda se um dos arquivos da sessão for alterado, trocado ou tiver as permissões ajustadas. A versão
+   * entra porque outra pode aceitar um registro que esta recusa.
+   */
+  private async fileSignature(runId: string): Promise<string> {
+    const parts = await Promise.all((["jsonl", "json"] as const).map(async (ext) => {
+      const stat = await lstat(this.sessionFilePath(runId, ext)).catch(() => undefined);
+      return stat ? `${stat.ino}:${stat.size}:${stat.ctimeMs}` : "-";
+    }));
+    return [DEVX_VERSION, ...parts].join("/");
+  }
+
+  private async cachedIndex(): Promise<SessionIndex | undefined> {
     try {
       const parsed = decodeJsonl(await this.readHistoryFile(this.indexPath), INDEX_JSONL) as SessionIndexFile;
       if (parsed.version !== SESSION_RECORD_VERSION || !Array.isArray(parsed.sessions)) return;
@@ -1928,9 +1957,16 @@ export class SessionStore {
       // A crash between the record rename/removal and index publication leaves stale membership.
       // A legacy record is either pending conversion or newer than its converted copy.
       const disk = await this.sessionIdsOnDisk();
-      if (disk.dirty || disk.legacy.length || disk.all.size !== ids.size) return;
-      for (const id of disk.all) if (!ids.has(id)) return;
-      return parsed.sessions;
+      if (disk.dirty) return;
+      const unreadable = parsed.unreadable ?? [];
+      const skipped = new Set<string>();
+      for (const { runId, signature } of unreadable) {
+        if (ids.has(runId) || !signature || await this.fileSignature(runId) !== signature) return;
+        skipped.add(runId);
+      }
+      if (disk.legacy.some((id) => !skipped.has(id)) || disk.all.size !== ids.size + skipped.size) return;
+      for (const id of disk.all) if (!ids.has(id) && !skipped.has(id)) return;
+      return { sessions: parsed.sessions, unreadable };
     } catch {
       // Missing, unreadable or malformed cache. Individual records are authoritative.
     }
@@ -2008,29 +2044,47 @@ export class SessionStore {
     const index = await this.cachedIndex();
     if (!index) throw new Error("Índice de sessões ausente, inválido ou desatualizado.");
     const target = normalizeWorkingDirectory(workingDirectory);
-    return index.filter(item => normalizeWorkingDirectory(item.workingDirectory) === target).length;
+    return index.sessions.filter(item => normalizeWorkingDirectory(item.workingDirectory) === target).length;
+  }
+
+  /** IDs dos registros que não podem ser lidos. Não altera arquivos. */
+  async listUnreadable(): Promise<string[]> {
+    await this.writeQueue.catch(() => {});
+    const { unreadable } = await this.cachedIndex() ?? await this.rebuildIndexFromDiskUnsafe();
+    return unreadable.map((item) => item.runId).sort();
   }
 
   /** Exige a trava de gravação: também converte registros legados. */
-  private async readIndexUnsafe(): Promise<SessionSummary[]> {
+  private async readIndexUnsafe(): Promise<SessionIndex> {
     const cached = await this.cachedIndex();
     if (cached) return cached;
     await this.migrateLegacyUnsafe();
     return this.rebuildIndexFromDiskUnsafe();
   }
 
-  private async rebuildIndexFromDiskUnsafe(): Promise<SessionSummary[]> {
-    const summaries: SessionSummary[] = [];
-    for (const id of (await this.sessionIdsOnDisk()).all) {
+  private async rebuildIndexFromDiskUnsafe(): Promise<SessionIndex> {
+    const sessions: SessionSummary[] = [];
+    const unreadable: UnreadableRecord[] = [];
+    for (const runId of (await this.sessionIdsOnDisk()).all) {
+      // Antes da leitura: se o arquivo mudar durante ela, a assinatura fica desatualizada.
+      let signature = await this.fileSignature(runId);
       try {
-        const found = await this.readRecord(id);
-        if (found) summaries.push(summarizeSessionRecord(found.record));
-      } catch {
-        // Skip unreadable or partial files
+        const found = await this.readRecord(runId);
+        const summary = found && summarizeSessionRecord(found.record);
+        if (summarySchema.safeParse(summary).success) {
+          sessions.push(summary!);
+          continue;
+        }
+      } catch (error) {
+        const { code } = error as NodeJS.ErrnoException;
+        const denied = code === "EACCES" && process.platform !== "win32";
+        if (code && !denied) signature = "";
       }
+      // Arquivos parciais ou inválidos ficam onde estão, para exame ou exclusão explícita.
+      unreadable.push({ runId, signature });
     }
-    summaries.sort((a, b) => parseTimestampMs(b.startedAt) - parseTimestampMs(a.startedAt));
-    return summaries;
+    sessions.sort((a, b) => parseTimestampMs(b.startedAt) - parseTimestampMs(a.startedAt));
+    return { sessions, unreadable };
   }
 
   createRecorder(meta: {
@@ -2046,29 +2100,29 @@ export class SessionStore {
     record = redactSecretsInPayload(record, RECORD_STRUCTURE);
     const summary = summarizeSessionRecord(record);
     await this.enqueue(async () => {
-      const current = await this.readIndexUnsafe();
+      const { sessions, unreadable } = await this.readIndexUnsafe();
       // Updating an existing run leaves membership unchanged if publication is interrupted.
-      if (current.some((s) => s.runId === record.runId)) {
+      if ([...sessions, ...unreadable].some((s) => s.runId === record.runId)) {
         await this.atomicWrite(path.join(this.sessionsDir, ".index-dirty"), record.runId);
       }
       await this.atomicWrite(this.sessionFilePath(record.runId), encodeJsonl(record, SESSION_JSONL));
       await rm(this.sessionFilePath(record.runId, "json"), { force: true });
-      const filtered = current.filter((item) => item.runId !== summary.runId);
+      const filtered = sessions.filter((item) => item.runId !== summary.runId);
       filtered.unshift(summary);
       filtered.sort((a, b) => parseTimestampMs(b.startedAt) - parseTimestampMs(a.startedAt));
-      await this.writeIndex(filtered);
+      await this.writeIndex({ sessions: filtered, unreadable: unreadable.filter((item) => item.runId !== summary.runId) });
     });
   }
 
   async list(options: ListSessionsOptions = {}): Promise<SessionSummary[]> {
     await this.writeQueue.catch(() => {});
-    let allSessions = await this.cachedIndex();
-    if (!allSessions) {
+    let index = await this.cachedIndex();
+    if (!index) {
       // Recheck under the writer lock to avoid publishing over a newer checkpoint.
-      allSessions = await this.enqueue(async () => {
-        const sessions = await this.readIndexUnsafe();
-        await this.writeIndex(sessions);
-        return sessions;
+      index = await this.enqueue(async () => {
+        const current = await this.readIndexUnsafe();
+        await this.writeIndex(current);
+        return current;
       }).catch(() => this.rebuildIndexFromDiskUnsafe());
     }
     const targetDir =
@@ -2080,7 +2134,7 @@ export class SessionStore {
         ? Date.now() - options.days * 24 * 60 * 60 * 1000
         : undefined;
 
-    let result = allSessions.filter((s) => {
+    let result = index.sessions.filter((s) => {
       if (targetDir && normalizeWorkingDirectory(s.workingDirectory) !== targetDir) return false;
       if (options.status && s.status !== options.status) return false;
       if (options.workflowId && s.workflowId !== options.workflowId) return false;
@@ -2243,10 +2297,12 @@ export class SessionStore {
     };
   }
 
-  async delete(runIdOrPrefix: string): Promise<SessionSummary> {
+  /** De um registro ilegível só se conhece o ID. */
+  async delete(runIdOrPrefix: string): Promise<Pick<SessionSummary, "runId"> & Partial<SessionSummary>> {
     if (!runIdOrPrefix.trim()) throw new Error("Informe um ID de sessão.");
     return this.enqueue(async () => {
-      const current = await this.readIndexUnsafe();
+      const { sessions, unreadable } = await this.readIndexUnsafe();
+      const current = [...sessions, ...unreadable.map(({ runId }) => ({ runId }))];
       const lower = runIdOrPrefix.trim().toLowerCase();
       const exact = current.find((s) => s.runId === runIdOrPrefix.trim());
       let target = exact;
@@ -2271,8 +2327,8 @@ export class SessionStore {
       }
 
       await this.removeSessionFiles(target.runId);
-      const next = current.filter((s) => s.runId !== target.runId);
-      await this.writeIndex(next);
+      const others = (item: { runId: string }) => item.runId !== target.runId;
+      await this.writeIndex({ sessions: sessions.filter(others), unreadable: unreadable.filter(others) });
       return target;
     });
   }
@@ -2282,7 +2338,7 @@ export class SessionStore {
     remaining: number;
   }> {
     return this.enqueue(async () => {
-      const current = await this.readIndexUnsafe();
+      const { sessions: current, unreadable } = await this.readIndexUnsafe();
       const targetDir =
         !options.all && options.workingDirectory
           ? normalizeWorkingDirectory(options.workingDirectory)
@@ -2320,7 +2376,7 @@ export class SessionStore {
         }
       }
 
-      await this.writeIndex(kept);
+      await this.writeIndex({ sessions: kept, unreadable });
 
       return { removed, remaining: kept.length };
     });

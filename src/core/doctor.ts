@@ -842,9 +842,18 @@ export async function runDoctor(deps: RunDoctorDependencies): Promise<DoctorRepo
   if (deps.sessionStore) {
     try {
       const legacy = await deps.sessionStore.migrateLegacy({ dryRun: true });
-      if (legacy.failed.length) throw new Error("Registros legados inválidos.");
-      const sessions = legacy.migrated.length ? 0 : await deps.sessionStore.inspectIndex(cwd);
-      checks.push({
+      const unreadable = await deps.sessionStore.listUnreadable();
+      if (legacy.failed.length && !unreadable.length) throw new Error("Registros legados inválidos.");
+      const sessions = legacy.migrated.length || unreadable.length ? 0 : await deps.sessionStore.inspectIndex(cwd);
+      checks.push(unreadable.length ? {
+        category: "sessions",
+        id: "sessions.store",
+        label: "Histórico de sessões",
+        status: "warn",
+        message: `${unreadable.length} registro(s) de sessão não podem ser lidos e ficam fora do histórico. Nenhum foi excluído.`,
+        details: unreadable,
+        hint: `Verifique os arquivos em ${deps.sessionStore.sessionsDir} ou exclua com \`devx history delete <id>\`.`,
+      } : {
         category: "sessions",
         id: "sessions.store",
         label: "Histórico de sessões",
