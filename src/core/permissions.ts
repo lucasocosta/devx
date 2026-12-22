@@ -1,4 +1,4 @@
-import { lstatSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type {
@@ -214,15 +214,38 @@ export function permissionDecisionLabel(decision: PermissionDecisionOutcome): st
   }
 }
 
+/** Raiz real do projeto. A raiz pode ser um link; os links abaixo dela continuam recusados. */
+function realRoot(workingDirectory: string): string {
+  const root = path.resolve(workingDirectory);
+  try {
+    return realpathSync.native(root);
+  } catch {
+    return root;
+  }
+}
+
+function relativeInside(root: string, target: string): string | undefined {
+  const rel = path.relative(root, target);
+  return rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel) ? undefined : rel;
+}
+
+/** Caminho absoluto em que a raiz informada e a raiz real têm a mesma grafia. */
+function canonicalPath(candidate: string, workingDirectory: string): string {
+  const root = path.resolve(workingDirectory);
+  const absolute = path.resolve(root, candidate);
+  const rel = relativeInside(root, absolute);
+  return rel === undefined ? absolute : path.join(realRoot(root), rel);
+}
+
 /**
  * Checks whether `candidatePath` resolves inside `workingDirectory` (or equals it).
  */
 export function isPathWithinWorkspace(candidatePath: string, workingDirectory: string): boolean {
   if (!candidatePath?.trim() || candidatePath.includes("\0") ||
       candidatePath.split(/[\\/]/).includes("..")) return false;
-  const root = path.resolve(workingDirectory);
-  const rel = path.relative(root, path.resolve(root, candidatePath));
-  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
+  const root = realRoot(workingDirectory);
+  const rel = relativeInside(root, canonicalPath(candidatePath, workingDirectory));
+  if (rel === undefined) return false;
   // Reject even dangling symlinks and fail closed on inaccessible ancestors.
   let current = root;
   try {
@@ -241,11 +264,8 @@ function normalizeMatchPath(value: string, workingDirectory: string): string {
   const trimmed = value?.trim();
   if (!trimmed) return "";
   if (path.isAbsolute(trimmed)) {
-    const rel = path.relative(path.resolve(workingDirectory), path.resolve(trimmed));
-    if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
-      return rel.split(path.sep).join("/") || ".";
-    }
-    return path.resolve(trimmed).split(path.sep).join("/");
+    const rel = relativeInside(realRoot(workingDirectory), canonicalPath(trimmed, workingDirectory));
+    return (rel === undefined ? path.resolve(trimmed) : rel || ".").split(path.sep).join("/");
   }
   return trimmed.replace(/^\.\//, "").split(path.sep).join("/");
 }
@@ -848,7 +868,8 @@ export function createSdkPermissionHandler(options: {
     ] : [];
     const evaluated = await evaluatePermissionRequest({
       protectedWrite: options.readOnlyFiles?.some(file => paths.some(candidate =>
-        candidate && path.relative(file, path.resolve(options.policy.workingDirectory, candidate)) === "")),
+        candidate && path.relative(canonicalPath(file, options.policy.workingDirectory),
+          canonicalPath(candidate, options.policy.workingDirectory)) === "")),
       redact: options.redact,
       policy: options.policy,
       memory: options.memory,

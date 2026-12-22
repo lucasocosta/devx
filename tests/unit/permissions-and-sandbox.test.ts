@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -9,12 +9,14 @@ import {
   createSdkPermissionHandler,
   evaluatePermissionRequest,
   loadDevxConfig,
+  LocalSandbox,
   PermissionSessionMemory,
   resolvePermissionPolicy,
   resolveSandboxConfig,
   serializeDevxConfigToml,
   type AgentDefinition,
   type HarnessEvent,
+  type PermissionPromptRequest,
   type StageRunRequest,
 } from "../../src/index.js";
 import { parseCliArgs } from "../../src/cli.js";
@@ -653,4 +655,57 @@ it("distingue aprovação avulsa da obrigatória na ativação e filtra segredos
   expect(prompts[1]).toMatchObject({ managedApprovalRequired: true });
   expect(records[0]).toMatchObject({ reason: "piloto automático" });
   expect(JSON.stringify([prompts, records])).not.toContain("segredo123");
+});
+
+describe("escrita, raiz por link e exemplos documentados", () => {
+  const context = { workflowId: "w", stageId: "s", stageTitle: "S", agentId: "a", attempt: 1 };
+  const write = (fileName: string, fileEdits?: object[], extra: object = {}) => ({
+    kind: "write", fileName, resolvedPath: fileName, intention: "editar", diff: "",
+    canOfferSessionApproval: true, ...(fileEdits ? { fileEdits } : {}), ...extra,
+  }) as PermissionRequest;
+  const edit = (before?: string, after = before) => ({
+    ...(before ? { before: { path: before, content: "a" } } : {}),
+    ...(after ? { after: { path: after, content: "b" } } : {}),
+  });
+  const approved = { kind: "approved" };
+  const denied = { kind: "denied-no-approval-rule-and-could-not-request-from-user" };
+
+  it("compara pela raiz real quando o projeto é aberto por link, sem aceitar links internos", async () => {
+    const base = await realpath(await makeTempDir("devx-raiz-"));
+    const real = path.join(base, "real");
+    const link = path.join(base, "link");
+    await mkdir(path.join(real, "src"), { recursive: true });
+    await mkdir(path.join(base, "fora"));
+    await symlink(real, link, "junction");
+    await symlink(path.join(base, "fora"), path.join(real, "ponte"), "junction");
+    await symlink(path.join(real, "src"), path.join(real, "interno"), "junction");
+    const { workingDirectory } = await new LocalSandbox().prepare(link);
+
+    const readOnly = buildCopilotSessionOptions(makeStageRequest({
+      readOnlyStrict: true, permissionPolicy: { mode: "approve-all" },
+      sandbox: { kind: "local", workingDirectory },
+    })).permissions!.onRequest!;
+    const read = (file: string, resolvedPath?: string) =>
+      readOnly({ kind: "read", path: file, resolvedPath, intention: "" } as PermissionRequest, { sessionId: "s" });
+    expect(await read(path.join(link, "src", "a.ts"), path.join(real, "src", "a.ts"))).toEqual(approved);
+    expect(await read(path.join(real, "src", "a.ts"))).toEqual(approved);
+    expect(await read("src/a.ts", path.join(real, "src", "a.ts"))).toEqual(approved);
+    expect(await read(link, real)).toEqual(approved);
+    for (const [file, resolved] of [
+      [path.join(link, "ponte", "x"), path.join(base, "fora", "x")],
+      [path.join(real, "ponte", "x")], [path.join(link, "interno", "a.ts")],
+      [path.join(link, "src", "a.ts"), path.join(base, "fora", "a.ts")],
+      [path.join(base, "fora", "x")], [base], [`${real}-outro`],
+    ] as const) expect(await read(file, resolved)).toEqual({ kind: "reject" });
+
+    const handle = createSdkPermissionHandler({
+      policy: resolvePermissionPolicy({ mode: "rules", allow_write: ["src/**"] }, workingDirectory),
+      memory: new PermissionSessionMemory(), interactive: false, context,
+      readOnlyFiles: [path.join(link, "src", "protegido.md")],
+    });
+    const run = (request: PermissionRequest) => handle(request, { sessionId: "s" });
+    expect(await run(write(path.join(real, "src", "a.ts")))).toEqual(approved);
+    expect(await run(write(path.join(real, "README.md")))).toEqual(denied);
+    expect(await run(write(path.join(real, "src", "protegido.md")))).toEqual({ kind: "denied-by-rules", rules: [] });
+  });
 });
