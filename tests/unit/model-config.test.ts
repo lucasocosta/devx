@@ -14,6 +14,7 @@ import {
   saveUserDevxConfig,
   type StageRunRequest,
 } from "../../src/index.js";
+import { runCli } from "../../src/cli.js";
 
 describe("Model discovery, config persistence, and precedence", () => {
   it("carrega modelo e esforço exclusivamente de ~/.devx/config.toml, ignora chaves locais legadas sem erro e preserva [sandbox]/[permissions]/[budget]/[context]/[mcp_servers]", async () => {
@@ -489,5 +490,20 @@ ${ramo("herda")}${ramo("proprio", 'model = "do-ramo"')}`;
     expect(await modelos("")).toEqual({ unica: "do-config", herda: "do-config", proprio: "do-ramo" });
   } finally {
     await rm(homeDir, { recursive: true, force: true });
+  }
+});
+
+it("devx models mostra a lista mesmo se o SDK falhar ao encerrar", async () => {
+  const listar = vi.spyOn(CopilotSdkRuntime.prototype, "listModels").mockResolvedValue([{ id: "modelo-x", name: "Modelo X" }]);
+  const parar = vi.spyOn(CopilotSdkRuntime.prototype, "stop").mockRejectedValue(new Error("shutdown timed out"));
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  const erro = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    expect(await runCli(["models"])).toBe(0);
+    expect(parar).toHaveBeenCalled();
+    expect(log.mock.calls.flat().join("\n")).toContain("modelo-x");
+    expect(erro.mock.calls.flat().join("\n")).toContain("shutdown timed out");
+  } finally {
+    for (const spy of [listar, parar, log, erro]) spy.mockRestore();
   }
 });

@@ -190,4 +190,6 @@ Com `--worktree`, `GitWorktreeSandbox` cria uma branch e uma worktree em `~/.dev
 
 `SessionStore` mantém índice, etapas, métricas, decisões, entradas e ponto de retomada em `~/.devx/sessions/`. Antes de persistir, o devx mascara formatos claros de tokens GitHub, chaves de API, Bearer tokens, chaves privadas e senhas em URLs com `[REDACTED]`; a mesma proteção vale para cassettes. Essa redação é básica e conservadora: não altera hashes Git nem IDs comuns e não promete detectar todo segredo arbitrário. A sanitização não reescreve registros antigos nem remove dados do repositório Git, e a conversão para JSON Lines preserva todos os valores. A retomada e o replay usam os valores mascarados. Quando várias opções de um formulário contêm credenciais, o cassette pode usar máscaras numeradas para distingui-las.
 
+Uma falha ao encerrar o runtime ou ao gravar o cassette de `--record` gera o aviso `runtime_stop_failed` e não muda o resultado da execução. Se a execução já tinha falhado, o erro original é mantido. O cassette é gravado mesmo quando o encerramento do SDK falha.
+
 O [contrato da v1.0.0](../CHANGELOG.md) estabiliza a CLI e os formatos documentados. `--sandbox`, `--track-changes` e `rewind` são experimentais por dependerem do Copilot SDK/CLI. O histórico de conversas externo e a disponibilidade dos modelos continuam sujeitos ao serviço.

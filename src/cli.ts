@@ -11,6 +11,7 @@ import {
   formatUsageDetails,
   getArrayEnumOptions,
   getFieldEnumOptions,
+  redactSecrets,
   resolveRunAttachments,
   validateElicitationResponse,
   AgentIdSchema,
@@ -451,6 +452,15 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
   result.command = "run";
   result.task = positionals.join(" ").trim();
   return result;
+}
+
+// Uma falha no encerramento não invalida o que o comando já fez.
+async function stopRuntime(runtime: AgentRuntime): Promise<void> {
+  try {
+    await runtime.stop?.();
+  } catch (error) {
+    console.error(`Aviso: falha ao encerrar o runtime: ${redactSecrets(error instanceof Error ? error.message : String(error))}`);
+  }
 }
 
 function printHelp(): void {
@@ -1653,7 +1663,7 @@ export async function runCli(argv: string[]): Promise<number> {
       console.error(`Aviso: não foi possível consultar listModels() no Copilot SDK (${reason}).`);
       console.error("Exibindo lista de referência local:\n");
     } finally {
-      await runtime.stop?.();
+      await stopRuntime(runtime);
     }
 
     console.log(
@@ -1861,7 +1871,7 @@ export async function runCli(argv: string[]): Promise<number> {
         return { defaultModel: config.default_model, defaultReasoningEffort: config.default_reasoning_effort };
       },
       interactiveLoop: true,
-    }).finally(() => runtime.stop?.());
+    }).finally(() => stopRuntime(runtime));
     return state && state.status !== "completed" ? 1 : 0;
   }
 

@@ -420,9 +420,19 @@ export class RecordReplayRuntime implements AgentRuntime {
 
   async stop(): Promise<void> {
     if (this.mode === "record") {
-      await this.innerRuntime?.stop?.();
-      if (!this.loaded || !this.recordedInteractions.length) return;
-      this.loaded = false;
+      try {
+        await this.innerRuntime?.stop?.();
+      } finally {
+        // Uma falha ao encerrar o SDK não pode descartar a gravação.
+        await this.saveCassette();
+      }
+    }
+  }
+
+  private async saveCassette(): Promise<void> {
+    if (!this.loaded || !this.recordedInteractions.length) return;
+    this.loaded = false;
+    try {
       await mkdir(path.dirname(this.cassettePath), { recursive: true });
       const hasV3Features = this.recordedInteractions.some(
         (i) =>
@@ -444,6 +454,9 @@ export class RecordReplayRuntime implements AgentRuntime {
       } finally {
         await rm(temporary, { force: true });
       }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`Não foi possível gravar o cassette em ${this.cassettePath}: ${reason}`, { cause: error });
     }
   }
 }

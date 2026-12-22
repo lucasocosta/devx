@@ -1225,6 +1225,14 @@ export class WorkflowEngine {
         if (shared.runtimeStarted || (preparing && workflowTreeHasAgents(workflowEntry, workflow))) {
           await this.runtime.stop?.();
         }
+      } catch (error) {
+        // O encerramento não muda o resultado nem substitui o erro original da execução.
+        this.emit({
+          type: "runtime.warning",
+          timestamp: new Date().toISOString(),
+          code: "runtime_stop_failed",
+          message: shared.secrets.redact(redactSecrets(`Falha ao encerrar o runtime: ${describeError(error)}`)),
+        });
       } finally {
         await sandbox.dispose(sandboxCtx);
       }
@@ -5017,6 +5025,13 @@ async function waitForApproval(
   } finally {
     signal.removeEventListener("abort", abort);
   }
+}
+
+function describeError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (!(error instanceof AggregateError)) return message;
+  const causes = [...new Set(error.errors.map(describeError))].join("; ");
+  return causes ? `${message} ${causes}` : message;
 }
 
 function buildRunSummary(state: WorkflowRunState): string {

@@ -1,9 +1,14 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   MockAgentRuntime,
+  SessionStore,
   createHarness,
   renderPromptTemplate,
   type GateDecision,
+  type HarnessEvent,
   type HumanApprovalRequest,
 } from "../../src/index.js";
 
@@ -167,10 +172,46 @@ it("libera o sandbox mesmo com falhas ao iniciar e encerrar o runtime", async ()
   };
   const harness = createHarness({ workingDirectory: REPO_ROOT, runtime });
   const dispose = vi.spyOn(harness.sandbox, "dispose");
-  await expect(harness.engine.run({ task: "teste", workingDirectory: REPO_ROOT })).rejects.toThrow();
+  await expect(harness.engine.run({ task: "teste", workingDirectory: REPO_ROOT })).rejects.toThrow("início");
   expect(runtime.stop).toHaveBeenCalledOnce();
   expect(dispose).toHaveBeenCalledOnce();
   expect(runtime.executeStage).not.toHaveBeenCalled();
+});
+
+it("mantém a execução concluída e avisa quando o runtime falha ao encerrar", async () => {
+  const homeDir = await mkdtemp(path.join(os.tmpdir(), "devx-stop-"));
+  try {
+    const segredo = `ghp_${"a1B2".repeat(8)}`;
+    const runtime = Object.assign(new MockAgentRuntime(), {
+      stop: vi.fn(async () => { throw new AggregateError([new Error(`shutdown timed out ${segredo}`)], "Erro ao encerrar."); }),
+    });
+    const sessionStore = new SessionStore({ homeDir });
+    const { engine, sandbox } = createHarness({ workingDirectory: REPO_ROOT, homeDir, runtime, sessionStore });
+    const dispose = vi.spyOn(sandbox, "dispose");
+    const events: HarnessEvent[] = [];
+    engine.subscribe(event => events.push(event));
+    const run = (options = {}) => engine.run({
+      task: "teste", workingDirectory: REPO_ROOT, workflowId: "quick-fix", autoApprove: true, ...options });
+
+    const state = await run();
+    expect(state.status).toBe("completed");
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(events.at(-1)?.type).toBe("workflow.completed");
+    const aviso = events.find(event => event.type === "runtime.warning");
+    expect(aviso).toMatchObject({ code: "runtime_stop_failed", message: expect.stringContaining("shutdown timed out") });
+    expect(JSON.stringify(aviso)).not.toContain(segredo);
+    const record = await sessionStore.get(state.runId);
+    expect(record?.status).toBe("completed");
+    expect(record?.timeline).toContainEqual(expect.objectContaining({ label: "aviso", meta: "runtime_stop_failed" }));
+
+    // Uma execução que já falhou preserva o erro original.
+    vi.spyOn(runtime, "executeStage").mockRejectedValue(new Error("erro original"));
+    await expect(run()).rejects.toThrow("erro original");
+    expect(dispose).toHaveBeenCalledTimes(2);
+    expect((await sessionStore.list({ all: true }))[0]).toMatchObject({ status: "failed", error: "erro original" });
+  } finally {
+    await rm(homeDir, { recursive: true, force: true });
+  }
 });
 
 it("limita revisões, evita execuções simultâneas e descarta orientações pendentes ao terminar", async () => {

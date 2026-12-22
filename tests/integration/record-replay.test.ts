@@ -116,3 +116,35 @@ it("uma consulta de modelos não sobrescreve uma gravação preexistente", async
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it("grava o cassette e conclui a execução mesmo se o SDK falhar ao encerrar", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "devx-cassette-"));
+  try {
+    const cassettePath = path.join(dir, "gravacao.jsonl");
+    const innerRuntime = Object.assign(new MockAgentRuntime(), {
+      stop: async () => { throw new AggregateError([new Error("runtime.shutdown timed out")], "Erro ao encerrar."); },
+    });
+    const { engine } = createHarness({
+      workingDirectory: REPO_ROOT, homeDir: dir,
+      runtime: new RecordReplayRuntime({ mode: "record", cassettePath, innerRuntime }),
+    });
+    const avisos: string[] = [];
+    engine.subscribe(event => { if (event.type === "runtime.warning") avisos.push(event.message); });
+    const options = { task: "teste", workflowId: "quick-fix", workingDirectory: REPO_ROOT, autoApprove: true };
+    expect((await engine.run(options)).status).toBe("completed");
+    expect(avisos).toEqual([expect.stringContaining("runtime.shutdown timed out")]);
+    expect(parseCassette(await readFile(cassettePath, "utf8")).interactions).toHaveLength(3);
+
+    // O aviso também diz quando o próprio cassette não pôde ser gravado.
+    const bloqueado = createHarness({
+      workingDirectory: REPO_ROOT, homeDir: dir,
+      runtime: new RecordReplayRuntime({ mode: "record", cassettePath: path.join(cassettePath, "x.jsonl"), innerRuntime: new MockAgentRuntime() }),
+    }).engine;
+    avisos.length = 0;
+    bloqueado.subscribe(event => { if (event.type === "runtime.warning") avisos.push(event.message); });
+    expect((await bloqueado.run(options)).status).toBe("completed");
+    expect(avisos).toEqual([expect.stringContaining("Não foi possível gravar o cassette")]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
