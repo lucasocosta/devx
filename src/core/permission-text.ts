@@ -40,6 +40,8 @@ const PLAIN_URL = new RegExp(`^[a-z][a-z0-9+.-]*://[^\\s;|<>$\`(){}\\\\${NEWLINE
 
 /** Formatos conhecidos de credencial. */
 export const KNOWN_TOKEN = /\b(?:github_pat_|gh[pousr]_|sk-|AKIA|ASIA)[\w-]{16,}/g;
+/** Endereço sem "https://", em que o nome depois da barra pode ser um token. */
+export const HOST_PATH = /^(?:localhost|[\w-]+(?:\.[\w-]+)*\.[a-z]{2,})[\\/]/i;
 /** Pastas seguidas de um nome com forma de token, como "bin/ghp_...": um token não tem barras. */
 const RELATIVE_PATH = /^(?:[\w.+-]{1,64}\/)+(?:github_pat_|gh[pousr]_|sk-|AKIA|ASIA)[\w-]{16,}(?:[./][\w./-]*)?$/;
 /** A palavra depois do nome é o programa, como em "exec -a nome programa". */
@@ -52,7 +54,7 @@ export function looksLikeCredential(value: string): boolean {
   if (value.length < 8 || /\s/.test(value) || !/\d/.test(value) || !/[a-z]/i.test(value)) return false;
   if (/^[a-z][a-z_+-]*\d*(?:\.\d+)+$/i.test(value) || /^[.~]/.test(value)) return false;
   if (/\.(?:[cm]?[jt]s|py|sh|rb|pl|ps1|bat|cmd|exe|com)$/i.test(value)) return false;
-  if (RELATIVE_PATH.test(value) && !value.split("/").slice(0, -1).some(looksLikeCredential)) return false;
+  if (RELATIVE_PATH.test(value) && !HOST_PATH.test(value) && !value.split("/").slice(0, -1).some(looksLikeCredential)) return false;
   return !/[/\\]/.test(value) ||
     (value.length >= 20 && !/^(?:[/\\]|[a-z]:)/i.test(value) && /[a-z]/.test(value) && /[A-Z]/.test(value));
 }
@@ -223,7 +225,7 @@ function maskAfterNames(text: string, names: RegExp, use?: DataUse, isPath = fal
     if (command) {
       if (variable && !(quote && opens && /=/.test(separator))) continue;
       if (!quoted && !variable && /=\s+$/.test(separator)) continue;
-      if (launches && !quoted && /^\s+$/.test(separator) && RUNS_NEXT.test(text.slice(Math.max(0, wordStart - 40), wordStart))) continue;
+      if (launches && !quoted && !/^\w+=/.test(run) && /^\s+$/.test(separator) && RUNS_NEXT.test(text.slice(Math.max(0, wordStart - 40), wordStart))) continue;
       const attached = quoted || variable || !spaced;
       // Em "./token mkfs.ext4", o nome é o próprio programa e o valor pode ser outro comando.
       const invoked = !attached &&

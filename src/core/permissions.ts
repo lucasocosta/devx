@@ -20,7 +20,7 @@ import type {
   RuntimeSandboxConfig,
   SandboxMode,
 } from "./types.js";
-import { KNOWN_TOKEN, looksLikeCredential, maskParts, sanitizePermissionText } from "./permission-text.js";
+import { HOST_PATH, KNOWN_TOKEN, looksLikeCredential, maskParts, sanitizePermissionText } from "./permission-text.js";
 
 export { sanitizePermissionText };
 
@@ -376,20 +376,26 @@ const PROGRAM_ARG = /(?:helper|process|command|cmd|exec|executable|program|scrip
 const ACTIVE_ARG = /\$[({]|[<>]\(|&&|[`;|\r\n]/;
 /** Outro argumento lê variáveis: um campo com nome de segredo, como em env, pode guardar o comando que ele executa. */
 const READS_VARIABLE = new RegExp(
-  "\\$\\{?[!a-z_]|%\\w+%|![a-z_]\\w*!|\\b(?:printenv|getenvb?|environb?|process\\W{1,4}env|GetEnvironmentVariables?|(?:Deno|Bun)\\.env)\\b|" +
-  "\\benv\\b[^;]{0,80}=\\s*process\\b|\\bENV(?:\\[|\\.(?:to_|each|values|fetch|map|select|find|sort))|%ENV\\b|" +
+  "\\$\\{?[!a-z_]|%\\w+%|![a-z_]\\w*!|\\b(?:printenv|getenvb?|environb?|process\\s{0,4}[?.[]{1,3}[\\\\\"'`]{0,2}env|GetEnvironmentVariables?|(?:Deno|Bun)\\.env)\\b|" +
+  "\\benv\\b[^;]{0,80}=\\s*process\\b|" +
   "\\b(?:gci|get-childitem|get-item|gi|dir|ls)\\s{1,20}(?:-\\w+\\s{1,20}){0,4}[\"']?env:|\\b(?:compgen\\s+-[ve]|export\\s+-p|(?:declare|typeset)\\s+-[a-z]*[px])\\b", "i");
+/** ENV do Ruby e do Perl. Em minúsculas seria um nome comum, como em "env.values.yaml". */
+const READS_ENV_HASH = /\bENV(?:\[|\.(?:to_|each|values|fetch|map|select|find|sort))|%ENV\b/;
 /** Um comando que mostra o ambiente inteiro: "env" e "set" sem um programa ou uma opção do shell em seguida. */
-const DUMPS_ENV = "(?:^|[;|&({`\"'\\r\\n]|(?:^|\\s)(?:-[a-z]*c|/[ck])\\s|\\b(?:sudo|doas|exec|command|then|do|else|time|nohup)\\s)\\s{0,20}" +
+const DUMPS_ENV = "(?:^|[;|&({`\"'\\r\\n]|(?:^|\\s)(?:-[a-z]*c|/[ckCK])\\s|\\b(?:sudo|doas|exec|command|then|do|else|time|nohup)\\s)\\s{0,20}" +
   "(?:\\w+=[^\\s;|&]*\\s{1,20}){0,5}(?:[\\w.~-]*/){0,20}" +
   "(?:env(?:\\.exe)?(?:\\s{1,20}(?:-u\\s+\\w+|-[\\w-]+|\\w+=[^\\s;|&]*)){0,20}|set|export)\\s{0,20}";
 /** Em um campo executado, basta o comando; em outro, "set" pode ser só uma palavra e a saída precisa seguir para outro programa. */
 const DUMPS_ENV_COMMAND = new RegExp(`${DUMPS_ENV}(?:$|[;|&)}\`"'<>\\r\\n])`, "i");
 const DUMPS_ENV_TEXT = new RegExp(
-  `${DUMPS_ENV}(?:\\|\\s*(?:\\w*sh|e?grep|sed|awk|cut|tr|head|tail|sort|xargs|while|python[\\d.]*|perl|node|ruby|php)\\b|>\\s*[\\w./~])`, "i");
+  `${DUMPS_ENV}(?:\\|\\s*(?:\\w*sh|e?grep|sed|awk|cut|tr|head|tail|sort|xargs|while|python[\\d.]*|perl|node|ruby|php)\\b|>\\s*[\\w./~])`);
+/** Sozinhos, "set" e "export" só listam variáveis; costumam ser a operação de uma ferramenta. */
+const LONE_WORD = /^\s*(?:set|export)\s*$/i;
 const EXECUTED_ARG = /(?:command|cmd|exec|executable|program|script|code|shell|bash|run)$|^arg[sv]$/i;
 /** Endereços e cabeçalhos: uma barra ali não indica um arquivo local. */
 const REMOTE_ARG = /ur[il]s?$|endpoint|route|href|headers?$|query|params?$|cookie/i;
+/** Uma requisição HTTP em partes: o caminho é o de um endereço. */
+const REQUEST_ARG = /^(?:(?:http_?)?method|verb|host(?:name)?|base_?ur[il])$/i;
 const FILE_ARG = /(?:path|(?<!pro)file(?:name)?|dir(?:ectory)?|cwd|folder)s?$/i;
 const LAUNCHER = /^(?:\S*\/)?(?:sudo|doas|exec|env|nohup|time|(?:ba|z|da)?sh|node|python[\d.]*|perl|ruby|php|source|\.)$/i;
 const PROGRAM_NAME_ARG = /(?:command|cmd|exec|executable|program|binary)$/i;
@@ -409,7 +415,7 @@ function namesFile(text: string, offset: number, place: ArgPlace): boolean {
   if (/^(?:[~.]{0,2}[\\/](?![\\/])|[a-z]:[\\/]|\\\\\w)[^?#&=@,;|<>:]*$/i.test(before)) return true;
   if (place === "other" || !/^(?:[\w.+ -]{1,64}[\\/])*$/.test(before)) return false;
   const first = !text.slice(0, start).trim();
-  return place === "file" ? first : first || (before !== "" && !previous.startsWith("-")) || LAUNCHER.test(previous);
+  return place === "file" ? first : first || (before !== "" && !previous.startsWith("-") && !HOST_PATH.test(before)) || LAUNCHER.test(previous);
 }
 
 function maskKnownCredentials(text: string, place: ArgPlace): string {
@@ -432,7 +438,8 @@ function describeArgs(label: string, args: unknown, redact?: (value: string) => 
       (key === "value" && [name, label].some(item => typeof item === "string" && names.test(item)));
   };
   const readsText = (value: string, executed: boolean) =>
-    READS_VARIABLE.test(value) || (executed ? DUMPS_ENV_COMMAND : DUMPS_ENV_TEXT).test(value);
+    READS_VARIABLE.test(value) || READS_ENV_HASH.test(value) ||
+    (executed ? !LONE_WORD.test(value) && DUMPS_ENV_COMMAND.test(value) : DUMPS_ENV_TEXT.test(value));
   const reads = (value: unknown, executed: boolean): boolean => {
     if (typeof value === "string") return readsText(value, executed);
     if (typeof value !== "object" || value === null) return false;
@@ -447,7 +454,8 @@ function describeArgs(label: string, args: unknown, redact?: (value: string) => 
     return entries.some(([key, item]) =>
       reads(item, command && args && [command, args].some(([name]) => name === key) ? false : EXECUTED_ARG.test(key)));
   };
-  const placeOf = (outer: ArgPlace, key: string): ArgPlace => outer === "remote" || REMOTE_ARG.test(key) ? "remote"
+  const placeOf = (outer: ArgPlace, entry: object, key: string): ArgPlace => outer === "remote" || REMOTE_ARG.test(key) ||
+      (/path$/i.test(key) && Object.keys(entry).some(name => REQUEST_ARG.test(name))) ? "remote"
     : FILE_ARG.test(key) ? "file" : PROGRAM_NAME_ARG.test(key) ? "program" : "other";
   const readsVariable = reads(args, false);
   // Texto, e não um objeto: duas chaves que só diferem em espaços ficariam iguais e uma esconderia a outra.
@@ -468,7 +476,7 @@ function describeArgs(label: string, args: unknown, redact?: (value: string) => 
     return `{${Object.entries(value).filter(([, item]) => item !== undefined).map(([key, item]) => {
       const named = isNamed(SECRET_ARG, value, key);
       const program = readsVariable || ((secret || named) && isNamed(PROGRAM_ARG, value, key)) || (runs && !named);
-      return `${JSON.stringify(sanitizePermissionText(key, redact))}:${render(item, secret || named, program, placeOf(place, key))}`;
+      return `${JSON.stringify(sanitizePermissionText(key, redact))}:${render(item, secret || named, program, placeOf(place, value, key))}`;
     }).join()}}`;
   };
   const shown = render(args, false, readsVariable, "other");

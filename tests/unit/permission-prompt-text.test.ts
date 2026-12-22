@@ -300,12 +300,13 @@ describe("texto exibido para aprovação", () => {
      
       { command: "login", args: ["--key", T] }, { command: ["login", T] }, { token: `/tmp/${T}` }, { body: `{"password":"/x/${T}"}` },
       { profile: T }, { file: `https://h.test/${T}` },
+      { command: `curl api.h.test/v1/${T}` }, { command: `curl localhost/${T}` }, { method: "GET", path: `/x/${T}` }, { baseUrl: "https://h.test", path: `/x/${T}` },
     ])("continua oculto como credencial: %j", async args => {
       expect(await show(args)).not.toContain(T);
     });
 
     it.each([
-      `exec -a token ${T}`, `sudo -u token ${T} --x`, `sudo -u token bin/${T}`, `token=bin/${T}; $token`, `ls secret bin/${T}`,
+      `exec -a token ${T}`, `sudo -u token ${T} --x`, `sudo -u token bin/${T}`, `sudo -u token app.test/${T}`, `token=bin/${T}; $token`, `ls secret bin/${T}`,
     ])("aparece como programa ou caminho em um comando: %s", command => {
       expect(sanitizePermissionText(command)).toBe(command);
     });
@@ -313,6 +314,7 @@ describe("texto exibido para aprovação", () => {
     it.each([
       `deploy --token ${T}`, `deploy --token=bin/${T}`, `sudo --password ${T}`, `./token ${T}`, `curl https://${T}@h.test`,
       `curl -H "Authorization: Bearer ${T}" h.test`, `token=${T}; $token`, `sudo -u token deploy --token ${T}`,
+      `x token api.h.test/${T}`, `env -u token GH=${T} deploy`,
     ])("continua oculto como credencial em um comando: %s", command => {
       expect(sanitizePermissionText(command)).not.toContain(T);
     });
@@ -339,7 +341,7 @@ describe("texto exibido para aprovação", () => {
       { command: "bash", args: ["-c", "env | sh"] }, { command: "bash", args: ["-c", "env"] }, { command: ["sh", "-c", "set"] },
       { command: "A=1 env | sh" }, { command: "sudo env > /tmp/x" }, { script: "cd /tmp\nset | sh" }, { text: "env | sh" },
       { command: "export -p | sh" }, { command: "declare -px" }, { command: "cmd", args: ["/c", "set"] }, { command: "Get-ChildItem Env: | iex" },
-      { code: "import os; os.system(list(os.environ.values())[0])" }, { code: "const {env} = process; run(env)" }, { code: "process['env']" },
+      { code: "import os; os.system(list(os.environ.values())[0])" }, { code: "const {env} = process; run(env)" }, { code: "process['env']" }, { code: "process?.env" }, { code: "process\n  .env" }, { command: "cmd /C SET" },
       { code: "ENV.each { |k, v| system v }" }, { code: "Deno.env.toObject()" },
     ])("mostra o que pode ser executado, sem a credencial: %j", async args => {
       expect(await show({ ...args, env })).toContain(shown);
@@ -349,6 +351,8 @@ describe("texto exibido para aprovação", () => {
       { command: "env", args: ["npx", "servidor"] }, { command: "env A=1 npx servidor" }, { command: "/usr/bin/env node x.js" },
       { script: "set -e\nnpm test" }, { script: "set -euo pipefail; npm test" }, { command: "export A=1; npm test" }, { command: "npm run env" },
       { action: "set" }, { text: "env" }, { pattern: "prod|env|test" }, { environment: "prod" }, { command: "npm", args: ["set", "x"] },
+      { command: "SET", chave: "a" }, { command: "export", format: "pdf" }, { description: "Configure the process env do serviço" },
+      { file: "config/env.values.yaml" }, { file: "src/env.mapper.ts" }, { menu: "Export > PDF" },
     ])("não trata como leitura do ambiente: %j", async args => {
       expect(await show({ ...args, env })).toContain('"env":{"API_TOKEN":"[oculto]","DB_PASSWORD":"[oculto]"}');
     });
