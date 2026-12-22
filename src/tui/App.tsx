@@ -258,6 +258,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [pendingUserInput, setPendingUserInput] = useState<UserInputRequest | null>(null);
   const [pendingElicitation, setPendingElicitation] = useState<ElicitationRequest | null>(null);
   const [pendingPermission, setPendingPermission] = useState<PermissionPromptRequest | null>(null);
+  const [login, setLogin] = useState<{server:string; origin:string; confirm?:()=>void} | null>(null);
+  const loginRef = useRef(login);
+  loginRef.current = login;
   const [pendingShellAuth, setPendingShellAuth] = useState<ShellAuthRequest | null>(null);
   const [autopilotEnabled, setAutopilotEnabled] = useState<boolean>(
     () => runOptions.permissions?.mode === "approve-all",
@@ -1079,6 +1082,19 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
                   }
                 });
               },
+          mcpLoginHandler: async (server, origin, signal) => {
+            if (signal.aborted) return false;
+            return new Promise<boolean>((resolve) => {
+              signal.addEventListener("abort", () => {
+                setLogin(null);
+                resolve(false);
+              }, { once:true });
+              setLogin({server,origin,confirm:()=>{
+                setLogin({server,origin});
+                resolve(true);
+              }});
+            });
+          },
           shellAuthHandler: runOptions.autoApprove
             ? undefined
             : async (request, signal) => {
@@ -1361,6 +1377,11 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
 
   const handleGlobalInput = useCallback(
     (input: string, key: Key) => {
+      if(loginRef.current) {
+        if(key.escape || (key.ctrl && input==="c")) runController.current?.abort();
+        else if(key.return) loginRef.current.confirm?.();
+        return;
+      }
       if (pendingElicitationRef.current && key.ctrl && input === "c") {
         runController.current?.abort();
         return;
@@ -2639,6 +2660,14 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         paddingY: 1,
         ...(bounded && mouseEnabled ? { height: frameHeight(termRows), overflow: "hidden" as const } : {}),
       };
+
+  if(login) return (
+    <Box flexDirection="column" {...rootBoxProps}>
+      <Text bold>Autenticação MCP · {login.server}</Text>
+      <Text>{login.origin}</Text>
+      <Text>{login.confirm ? "[Enter] Abrir navegador" : "Conclua o login no navegador…"} · [Esc] Cancelar execução</Text>
+    </Box>
+  );
 
   if (pendingShellAuth) {
     return (

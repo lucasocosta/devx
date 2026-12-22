@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { type ReasoningEffort, type ElicitationRequest, type ElicitationResponse, type GateDecision, type HumanApprovalRequest, type PermissionPolicyMode, type PermissionPromptRequest, type PermissionPromptResponse, type SandboxMode, type ShellAuthRequest, type ShellAuthResponse, type TaskComplexity, type UserInputRequest, type UserInputResponse, type WorkflowRunState, type WorktreeFinalizeAction, type WorktreeFinalizeDecision, type WorktreeFinalizeRequest } from "./index.js";
 export interface ParsedCliArgs {
-    command: "tui" | "run" | "list" | "validate" | "doctor" | "models" | "workflow" | "history" | "resume" | "worktree" | "help";
+    command: "tui" | "run" | "list" | "validate" | "doctor" | "mcp" | "models" | "workflow" | "history" | "resume" | "worktree" | "help";
     subArgs?: string[];
     task?: string;
     resumeTarget?: string;

@@ -183,6 +183,7 @@ export interface WorkflowRunOptions {
   userInputHandler?: UserInputHandler;
   elicitationHandler?: ElicitationHandler;
   permissionHandler?: PermissionPromptHandler;
+  mcpLoginHandler?: import("../runtime/mcp-oauth.js").LoginPrompt;
   shellAuthHandler?: ShellAuthHandler;
   /** Anexos nativos (arquivo, diretório, seleção de linhas ou imagem) enviados às etapas agent. */
   attachments?: RunAttachment[];
@@ -3683,6 +3684,7 @@ export class WorkflowEngine {
                 onUserInputRequest,
                 onElicitationRequest,
                 ...(!stage.isolated && options.attachments?.length ? { attachments: await verifyAttachments(options.attachments, options.workingDirectory) } : {}),
+                onMcpLogin: options.mcpLoginHandler,
                 onShellAuthenticationRequest,
                 permissionHandler: sdkPermissionHandler,
                 permissionPolicy: options.permissions,

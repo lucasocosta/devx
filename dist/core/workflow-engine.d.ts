@@ -68,6 +68,7 @@ export interface WorkflowRunOptions {
     userInputHandler?: UserInputHandler;
     elicitationHandler?: ElicitationHandler;
     permissionHandler?: PermissionPromptHandler;
+    mcpLoginHandler?: import("../runtime/mcp-oauth.js").LoginPrompt;
     shellAuthHandler?: ShellAuthHandler;
     /** Anexos nativos (arquivo, diretório, seleção de linhas ou imagem) enviados às etapas agent. */
     attachments?: RunAttachment[];

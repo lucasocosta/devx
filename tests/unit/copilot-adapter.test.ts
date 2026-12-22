@@ -84,7 +84,7 @@ describe("Copilot SDK 2.0 runtime contract adapter", () => {
     expect(listed.map((d) => d.name).sort()).toEqual(["security-audit", "typescript-engineering"]);
   });
 
-  it("translates real Copilot SDK 2.0 session events into HarnessEvents via injected client double", async () => {
+  it.each([false, true])("translates Copilot SDK events with MCP credentials = %s", async (withMcp) => {
     const dirs = resolveDefaultDirectories(REPO_ROOT);
     const agentRegistry = new AgentRegistry(dirs.agentDirs);
     const skillRegistry = new SkillRegistry(dirs.skillDirs);
@@ -170,7 +170,14 @@ describe("Copilot SDK 2.0 runtime contract adapter", () => {
     });
 
     const emitted: HarnessEvent[] = [];
+    const oauth = await import("../../src/runtime/mcp-oauth.js");
+    const login = vi.spyOn(oauth, "authorize").mockResolvedValue("fake-mcp-token");
+    const mcpServers = {
+      jira: { type: "http" as const, url: "https://example.org/mcp", headers: {} },
+      manual: { type: "http" as const, url: "https://example.org/manual", headers: { Authorization: "Basic manual" } },
+    };
     const response = await runtime.executeStage({
+      mcpServers: withMcp ? mcpServers : undefined,
       workflowId: "feature",
       stageId: "plan",
       attempt: 1,
@@ -191,6 +198,14 @@ describe("Copilot SDK 2.0 runtime contract adapter", () => {
 
     await runtime.stop();
 
+    expect(login).toHaveBeenCalledTimes(withMcp ? 1 : 0);
+    login.mockRestore();
+    if (withMcp) {
+      const servers = capturedSessionOptions?.agents?.definitions?.[0]?.mcpServers;
+      expect(servers?.jira).toMatchObject({ headers: { Authorization: "Bearer fake-mcp-token" } });
+      expect(servers?.manual).toMatchObject({ headers: { Authorization: "Basic manual" } });
+      expect(JSON.stringify({ emitted, mcpServers, response })).not.toContain("fake-mcp-token");
+    }
     expect(capturedSessionOptions?.agents?.selected).toBe("planner");
     expect(capturedSessionOptions?.agents?.definitions?.[0]?.model).toBe("gpt-5.4");
     expect(response.status).toBe("passed");
@@ -200,8 +215,8 @@ describe("Copilot SDK 2.0 runtime contract adapter", () => {
       "skill.invoked",
       "tool.started",
       "tool.completed",
-      "agent.delta",
-      "agent.delta",
+      // Com segredos ativos só publicamos mensagens completas.
+      ...(withMcp ? [] : ["agent.delta", "agent.delta"]),
     ]);
     expect(emitted.find((e) => e.type === "tool.completed")).toMatchObject({ toolName: "glob" });
     expect(disconnectSpy).toHaveBeenCalledTimes(1);

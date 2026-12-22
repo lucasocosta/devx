@@ -832,11 +832,30 @@ export class CopilotSdkRuntime implements AgentRuntime {
     }));
   }
 
-  executeStage(request: StageRunRequest): Promise<StageRunResponse> {
-    return this.withClient((client) => this.runSession(client, request));
+  async executeStage(request: StageRunRequest): Promise<StageRunResponse> {
+    const tokens = new Map<string, { endpoint: string; token: string }>();
+    for (const [id, def] of Object.entries(request.readOnlyStrict ? {} : request.mcpServers ?? {})) {
+      if (def.type !== "http" || Object.keys(def.headers).length) continue;
+      const resolved = resolveMcpServerForSdk(id, def, { workingDirectory: request.sandbox.workingDirectory });
+      if (!("url" in resolved)) continue;
+      const url = new URL(resolved.url);
+      if (url.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) continue;
+      const { authorize } = await import("./mcp-oauth.js");
+      try {
+        const token = await authorize(id, url, { signal: request.signal, prompt: request.onMcpLogin });
+        if (token) tokens.set(id, { endpoint: resolved.url, token });
+      } catch (error) {
+        return {
+          status: "failed", output: "", invokedSkills: [],
+          userInputFailure: request.signal?.aborted ? "cancelled" : "failed",
+          error: error instanceof Error ? error.message : "Falha na autenticação MCP.",
+        };
+      }
+    }
+    return this.withClient((client) => this.runSession(client, request, tokens));
   }
 
-  private async runSession(client: CopilotClient, request: StageRunRequest): Promise<StageRunResponse> {
+  private async runSession(client: CopilotClient, request: StageRunRequest, tokens: Map<string, { endpoint: string; token: string }>): Promise<StageRunResponse> {
     request.signal?.throwIfAborted();
     const toolsController = new AbortController();
     const activeTimeoutMs = request.timeoutMs ?? this.options.stageTimeoutMs ?? stageTimeout();
@@ -1065,6 +1084,13 @@ export class CopilotSdkRuntime implements AgentRuntime {
       permissionHandler: this.options.permissionHandler,
     });
 
+    // Only the ephemeral SDK options receive credentials. Keep requests and cassettes clean.
+    for (const [id, { endpoint, token }] of tokens) {
+      const server = sessionOptions.agents?.definitions?.[0]?.mcpServers?.[id];
+      if (!server || !("url" in server) || server.url !== endpoint) throw new Error("Endpoint MCP divergente na sessão.");
+      secrets.add(token);
+      server.headers = { ...server.headers, Authorization: "Bearer " + token };
+    }
     const sandboxMode = request.sandboxConfig?.mode ?? "off";
     const isSandboxError = (err: unknown): boolean => {
       const msg = err instanceof Error ? err.message : String(err);

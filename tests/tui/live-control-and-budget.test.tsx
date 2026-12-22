@@ -174,3 +174,55 @@ prompt_template = "Execute {{task}}"
     }
   });
 });
+
+it.each(["Enter", "Esc"])("login MCP na TUI com piloto automático e %s", async (key) => {
+  const homeDir = await makeTempDir("devx-login-home-");
+  const workDir = await makeTempDir("devx-login-work-");
+  const pkgDir = path.join(homeDir, "login");
+  await mkdir(pkgDir);
+  await writeFile(path.join(pkgDir, "workflow.toml"), `
+id = "login"
+name = "Login"
+description = "Login MCP"
+[[stages]]
+id = "work"
+title = "Executar"
+agent = "developer"
+prompt_template = "Execute {{task}}"
+`);
+  const workflowStore = new WorkflowStore({ homeDir });
+  await workflowStore.add(pkgDir);
+  const done = new AbortController();
+  const answers: boolean[] = [];
+  const runtime = new MockAgentRuntime({
+    scripts: {
+      work: async (request) => {
+        const signal = AbortSignal.any([done.signal, request.signal!]);
+        const answer = await request.onMcpLogin!("atlassian", "https://auth.example.org", signal);
+        answers.push(answer);
+        if (answer && !signal.aborted) await new Promise(resolve => signal.addEventListener("abort", resolve));
+        return { output: "Feito" };
+      },
+    },
+  });
+  const { engine } = createHarness({ workingDirectory: workDir, homeDir, workflowStore, sessionStore: null, runtime });
+  const app = render(
+    <HarnessApp fullScreen engine={engine} runtimeName={runtime.name} sandboxKind="local"
+      runOptions={{ task: "Teste", workflowId: "login", workingDirectory: workDir, autoApprove: true,
+        permissions: { mode: "approve-all" } }}
+      onComplete={() => {}} />,
+  );
+  try {
+    const frame = await waitForFrame(app.lastFrame, f => f.includes("Abrir navegador"));
+    expect(frame).toContain("https://auth.example.org");
+    expect(answers).toEqual([]);
+    app.stdin.write(key === "Enter" ? "\r" : "\x1b");
+    if (key === "Enter") await waitForFrame(app.lastFrame, f => f.includes("Conclua o login"));
+    if (key === "Enter") done.abort();
+    await waitForFrame(app.lastFrame, f => !f.includes("Autenticação MCP") && answers.length > 0);
+    expect(answers).toEqual([key === "Enter"]);
+  } finally {
+    done.abort();
+    app.unmount();
+  }
+});

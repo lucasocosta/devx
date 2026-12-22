@@ -127,6 +127,9 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const [pendingUserInput, setPendingUserInput] = useState(null);
     const [pendingElicitation, setPendingElicitation] = useState(null);
     const [pendingPermission, setPendingPermission] = useState(null);
+    const [login, setLogin] = useState(null);
+    const loginRef = useRef(login);
+    loginRef.current = login;
     const [pendingShellAuth, setPendingShellAuth] = useState(null);
     const [autopilotEnabled, setAutopilotEnabled] = useState(() => runOptions.permissions?.mode === "approve-all");
     const [autopilotNote, setAutopilotNote] = useState(null);
@@ -822,6 +825,20 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                         }
                     });
                 },
+            mcpLoginHandler: async (server, origin, signal) => {
+                if (signal.aborted)
+                    return false;
+                return new Promise((resolve) => {
+                    signal.addEventListener("abort", () => {
+                        setLogin(null);
+                        resolve(false);
+                    }, { once: true });
+                    setLogin({ server, origin, confirm: () => {
+                            setLogin({ server, origin });
+                            resolve(true);
+                        } });
+                });
+            },
             shellAuthHandler: runOptions.autoApprove
                 ? undefined
                 : async (request, signal) => {
@@ -1090,6 +1107,13 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const resumeHistoricalSessionRef = useRef(resumeHistoricalSession);
     resumeHistoricalSessionRef.current = resumeHistoricalSession;
     const handleGlobalInput = useCallback((input, key) => {
+        if (loginRef.current) {
+            if (key.escape || (key.ctrl && input === "c"))
+                runController.current?.abort();
+            else if (key.return)
+                loginRef.current.confirm?.();
+            return;
+        }
         if (pendingElicitationRef.current && key.ctrl && input === "c") {
             runController.current?.abort();
             return;
@@ -2283,6 +2307,8 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             paddingY: 1,
             ...(bounded && mouseEnabled ? { height: frameHeight(termRows), overflow: "hidden" } : {}),
         };
+    if (login)
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsxs(Text, { bold: true, children: ["Autentica\u00E7\u00E3o MCP \u00B7 ", login.server] }), _jsx(Text, { children: login.origin }), _jsxs(Text, { children: [login.confirm ? "[Enter] Abrir navegador" : "Conclua o login no navegador…", " \u00B7 [Esc] Cancelar execu\u00E7\u00E3o"] })] }));
     if (pendingShellAuth) {
         return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: "Autentica\u00E7\u00E3o de shell solicitada pelo comando (resposta enviada apenas ao processo)" }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ShellAuthPrompt, { modalInput: modalInput, request: pendingShellAuth, onResolve: handleResolveShellAuth }, pendingShellAuth.id) })] }));
     }
