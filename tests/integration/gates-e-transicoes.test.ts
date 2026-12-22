@@ -1069,3 +1069,23 @@ it("uma retomada interrompida antes da primeira etapa mantém o ponto, o parecer
     expect(withParecer(runtime.calls)).toEqual(["a!", "b"]);
   }
 });
+
+it("o parecer interno chega à retomada mesmo se o workflow mudou desde a sessão anterior", async () => {
+  const child = stage("a", "max_attempts = 1") + stage("b", `${gate}\non_reject = "a"\n[[stages.outputs]]\nkey = "bk"\nmode = "capture"`);
+  const parent = (extra = "") => `[dependencies]\nfilho = "../filho"\n[[stages]]\nid = "externo"\ntitle = "externo"\nkind = "workflow"\nworkflow = "filho"\nmax_attempts = 1\n${extra}`;
+  const batch = 'for_each = "itens"\n[[stages.inputs]]\nkey = "itens"\n';
+  for (const [change, workflows, expected] of [
+    ["etapa renomeada", { filho: child.replaceAll('"a"', '"novo"').replace('"a|', '"novo|'), p: parent() }, ["novo!", "b!"]],
+    ["etapa passou a iterar", { filho: child, p: parent(batch) }, ["a!", "b"]],
+  ] as const) {
+    const before = await setup({ filho: child, p: parent() });
+    const { workingDirectory } = before;
+    const first = await before.engine.run({ workingDirectory, task: "t", workflowId: "p", initialArtifacts: { itens: { content: '["x"]' } },
+      approvalHandler: answers({ action: "revise", feedback: "PARECER" }) });
+    expect(first.status).toBe("failed");
+    const plan = await buildResumePlan((await before.sessionStore!.get(first.runId))!);
+    const after = await setup(workflows, () => ({ workingDirectory }));
+    expect((await after.engine.run({ ...plan, approvalHandler: answers() })).status, change).toBe("completed");
+    expect(withParecer(after.runtime.calls), change).toEqual(expected);
+  }
+});

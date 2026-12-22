@@ -1508,6 +1508,10 @@ export class WorkflowEngine {
     // das etapas daqui. Cada mudança chega à raiz e à sessão na hora, para que uma queda não os perca.
     const inherited = new Set(frame.reviews);
     let reviews: PendingReview[] = [...inherited];
+    // O workflow pode ter mudado desde a sessão anterior. Sem a etapa que devia atendê-los, valem para todas daqui.
+    const frameFeedback = [
+      frame.feedback, describeReviews(reviews.filter(({ path: [step] }) => !stageIndexById.has(step!.stage)), frame.itemId),
+    ].filter(Boolean).join("\n\n") || undefined;
     // Na raiz, a sessão já registra o último retorno em pendingJump.
     let jump: PendingReview | undefined;
     if (options.fromStage && frame.initialFeedback) {
@@ -1537,7 +1541,7 @@ export class WorkflowEngine {
     };
     const isInnerReview = ({ path: [step, ...rest] }: PendingReview, stageId: string, itemId?: string) =>
       rest.length > 0 && step!.stage === stageId &&
-      (itemId === undefined || persistedText(step!.item ?? "") === persistedText(itemId));
+      (itemId === undefined || step!.item === undefined || persistedText(step!.item) === persistedText(itemId));
     const returnTo = (targetIdx: number, feedback: string, blocked: boolean) => {
       if (targetIdx > cursor) {
         // Se esta etapa voltar a rodar, ainda deve atender os pareceres do sub-workflow dela.
@@ -1987,7 +1991,7 @@ export class WorkflowEngine {
           stage.kind === "workflow" || stage.kind === "parallel" ? [] : this.pendingInterventions.splice(0);
         let interventionsSent = false;
         const ownFeedback = [
-          frame.feedback, feedbackByStage.get(stage.id),
+          frameFeedback, feedbackByStage.get(stage.id),
           describeReviews(reviews.filter(review => inherited.has(review) && review.path.length === 1 && review.path[0]!.stage === stage.id), frame.itemId),
         ].filter(Boolean).join("\n\n") || undefined;
         // No sub-workflow, o parecer interno vai só para a etapa que deve atendê-lo.
