@@ -2370,7 +2370,8 @@ export class WorkflowEngine {
               const childWorkflowSignature = sha256Hex(JSON.stringify({
                 workflow: signature(childEntry, MAX_WORKFLOW_DEPTH - depth),
                 stage, complexity: shared.complexity, task: persistedText(shared.enrichedTask),
-                list, cwd: sandboxCtx.workingDirectory,
+                // O histórico guarda o caminho real do projeto, que pode diferir do informado (link, nome curto do Windows).
+                list, cwd: normalizeWorkingDirectory(sandboxCtx.workingDirectory),
               }));
               const fingerprint = computeForEachFingerprint({
                 stageId: stage.id,

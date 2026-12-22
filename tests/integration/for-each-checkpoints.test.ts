@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -267,6 +267,21 @@ it("aceita chaves de checkpoint gravadas por versões anteriores", async () => {
   expect(retomado.status).toBe("completed");
   expect(t.executados).toEqual(["item-3"]);
   expect((await t.sessionStore.get(retomado.runId))?.forEachCheckpoints).toBeUndefined();
+});
+
+it("reaproveita os itens na retomada de um projeto aberto por link simbólico", async () => {
+  let falha = true;
+  const t = await setup({ item: ITEM, principal: fluxo("principal", lote(1)) },
+    id => falha && id === "item-3" ? undefined : `Feito ${id}`);
+  const link = path.join(tempDirs[0]!, "link");
+  await symlink(tempDirs[1]!, link, "junction");
+  const state = await t.run(undefined, { workingDirectory: link });
+  expect(state.status).toBe("failed");
+  t.limpar();
+  falha = false;
+  const retomado = await t.resume(state);
+  expect(retomado.status).toBe("completed");
+  expect(t.executados).toEqual(["item-3"]);
 });
 
 it("reaproveita itens concluídos com saída vazia quando a etapa não declara outputs", async () => {
