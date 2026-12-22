@@ -132,7 +132,7 @@ export async function resolveWorkspaceArtifactPath(
 export async function writeWorkspaceArtifact(
   absolutePath: string,
   workingDirectory: string,
-  content: string,
+  content: string | Uint8Array,
 ): Promise<void> {
   const safePath = await assertPathWithinRoot(workingDirectory, absolutePath, path.basename(absolutePath));
   await mkdir(path.dirname(safePath), { recursive: true });
@@ -214,13 +214,17 @@ export async function assertWorkspaceRegularFile(
 }
 
 export async function readArtifactFileIfExists(filePath: string, workingDirectory: string): Promise<string | undefined> {
+  return (await readArtifactBytesIfExists(filePath, workingDirectory))?.toString("utf8");
+}
+
+export async function readArtifactBytesIfExists(filePath: string, workingDirectory: string): Promise<Buffer | undefined> {
   const safePath = await assertPathWithinRoot(workingDirectory, filePath, "leitura");
   try {
     const file = await open(safePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     try {
       const stat = await file.stat();
       if (!stat.isFile() || stat.nlink !== 1) throw new Error(`Arquivo de artefato inseguro: ${safePath}`);
-      return await file.readFile("utf8");
+      return await file.readFile();
     } finally {
       await file.close();
     }

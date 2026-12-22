@@ -14,6 +14,7 @@ import { budgetUsage, accumulateUsage, createEmptyUsageMetrics, formatPtBrNumber
 import {
   findMissingRequiredSections,
   formatRelativeArtifactPath,
+  readArtifactBytesIfExists,
   readArtifactFileIfExists,
   publishParallelArtifacts,
   resolveWorkspaceArtifactPath,
@@ -909,12 +910,12 @@ export class WorkflowEngine {
         // A sessão anterior caiu com um rascunho sem aprovação no lugar do arquivo aprovado.
         const file = resolvePrevious(draft.relativePath);
         const backup = resolvePrevious(draft.backupPath);
-        const content = await readArtifactFileIfExists(backup, sandboxCtx.workingDirectory);
+        const content = await readArtifactBytesIfExists(backup, sandboxCtx.workingDirectory);
         if (content === undefined) continue;
         if (!adopted.has(file)) {
           await restoreApprovedFile(file, content, sandboxCtx.workingDirectory,
             () => path.resolve(path.dirname(backup), "../../rascunhos", draft.key, path.basename(file)));
-          restored.set(file, content);
+          restored.set(file, content.toString("utf8"));
         }
         await rm(backup, { force: true });
       }

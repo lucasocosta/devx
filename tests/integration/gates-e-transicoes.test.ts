@@ -496,6 +496,22 @@ it("a versão aprovada continua protegida em uma cadeia de retomadas da mesma et
   expect(await read()).toBe("v1");
 });
 
+it("restaura byte a byte um arquivo aprovado que não é texto UTF-8", async () => {
+  const { engine, scripts, base, file, drafts } = await specSetup("file");
+  const versions = [Buffer.from([0x89, 0x50, 0xff, 0x00, 0x80]), Buffer.from("especifica\xe7\xe3o", "latin1")];
+  let version = 0;
+  scripts.spec = async () => {
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, versions[version++]!);
+    return { output: "ok" };
+  };
+  scripts.plan = { output: "plano" };
+  const state = await engine.run({ ...base, approvalHandler: answers({ action: "approve" }, again, { action: "skip" }) });
+  expect(state.status).toBe("completed");
+  expect(await readFile(file)).toEqual(versions[0]);
+  expect(await Promise.all((await drafts()).map(name => readFile(name)))).toEqual([versions[1]]);
+});
+
 it("falha depois de gravar a segunda versão devolve a aprovada ao destino de on_fail", async () => {
   let checks = 0;
   const { engine, base, read, seen } = await specSetup("file",

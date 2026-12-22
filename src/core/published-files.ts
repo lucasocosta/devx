@@ -1,22 +1,23 @@
 import { rm } from "node:fs/promises";
-import { readArtifactFileIfExists, writeWorkspaceArtifact } from "./artifacts.js";
+import { readArtifactBytesIfExists, writeWorkspaceArtifact } from "./artifacts.js";
 
 interface OpenDraft {
   key: string;
-  content: string;
+  /** Bytes, e não texto: uma saída mode="file" pode ser binária ou usar outra codificação. */
+  content: Buffer;
   backupFile?: string;
 }
 
 /** Devolve o conteúdo aprovado ao arquivo e guarda em outro caminho o rascunho que estava nele. */
 export async function restoreApprovedFile(
   file: string,
-  approved: string,
+  approved: Buffer,
   workingDirectory: string,
   draftCopy: () => string | undefined,
 ): Promise<void> {
-  const current = await readArtifactFileIfExists(file, workingDirectory);
-  if (current === approved) return;
-  const copy = current?.trim() ? draftCopy() : undefined;
+  const current = await readArtifactBytesIfExists(file, workingDirectory);
+  if (current?.equals(approved)) return;
+  const copy = current?.toString("utf8").trim() ? draftCopy() : undefined;
   if (copy) await writeWorkspaceArtifact(copy, workingDirectory, current!);
   await writeWorkspaceArtifact(file, workingDirectory, approved);
 }
@@ -44,7 +45,7 @@ export class PublishedFiles {
     const published = this.approved.get(file);
     if (published === undefined || this.drafts.has(file)) return;
     // Edições feitas depois da publicação também voltam: só o rascunho é descartado.
-    const content = await readArtifactFileIfExists(file, this.workingDirectory) ?? published;
+    const content = await readArtifactBytesIfExists(file, this.workingDirectory) ?? Buffer.from(published);
     if (backupFile) await writeWorkspaceArtifact(backupFile, this.workingDirectory, content);
     this.drafts.set(file, { key, content, backupFile });
     await this.notify();
