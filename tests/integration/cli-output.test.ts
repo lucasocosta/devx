@@ -418,15 +418,15 @@ sys.exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1)`;
   );
 
   // Sob setsid o terminal não controla o processo: o sistema não envia SIGHUP, e só a escrita falha.
-  // Parado enquanto o terminal fecha, o processo descobre o fechamento ao desenhar, antes de ler o teclado.
+  // Se o terminal some antes de o devx ler o teclado, sair do modo raw falha. A ordem real depende da carga: force o erro.
+  const brokenRawMode = `data:text/javascript,${encodeURIComponent(`
+const { _handle: tty } = process.stdin;
+const setRawMode = tty.setRawMode.bind(tty);
+tty.setRawMode = raw => raw ? setRawMode(true) : -${os.constants.errno.EIO};`)}`;
   it.skipIf(!hasPython).each([
-    ["", ""],
-    [", mesmo antes da leitura do teclado,", `
-child.send_signal(signal.SIGSTOP)
-os.close(master)
-time.sleep(0.5)
-child.send_signal(signal.SIGCONT)`],
-  ])("o fechamento de um terminal que não controla o processo%s encerra a TUI", async (_name, close) => {
+    ["", "os.close(master)", []],
+    [", com falha ao sair do modo raw,", "child.send_signal(signal.SIGHUP)", ["--import", brokenRawMode]],
+  ])("o fechamento de um terminal que não controla o processo%s encerra a TUI", async (_name, close, preload) => {
     await slowWorkflow(waiting);
     const terminal = `
 import os, pty, select, signal, subprocess, sys, time
@@ -437,13 +437,13 @@ os.close(slave)
 limit = time.time() + 20
 while not os.path.exists(sys.argv[1]) and time.time() < limit:
     if select.select([master], [], [], 0.05)[0]: os.read(master, 65536)
-${close || "os.close(master)"}
+${close}
 try: sys.exit(child.wait(10))
 except subprocess.TimeoutExpired:
     child.kill()
     sys.exit(99)`;
     const { out, closed, file } = start(
-      ["-c", terminal, path.join(project, "pids.txt"), process.execPath, ...cli(...args)], "python3");
+      ["-c", terminal, path.join(project, "pids.txt"), process.execPath, ...preload, ...cli(...args)], "python3");
     const { script } = await pids(file);
     expect(await closed, out.stderr).toBe(129);
     await vi.waitFor(async () => expect(await alive(script)).toBe(false));
