@@ -2,7 +2,7 @@ import { sanitizeTerminalDiffText } from "../../sandbox/git-worktree-sandbox.js"
 import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Box, Text } from "ink";
 import wrapAnsi from "wrap-ansi";
-import { useModalInput, useTerminalSize, type ModalInput } from "../input.js";
+import { useModalInput, usePasteGuard, useTerminalSize, type ModalInput } from "../input.js";
 import type {
   WorktreeFinalizeDecision,
   WorktreeFinalizeRequest,
@@ -51,6 +51,7 @@ export const WorktreeFinalizePrompt: React.FC<WorktreeFinalizePromptProps> = ({
     confirmDiscardRef.current = false;
   }, [request.runId, request.lastApplyError?.reason]);
 
+  const isPaste = usePasteGuard();
   const handleInput = useCallback(
     (
       input: string,
@@ -81,7 +82,7 @@ export const WorktreeFinalizePrompt: React.FC<WorktreeFinalizePromptProps> = ({
         setScrollOffset((prev) => Math.min(maxScrollRef.current, prev + 5));
         return;
       }
-      if (key.ctrl || key.meta) return;
+      if (key.ctrl || key.meta || isPaste(input, key)) return;
 
       const lower = input.toLowerCase();
       if (confirmDiscardRef.current) {
@@ -105,7 +106,7 @@ export const WorktreeFinalizePrompt: React.FC<WorktreeFinalizePromptProps> = ({
         setConfirmDiscard(true);
       }
     },
-    [],
+    [isPaste],
   );
 
   useModalInput(handleInput, modalInput);

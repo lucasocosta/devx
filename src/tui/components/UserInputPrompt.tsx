@@ -1,7 +1,7 @@
 import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Box, Text } from "ink";
 import wrapAnsi from "wrap-ansi";
-import { eraseLast, useModalInput, useTerminalSize, type ModalInput } from "../input.js";
+import { eraseLast, useModalInput, usePasteGuard, useTerminalSize, type ModalInput } from "../input.js";
 import type { UserInputRequest, UserInputResponse } from "../../core/types.js";
 
 export interface UserInputPromptProps {
@@ -62,6 +62,7 @@ export const UserInputPrompt: React.FC<UserInputPromptProps> = ({
   const firstLine = Math.min(offset, maxOffset);
   const visibleOptions = Math.max(1, available - questionRows);
   const firstChoice = Math.max(0, selectedIndex - visibleOptions + 1);
+  const isPaste = usePasteGuard();
   const handleInput = useCallback(
     (
       input: string,
@@ -127,6 +128,7 @@ export const UserInputPrompt: React.FC<UserInputPromptProps> = ({
       }
 
       if (!key.escape && (key.ctrl || key.meta)) return;
+      if (isPaste(input, key)) return;
 
       if (key.upArrow) {
         selectedRef.current = (selectedRef.current + totalOptions - 1) % totalOptions;
@@ -166,7 +168,7 @@ export const UserInputPrompt: React.FC<UserInputPromptProps> = ({
         }
       }
     },
-    [maxOffset, questionRows],
+    [isPaste, maxOffset, questionRows],
   );
 
   useModalInput(handleInput, modalInput);

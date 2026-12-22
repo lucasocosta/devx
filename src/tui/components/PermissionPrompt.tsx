@@ -1,7 +1,7 @@
 import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Box, Text } from "ink";
 import wrapAnsi from "wrap-ansi";
-import { useModalInput, useTerminalSize, type ModalInput } from "../input.js";
+import { useModalInput, usePasteGuard, useTerminalSize, type ModalInput } from "../input.js";
 import { permissionCategoryLabel } from "../../core/permissions.js";
 import type {
   PermissionPromptAction,
@@ -82,6 +82,7 @@ export const PermissionPrompt: React.FC<PermissionPromptProps> = ({
   const pageCount = Math.ceil(lines.length / pageSize);
   useLayoutEffect(() => setPage(0), [request.id, width]);
 
+  const isPaste = usePasteGuard();
   const handleInput = useCallback(
     (
       input: string,
@@ -105,6 +106,7 @@ export const PermissionPrompt: React.FC<PermissionPromptProps> = ({
         return;
       }
       if (!key.escape && (key.ctrl || key.meta)) return;
+      if (isPaste(input, key)) return;
 
       if (key.pageUp || key.pageDown) {
         setPage(current => Math.max(0, Math.min(pageCount - 1, current + (key.pageUp ? -1 : 1))));
@@ -146,7 +148,7 @@ export const PermissionPrompt: React.FC<PermissionPromptProps> = ({
         }
       }
     },
-    [pageCount],
+    [isPaste, pageCount],
   );
 
   useModalInput(handleInput, modalInput);

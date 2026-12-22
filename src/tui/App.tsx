@@ -88,11 +88,15 @@ import {
   type TuiWorkflowStagePreview,
   type TuiWorkflowSummary,
 } from "./components/ComposeView.js";
-import { InteractiveComposer, type SentNoteInfo } from "./components/InteractiveComposer.js";
+import { HeldDraft, InteractiveComposer, type SentNoteInfo } from "./components/InteractiveComposer.js";
 import { ModelPicker } from "./components/ModelPicker.js";
 import { SessionHistoryModal } from "./components/SessionHistoryModal.js";
 
 export type { TuiWorkflowStagePreview, TuiWorkflowSummary };
+
+// Quem estava digitando quando um pedido abriu não pode respondê-lo sem perceber.
+const RECENT_TYPING_MS = 1000;
+const IGNORED_TYPING_MS = 400;
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -1363,11 +1367,87 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const resumeHistoricalSessionRef = useRef(resumeHistoricalSession);
   resumeHistoricalSessionRef.current = resumeHistoricalSession;
 
+  const activePrompt = pendingShellAuth ?? pendingPermission ?? pendingElicitation ?? pendingUserInput
+    ?? pendingGate ?? pendingWorktreeFinalize;
+  const activePromptRef = useRef(activePrompt);
+  activePromptRef.current = activePrompt;
+  // O rascunho aberto quando um pedido chega fica com o teclado até Enter ou Esc.
+  const [draftHold, setDraftHold] = useState(false);
+  const draftHoldRef = useRef(draftHold);
+  const lastTyping = useRef({ at: 0, onlyEnter: false });
+  const ignoredTyping = useRef({ until: 0, onlyEnter: false });
+  // Fora da execução, Enter inicia a tarefa e já encerra a digitação.
+  const noteTyping = useCallback(() => {
+    if (modeRef.current === "running") lastTyping.current = { at: Date.now(), onlyEnter: false };
+  }, []);
+  useLayoutEffect(() => {
+    if (activePrompt && composerInputRef.current) draftHoldRef.current = true;
+    else if (!activePrompt) draftHoldRef.current = false;
+    if (activePrompt && Date.now() - lastTyping.current.at < RECENT_TYPING_MS) {
+      ignoredTyping.current = { until: Date.now() + IGNORED_TYPING_MS, onlyEnter: lastTyping.current.onlyEnter };
+    }
+    setDraftHold(draftHoldRef.current);
+  }, [activePrompt]);
+
+  /** Edita a mensagem ao vivo. Retorna `true` quando Enter ou Esc encerra o rascunho. */
+  const editLiveDraft = useCallback((input: string, key: Key): boolean => {
+    if (key.escape) {
+      composerInputRef.current = "";
+      setComposerInput("");
+      return true;
+    }
+    if (key.return) {
+      const msg = composerInputRef.current.trim();
+      composerInputRef.current = "";
+      setComposerInput("");
+      if (!msg) return true;
+      const autopilotCmd = parseAutopilotCommand(msg);
+      if (autopilotCmd) {
+        lastTyping.current.onlyEnter = true;
+        setAutopilotStateRef.current(
+          autopilotCmd === "toggle" ? !autopilotEnabledRef.current : autopilotCmd === "on",
+        );
+        return true;
+      }
+      setLastSentNote({ text: msg });
+      void engine.intervene(msg).catch((error: unknown) => {
+        setErrorMessage(error instanceof Error ? error.message : String(error));
+      });
+      return true;
+    }
+    if (key.backspace || key.delete) {
+      composerInputRef.current = eraseLast(composerInputRef.current);
+      setComposerInput(composerInputRef.current);
+    } else if (!key.ctrl && !key.meta && !key.tab && input) {
+      composerInputRef.current += input;
+      setComposerInput(composerInputRef.current);
+    }
+    return false;
+  }, [engine]);
+
   const handleGlobalInput = useCallback(
     (input: string, key: Key) => {
-      if (pendingElicitationRef.current && key.ctrl && input === "c") {
+      const interrupt = key.ctrl && input === "c";
+      if (pendingElicitationRef.current && interrupt) {
         runController.current?.abort();
         return;
+      }
+      if (!activePromptRef.current) {
+        noteTyping();
+      } else if (!interrupt && (pendingShellAuthRef.current || !(key.ctrl && input.toLowerCase() === "y"))) {
+        const ignored = ignoredTyping.current;
+        if (draftHoldRef.current) {
+          if (editLiveDraft(input, key)) {
+            draftHoldRef.current = false;
+            setDraftHold(false);
+            ignoredTyping.current = { until: Date.now() + IGNORED_TYPING_MS, onlyEnter: false };
+          }
+          return;
+        }
+        if (Date.now() < ignored.until && (key.return || !ignored.onlyEnter)) {
+          ignored.until = Date.now() + IGNORED_TYPING_MS;
+          return;
+        }
       }
       // Segurança: ShellAuthPrompt captura todas as teclas para nunca vazar entrada no campo de senha.
       if (pendingShellAuthRef.current) {
@@ -1750,56 +1830,26 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       }
 
       // Running mode: always-visible interactive composer (type directly + Enter)
-      if (key.escape) {
-        composerInputRef.current = "";
-        setComposerInput("");
-        return;
-      }
-      if (key.return) {
-        const msg = composerInputRef.current.trim();
-        if (msg) {
-          const autopilotCmd = parseAutopilotCommand(msg);
-          if (autopilotCmd) {
-            composerInputRef.current = "";
-            setComposerInput("");
-            setAutopilotStateRef.current(
-              autopilotCmd === "toggle" ? !autopilotEnabledRef.current : autopilotCmd === "on",
-            );
-            return;
-          }
-          setLastSentNote({ text: msg });
-          void engine.intervene(msg).catch((error: unknown) => {
-            setErrorMessage(error instanceof Error ? error.message : String(error));
-          });
-          composerInputRef.current = "";
-          setComposerInput("");
-        } else if (activeTabRef.current === "feed") {
-          const rows = feedRowsRef.current;
-          const selected =
-            rows.find((r) => r.id === selectedRowIdRef.current) ??
-            [...rows].reverse().find((r): r is Extract<FeedRow, { kind: "stage" }> => r.kind === "stage");
-          if (selected?.kind === "stage") {
-            selectedRowIdRef.current = selected.id;
-            setSelectedRowId(selected.id);
-            toggleStageExpanded(selected.stageKey);
-          } else if (selected?.kind === "tool") {
-            toggleToolExpanded(selected.id);
-          }
+      if (key.return && !composerInputRef.current.trim()) {
+        if (activeTabRef.current !== "feed") return;
+        const rows = feedRowsRef.current;
+        const selected =
+          rows.find((r) => r.id === selectedRowIdRef.current) ??
+          [...rows].reverse().find((r): r is Extract<FeedRow, { kind: "stage" }> => r.kind === "stage");
+        if (selected?.kind === "stage") {
+          selectedRowIdRef.current = selected.id;
+          setSelectedRowId(selected.id);
+          toggleStageExpanded(selected.stageKey);
+        } else if (selected?.kind === "tool") {
+          toggleToolExpanded(selected.id);
         }
         return;
       }
-      if (key.backspace || key.delete) {
-        composerInputRef.current = eraseLast(composerInputRef.current);
-        setComposerInput(composerInputRef.current);
-        return;
-      }
-      if (!key.ctrl && !key.meta && input) {
-        composerInputRef.current += input;
-        setComposerInput(composerInputRef.current);
-      }
+      editLiveDraft(input, key);
     },
     [
-      engine,
+      editLiveDraft,
+      noteTyping,
       ensureRowVisible,
       exit,
       interactiveLoop,
@@ -1813,7 +1863,12 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const mouseInput = useMemo(() => createMouseInput(handleGlobalInput, handleMouseEvent),
     [handleGlobalInput, handleMouseEvent]);
   useEffect(() => mouseInput.dispose, [mouseInput]);
-  useInput(mouseInput.handle);
+  const handleRawInput = useCallback((input: string, key: Key) => {
+    // O Esc sozinho chega ao tratador com atraso; o momento da digitação é este.
+    if (key.escape && !activePromptRef.current) noteTyping();
+    mouseInput.handle(input, key);
+  }, [mouseInput, noteTyping]);
+  useInput(handleRawInput);
   // Ink 5 discards End in useInput, so read just that key before normalization.
   const { internal_eventEmitter } = useStdin();
   useEffect(() => {
@@ -2646,6 +2701,10 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         ...(bounded && mouseEnabled ? { height: frameHeight(termRows), overflow: "hidden" as const } : {}),
       };
 
+  const promptNotice = (text: string) => draftHold
+    ? <HeldDraft value={composerInput} />
+    : <Text dimColor wrap="truncate-end">{text}</Text>;
+
   if (pendingShellAuth) {
     return (
       <Box flexDirection="column" {...rootBoxProps} paddingY={0}>
@@ -2662,9 +2721,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             </Text>
           </Box>
         </Box>
-        <Text dimColor wrap="truncate-end">
-          Autenticação de shell solicitada pelo comando (resposta enviada apenas ao processo)
-        </Text>
+        {promptNotice("Autenticação de shell solicitada pelo comando (resposta enviada apenas ao processo)")}
         <Box
           flexDirection="column"
           flexGrow={isFullScreen ? 1 : 0}
@@ -2673,6 +2730,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         >
           <ShellAuthPrompt
             key={pendingShellAuth.id}
+            paused={draftHold}
             modalInput={modalInput}
             request={pendingShellAuth}
             onResolve={handleResolveShellAuth}
@@ -2698,9 +2756,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             </Text>
           </Box>
         </Box>
-        <Text dimColor wrap="truncate-end">
-          {pendingPermission.managedApprovalRequired ? "Confirmação humana obrigatória" : "Confirmação de permissão"}
-        </Text>
+        {promptNotice(pendingPermission.managedApprovalRequired ? "Confirmação humana obrigatória" : "Confirmação de permissão")}
         <Box
           flexDirection="column"
           flexGrow={isFullScreen ? 1 : 0}
@@ -2738,9 +2794,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             </Text>
           </Box>
         </Box>
-        <Text dimColor wrap="truncate-end">
-          Formulário estruturado do agente (preencha para continuar na mesma sessão)
-        </Text>
+        {promptNotice("Formulário estruturado do agente (preencha para continuar na mesma sessão)")}
         <Box
           flexDirection="column"
           flexGrow={isFullScreen ? 1 : 0}
@@ -2773,9 +2827,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             </Text>
           </Box>
         </Box>
-        <Text dimColor wrap="truncate-end">
-          Pergunta interativa do agente (responda para continuar na mesma sessão)
-        </Text>
+        {promptNotice("Pergunta interativa do agente (responda para continuar na mesma sessão)")}
         <Box
           flexDirection="column"
           flexGrow={isFullScreen ? 1 : 0}
@@ -2808,11 +2860,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             </Text>
           </Box>
         </Box>
-        <Text dimColor wrap="truncate-end">
-          {pendingGate.kind === "optional_stage"
-            ? "Etapa opcional (custo zero se pulada — nenhum agente/skill carregado)"
-            : `Sob demanda: ${pendingGate.loadedSkills.join(", ")}`}
-        </Text>
+        {promptNotice(pendingGate.kind === "optional_stage"
+          ? "Etapa opcional (custo zero se pulada — nenhum agente/skill carregado)"
+          : `Sob demanda: ${pendingGate.loadedSkills.join(", ")}`)}
         <Box
           flexDirection="column"
           flexGrow={isFullScreen ? 1 : 0}
@@ -2832,7 +2882,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   }
 
   if (pendingWorktreeFinalize) {
-    const wtRows = Math.max(1, (termRows || 24) - (pendingWorktreeFinalize.lastApplyError ? 13 : 10));
+    const wtRows = Math.max(1, (termRows || 24) - (pendingWorktreeFinalize.lastApplyError ? 13 : 10) - (draftHold ? 1 : 0));
     return (
       <Box flexDirection="column" {...rootBoxProps}>
         <Box justifyContent="space-between" gap={2}>
@@ -2847,6 +2897,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             </Text>
           </Box>
         </Box>
+        {draftHold ? <HeldDraft value={composerInput} /> : null}
         <Box
           flexDirection="column"
           flexGrow={isFullScreen ? 1 : 0}

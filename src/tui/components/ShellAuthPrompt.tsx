@@ -1,18 +1,21 @@
 import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Box, Text } from "ink";
 import wrapAnsi from "wrap-ansi";
-import { eraseLast, useModalInput, useTerminalSize, type ModalInput } from "../input.js";
+import { eraseLast, useModalInput, usePasteGuard, useTerminalSize, type ModalInput } from "../input.js";
 import type { ShellAuthRequest, ShellAuthResponse } from "../../core/types.js";
 
 export interface ShellAuthPromptProps {
   request: ShellAuthRequest;
   modalInput?: ModalInput;
+  /** O teclado ainda está em outro campo; não convida a digitar a credencial. */
+  paused?: boolean;
   onResolve: (response: ShellAuthResponse) => void;
 }
 
 export const ShellAuthPrompt: React.FC<ShellAuthPromptProps> = ({
   request,
   modalInput,
+  paused = false,
   onResolve,
 }) => {
   const [length, setLength] = useState(0);
@@ -39,6 +42,7 @@ export const ShellAuthPrompt: React.FC<ShellAuthPromptProps> = ({
     [request.command, request.program, width],
   );
 
+  const isPaste = usePasteGuard();
   const handleInput = useCallback(
     (
       input: string,
@@ -59,7 +63,7 @@ export const ShellAuthPrompt: React.FC<ShellAuthPromptProps> = ({
       }
 
       if (inputKindRef.current === "confirm") {
-        if (key.ctrl || key.meta) return;
+        if (key.ctrl || key.meta || isPaste(input, key)) return;
         const lower = input.toLowerCase();
         if (lower === "s" || lower === "y") {
           onResolveRef.current({ action: "accept", value: "yes" });
@@ -96,7 +100,7 @@ export const ShellAuthPrompt: React.FC<ShellAuthPromptProps> = ({
         setLength(Array.from(next).length);
       }
     },
-    [],
+    [isPaste],
   );
 
   useModalInput(handleInput, modalInput);
@@ -124,7 +128,11 @@ export const ShellAuthPrompt: React.FC<ShellAuthPromptProps> = ({
           ))}
         </Box>
 
-        {request.inputKind === "confirm" ? (
+        {paused ? (
+          <Box marginTop={1}>
+            <Text color="yellow">Aguardando você concluir a mensagem acima. Não digite a resposta ainda.</Text>
+          </Box>
+        ) : request.inputKind === "confirm" ? (
           <Box marginTop={1}>
             <Text color="cyan">[s] Confirmar (yes) · [n] Recusar · [Esc] Cancelar</Text>
           </Box>
