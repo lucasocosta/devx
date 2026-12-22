@@ -94,6 +94,7 @@ export async function authorize(id: string, url: URL, options: Options = {}): Pr
   // Um cofre à espera de desbloqueio pode nunca responder.
   const interruptible = <T>(operation: Promise<T>) =>
     new Promise<T>((resolve, reject) => {
+      signal.throwIfAborted();
       signal.addEventListener("abort", () => reject(signal.reason), { once: true });
       operation.then(resolve, reject);
     });

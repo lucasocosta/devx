@@ -205,6 +205,17 @@ it.each(["leitura", "gravação"])("cancela o login mesmo com o cofre sem respos
   }
 });
 
+it("não espera pelo cofre quando o login já começa cancelado", async () => {
+  const store = {
+    getPassword: () => new Promise<string | null>(() => {}),
+    setPassword: async () => {},
+    deleteCredential: async () => true,
+  };
+  await expect(
+    authorize("demo", new URL("http://127.0.0.1:9/mcp"), { store, signal: AbortSignal.abort() }),
+  ).rejects.toThrow("Login MCP cancelado.");
+});
+
 it("oculta a credencial obtida no login em pedidos, eventos, sessão e cassette", async () => {
   const token = "credencialopacadologin";
   const root = await mkdtemp(path.join(os.tmpdir(), "devx-oauth-secret-"));
