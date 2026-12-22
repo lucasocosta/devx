@@ -3955,6 +3955,8 @@ export class WorkflowEngine {
                 },
               });
               runtimeResponse = secrets.payload(runtimeResponse);
+              // Sem sessão aberta (ex.: tempo esgotado ao criá-la), o prompt não chegou ao agente.
+              if (runtimeResponse.status === "failed" && !runtimeResponse.sdkSessionId) interventionsSent = false;
             } catch (error) {
               if (!permissionAborted) {
                 if (secrets.active) throw new Error(secrets.redact(error instanceof Error ? error.message : String(error)));
@@ -3999,7 +4001,7 @@ export class WorkflowEngine {
           }
         }
 
-        // Hook before, entrada ausente ou recusa de confiança: a orientação segue para a próxima tentativa.
+        // Hook before, entrada ausente, recusa de confiança ou sessão não aberta: a orientação segue para a próxima tentativa.
         if (!interventionsSent) this.pendingInterventions.unshift(...interventionsSnapshot);
 
         if (permissionAborted) {

@@ -3,8 +3,10 @@ import { existsSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { CopilotClient } from "@microsoft/copilot-sdk";
 import { afterEach, expect, it } from "vitest";
 import {
+  CopilotSdkRuntime,
   GitWorktreeSandbox,
   MockAgentRuntime,
   MockScriptExecutor,
@@ -244,6 +246,27 @@ it("devolve à fila a orientação quando a ferramenta é recusada, sem repetir 
   expect(state.status).toBe("completed");
   expect(runtime.calls.filter(call => call.stageId === "dois").map(call => [call.attempt, call.prompt.includes("ORIENTAÇÃO")]))
     .toEqual([[2, true], [3, false]]);
+});
+
+it("devolve à fila a orientação quando a sessão do Copilot não abre a tempo", async () => {
+  const prompts: string[] = [];
+  let sessions = 0;
+  const client = {
+    start: async () => {}, stop: async () => [],
+    createSession: () => ++sessions === 2 ? new Promise(() => {}) : Promise.resolve({
+      sessionId: `s${sessions}`, on: () => () => {}, disconnect: async () => {}, abort: async () => {},
+      sendAndWait: async ({ prompt }: { prompt: string }) => { prompts.push(prompt); return { data: { content: "ok" } }; },
+    }),
+  };
+  const { homeDir, workingDirectory } = await setup({ p: stage("um") + stage("dois", "max_attempts = 2") });
+  const { engine } = createHarness({ homeDir, workingDirectory,
+    runtime: new CopilotSdkRuntime({ stageTimeoutMs: 200, clientFactory: () => client as unknown as CopilotClient }) });
+  engine.subscribe(event => {
+    if (event.type === "stage.completed" && event.result.stageId === "um") void engine.intervene("ORIENTAÇÃO");
+  });
+  const state = await engine.run({ workingDirectory, task: "t", workflowId: "p", autoApprove: true });
+  expect(state.stageResults.map(item => `${item.stageId}:${item.status}`)).toEqual(["um:passed", "dois:failed", "dois:passed"]);
+  expect(prompts.map(prompt => prompt.includes("ORIENTAÇÃO"))).toEqual([false, true]);
 });
 
 const report = (extra = "") => stage("review", `max_attempts = 1\n[[stages.outputs]]\nkey = "rep"\nmode = "file"\npath = "rep.md"\n[stages.on]\npass = "next"\npatch = "corrigir"\n${extra}`) +
