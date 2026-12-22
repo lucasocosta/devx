@@ -15,6 +15,82 @@ As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang
 
 - `devx history migrate [cassette.json...] [--dry-run] [--json]` converte sessões ou cassettes. O `devx doctor` informa conversões pendentes.
 
+### Mudanças de comportamento
+
+- Workflows com salto para a frente (`on`, `on_reject` ou `on_fail`) sobre um sub-workflow com aprovação obrigatória são recusados na validação e na execução.
+- `--worktree` não aplica alterações quando há repositório Git aninhado ou submódulo alterado. A mensagem indica os caminhos e o que fazer.
+- `devx history delete` recusa, e `prune` preserva, sessões com worktree ou alterações recuperáveis. `prune --json` inclui `keptWorktrees`.
+- Em `--headless`, a execução interrompida termina com código 130 (Ctrl+C), 143 (SIGTERM) ou 141 (saída fechada pelo leitor), e o comando de retomada sai em stderr.
+- Formulários na TUI exigem resposta explícita em escolhas obrigatórias e omitem campos opcionais sem resposta.
+- Ramos de `parallel` usam `default_model` do workflow antes de `[agent_models]`, como as etapas `agent`.
+- A seleção automática de workflow compara palavras inteiras.
+- Caminhos e identificadores não são ocultados no histórico. O texto livre continua protegido.
+
+### Corrigido
+
+#### Perda de trabalho
+
+- `--worktree` recusa aplicar repositórios aninhados, cujo conteúdo antes se perdia com aviso de sucesso. Eles também não interrompem mais checkpoints e retomadas, e são removidos na reversão da etapa.
+- Reverter uma etapa em `--worktree` não apaga o trabalho de etapas anteriores puladas, rejeitadas ou com falha.
+- `devx worktree apply` e `discard` recusam uma sessão antiga cuja worktree já foi retomada e indicam a sessão mais recente.
+- `devx worktree apply` aceita alterações que trocam uma pasta por arquivo de mesmo nome, e o contrário. Quando a aplicação é desfeita, as pastas recuperam as permissões originais.
+- Aplicar, manter ou descartar uma worktree pode ser repetido depois de uma queda ou de uma trava do Git.
+- Uma nova versão de artefato que não foi aprovada não substitui o arquivo aprovado. O rascunho fica em `.calls/`.
+- `--record` grava o cassette mesmo quando o encerramento do SDK falha, e essa falha vira aviso em vez de reprovar a execução.
+- A trava de um processo encerrado é recuperada na hora, não é tomada de outro contêiner, máquina virtual ou WSL com o mesmo nome, e o histórico da execução seguinte deixa de se perder.
+
+#### Aprovações e segurança
+
+- Aprovações obrigatórias de sub-workflows valem também em `--from-stage`, na retomada e em saltos.
+- A partir da segunda retomada, uma etapa posterior ao ponto de reinício não é mais pulada, com a aprovação dela, por reaproveitar uma versão antiga da saída.
+- A retomada não pula mais a etapa que rejeitou o trabalho nem a aprovação dela.
+- Texto em digitação na TUI não responde a aprovações, permissões, perguntas ou senhas que abrem no meio da frase.
+- O pedido de permissão mostra os trechos que o shell pode executar, os argumentos de ferramentas e MCP e a origem de URLs redirecionadas.
+- `STATUS` e `VERDICT` são reconhecidos depois de código inline com três crases e de blocos dentro de listas. Antes, um teste reprovado podia passar.
+- Senhas em URLs de qualquer esquema são ocultadas no histórico e nos cassettes.
+- Variáveis com `SEGREDO` ou `CREDENCIAL` no nome têm o valor filtrado por inteiro.
+- Comandos muito longos não travam mais o devx ao pedir permissão.
+- Sequências de controle do terminal são removidas de todo texto exibido.
+
+#### Lotes, retomada e orçamento
+
+- Um lote `for_each` reprovado por hook ou contrato é refeito com o parecer. A retomada reaproveita os itens concluídos em sub-workflows, com saída vazia, com texto ocultado e em projetos abertos por link simbólico.
+- `for_each` aceita blocos `json` cujas strings contêm três crases.
+- Pareceres de rejeição e orientações do desenvolvedor chegam ao agente mesmo após falhas, limites e retomadas.
+- O orçamento da retomada soma toda a cadeia de sessões, e a TUI o compara com o consumo da execução atual.
+- Editar no gate um relatório `mode = "file"` não faz a etapa perder o veredito.
+
+#### Copilot e permissões
+
+- Ctrl+C e o limite de tempo funcionam enquanto a sessão do Copilot é aberta. A conexão tem limite de 60 segundos.
+- `allow_write` e "sempre nesta sessão" valem para edições com prévia. Projetos abertos por link simbólico não têm leituras tratadas como externas.
+- Variáveis comuns de `env`, como `NODE_ENV=test`, não corrompem mais artefatos, saídas e identificadores.
+- Skills cujo `name` difere do nome da pasta podem ser lidas.
+- A documentação de `[permissions]` explica `*` e `**` e corrige os exemplos.
+
+#### CLI, TUI e instalação
+
+- Um Ctrl+C ou SIGTERM em `--headless` aborta a execução e grava a sessão. Um segundo encerra tudo na hora, inclusive scripts.
+- `devx run ... --headless | head` não termina mais com erro `EPIPE`.
+- Ctrl+C durante um formulário encerra a TUI, e a etapa ativa não some do feed em execuções longas.
+- `--worktree` funciona com sparse-checkout, e nomes de arquivo com acento aparecem corretamente no diff.
+- Workflows instalados com ID que virou embutido não bloqueiam os demais. O `devx doctor` indica comandos que recuperam instalações alteradas.
+- Um registro de sessão ilegível não invalida o índice e pode ser removido com `devx history delete <id>`.
+- Expressões como "Bearer token" não são alteradas na tarefa salva.
+- Fechar o terminal encerra a execução e o script da etapa e grava a sessão, com código 129. Sob `nohup`, a execução continua.
+- Arquivos temporários de gravações interrompidas do histórico são removidos na próxima gravação.
+
+#### Login MCP (v1.2.0)
+
+- A credencial obtida no login fica oculta em pedidos de permissão, eventos, sessões e cassettes, também nas etapas seguintes.
+- Cancelar funciona mesmo quando o cofre de credenciais do sistema não responde, e a sessão é salva.
+- Uma mensagem em digitação na TUI não abre o navegador. Pedidos de login entram na mesma fila dos demais.
+- Esc mostra a execução como abortada, em vez de deixar a TUI em "EXECUTANDO". Ctrl+C encerra a TUI.
+
+### Dependências
+
+- `vitest` 5 elimina os avisos do `npm audit` em dependências de desenvolvimento.
+
 ## [1.2.0] - 2026-12-22
 
 - Os comandos `devx mcp list`, `devx mcp login <id>` e `devx mcp logout <id>` permitem listar servidores e gerenciar o login OAuth pelo navegador para MCP HTTP sem headers estáticos.

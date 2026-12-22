@@ -11,7 +11,7 @@ Para configurar workflows, artefatos, scripts, tools e MCP em detalhes, consulte
 - **[Workflows, Artefatos e Hooks](docs/workflows-e-artefatos.md)** — referência completa de `<id>/workflow.toml`, `inputs`/`outputs`, `required_sections`, hooks `before`/`after`, sub-workflows, gates HITL e retomada (`--artifact` / `--from-stage`).
 - **[Scripts, Validadores e Tools Customizadas](docs/scripts-e-tools.md)** — etapas `kind = "script"`, validadores determinísticos, contrato JSON `stdin`/`stdout` e `tools/<id>.toml` dentro do workflow.
 - **[Configuração e Servidores MCP](docs/mcp-e-configuracao.md)** — `config.toml` global/local, modelos, `reasoning_effort`, `[mcp_servers.<id>]` (`stdio`/`http`/`sse`) e placeholders `${VAR}`.
-- **[Migração para JSON Lines e auditoria](docs/auditoria-jsonl.md)** — conversão do histórico, verificações e falhas conhecidas da v1.1.0.
+- **[Migração para JSON Lines e auditoria](docs/auditoria-jsonl.md)** — conversão do histórico, falhas corrigidas, verificações e limites conhecidos.
 
 ## Instalação (direto do GitHub)
 

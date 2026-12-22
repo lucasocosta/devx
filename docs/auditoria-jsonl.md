@@ -1,12 +1,13 @@
 # Migração para JSON Lines e auditoria da v1.1.0
 
-Relatório de dezembro de 2026. A base de comparação é o commit `2a0601f` (v1.1.0). Os números vêm de Linux com Node.js 22.24.0.
+Relatório de dezembro de 2026. A base de comparação é o commit `2a0601f` (v1.1.0). A v1.2.0, publicada durante o trabalho, já está incorporada. Os números vêm de Linux com Node.js 22.24.0.
 
 ## Resultado
 
 - Sessões, índice do histórico e cassettes passaram de JSON para JSON Lines. Sessões antigas são convertidas sem mudança de valores, e cassettes antigos continuam aceitos.
 - Em 1.000 sessões, das quais 10 geradas pela v1.1.0 e 990 réplicas delas, a conversão preservou todos os documentos e a CLI deu respostas idênticas às da versão anterior.
-- A revisão do código encontrou 43 falhas que já existiam na v1.1.0. **Nenhuma foi corrigida aqui.** Quatro têm impacto de segurança e foram relatadas em separado, porque o repositório é público.
+- A revisão do código encontrou 43 falhas que já existiam na v1.1.0. **Todas foram corrigidas**, cada uma com verificação automática que reprova sem a correção.
+- Revisores independentes atacaram as correções. As regressões e lacunas graves ou médias que eles confirmaram também foram corrigidas. O que resta está em [Limites conhecidos](#limites-conhecidos).
 - Nada foi testado contra o Copilot real, pois não havia credencial no ambiente.
 
 ## O que mudou no disco
@@ -65,14 +66,12 @@ A conversão ocorre em lotes de 50 para não reter a trava do histórico. Com 1.
 
 | Verificação | v1.1.0 | Esta branch |
 | --- | --- | --- |
-| `npm test` | 489 de 489 | 513 de 513 |
+| `npm test` | 489 de 489 | 953 de 953 |
 | `typecheck`, `build`, `validate` e `doctor --mock` | não medido | todos com saída 0 |
 | Evals `superpowers`, `bmad`, `spec-kit` e `sessions`, com runtime simulado | não medido | 4 de 4 com saída 0 |
 | Matriz da CLI | 273 de 273 | 273 de 273 |
 
-A cobertura da suíte é de 85,7% das linhas, 83,8% dos desvios e 95,4% das funções. Em `src/core/jsonl.ts` é de 100% nos três, e em `src/core/session-store.ts`, de 96,9% das linhas.
-
-A matriz executa a CLI compilada como um processo separado, sem importar código do projeto, e confere o comportamento documentado. Cada caso teve o mesmo resultado nas duas versões. Na v1.1.0, duas rodadas seguidas foram idênticas. Nove defeitos inseridos de propósito em cópias da CLI foram todos detectados. O script não faz parte deste repositório.
+A matriz executa a CLI compilada como um processo separado, sem importar código do projeto, e confere o comportamento documentado. A coluna "Esta branch" se refere à versão final, já com a v1.2.0. Na v1.1.0, duas rodadas seguidas foram idênticas. Nove defeitos inseridos de propósito em cópias da CLI foram todos detectados. O script não faz parte deste repositório.
 
 | Área | Casos | Área | Casos | Área | Casos |
 | --- | ---: | --- | ---: | --- | ---: |
@@ -87,41 +86,47 @@ A matriz executa a CLI compilada como um processo separado, sem importar código
 | Argumentos inválidos | 7 | Contexto | 7 | Sessões de agente | 4 |
 | Paralelismo | 3 | Ferramentas | 2 | TUI em terminal | 2 |
 
-Passar em todos os casos não prova ausência de defeitos: as 43 falhas abaixo convivem com uma suíte e uma matriz sem reprovações.
+Passar em todos os casos não prova ausência de defeitos: as 43 falhas abaixo conviviam, na v1.1.0, com uma suíte e uma matriz sem reprovações.
 
 ### O que não foi testado
 
 - Execução com o Copilot real, incluindo `test:live`, evals com `--live`, `reuse_session` e sandbox nativa no serviço.
-- Windows e macOS. A CI executa Windows e Linux no PR.
+- macOS. O Windows só é exercitado pela CI do PR.
+- Login MCP em provedores, navegador e cofres reais. Os testes usam servidor OAuth local e cofre simulado.
 - Mouse, área de transferência e aparência em emuladores de terminal reais. Os atalhos, o histórico e os gates da TUI são cobertos só pela suíte, com terminal simulado.
 - Instalação de workflows por `github:` ou `https://` e o uso de `npx`. A matriz usa um repositório Git local.
 - Scripts `.ps1`.
 - `kubernetes-sandbox.ts` e `provider.ts`, que são apenas pontos de extensão sem implementação.
 
-## Falhas encontradas na v1.1.0
+## Falhas da v1.1.0 e correções
 
-Cada subsistema foi lido por inteiro por um revisor. Outro tentou refutar cada achado e reproduziu os 44. Um foi refutado por ser comportamento documentado. As linhas se referem ao commit `2a0601f`. A tabela omite os quatro achados de segurança, um alto e três médios.
+Cada subsistema foi lido por inteiro por um revisor. Outro tentou refutar cada achado e reproduziu os 44. Um foi refutado por ser comportamento documentado. As linhas se referem ao commit `2a0601f`. As mudanças que afetam o uso estão no [CHANGELOG](../CHANGELOG.md).
 
-As quatro falhas altas publicadas merecem prioridade:
+As falhas altas e o que passou a valer:
 
-- **`RT-01`: perda de código.** Se o agente cria um repositório Git com commit dentro da worktree, `apply` copia só uma pasta vazia, apaga a única cópia e informa sucesso.
-- **`engine-02`: perda de código.** Pular a aprovação de uma etapa em `--worktree` não gera checkpoint. Reverter a etapa seguinte apaga também o trabalho da etapa pulada.
-- **`engine-03`: teste reprovado passa como aprovado.** Uma linha isolada com código entre três crases, como ` ```npm test``` `, faz o parser ignorar o `STATUS: FAIL` que vem depois.
-- **`tui-cli-2`: aprovação acidental.** Se um gate aparece enquanto a pessoa digita uma orientação, a próxima letra `a` aprova, `s` pula e `q` aborta.
+- **`RT-01`: perda de código.** `apply` copiava só uma pasta vazia quando havia um repositório Git dentro da worktree, apagava a única cópia e informava sucesso. Agora recusa, indica os caminhos e preserva a worktree.
+- **`engine-02`: perda de código.** Reverter uma etapa apagava também o trabalho de uma etapa anterior pulada. Agora toda etapa deixada para trás gera um checkpoint.
+- **`engine-03`: teste reprovado passava como aprovado.** Uma linha isolada com código entre três crases fazia o parser ignorar o `STATUS: FAIL` seguinte. Agora as cercas seguem o CommonMark.
+- **`tui-cli-2`: aprovação acidental.** A letra seguinte de uma orientação em digitação decidia o gate. Agora o teclado continua na mensagem até Enter ou Esc.
+- **`RT-02`: pedido de permissão incompleto.** Agora ele mostra os trechos que o shell pode executar e oculta credenciais literais. As duas exceções conhecidas estão em [Limites conhecidos](#limites-conhecidos).
 
-### Alta (4)
+### Alta (5)
 
 | ID | Falha | Local |
 | --- | --- | --- |
+| `RT-02` | O pedido de permissão podia não mostrar tudo o que seria executado | `src/core/permissions.ts:127` |
 | `engine-02` | Em --worktree, pular no gate deixa a etapa sem checkpoint e uma reversão posterior apaga o trabalho dela | `src/core/workflow-engine.ts:4318` |
 | `engine-03` | Linha com código inline de três crases é lida como abertura de cerca e esconde STATUS: FAIL e VERDICT | `src/core/verdict.ts:22` |
 | `RT-01` | Aplicar ou manter a worktree perde o conteúdo de repositório Git aninhado e informa sucesso | `src/sandbox/git-worktree-sandbox.ts:716` |
 | `tui-cli-2` | Texto digitado no compositor ao vivo é interpretado como decisão quando um gate aparece | `src/tui/components/ApprovalPrompt.tsx:217` |
 
-### Média (20)
+### Média (23)
 
 | ID | Falha | Local |
 | --- | --- | --- |
+| `engine-01` | `--from-stage` e saltos por veredito não exigiam a aprovação obrigatória de sub-workflows | `src/core/workflow-engine.ts:660` |
+| `P8` | Senhas em URLs que não são http(s) eram salvas sem ocultação | `src/core/redact.ts:21` |
+| `tui-cli-4` | Textos de agentes e ferramentas chegavam à TUI com sequências de controle do terminal | `src/tui/feed-model.ts:417` |
 | `engine-04` | for_each concluído com hook after ou contrato reprovado: novas tentativas e resume não reexecutam nada | `src/core/workflow-engine.ts:2166` |
 | `engine-05` | Editar no gate um relatório mode="file" troca a resposta do agente pelo arquivo e perde o veredito | `src/core/workflow-engine.ts:4042` |
 | `engine-06` | Rascunho não aprovado sobrescreve o artefato publicado e derruba a execução na etapa seguinte | `src/core/workflow-engine.ts:1696` |
@@ -163,12 +168,44 @@ As quatro falhas altas publicadas merecem prioridade:
 | `tui-cli-6` | Etapa em andamento some do feed após cerca de 200 decisões de permissão | `src/tui/App.tsx:2340` |
 | `tui-cli-7` | Contador de orçamento no cabeçalho soma execuções anteriores e conta em dobro na retomada | `src/tui/App.tsx:2282` |
 
-`P7` tem a mesma causa de `engine-03`, e `RT-06` a de `engine-11`. `P1` influenciou esta migração: a conversão não aplica a redação aos registros antigos, para não repetir seus falsos positivos.
+`P7` tinha a mesma causa de `engine-03`, e `RT-06`, a de `engine-11`. `P1` influenciou a migração: a conversão não aplica a ocultação aos registros antigos, para não repetir seus falsos positivos.
 
-### Outras observações
+### Como as correções foram verificadas
 
-- **Trava do histórico sem ordem de chegada.** Um processo que grava sem pausa impede outro de obter a trava em 5 s. Ocorre também na v1.1.0.
-- **Saída interrompida.** Em `devx run ... --headless | head -2`, a CLI termina com um erro `EPIPE` não tratado. Ocorre também na v1.1.0.
+1. **Contraprova.** Para cada commit de correção, os testes rodaram com e sem a mudança em `src/`. Os 41 commits de código da primeira rodada com teste reprovam sem ela, sempre por asserção. `RT-11`, que corrige a documentação, reprova com os documentos antigos. Os testes das rodadas seguintes também foram executados sem a correção pelos autores.
+2. **Revisão independente.** Quem não escreveu as correções repetiu a reprodução original de cada achado e tentou variantes: queda do processo em cada comando Git, comandos gerados e executados de verdade, disputa de travas entre processos e contêineres. As correções dos revisores também foram revisadas por outros.
+3. **Fluxos aleatórios.** Na versão final, 250 fluxos com sub-workflows, `for_each`, rejeições, 271 quedas simuladas e retomadas, conferidos por um oráculo independente, e 250 aplicações de worktree com falhas injetadas. Nenhuma violação.
+4. **Compatibilidade.** Sessões, travas e cassettes gravados pela v1.1.0 continuam sendo lidos.
+
+A revisão encontrou problemas nas próprias correções, como uma trava que podia ter dois donos em contêineres com o mesmo nome. A CI no Windows revelou outro, também reproduzível no Linux com link simbólico: a retomada de `for_each` refazia itens prontos. Todos têm teste de regressão.
+
+### Outras correções
+
+- `devx run ... --headless | head` terminava com um erro `EPIPE` não tratado.
+- Ramos de `parallel` resolviam o modelo em ordem diferente da etapa `agent`.
+- `for_each` recusava um bloco `json` válido com três crases dentro de uma string.
+- Descartar uma worktree por uma sessão antiga apagava o trabalho da sessão que a retomou.
+- Fechar o terminal deixava o script da etapa em execução.
+- A partir da segunda retomada, uma etapa com gate podia ser pulada com uma versão antiga da saída.
+- No login MCP da v1.2.0, a credencial podia aparecer em pedidos, sessões e cassettes se o agente a repetisse, e um cofre sem resposta impedia o cancelamento.
+- `vitest` 5 elimina os 3 avisos do `npm audit`, todos em dependências de desenvolvimento.
+
+### Limites conhecidos
+
+- **Trava do histórico sem ordem de chegada.** Um processo que grava sem pausa pode impedir outro de obter a trava em 5 s. Ocorre também na v1.1.0.
+- **Trava entre máquinas ou contêineres.** O abandono é decidido pelo tempo. Se o dono ficar suspenso por mais de 60 s, outro contêiner pode assumir a trava.
+- **Repositório interno na worktree.** O conteúdo nunca é aplicado automaticamente; é preciso remover a pasta `.git` interna ou mover o repositório.
+- **Segredos com aparência comum.** Uma senha formada por palavras, em variável cujo nome não indique segredo, não é ocultada. A documentação orienta a usar nomes que indiquem segredo.
 - **Simulação não valida o pacote.** Um workflow cujo script não existe conclui com `--mock` e saída 0. `validate` e `doctor` apontam o problema.
-- **Testes instáveis sob carga.** Dois testes de `tests/tui/tui-app.test.tsx` esperam até 3 s e falham quando a CPU está saturada. Com 12 processos por versão, foram 14 falhas em 24 na v1.1.0 e 7 em 24 nesta branch. Isolados, passam.
-- **Dependências de desenvolvimento.** `npm audit` aponta 2 avisos críticos e 1 moderado em `vitest`, `tinypool` e `@vitest/mocker`. Nenhuma dependência de produção aparece.
+- **Testes da TUI sob carga.** Alguns esperam até 3 s e podem falhar com a CPU saturada, como na v1.1.0. Isolados, passam.
+- **Caminho com aparência de credencial.** No pedido de permissão, um trecho de caminho como `/tmp/ghp_...` aparece como `[oculto]`. O pedido continua exigindo decisão.
+- **Variável de ambiente em argumentos de MCP.** Um campo com nome de segredo continua `[oculto]` mesmo quando outro argumento lê o ambiente inteiro. O comando que o usa fica visível e exige decisão.
+- **Queda durante um sub-workflow.** Um parecer interno ainda não atendido se perde se o processo cair antes do fim da etapa pai.
+- **Código de saída na TUI.** Ctrl+C durante um script encerra com código 1, e não 130, como na v1.1.0. A sessão é gravada como abortada.
+
+Defeitos da v1.2.0 no login MCP, encontrados ao incorporá-la e ainda abertos:
+
+- **Novo login depois de perder a renovação.** O registro de cliente é reutilizado com outra porta de retorno. Um servidor que exija o endereço exato pode recusar. Contorno: `devx mcp logout <id>` antes do novo login.
+- **Renovação simultânea.** Dois processos que renovam a mesma credencial ao mesmo tempo podem fazer um deles falhar. A sessão pode ser retomada.
+- **D-Bus sem resposta.** No Linux, um serviço que aceita a conexão e não responde bloqueia o processo inteiro.
+- **Espera do navegador na TUI.** Ela esconde outro pedido aberto até o login terminar. O runtime atual não gera essa situação.
