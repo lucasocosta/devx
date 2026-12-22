@@ -2253,6 +2253,13 @@ if (isDirectExecution) {
       }
     });
   }
+  // Também falha ao sair do modo de leitura tecla a tecla, antes que qualquer escrita falhe.
+  if (inputStream.isTTY) {
+    inputStream.on("error", (error: NodeJS.ErrnoException) => {
+      if (!isClosedTerminal(error, inputStream)) throw error;
+      process.emit("SIGHUP", "SIGHUP");
+    });
+  }
   if (isHangupIgnored()) process.on("SIGHUP", () => {});
   runCli(process.argv.slice(2))
     .then((code) => {
