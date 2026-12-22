@@ -559,6 +559,17 @@ describe("pasta e arquivo de mesmo nome", () => {
     expect(await sandbox.validateExisting(ctx)).toMatchObject({ ok: true });
   });
 
+  it.runIf(posix)("devolve as permissões de uma pasta que o Git removeu e recriou", async () => {
+    const { repo, sandbox, ctx, dir, wt } = await prepare();
+    await chmod(path.join(repo, "d"), 0o700);
+    const before = await tree(repo);
+    await replace(dir, "d", { "sub": "novo\n" });
+    await checkpoint(sandbox, ctx);
+    await writeFile(path.join(repo, ".git", "refs", "heads", wt.branch + ".lock"), "");
+    expect(await sandbox.applyToOriginal(ctx)).toMatchObject({ applied: false });
+    expect(await tree(repo)).toEqual(before);
+  });
+
   it("recusa trocar uma pasta que tem conteúdo ignorado e não altera nada", async () => {
     for (const extra of ["d/local.log", "d/sub/local.log", "d/vazia/", "d/interno/.git/HEAD.log"]) {
       const { repo, sandbox, ctx, dir } = await prepare();
