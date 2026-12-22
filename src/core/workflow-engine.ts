@@ -530,18 +530,26 @@ export class WorkflowEngine {
     }
   }
 
+  /** A sessão e as que ela retomou, da mais recente para a mais antiga, enquanto estiverem no histórico. */
+  private async *resumeChain(session: SessionRecord): AsyncGenerator<SessionRecord> {
+    const seen = new Set<string>();
+    for (let current: SessionRecord | undefined = session; current && !seen.has(current.runId);) {
+      seen.add(current.runId);
+      yield current;
+      current = current.resumedFromRunId
+        ? await this.sessionStore?.get(current.resumedFromRunId).catch(() => undefined) : undefined;
+    }
+  }
+
   /** Soma a cadeia de retomadas: sessões sem teto não guardam o consumo das anteriores. */
   private async accumulatedUsage(session: SessionRecord): Promise<UsageMetrics> {
-    let usage = budgetUsage(session.usage, session.budget);
-    const seen = new Set<string>();
-    for (let current = session; !current.budget?.previousUsage && current.resumedFromRunId && !seen.has(current.runId);) {
-      seen.add(current.runId);
-      const earlier = await this.sessionStore?.get(current.resumedFromRunId).catch(() => undefined);
-      if (!earlier || seen.has(earlier.runId)) break;
-      usage = mergeUsageMetrics(budgetUsage(earlier.usage, earlier.budget), usage);
-      current = earlier;
+    let usage: UsageMetrics | undefined;
+    for await (const item of this.resumeChain(session)) {
+      const own = budgetUsage(item.usage, item.budget);
+      usage = usage ? mergeUsageMetrics(own, usage) : own;
+      if (item.budget?.previousUsage) break;
     }
-    return usage;
+    return usage!;
   }
 
   private async runWorkflow(options: WorkflowRunOptions): Promise<WorkflowRunState> {
@@ -1078,12 +1086,19 @@ export class WorkflowEngine {
         })));
         await this.activeRecorder?.flush();
       });
+      // Uma retomada só carrega os artefatos das etapas anteriores à inicial. Os que ela vai refazer
+      // podem ter sido aprovados em qualquer sessão da cadeia.
       if (previous?.workflowId === workflow.id) {
-        const unsettled = new Set(previous.draftArtifacts?.filter(draft => !draft.backupPath).map(draft => draft.relativePath));
-        for (const { relativePath } of Object.values(previous.artifactRecords)) {
-          if (!relativePath || unsettled.has(relativePath)) continue;
-          const content = await readArtifactFileIfExists(resolvePrevious(relativePath), sandboxCtx.workingDirectory).catch(() => undefined);
-          if (content?.trim()) publishedFiles.publish(resolvePrevious(relativePath), content);
+        const checked = new Set<string>();
+        for await (const session of this.resumeChain(previous)) {
+          if (session.workflowId !== workflow.id) break;
+          for (const draft of session.draftArtifacts ?? []) if (!draft.backupPath) checked.add(draft.relativePath);
+          for (const { relativePath } of Object.values(session.artifactRecords)) {
+            if (!relativePath || checked.has(relativePath)) continue;
+            checked.add(relativePath);
+            const content = await readArtifactFileIfExists(resolvePrevious(relativePath), sandboxCtx.workingDirectory).catch(() => undefined);
+            if (content?.trim()) publishedFiles.publish(resolvePrevious(relativePath), content);
+          }
         }
       }
       for (const record of Object.values(state.artifactRecords!)) {

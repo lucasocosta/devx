@@ -463,6 +463,39 @@ for (const mode of ["capture", "file"] as const) {
   });
 }
 
+it("a versão aprovada continua protegida em uma cadeia de retomadas da mesma etapa", async () => {
+  const { engine, base, read, seen, sessionStore } = await specSetup("capture");
+  const next = async (runId: string, before?: () => Promise<unknown>) => engine.run({
+    ...await buildResumePlan((await sessionStore!.get(runId))!, { fromStage: "spec" }),
+    approvalHandler: async () => { await before?.(); return { action: "abort" }; },
+  });
+  let state = await engine.run({ ...base, approvalHandler: answers({ action: "approve" }, { action: "abort" }) });
+  // A partir da segunda retomada, a sessão anterior já não lista a especificação.
+  for (let i = 0; i < 3; i++) {
+    state = await next(state.runId);
+    expect(state.status).toBe("aborted");
+    expect(await read()).toBe("v1");
+  }
+
+  // Uma queda no meio da cadeia também não interrompe a proteção.
+  let record: SessionRecord | undefined;
+  let backup = "";
+  let runId = "";
+  engine.subscribe(event => { if (event.type === "workflow.started") runId = event.runId; });
+  await next(state.runId, async () => {
+    record = structuredClone(await sessionStore!.get(runId));
+    backup = path.join(base.workingDirectory, record!.draftArtifacts![0]!.backupPath!);
+    expect(await readFile(backup, "utf8")).toBe("v1");
+  });
+  await sessionStore!.save(record!);
+  await writeFile(backup, "v1");
+  await writeFile(path.join(base.workingDirectory, "docs", "spec.md"), "rascunho da queda");
+  seen.length = 0;
+  await next(record!.runId);
+  expect(seen).toEqual(["spec:v1"]);
+  expect(await read()).toBe("v1");
+});
+
 it("falha depois de gravar a segunda versão devolve a aprovada ao destino de on_fail", async () => {
   let checks = 0;
   const { engine, base, read, seen } = await specSetup("file",
