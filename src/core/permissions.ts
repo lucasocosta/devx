@@ -349,8 +349,12 @@ export interface PermissionEvaluationDescriptor {
   source: "sdk" | "devx";
   target: string;
   matchCandidates: string[];
+  /** Grupos de candidatos que precisam ser todos cobertos pelas regras, um por arquivo alterado. */
+  requiredCandidates?: string[][];
   summary: string;
   sessionRuleKey: string;
+  /** Chaves que precisam estar todas aprovadas na sessão. Padrão: só `sessionRuleKey`. */
+  sessionRuleKeys?: string[];
   sessionRuleLabel: string;
   details?: string[];
   managedApprovalRequired?: boolean;
@@ -399,27 +403,42 @@ export function describeSdkPermissionRequest(
     }
     case "write": {
       const target = clean(request.fileName || "(arquivo)");
-      const rel = normalizeMatchPath(request.fileName, workingDirectory);
-      const dir = path.dirname(rel) || ".";
+      const targetPaths = [request.fileName, ...(request.resolvedPath ? [request.resolvedPath] : [])];
+      const edits = (request.fileEdits ?? []).map(edit =>
+        [edit.before?.path, edit.after?.path].filter((file): file is string => Boolean(file)));
+      // O mesmo arquivo pode vir relativo, pela raiz informada ou pela raiz real.
+      const files = new Map<string, string[]>();
+      for (const file of [...targetPaths, ...edits.flat()]) {
+        const id = canonicalPath(file ?? "", workingDirectory);
+        files.set(id, [...(files.get(id) ?? []), file, normalizeMatchPath(file, workingDirectory)]);
+      }
+      const shown = new Set(targetPaths.map(file => canonicalPath(file ?? "", workingDirectory)));
+      const others = [...files].filter(([id]) => !shown.has(id)).map(([, names]) => clean(names[1] || names[0]!));
+      const dirs = [...new Set([...files.values()].map(names => path.posix.dirname(names[1]!) || "."))];
+      const [dir] = dirs as [string];
       return {
         category: "write",
         source: "sdk",
         target,
-        matchCandidates: [request.fileName, rel, ...(request.resolvedPath ? [request.resolvedPath] : [])],
+        matchCandidates: [request.fileName, normalizeMatchPath(request.fileName, workingDirectory),
+          ...(request.resolvedPath ? [request.resolvedPath] : [])],
+        requiredCandidates: [...files.values()],
         summary: `Escrever em "${target}"`,
         noSession: request.canOfferSessionApproval === false,
         sessionRuleKey: `sdk:write:${dir}`,
-        sessionRuleLabel: `escrita em "${clean(dir)}"`,
+        sessionRuleKeys: dirs.map(name => `sdk:write:${name}`),
+        sessionRuleLabel: `escrita em ${dirs.map(name => `"${clean(name)}"`).join(", ")}`,
         details: [
+          ...others.map(file => `Também altera "${file}"`),
           ...(request.intention ? [clean(request.intention)] : []),
           ...(request.requestSandboxBypass
             ? [`Solicita saída do sandbox${request.requestSandboxBypassReason ? `: ${clean(request.requestSandboxBypassReason)}` : ""}`]
             : []),
         ].filter(Boolean),
         managedApprovalRequired,
-        requireOnce: !isPathWithinWorkspace(request.fileName, workingDirectory) ||
-          !isPathWithinWorkspace(request.resolvedPath ?? request.fileName, workingDirectory) ||
-          Boolean(request.fileEdits?.length),
+        // Uma edição sem caminho não pode ser mostrada nem comparada com as regras.
+        requireOnce: edits.some(paths => paths.length === 0) ||
+          [...targetPaths, ...edits.flat()].some(file => !isPathWithinWorkspace(file, workingDirectory)),
       };
     }
     case "shell": {
@@ -630,7 +649,8 @@ function isApprovedByPolicyRules(
 
   switch (descriptor.category) {
     case "write":
-      return matchesAnyRule(descriptor.matchCandidates, policy.allowWrite, policy.workingDirectory)
+      return (descriptor.requiredCandidates ?? [descriptor.matchCandidates]).every(candidates =>
+        matchesAnyRule(candidates, policy.allowWrite, policy.workingDirectory))
         ? { matched: true, reason: "regra allow_write" }
         : { matched: false };
     case "shell":
@@ -671,7 +691,10 @@ export async function evaluatePermissionRequest(
           ...policy,
           mode: autopilotActive ? "approve-all" : resolveFallbackPermissionMode(policy),
         };
-  const key = createHash("sha256").update(JSON.stringify([context.workflowId, descriptor.sessionRuleKey])).digest("hex");
+  const hashKey = (ruleKey: string) =>
+    createHash("sha256").update(JSON.stringify([context.workflowId, ruleKey])).digest("hex");
+  const key = hashKey(descriptor.sessionRuleKey);
+  const keys = descriptor.sessionRuleKeys?.map(hashKey) ?? [key];
   const requireOnce = descriptor.managedApprovalRequired || descriptor.requireOnce || descriptor.noSession;
   const label = sanitizePermissionText(descriptor.sessionRuleLabel, input.redact);
   const id = `perm-${randomUUID().slice(0, 8)}`;
@@ -721,7 +744,7 @@ export async function evaluatePermissionRequest(
   }
 
   // 2. Verifica memória "sempre nesta sessão" (exceto quando managedApprovalRequired exige confirmação humana)
-  if (!requireOnce && memory.has(key)) {
+  if (!requireOnce && keys.every(item => memory.has(item))) {
     const record = buildRecord("approved_session", label);
     input.onDecisionRecorded?.(record);
     return {
@@ -790,7 +813,7 @@ export async function evaluatePermissionRequest(
   }
 
   if (response.action === "approve_session" && !requireOnce) {
-    memory.remember(key);
+    for (const item of keys) memory.remember(item);
     const record = buildRecord("approved_session", label);
     input.onDecisionRecorded?.(record);
     return {

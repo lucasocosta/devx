@@ -670,6 +670,58 @@ describe("escrita, raiz por link e exemplos documentados", () => {
   const approved = { kind: "approved" };
   const denied = { kind: "denied-no-approval-rule-and-could-not-request-from-user" };
 
+  it("allow_write aprova fileEdits só quando todos os caminhos são cobertos e internos", async () => {
+    const root = await makeTempDir("devx-edits-");
+    const at = (file: string) => path.join(root, ...file.split("/"));
+    await symlink(os.tmpdir(), at("fora"), "junction");
+    const handle = createSdkPermissionHandler({
+      policy: resolvePermissionPolicy({ mode: "rules", allow_write: ["src/**", "tests/**", "fora/**", "../**"] }, root),
+      memory: new PermissionSessionMemory(), interactive: false, context,
+      readOnlyFiles: [at("src/protegido.md")],
+    });
+    const run = (request: PermissionRequest) => handle(request, { sessionId: "s" });
+    expect(await run(write(at("src/a.ts"), [edit(at("src/a.ts"))]))).toEqual(approved);
+    expect(await run(write(at("src/a.ts"), [edit(undefined, at("src/a.ts")), edit(at("tests/a.ts"))]))).toEqual(approved);
+    expect(await run(write(at("src/a.ts"), [edit(at("src/a.ts"), at("tests/b.ts"))]))).toEqual(approved);
+
+    expect(await run(write(at("src/a.ts"), [edit(at("src/a.ts")), edit(at("docs/x.md"))]))).toEqual(denied);
+    expect(await run(write(at("src/a.ts"), [edit(at("docs/x.md"), at("src/a.ts"))]))).toEqual(denied);
+    expect(await run(write(at("src/a.ts"), [edit(at("src/a.ts")), {}]))).toEqual(denied);
+    expect(await run(write(at("src/a.ts"), [edit(at("src/a.ts")), edit(path.join(os.tmpdir(), "x"))]))).toEqual(denied);
+    expect(await run(write(at("src/a.ts"), [edit(at("fora/x"))]))).toEqual(denied);
+    expect(await run(write(at("src/a.ts"), [edit(at("src/a.ts")), edit(at("src/protegido.md"))])))
+      .toEqual({ kind: "denied-by-rules", rules: [] });
+  });
+
+  it("[s] vale para as pastas mostradas e volta a perguntar pelas demais", async () => {
+    const root = path.resolve("/workspace/repo");
+    const at = (file: string) => path.join(root, ...file.split("/"));
+    const prompts: PermissionPromptRequest[] = [];
+    const handle = createSdkPermissionHandler({
+      policy: resolvePermissionPolicy({ mode: "ask" }, root), memory: new PermissionSessionMemory(), context,
+      interactive: true, handler: request => { prompts.push(request); return { action: "approve_session" }; },
+    });
+    const run = (request: PermissionRequest) => handle(request, { sessionId: "s" });
+    for (let i = 0; i < 3; i++) await run(write(at("src/a.ts"), [edit(at("src/a.ts"))]));
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toMatchObject({ sessionRuleLabel: 'escrita em "src"', details: ["editar"] });
+
+    await run(write(at("src/a.ts"), [edit(at("src/a.ts")), edit(at("docs/x.md"))]));
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toMatchObject({ sessionRuleLabel: 'escrita em "src", "docs"',
+      details: ['Também altera "docs/x.md"', "editar"] });
+    await run(write(at("docs/y.md"), [edit(at("docs/y.md"))]));
+    expect(prompts).toHaveLength(2);
+
+    const outside = write(at("src/a.ts"), [edit(at("src/a.ts")), edit(path.resolve("/fora/x"))]);
+    await run(outside);
+    await run(outside);
+    expect(prompts).toHaveLength(4);
+    expect(prompts[3]!.noSession).toBe(true);
+    await run(write(at("src/a.ts"), [edit(at("src/a.ts"))], { canOfferSessionApproval: false }));
+    expect(prompts).toHaveLength(5);
+  });
+
   it("compara pela raiz real quando o projeto é aberto por link, sem aceitar links internos", async () => {
     const base = await realpath(await makeTempDir("devx-raiz-"));
     const real = path.join(base, "real");
