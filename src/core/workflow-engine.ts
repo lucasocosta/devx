@@ -926,7 +926,7 @@ export class WorkflowEngine {
       sandboxCtx,
       permissionPolicy,
       permissionMemory: new PermissionSessionMemory(),
-      secrets: new SecretFilter(),
+      secrets: new SecretFilter(options.permissions?.secret_env),
       sandboxConfig,
       interactivePermissions,
       enforceLocalTrust,

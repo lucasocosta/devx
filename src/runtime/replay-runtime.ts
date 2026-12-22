@@ -327,7 +327,7 @@ export class RecordReplayRuntime implements AgentRuntime {
               return answer;
             }
           : undefined;
-        const secrets = new SecretFilter();
+        const secrets = new SecretFilter(request.permissionPolicy?.secret_env);
         for (const item of request.attachments ?? []) if (item.kind === "blob") secrets.add(item.data);
         secrets.collect(request.mcpServers, request.customTools?.flatMap(tool => tool.env));
         for (const value of this.obtainedSecrets) secrets.add(value);

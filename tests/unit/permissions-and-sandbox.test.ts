@@ -81,6 +81,7 @@ describe("Pacote 2: Configuração [permissions] e CLI flags", () => {
         "[permissions]",
         'mode = "rules"',
         'allow_shell = ["git status"]',
+        'secret_env = ["DB_LOGIN"]',
         'sandbox = "auto"',
         "sandbox_mcp_servers = true",
       ].join("\n"),
@@ -94,6 +95,7 @@ describe("Pacote 2: Configuração [permissions] e CLI flags", () => {
         'allow_write = ["src/**"]',
         'allow_scripts = ["lint"]',
         'trusted_workflows = ["feature"]',
+        'secret_env = ["PATH"]',
         'sandbox = "required"',
         "sandbox_mcp_servers = false",
       ].join("\n"),
@@ -104,6 +106,7 @@ describe("Pacote 2: Configuração [permissions] e CLI flags", () => {
     expect(loaded.config.permissions).toEqual({
       mode: "rules",
       allow_shell: ["git status"],
+      secret_env: ["DB_LOGIN"],
       sandbox: "auto",
       sandbox_mcp_servers: true,
     });
@@ -112,6 +115,7 @@ describe("Pacote 2: Configuração [permissions] e CLI flags", () => {
     expect(serialized).toContain("[permissions]");
     expect(serialized).toContain('mode = "rules"');
     expect(serialized).toContain('sandbox = "auto"');
+    expect(serialized).toContain('secret_env = ["DB_LOGIN"]');
     expect(serialized).toContain("sandbox_mcp_servers = true");
   });
 

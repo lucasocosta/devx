@@ -366,6 +366,8 @@ export interface PermissionPolicyConfig {
   allow_mcp?: string[];
   allow_scripts?: string[];
   trusted_workflows?: string[];
+  /** Variáveis cujo valor é sempre um segredo, mesmo que o nome não indique. */
+  secret_env?: string[];
   sandbox?: SandboxMode;
   sandbox_mcp_servers?: boolean;
 }

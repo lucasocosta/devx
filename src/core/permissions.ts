@@ -123,6 +123,11 @@ export class SecretFilter {
   /** Valores curtos sem nome de segredo: só como palavra inteira. */
   private readonly words = new Map<string, RegExp>();
 
+  /** `secretEnv` são as variáveis que a configuração global declara como segredo, com qualquer valor. */
+  constructor(secretEnv: string[] = []) {
+    for (const name of secretEnv) this.add(process.env[name]);
+  }
+
   add(value?: string) {
     if (value) this.values.add(value);
   }

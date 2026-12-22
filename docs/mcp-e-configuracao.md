@@ -218,6 +218,7 @@ allow_url = ["https://api.github.com/**"]
 allow_mcp = ["github"]
 allow_scripts = ["lint", "scripts/check.sh"]
 trusted_workflows = ["feature"]
+secret_env = ["DB_LOGIN"]     # variáveis sempre tratadas como segredo
 sandbox = "off"               # "off" | "auto" | "required" (experimental)
 sandbox_mcp_servers = true
 ```
@@ -261,6 +262,7 @@ Durante uma sessão interativa da TUI, você pode ligar ou desligar o **Piloto a
 - **Branches paralelos (`kind = "parallel"`):** o modo `readOnlyStrict` é **sempre soberano** — mutações, shell, MCP e ferramentas customizadas são sempre negados em branches paralelos, mesmo sob `--allow-all`.
 - **O que o pedido mostra:** o devx oculta com `[oculto]` credenciais literais, como em `--token=...`, mas nunca o que o shell possa executar ou expandir (`$(...)`, crases, `${...}`, `;`, `|`, `&`, `<`, `>`). Quebras de linha aparecem como `⏎`, e caracteres de controle, como `\x1b`. Se um valor simples, como em `token=programa; $token`, puder ser usado como comando, ele também aparece. Por isso, uma senha simples (só letras, ou letras com um grupo de dígitos) fica visível quando o comando também executa variáveis, `eval`, `sh -c` ou similares. Evite escrever credenciais em comandos.
 - **Chamadas de ferramentas:** pedidos de MCP, ferramentas customizadas e hooks do SDK mostram todos os argumentos; valores de campos com nome de segredo, como `password`, `githubToken` e `senha`, aparecem como `[oculto]`, salvo se contiverem algo que um shell possa executar. Se outro argumento lê variáveis, como em `sh -c $TOKEN`, ou o ambiente inteiro, como em `env | sh`, ou se o campo guarda um programa, como `credential.helper`, só valores com forma de credencial são ocultos. Um nome com forma de token, como em `/tmp/ghp_...`, aparece quando é um arquivo ou o programa, mas não em URLs, cabeçalhos ou valores de opções. Pedidos de URL informam o endereço que originou o redirecionamento.
+- **Variáveis declaradas como segredo (`secret_env`):** o devx troca por `[oculto]` o valor destas variáveis em pedidos, saídas, eventos, artefatos, histórico e gravações, com qualquer nome, formato ou tamanho. Use quando a senha for formada por palavras e o nome da variável não indicar segredo. Um valor curto ou comum também é trocado onde aparecer por coincidência. Versões até a 1.2.0 recusam esta chave.
 - **Histórico sem segredos:** decisões de permissão são registradas em `devx history show <runId>` com alvo e resultado sanitizados (sem expandir variáveis de ambiente ou tokens).
 
 ### Autenticação de shell (`sudo`, `ssh`, `git`)
