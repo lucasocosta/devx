@@ -145,6 +145,8 @@ Quando um pedido (gate, permissão, pergunta, formulário, senha ou finalizaçã
 
 Um `Ctrl+C`, em um pedido (inclusive de senha) ou entre pedidos, aborta a execução: a etapa ativa é cancelada, a sessão é gravada como abortada e a CLI mostra em stderr o comando `devx resume <runId>`. O código de saída é 130. `SIGTERM` faz o mesmo e termina com 143. Um segundo `Ctrl+C` encerra o processo na hora, sem esperar a gravação.
 
+Quando quem lê a saída fecha o pipe (`devx run ... --headless | head -2`), a CLI aborta a execução na próxima linha que escrever, grava a sessão e termina com 141. Sem leitor, ninguém veria os pedidos nem o gasto de créditos. Para continuar, use `devx resume <runId>`. Para manter a execução, grave tudo em um arquivo e leia o arquivo. Os outros comandos terminam o trabalho, param de escrever e mantêm o código de saída normal.
+
 
 ### Contexto automático e diagnóstico
 

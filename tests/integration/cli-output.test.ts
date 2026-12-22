@@ -210,3 +210,31 @@ process.stdin.destroy();
     await expectAborted(out);
   }, 30_000);
 });
+
+describe("saída fechada pelo leitor", () => {
+  it.each([["stdout", false], ["stdout e stderr", true]] as const)(
+    "interrompe a execução headless sem perder a sessão quando %s fecha", async (_name, closeStderr) => {
+      await slowWorkflow();
+      const { child, out, closed } = start(cli("run", "teste", "-w", "lento", "--headless", "-y", "--allow-all"));
+      child.stdout.once("data", () => {
+        child.stdout.destroy();
+        if (closeStderr) child.stderr.destroy();
+      });
+      expect(await closed).toBe(141);
+      const [session] = await sessions();
+      expect(session).toMatchObject({ status: "aborted" });
+      expect(await files()).not.toContain("tres.txt");
+      expect(out.stderr).not.toMatch(/EPIPE|\n\s+at /);
+      if (!closeStderr) expect(out.stderr).toContain(`[retomada] devx resume ${session!.runId}`);
+    }, 30_000,
+  );
+
+  it.each(["validate", "list", "history list", "doctor --mock --json"])(
+    "devx %s termina sem erro e com o código normal", async (command) => {
+      const { child, out, closed } = start(cli(...command.split(" ")));
+      child.stdout.destroy();
+      expect(await closed).toBe(0);
+      expect(out.stderr).toBe("");
+    }, 30_000,
+  );
+});

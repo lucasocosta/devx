@@ -550,9 +550,13 @@ const printWarning = (text: string) => console.warn(sanitizeTerminalDiffText(tex
 /** Interrupções mais próximas que isto são o mesmo Ctrl+C, repassado por npm ou npx. */
 const SAME_INTERRUPT_MS = 250;
 
+/** Leitor que fechou a saída, como em `devx ... | head`. No Windows, também chega como EOF. */
+const isClosedOutput = (error: NodeJS.ErrnoException) =>
+  ["EPIPE", "EOF", "ERR_STREAM_DESTROYED"].includes(error.code ?? "");
+
 /**
  * Interrupção da execução headless: a primeira aborta o motor, que grava a sessão;
- * a seguinte encerra o processo na hora.
+ * um Ctrl+C ou SIGTERM seguinte encerra o processo na hora.
  */
 function watchInterruptions() {
   const controller = new AbortController();
@@ -570,6 +574,11 @@ function watchInterruptions() {
   };
   const interrupt = () => abort(130, "Ctrl+C");
   const terminate = () => abort(143, "SIGTERM");
+  // Sem leitor, ninguém vê os pedidos nem o gasto: a execução para e pode ser retomada.
+  const outputError = (error: NodeJS.ErrnoException) => {
+    if (exitCode === undefined && isClosedOutput(error)) abort(141, "Saída fechada pelo leitor");
+  };
+  outputStream.on("error", outputError);
   process.on("SIGINT", interrupt);
   process.on("SIGTERM", terminate);
   return {
@@ -579,6 +588,7 @@ function watchInterruptions() {
     dispose() {
       process.off("SIGINT", interrupt);
       process.off("SIGTERM", terminate);
+      outputStream.off("error", outputError);
     },
   };
 }
@@ -2141,6 +2151,11 @@ const isDirectExecution =
   realpathSync.native(process.argv[1]!) === realpathSync.native(fileURLToPath(import.meta.url));
 
 if (isDirectExecution) {
+  for (const stream of [process.stdout, process.stderr]) {
+    stream.on("error", (error) => {
+      if (!isClosedOutput(error)) throw error;
+    });
+  }
   runCli(process.argv.slice(2))
     .then((code) => {
       process.exitCode ??= code;
