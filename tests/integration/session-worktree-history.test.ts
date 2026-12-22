@@ -62,6 +62,23 @@ it("mantém utilizável a sessão de um projeto cuja pasta parece uma chave de A
   await expect(access(worktreePath)).rejects.toThrow();
 });
 
+it("não exclui a sessão se a pasta sumiu, mas as alterações continuam na branch da worktree", async () => {
+  const repo = await repository("projeto");
+  const { runId, worktreePath } = await runInWorktree(repo);
+  await writeFile(path.join(worktreePath, "novo.txt"), "ok\n");
+  // Um conflito faz o checkpoint das alterações e mantém a worktree.
+  await writeFile(path.join(repo, "novo.txt"), "do usuário\n");
+  await execFileAsync("git", ["add", "."], { cwd: repo });
+  await execFileAsync("git", ["commit", "-m", "conflito"], { cwd: repo });
+  expect(await cli("worktree", "apply", runId)).toMatchObject({ code: 1 });
+  await rm(worktreePath, { recursive: true });
+
+  await expect(cli("history", "delete", runId)).rejects.toThrow(/devx worktree apply .* ou `devx worktree discard/);
+  expect(JSON.parse((await cli("history", "prune", "--cwd", repo, "--json")).text)).toMatchObject({ removed: [], keptWorktrees: [runId] });
+  expect(await cli("worktree", "discard", runId, "--yes")).toMatchObject({ code: 0 });
+  expect(await cli("history", "delete", runId)).toMatchObject({ code: 0 });
+});
+
 it("não exclui sessões cuja worktree ainda existe e indica como resolvê-las", async () => {
   const repo = await repository("projeto");
   const pending = await runInWorktree(repo);

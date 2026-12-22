@@ -1302,7 +1302,7 @@ export async function runCli(argv: string[]): Promise<number> {
         );
         if (res.keptWorktrees.length) {
           console.log(
-            `${res.keptWorktrees.length} ${res.keptWorktrees.length === 1 ? "sessão mantida" : "sessões mantidas"} por ainda ter worktree: ${res.keptWorktrees.map((r) => r.runId).join(", ")}. Execute \`devx worktree apply <runId>\` ou \`devx worktree discard <runId>\`.`,
+            `${res.keptWorktrees.length} ${res.keptWorktrees.length === 1 ? "sessão mantida" : "sessões mantidas"} por ainda ter worktree ou alterações na branch: ${res.keptWorktrees.map((r) => r.runId).join(", ")}. Execute \`devx worktree apply <runId>\` ou \`devx worktree discard <runId>\`.`,
           );
         }
       }

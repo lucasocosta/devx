@@ -14,6 +14,7 @@ import { decisionLabels, optionalDecisionLabels, statusLabels } from "./labels.j
 import {
   createExistingWorktreeContext,
   GitWorktreeSandbox,
+  hasRecoverableBranch,
 } from "../sandbox/git-worktree-sandbox.js";
 import type {
   ArtifactRecord,
@@ -351,14 +352,19 @@ const RECORD_STRUCTURE: KeepFields = {
 };
 
 /** A sessão é o único caminho dos comandos `devx worktree` até as alterações ainda não aplicadas. */
-async function hasPendingWorktree({ worktree }: Partial<SessionSummary>): Promise<boolean> {
+async function hasPendingWorktree(
+  { worktree }: Partial<SessionSummary>,
+  readState: () => Promise<SessionWorktreeState | undefined>,
+): Promise<boolean> {
   if (!worktree || !["active", "kept"].includes(worktree.status)) return false;
   try {
     await lstat(worktree.worktreePath);
     return true;
   } catch (error) {
     // Outra falha não prova que a pasta foi removida.
-    return !["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
+    if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return true;
+    const state = await readState();
+    return Boolean(state && await hasRecoverableBranch(state));
   }
 }
 
@@ -2060,6 +2066,10 @@ export class SessionStore {
     return report;
   }
 
+  private hasPendingWorktree(session: Pick<SessionSummary, "runId"> & Partial<SessionSummary>): Promise<boolean> {
+    return hasPendingWorktree(session, async () => (await this.readRecord(session.runId))?.record.worktree);
+  }
+
   private async removeSessionFiles(runId: string): Promise<void> {
     await rm(this.sessionFilePath(runId, "json"), { force: true });
     await rm(this.sessionFilePath(runId), { force: true });
@@ -2361,9 +2371,9 @@ export class SessionStore {
       if (!target) {
         throw new Error(`Sessão "${runIdOrPrefix}" não encontrada no histórico.`);
       }
-      if (await hasPendingWorktree(target)) {
+      if (await this.hasPendingWorktree(target)) {
         throw new Error(
-          `A sessão "${target.runId}" ainda tem uma worktree em ${target.worktree!.worktreePath}. ` +
+          `A sessão "${target.runId}" ainda tem alterações na worktree ${target.worktree!.worktreePath} ou na branch ${target.worktree!.branch}. ` +
           `Antes de excluir, execute \`devx worktree apply ${target.runId}\` ou \`devx worktree discard ${target.runId}\`.`,
         );
       }
@@ -2377,7 +2387,7 @@ export class SessionStore {
 
   async prune(options: PruneSessionsOptions = {}): Promise<{
     removed: SessionSummary[];
-    /** Sessões que seriam removidas, mas ainda têm worktree. */
+    /** Sessões que seriam removidas, mas ainda têm worktree ou alterações na branch dela. */
     keptWorktrees: SessionSummary[];
     remaining: number;
   }> {
@@ -2414,7 +2424,7 @@ export class SessionStore {
       const keptWorktrees: SessionSummary[] = [];
       for (const item of current) {
         const selected = toRemoveIds.has(item.runId);
-        if (selected && await hasPendingWorktree(item)) {
+        if (selected && await this.hasPendingWorktree(item)) {
           keptWorktrees.push(item);
           kept.push(item);
         } else if (selected) {

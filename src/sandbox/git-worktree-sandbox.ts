@@ -1283,6 +1283,13 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
   }
 }
 
+/** Alterações que só existem na branch: com a pasta ausente, `apply` e `discard` a recriam a partir dela. */
+export async function hasRecoverableBranch({ branch, originalRoot, baseCommit, headCommit }: SessionWorktreeState): Promise<boolean> {
+  if (headCommit === baseCommit) return false;
+  return runGit(["rev-parse", "--verify", "--quiet", "refs/heads/" + branch], originalRoot)
+    .then(({ stdout }) => stdout.trim() === headCommit, () => false);
+}
+
 export function createExistingWorktreeContext(
   worktree: SessionWorktreeState,
 ): SandboxContext {
