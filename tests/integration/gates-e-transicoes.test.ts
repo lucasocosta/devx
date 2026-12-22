@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -37,7 +37,7 @@ async function setup(workflows: Record<string, string>, options: (root: string) 
   for (const id of Object.keys(workflows)) await store.add(path.join(root, id));
   const scripts: NonNullable<MockAgentRuntimeOptions["scripts"]> = {};
   const runtime = new MockAgentRuntime({ scripts });
-  const harness = createHarness({ homeDir, workingDirectory, runtime, ...options(root) });
+  const { runtime: _, ...harness } = createHarness({ homeDir, workingDirectory, runtime, ...options(root) });
   return { root, homeDir, workingDirectory, scripts, runtime, ...harness };
 }
 
@@ -360,4 +360,138 @@ it("--worktree: retomar depois de uma etapa interrompida preserva o trabalho pen
   expect(state.status).toBe("completed");
   expect(files(state, "um-1", "dois-1", "dois-2")).toEqual(["um-1", "dois-2"]);
   expect((await sessionStore!.get(state.runId))?.worktree?.checkpoints.map(cp => cp.stageId)).toEqual(["um", "dois"]);
+});
+
+const specFlow = (mode: "capture" | "file", specExtra = "", planExtra = "") =>
+  stage("spec", `gate = "approval"\nmax_attempts = 5\n${specExtra}\n[[stages.outputs]]\nkey = "spec"\nmode = "${mode}"\npath = "docs/spec.md"`) +
+  stage("plan", `gate = "approval"\non_reject = "spec"\nmax_attempts = 5\n${planExtra}\n[[stages.inputs]]\nkey = "spec"\ninject = "path"`);
+
+/** A especificação N grava "v<N>"; devolve o conteúdo em disco que cada etapa encontrou. */
+async function specSetup(mode: "capture" | "file", specExtra = "", planExtra = "", options?: Parameters<typeof setup>[1]) {
+  const env = await setup({ p: specFlow(mode, specExtra, planExtra) }, options);
+  const file = path.join(env.workingDirectory, "docs", "spec.md");
+  const read = () => readFile(file, "utf8").catch(() => undefined);
+  const seen: string[] = [];
+  let version = 0;
+  env.scripts.spec = async () => {
+    seen.push(`spec:${await read()}`);
+    version++;
+    if (mode === "file") {
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, `v${version}`);
+    }
+    return { output: `v${version}` };
+  };
+  env.scripts.plan = async () => { seen.push(`plan:${await read()}`); return { output: "plano" }; };
+  const drafts = async () => (await readdir(path.join(env.workingDirectory, ".devx"), { recursive: true, withFileTypes: true }))
+    .filter(entry => entry.isFile() && entry.parentPath.includes(".calls")).map(entry => path.join(entry.parentPath, entry.name));
+  return { ...env, file, read, seen, drafts, base: { workingDirectory: env.workingDirectory, task: "t", workflowId: "p" } };
+}
+const again = { action: "revise" as const, feedback: "de novo" };
+
+for (const mode of ["capture", "file"] as const) {
+  it(`mode=${mode}: pular a segunda versão mantém no disco a especificação aprovada`, async () => {
+    const { engine, base, read, seen, drafts } = await specSetup(mode);
+    const state = await engine.run({ ...base, approvalHandler: answers({ action: "approve" }, again, { action: "skip" }) });
+    expect(state.status).toBe("completed");
+    expect(await read()).toBe("v1");
+    expect(state.artifacts.spec).toBe("v1");
+    expect(seen).toEqual(["spec:undefined", "plan:v1", "spec:v1", "plan:v1"]);
+    // O rascunho recusado continua disponível para consulta, sem sobrar cópia do aprovado.
+    expect(await Promise.all((await drafts()).map(name => readFile(name, "utf8")))).toEqual(["v2"]);
+  });
+
+  it(`mode=${mode}: abortar a segunda versão restaura a aprovada, e a retomada parte dela`, async () => {
+    const { engine, base, read, seen, sessionStore } = await specSetup(mode);
+    const state = await engine.run({ ...base, approvalHandler: answers({ action: "approve" }, again, { action: "abort" }) });
+    expect(state.status).toBe("aborted");
+    expect(await read()).toBe("v1");
+    const plan = await buildResumePlan((await sessionStore!.get(state.runId))!, { fromStage: "spec" });
+    seen.length = 0;
+    const resumed = await engine.run({ ...plan, approvalHandler: answers({ action: "abort" }) });
+    expect(seen).toEqual(["spec:v1"]);
+    expect(resumed.status).toBe("aborted");
+    expect(await read()).toBe("v1");
+  });
+
+  it(`mode=${mode}: a queda no gate não transforma o rascunho em artefato aprovado`, async () => {
+    const { root, engine, base, read, seen, sessionStore, drafts } = await specSetup(mode);
+    const snapshot = path.join(root, "queda");
+    let record: SessionRecord | undefined;
+    const reply = answers({ action: "approve" }, again, { action: "abort" });
+    let gates = 0;
+    let runId = "";
+    engine.subscribe(event => { if (event.type === "workflow.started") runId = event.runId; });
+    const state = await engine.run({ ...base, approvalHandler: async request => {
+      if (++gates === 3) {
+        expect(await readFile(request.producedArtifacts!.find(item => item.key === "spec")!.path!, "utf8")).toBe("v2");
+        await cp(base.workingDirectory, snapshot, { recursive: true });
+        record = structuredClone(await sessionStore!.get(runId));
+      }
+      return reply();
+    } });
+    // Volta o disco e o histórico ao instante da queda.
+    await rm(base.workingDirectory, { recursive: true });
+    await cp(snapshot, base.workingDirectory, { recursive: true });
+    await sessionStore!.save(record!);
+    expect(await read()).toBe("v2");
+
+    const plan = await buildResumePlan((await sessionStore!.get(state.runId))!, { fromStage: "plan" });
+    seen.length = 0;
+    const resumed = await engine.run({ ...plan, approvalHandler: answers() });
+    expect(resumed.status).toBe("completed");
+    expect(resumed.artifacts.spec).toBe("v1");
+    expect(seen).toEqual(["plan:v1"]);
+    expect(await read()).toBe("v1");
+    expect(await Promise.all((await drafts()).map(name => readFile(name, "utf8")))).toEqual(["v2"]);
+  });
+
+  it(`mode=${mode}: aprovar publica a edição feita no gate, e refazer a etapa mostra o rascunho ao agente`, async () => {
+    const { engine, base, file, read, seen, drafts } = await specSetup(mode);
+    let gates = 0;
+    const state = await engine.run({ ...base, approvalHandler: async () => {
+      gates++;
+      if (gates === 2 || gates === 3) return again;
+      if (gates === 4) await writeFile(file, "v3 editada");
+      return { action: "approve" };
+    } });
+    expect(state.status).toBe("completed");
+    expect(seen).toEqual(["spec:undefined", "plan:v1", "spec:v1", "spec:v2", "plan:v3 editada"]);
+    expect(await read()).toBe("v3 editada");
+    expect(state.artifacts.spec).toBe("v3 editada");
+    expect(await drafts()).toEqual([]);
+  });
+}
+
+it("falha depois de gravar a segunda versão devolve a aprovada ao destino de on_fail", async () => {
+  let checks = 0;
+  const { engine, base, read, seen } = await specSetup("file",
+    'on_fail = "plan"\n[[stages.after]]\nname = "conferir"\ncommand = ["conferir"]', "",
+    () => ({ scriptExecutor: new MockScriptExecutor({ conferir: () => ({ exitCode: ++checks === 2 ? 1 : 0, stderr: "x" }) }) }));
+  const state = await engine.run({ ...base, approvalHandler: answers({ action: "approve" }, again) });
+  expect(state.status).toBe("completed");
+  expect(seen).toEqual(["spec:undefined", "plan:v1", "spec:v1", "plan:v1"]);
+  expect(await read()).toBe("v1");
+});
+
+it("sem versão aprovada, a etapa pulada deixa o arquivo onde está, como antes", async () => {
+  const { engine, base, read, drafts } = await specSetup("capture");
+  await engine.run({ ...base, approvalHandler: answers({ action: "skip" }) });
+  expect(await read()).toBe("v1");
+  expect(await drafts()).toEqual([]);
+});
+
+it("--worktree: a especificação aprovada volta ao disco e nenhuma cópia dela entra no diff do gate", async () => {
+  const { engine, scripts, base } = await worktreeSetup(specFlow("capture"));
+  let version = 0;
+  scripts.spec = () => ({ output: `v${++version}` });
+  const diffs: string[][] = [];
+  const reply = answers({ action: "approve" }, again, { action: "skip" });
+  const state = await engine.run({ ...base, approvalHandler: request => {
+    if (request.stageId === "spec") diffs.push(request.diffSummary!.files.map(item => item.path));
+    return reply();
+  } });
+  expect(state.status).toBe("completed");
+  expect(diffs).toEqual([["docs/spec.md"], ["docs/spec.md"]]);
+  expect(await readFile(path.join(state.worktree!.worktreePath, "docs", "spec.md"), "utf8")).toBe("v1");
 });

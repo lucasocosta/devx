@@ -1,5 +1,5 @@
 import { redactSecrets } from "./redact.js";
-import { lstat, mkdir } from "node:fs/promises";
+import { lstat, mkdir, rm } from "node:fs/promises";
 import { stripVTControlCharacters } from "node:util";
 import path from "node:path";
 import { statusLabels, complexityLabels } from "./labels.js";
@@ -21,6 +21,7 @@ import {
   writeWorkspaceArtifact,
   type ArtifactPathContext,
 } from "./artifacts.js";
+import { PublishedFiles, restoreApprovedFile } from "./published-files.js";
 import { randomUUID } from "node:crypto";
 import { ArtifactKeySchema, READ_ONLY_BUILTIN_TOOLS } from "./schemas.js";
 import {
@@ -870,6 +871,24 @@ export class WorkflowEngine {
     };
     try {
       const preloadedEvents: Array<{ key: string; path?: string; relativePath?: string }> = [];
+      const resolvePrevious = (file: string) => path.resolve(sandboxCtx.workingDirectory, file);
+      const restored = new Map<string, string>();
+      const adopted = new Set(Object.values(options.initialArtifacts ?? {})
+        .map(spec => typeof spec === "string" ? spec : spec.path).filter(file => file !== undefined).map(resolvePrevious));
+      for (const draft of previous?.draftArtifacts ?? []) {
+        if (!draft.backupPath) continue;
+        // A sessão anterior caiu com um rascunho sem aprovação no lugar do arquivo aprovado.
+        const file = resolvePrevious(draft.relativePath);
+        const backup = resolvePrevious(draft.backupPath);
+        const content = await readArtifactFileIfExists(backup, sandboxCtx.workingDirectory);
+        if (content === undefined) continue;
+        if (!adopted.has(file)) {
+          await restoreApprovedFile(file, content, sandboxCtx.workingDirectory,
+            () => path.resolve(path.dirname(backup), "../../rascunhos", draft.key, path.basename(file)));
+          restored.set(file, content);
+        }
+        await rm(backup, { force: true });
+      }
       if (options.initialArtifacts) {
         for (const [key, spec] of Object.entries(options.initialArtifacts)) {
           ArtifactKeySchema.parse(key);
@@ -892,6 +911,11 @@ export class WorkflowEngine {
             relativePath = formatRelativeArtifactPath(resolvedPath, sandboxCtx.workingDirectory);
           } else if (typeof normalized.content === "string") {
             content = normalized.content;
+            const file = previous?.artifactRecords[key]?.relativePath;
+            if (file && restored.get(resolvePrevious(file)) === content) {
+              resolvedPath = resolvePrevious(file);
+              relativePath = formatRelativeArtifactPath(resolvedPath, sandboxCtx.workingDirectory);
+            }
           } else {
             throw new Error(`Artefato pré-carregado "${key}" deve informar path ou content.`);
           }
@@ -1025,6 +1049,26 @@ export class WorkflowEngine {
         });
       }
 
+      const publishedFiles = new PublishedFiles(sandboxCtx.workingDirectory, async drafts => {
+        this.activeRecorder?.setDraftArtifacts(drafts.map(({ file, key, backupFile }) => ({
+          key,
+          relativePath: formatRelativeArtifactPath(file, sandboxCtx.workingDirectory),
+          ...(backupFile ? { backupPath: formatRelativeArtifactPath(backupFile, sandboxCtx.workingDirectory) } : {}),
+        })));
+        await this.activeRecorder?.flush();
+      });
+      if (previous?.workflowId === workflow.id) {
+        const unsettled = new Set(previous.draftArtifacts?.filter(draft => !draft.backupPath).map(draft => draft.relativePath));
+        for (const { relativePath } of Object.values(previous.artifactRecords)) {
+          if (!relativePath || unsettled.has(relativePath)) continue;
+          const content = await readArtifactFileIfExists(resolvePrevious(relativePath), sandboxCtx.workingDirectory).catch(() => undefined);
+          if (content?.trim()) publishedFiles.publish(resolvePrevious(relativePath), content);
+        }
+      }
+      for (const record of Object.values(state.artifactRecords!)) {
+        if (record.path) publishedFiles.publish(record.path, record.content);
+      }
+
       preparing = false;
       const rootResult = await this.executeWorkflowFrame(shared, {
         workflow,
@@ -1038,6 +1082,7 @@ export class WorkflowEngine {
         artifactRecords: state.artifactRecords!,
         preloadedCount: preloadedEvents.length,
         skipInternalGates: false,
+        publishedFiles,
       });
 
       state.status = rootResult.status;
@@ -1200,6 +1245,31 @@ export class WorkflowEngine {
 
   private async executeWorkflowFrame(
     shared: SharedRunContext,
+    frame: Omit<WorkflowFrameContext, "publishedFiles"> & { publishedFiles?: PublishedFiles },
+  ): Promise<WorkflowFrameResult> {
+    const cwd = shared.sandboxCtx.workingDirectory;
+    const publishedFiles = frame.publishedFiles ?? new PublishedFiles(cwd);
+    try {
+      return await this.runWorkflowFrame(shared, { ...frame, publishedFiles });
+    } finally {
+      // Falha, aborto ou exceção: nenhum rascunho fica no lugar do arquivo aprovado.
+      await publishedFiles.discard(this.draftCopyPath(shared, frame)).catch(error => this.emit({
+        type: "runtime.warning",
+        timestamp: new Date().toISOString(),
+        code: "artifact_restore_failed",
+        message: `Não foi possível restaurar o artefato aprovado: ${error instanceof Error ? error.message : String(error)}`,
+      }));
+    }
+  }
+
+  private draftCopyPath(shared: SharedRunContext, frame: { frameArtifactsSubdir?: string }) {
+    const id = randomUUID().slice(0, 8);
+    return (key: string, file: string) => shared.artifactsDir && path.join(
+      shared.artifactsDir, frame.frameArtifactsSubdir ?? path.join(".calls", shared.runId), "rascunhos", id, key, path.basename(file));
+  }
+
+  private async runWorkflowFrame(
+    shared: SharedRunContext,
     frame: WorkflowFrameContext,
   ): Promise<WorkflowFrameResult> {
     const {
@@ -1212,7 +1282,9 @@ export class WorkflowEngine {
       artifacts,
       artifactRecords,
       skipInternalGates,
+      publishedFiles,
     } = frame;
+    const discardDrafts = () => publishedFiles.discard(this.draftCopyPath(shared, frame));
     const { options, sandboxCtx, approvalHandler, seenUsageIds, rootState } = shared;
 
     if (frame.itemBudget && workflow.stages.some(s => s.for_each)) {
@@ -1798,6 +1870,20 @@ export class WorkflowEngine {
           } else {
             resolvedOutputs.push({ output: out });
           }
+        }
+
+        const directOutputs = resolvedOutputs.flatMap(({ output, absolutePath, draftAbsolutePath }) =>
+          absolutePath && !draftAbsolutePath && stage.kind !== "parallel" ? [{ key: output.key, file: absolutePath }] : []);
+        if (frameArtifactsDir && !resolvedOutputs.length && (stage.kind === "agent" || stage.artifact_key)) {
+          const key = stage.artifact_key ?? stage.id;
+          directOutputs.push({ key, file: path.join(frameArtifactsDir, `${key}.md`) });
+        }
+        for (const { key, file } of directOutputs) {
+          // A cópia só serve à retomada. Na worktree ela apareceria no diff, e o histórico já guarda o conteúdo.
+          const backup = isRoot && frameArtifactsDir && !sandboxCtx.worktree && this.activeRecorder
+            ? path.join(frameArtifactsDir, ".calls", shared.runId, "aprovados", key, path.basename(file))
+            : undefined;
+          await publishedFiles.open(file, key, backup);
         }
 
         const sandbox = options.sandboxOverride ?? this.sandbox;
@@ -4417,6 +4503,7 @@ export class WorkflowEngine {
                   `A etapa "${stage.id}" possui aprovação obrigatória (gate_allow_skip = false) e não pode ser pulada.`;
               } else {
                 if (stage.for_each) clearCheckpoint(checkpointKey);
+                await discardDrafts();
                 await commitStageCheckpoint();
                 stageStatuses[stage.id] = "skipped";
                 const skippedResult: StageExecutionResult = {
@@ -4461,7 +4548,10 @@ export class WorkflowEngine {
               const targetId = stage.on_reject ?? stage.id;
               const targetIdx = stageIndexById.get(targetId) ?? cursor;
               const reviewFeedback = decision.feedback?.trim() || "O desenvolvedor solicitou ajustes.";
-              if (targetIdx !== cursor && !decision.revertChanges) await commitStageCheckpoint();
+              if (targetIdx !== cursor) {
+                await discardDrafts();
+                if (!decision.revertChanges) await commitStageCheckpoint();
+              }
               const budgetLimit = checkBudgetExceeded(shared);
               const limit = budgetLimit ?? jumpLimit(targetIdx);
               if (limit) {
@@ -4567,7 +4657,10 @@ export class WorkflowEngine {
           const failJumpLimit = failTargetIdx === undefined ? undefined : jumpLimit(failTargetIdx, cursor);
           if (failJumpLimit) effectiveError = stageResult.error = [effectiveError, failJumpLimit].filter(Boolean).join(" · ");
           // O bloco paralelo já foi restaurado acima.
-          if (failTargetIdx !== undefined && failTargetIdx !== cursor && stage.kind !== "parallel") await commitStageCheckpoint();
+          if (failTargetIdx !== undefined && failTargetIdx !== cursor && stage.kind !== "parallel") {
+            await discardDrafts();
+            await commitStageCheckpoint();
+          }
           stageStatuses[stage.id] = "failed";
           stageResults.push(stageResult);
           this.emit({
@@ -4622,6 +4715,7 @@ export class WorkflowEngine {
         }
 
         // Publish approved/completed artifacts into frame state (promoting staged workflow exports on approval)
+        await publishedFiles.approve();
         for (const key of keysToClearOnPublish) {
           delete artifacts[key];
           delete artifactRecords[key];
@@ -4642,6 +4736,7 @@ export class WorkflowEngine {
             source: item.source,
           };
           producedKeys.add(item.key);
+          if (item.absolutePath) publishedFiles.publish(item.absolutePath, item.content);
           if (item.absolutePath || item.relativePath || resolvedOutputs.length > 0) {
             finalProducedRefs.push({
               key: item.key,
@@ -4870,6 +4965,7 @@ interface WorkflowFrameContext {
   artifactRecords: Record<string, ArtifactRecord>;
   preloadedCount: number;
   skipInternalGates: boolean;
+  publishedFiles: PublishedFiles;
   callPathPrefix?: string;
   titlePrefix?: string;
   rootStageId?: string;

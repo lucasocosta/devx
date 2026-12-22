@@ -199,6 +199,8 @@ export interface SessionRecord {
   artifacts: Record<string, string>;
   artifactRecords: Record<string, ArtifactRecord>;
   artifactsDir?: string;
+  /** Arquivos já aprovados que uma etapa em andamento está regravando, com a cópia do conteúdo aprovado. */
+  draftArtifacts?: Array<{ key: string; relativePath: string; backupPath?: string }>;
   attachments?: RunAttachmentMetadata[];
   projectContextSources?: ProjectContextSourceRef[];
   loadedAgents: string[];
@@ -364,6 +366,9 @@ const recordSchema = sessionMetadata.extend({
   })).optional(),
   artifacts: z.record(z.string(), z.string()),
   artifactRecords: z.record(z.string(), z.object({ content: z.string(), path: z.string().optional(), relativePath: z.string().optional() })),
+  draftArtifacts: z.array(z.object({
+    key: z.string(), relativePath: z.string(), backupPath: z.string().optional(),
+  })).optional(),
   decisions: z.array(z.object({
     stageId: z.string(), timestamp: z.string(), callPath: z.string().optional(),
     kind: z.enum(["approval", "optional_stage"]).optional(),
@@ -786,6 +791,18 @@ export async function buildResumePlan(
         : artifact.path
           ? path.resolve(artifact.path)
           : undefined;
+
+    const draft = session.draftArtifacts?.find(item => path.resolve(artifactBaseDir, item.relativePath) === candidatePath);
+    if (draft) {
+      // O arquivo em disco é um rascunho sem aprovação, a não ser que a cópia já tenha sido desfeita.
+      const approved = draft.backupPath
+        ? await readArtifactFileIfExists(path.resolve(artifactBaseDir, draft.backupPath), artifactBaseDir).catch(() => undefined)
+        : artifact.content;
+      if (approved?.trim()) {
+        loadSnapshot(key, approved);
+        continue;
+      }
+    }
 
     if (candidatePath) {
       // Apply the same containment, symlink and hardlink checks as the engine before reading.
@@ -1685,6 +1702,13 @@ export class SessionRecorder {
         break;
       }
     }
+  }
+
+  setDraftArtifacts(drafts: NonNullable<SessionRecord["draftArtifacts"]>): void {
+    if (!this.record) return;
+    if (drafts.length) this.record.draftArtifacts = drafts;
+    else delete this.record.draftArtifacts;
+    this.scheduleCheckpoint();
   }
 
   async finalizeOnError(error: unknown, aborted = false): Promise<void> {

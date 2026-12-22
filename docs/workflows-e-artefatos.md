@@ -288,6 +288,8 @@ prompt_template = "Implemente seguindo a spec."
 ### Edição manual durante o Gate de Aprovação
 Quando uma etapa com `gate = "approval"` salva artefatos em disco, você pode editar o arquivo no seu editor antes de aprovar. Ao pressionar **Aprovar**, o motor relê o arquivo do disco, revalida `required_sections` e reexecuta os hooks `[[stages.after]]`. Se algo ficou inválido, a aprovação é bloqueada com o diagnóstico claro. Em uma saída `mode = "file"`, o veredito da resposta do agente continua valendo, a menos que você altere ou acrescente a linha do marcador no arquivo.
 
+Se a etapa roda de novo depois de já ter publicado o arquivo, a nova versão é um rascunho até ser aceita. Ao pular, abortar, falhar ou voltar a outra etapa, o motor devolve ao disco o conteúdo que estava lá antes da etapa e guarda o rascunho em `.calls/<execução>/rascunhos/`, no diretório de artefatos. Depois de uma queda, `devx resume` faz essa restauração a partir de uma cópia do conteúdo aprovado.
+
 ---
 
 ## 5. Hooks Determinísticos (`[[stages.before]]` e `[[stages.after]]`)
