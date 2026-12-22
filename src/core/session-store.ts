@@ -303,7 +303,10 @@ const INDEX_JSONL: JsonlLayout = { kind: "index", fields: ["sessions"] };
 // Identificadores e caminhos que o devx usa para localizar o projeto, a worktree e as etapas. A redação
 // tem falsos positivos, como uma pasta "sk-learn-classification-demo", e o valor alterado deixaria a
 // sessão inacessível. Texto livre e respostas humanas nunca entram aqui.
-const STAGE_REF = { stageId: true, callPath: true } as const;
+const LIST = { "*": true } as const;
+const FILES = { "*": { path: true } } as const;
+const SCOPE = { stageId: true, callPath: true, rootStageId: true, parentStageKey: true } as const;
+const REQUEST = { ...SCOPE, id: true, workflowId: true } as const;
 const WORKTREE_REF = { originalRoot: true, worktreePath: true, branch: true } as const;
 const SUMMARY_STRUCTURE: KeepFields = {
   runId: true, resumedFromRunId: true, workingDirectory: true, workflowId: true,
@@ -311,28 +314,40 @@ const SUMMARY_STRUCTURE: KeepFields = {
 };
 const WORKTREE_STRUCTURE: KeepFields = {
   ...WORKTREE_REF, baseCommit: true, headCommit: true, pendingTree: true,
-  checkpoints: { "*": { ...STAGE_REF, beforeCommit: true, afterCommit: true } },
+  checkpoints: { "*": { ...SCOPE, beforeCommit: true, afterCommit: true, nestedGitDirs: LIST } },
+  finalDiffSummary: { files: { "*": { path: true, oldPath: true } } },
 };
 const RECORD_STRUCTURE: KeepFields = {
   ...SUMMARY_STRUCTURE,
   artifactsDir: true,
   worktree: WORKTREE_STRUCTURE,
-  stages: { "*": { id: true } },
+  stages: { "*": { id: true, agent: true } },
   stageRuns: { "*": {
-    ...STAGE_REF, key: true, childWorkflowId: true, rootStageId: true, parentStageKey: true, verdictTarget: true,
-    tools: { "*": { stageKey: true, stageId: true } },
+    ...SCOPE, key: true, agentId: true, childWorkflowId: true, verdictTarget: true, lastCompletedToolId: true,
+    requiredSkills: LIST, optionalSkills: LIST, invokedSkills: LIST, loadedSkills: { "*": { id: true } },
+    customTools: LIST, mcpServers: LIST, deliveredInputs: LIST,
+    subagents: { "*": { toolCallId: true, name: true } },
+    tools: { "*": { stageKey: true, stageId: true, agentId: true, toolCallId: true, toolName: true, mcpServer: true, fileEdits: FILES } },
     producedArtifacts: { "*": { key: true, path: true, relativePath: true } },
+    forEachProgress: { failedItemId: true },
+    parallelBranches: { "*": { id: true, agentId: true, deliveredInputs: LIST } },
   } },
   timeline: { "*": { stageKey: true } },
   pendingJump: { target: true, source: true },
   artifactRecords: { "*": { key: true, path: true, relativePath: true, stageId: true } },
+  draftArtifacts: { "*": { key: true, relativePath: true, backupPath: true } },
+  attachments: { "*": { relativePath: true } },
+  projectContextSources: { "*": { relativePath: true } },
+  loadedAgents: LIST,
+  loadedSkills: LIST,
   interventions: { "*": { stageId: true } },
-  userInputs: { "*": { ...STAGE_REF, workflowId: true } },
-  permissionDecisions: { "*": { ...STAGE_REF, workflowId: true } },
-  decisions: { "*": STAGE_REF },
+  userInputs: { "*": REQUEST },
+  permissionDecisions: { "*": REQUEST },
+  decisions: { "*": SCOPE },
   forEachCheckpoints: { "*": { stageId: true, fingerprint: true, completedItems: { "*": { id: true, exportsHash: true } } } },
-  reusableSessions: { "*": { stageKey: true, fingerprint: true } },
-  resumePoint: { fromStage: true, availableArtifacts: { "*": true }, worktree: WORKTREE_STRUCTURE },
+  usageKeys: LIST,
+  reusableSessions: { "*": { stageKey: true, sessionId: true, fingerprint: true } },
+  resumePoint: { fromStage: true, availableArtifacts: LIST, worktree: WORKTREE_STRUCTURE },
 };
 
 /** A sessão é o único caminho dos comandos `devx worktree` até as alterações ainda não aplicadas. */

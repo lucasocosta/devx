@@ -638,6 +638,51 @@ it("preserva identificadores e caminhos que lembram uma chave, sem deixar de red
   });
 });
 
+it("preserva os rascunhos de artefatos, os repositórios internos e os demais identificadores do registro", async () => {
+  const id = "sk-pagamentos-servico-backend";
+  const store = new SessionStore({ homeDir: tmpHome });
+  const usage = createEmptyUsageMetrics();
+  const at = "2026-12-18T10:00:00.000Z";
+  const diff = { filesChanged: 1, insertions: 1, deletions: 0 };
+  const record = makeSyntheticSession({
+    runId: "run-rascunho", status: "failed", loadedAgents: [id], loadedSkills: [id], usageKeys: [`${id}:1`],
+    stages: [{ id: "plan", title: "Plano", agent: id, gate: "none", status: "completed" },
+      { id: "code", title: "Código", agent: id, gate: "none", status: "failed" }],
+    stageRuns: [{
+      key: "code#1", stageId: "code", stageTitle: "Código", agentId: id, attempt: 1, gate: "none", status: "failed",
+      startedAt: at, startedAtMs: 1, requiredSkills: [id], optionalSkills: [id], customTools: [id], mcpServers: [id],
+      loadedSkills: [{ id, trigger: "t", fromCache: false }], invokedSkills: [id], subagents: [{ name: id, displayName: "Sub", status: "ok" }],
+      tools: [{ toolCallId: id, stageKey: "code#1", stageId: "code", agentId: id, toolName: "edit", mcpServer: id, status: "ok",
+        startedAtMs: 1, fileEdits: [{ kind: "update", path: `/r/${id}/a.ts` }] }],
+      toolCounts: { total: 1, ok: 1, error: 0 }, lastCompletedToolId: id, deliveredInputs: [id],
+      forEachProgress: { total: 1, completed: 0, reused: 0, failedItemId: id },
+      parallelBranches: [{ id, agentId: id, status: "passed", deliveredInputs: [id] }], usage,
+    }],
+    artifactRecords: { spec: { key: "spec", content: "APROVADO", relativePath: `${id}/spec.md`, stageId: "plan", source: "stage-file" } },
+    draftArtifacts: [{ key: id, relativePath: `${id}/spec.md`, backupPath: `${id}/copia.md` }],
+    attachments: [{ kind: "file", displayName: "a.md", relativePath: `${id}/a.md` }],
+    projectContextSources: [{ relativePath: `${id}/AGENTS.md`, chars: 1, originalChars: 1, truncated: false, origin: "auto" }],
+    permissionDecisions: [{ id, timestamp: at, workflowId: id, stageId: id, rootStageId: id, parentStageKey: id, attempt: 1,
+      category: "read", source: "devx", target: "x", decision: "denied" }],
+    worktree: { enabled: true, originalRoot: projectA, worktreePath: path.join(projectA, "wt"), branch: "devx/x", status: "active",
+      baseCommit: "a".repeat(40), headCommit: "b".repeat(40), checkpoints: [{ stageId: "plan", stageName: "Plano", rootStageId: id,
+        attempt: 1, beforeCommit: "a".repeat(40), afterCommit: "b".repeat(40), ...diff, createdAt: at, nestedGitDirs: [`libs/${id}`] }],
+      finalDiffSummary: { ...diff, statText: "", files: [{ path: `${id}/b.ts`, oldPath: `${id}/a.ts`, status: "renamed", insertions: 1, deletions: 0 }] } },
+  } as unknown as Partial<SessionRecord>);
+  await store.save(record);
+  const saved = (await store.get(record.runId))!;
+  const { resumePoint, ...rest } = saved;
+  expect(rest).toEqual(JSON.parse(JSON.stringify(record)));
+  expect(resumePoint).toMatchObject({ fromStage: "code", availableArtifacts: ["spec"] });
+
+  // Sem o caminho do rascunho, a retomada tomaria o arquivo em disco por aprovado.
+  await mkdir(path.join(projectA, id));
+  await writeFile(path.join(projectA, id, "spec.md"), "RASCUNHO");
+  await writeFile(path.join(projectA, id, "copia.md"), "APROVADO");
+  delete saved.worktree;
+  expect((await buildResumePlan(saved)).initialArtifacts).toEqual({ spec: { content: "APROVADO" } });
+});
+
 it("mantém o índice válido com registros ilegíveis, tenta de novo se mudarem e só os exclui a pedido", async () => {
   const store = new SessionStore({ homeDir: tmpHome });
   for (const runId of ["run-ok", "run-ruim", "run-parcial"]) await store.save(makeSyntheticSession({ runId }));

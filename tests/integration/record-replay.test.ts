@@ -8,7 +8,9 @@ import {
   parseCassette,
   serializeCassette,
   createHarness,
+  type AgentRuntime,
   type HarnessEvent,
+  type StageRunRequest,
 } from "../../src/index.js";
 
 const REPO_ROOT = process.cwd();
@@ -162,6 +164,39 @@ it("reproduz a gravação de um workflow cujo ID lembra uma chave e mantém o te
     expect((await run(new RecordReplayRuntime({ mode: "record", cassettePath, innerRuntime }))).status).toBe("completed");
     const replayed = await run(new RecordReplayRuntime({ mode: "replay", cassettePath }));
     expect(replayed.stageResults).toMatchObject([{ stageId: id, status: "passed", output: "Use [REDACTED]" }]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("reproduz formulários e skills de uma etapa cujo ID lembra uma chave", async () => {
+  const id = "sk-pagamentos-servico-backend";
+  const dir = await mkdtemp(path.join(os.tmpdir(), "devx-cassette-"));
+  try {
+    const cassettePath = path.join(dir, "c.jsonl");
+    const lidas: string[] = [];
+    const request = {
+      workflowId: id, stageId: id, attempt: 1, agent: { id }, requiredSkills: [], askUser: true, askUserMode: "elicitation",
+      emit: () => {}, skillProvider: { listSkills: async () => [], readSkill: async (name: string) => { lidas.push(name); return ""; } },
+      onElicitationRequest: async () => ({ action: "accept", content: { ok: true } }),
+    } as unknown as StageRunRequest;
+    const innerRuntime = {
+      name: "interno",
+      executeStage: async (req: StageRunRequest) => {
+        for (const message of ["Um?", "Dois?"]) {
+          await req.onElicitationRequest!({ message, requestedSchema: { type: "object", properties: { ok: { type: "boolean" } } } });
+        }
+        req.emit({ type: "skill.invoked", timestamp: "2026-12-18T10:00:00.000Z", stageId: id, skillName: id, trigger: "t" });
+        return { status: "passed", output: "ok" };
+      },
+    } as unknown as AgentRuntime;
+    const record = new RecordReplayRuntime({ mode: "record", cassettePath, innerRuntime });
+    await record.start();
+    await record.executeStage(request);
+    await record.stop();
+    const replayed = await new RecordReplayRuntime({ mode: "replay", cassettePath }).executeStage(request);
+    expect(replayed.userInputs?.map(item => item.id)).toEqual([`${id}-el1`, `${id}-el2`]);
+    expect(lidas).toEqual([id]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

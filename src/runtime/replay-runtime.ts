@@ -53,13 +53,17 @@ function sanitizeInteraction(item: RecordedStageInteraction, previousId?: string
   return { ...item, ...payload };
 }
 
-// Chaves que o replay compara com a etapa solicitada.
+// Identificadores que o replay compara com a etapa solicitada ou usa para associar pedidos e respostas.
 const SCOPE = { workflowId: true, stageId: true, callPath: true, agentId: true, rootStageId: true, parentStageKey: true } as const;
+const REQUEST = { ...SCOPE, id: true } as const;
 
 // Duas opções distintas não podem virar a mesma máscara. Para texto livre com
 // restrições de tamanho/formato, o replay aceita apenas o valor já mascarado.
 function redactInteraction(item: RecordedStageInteraction): RecordedStageInteraction {
-  const safe = redactSecretsInPayload(item, { ...SCOPE, key: true, events: { "*": SCOPE } });
+  const safe = redactSecretsInPayload(item, {
+    ...SCOPE, key: true, requiredSkills: { "*": true }, response: { userInputs: { "*": REQUEST } },
+    events: { "*": { ...SCOPE, skillName: true, request: REQUEST, record: REQUEST } },
+  });
   const records = [
     ...safe.events.flatMap(e => e.type === "user_input.resolved" ? [e.record] : []),
     ...(safe.response.userInputs ?? []),
