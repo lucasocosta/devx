@@ -45,6 +45,7 @@ import {
   migrateCassette,
   GitWorktreeSandbox,
   isWorktreeGone,
+  findNestedBackup,
   sanitizeTerminalDiffText,
   SessionIdSchema,
   createExistingWorktreeContext,
@@ -1559,6 +1560,8 @@ export async function runCli(argv: string[]): Promise<number> {
         latest.worktree = wtCtx.worktree!;
         await sessionStore.save(latest);
         print(`✓ Worktree e branch "${latest.worktree.branch}" descartadas.`);
+        const backup = await findNestedBackup(latest.worktree);
+        if (backup) print(`Uma aplicação interrompida deixou o histórico de repositórios internos em ${backup}. Apague a pasta se não precisar dele.`);
         return 0;
       }
       return 1;

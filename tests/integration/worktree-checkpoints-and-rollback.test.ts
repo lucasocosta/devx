@@ -524,9 +524,14 @@ prompt_template = "Edite o projeto"
       } finally {
         errors.mockRestore();
       }
+      // Deixado por uma aplicação com --include-nested interrompida.
+      const backup = `${listJson[0]!.worktree!.worktreePath}.git-internos`;
+      await mkdir(path.join(backup, "app", ".git"), { recursive: true });
       const codeDiscard = await runCli(["worktree", "discard", runId, "--yes"]);
       expect(codeDiscard).toBe(0);
       expect(logs.join("\n")).toContain("descartadas");
+      expect(logs.join("\n")).toContain(backup);
+      await rm(backup, { recursive: true });
 
       // Verifica que devx history encontra a sessão no projeto original
       logs.length = 0;

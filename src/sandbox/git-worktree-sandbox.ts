@@ -324,6 +324,12 @@ async function listNestedFiles(wt: SessionWorktreeState, name: string): Promise<
 
 const nestedBackupPath = (wt: SessionWorktreeState) => `${wt.worktreePath}.git-internos`;
 
+/** Histórico de repositórios internos guardado por --include-nested, inclusive o de uma aplicação interrompida. */
+export async function findNestedBackup(wt: SessionWorktreeState): Promise<string | undefined> {
+  const backup = nestedBackupPath(wt);
+  return await inspectPath(backup) ? backup : undefined;
+}
+
 async function restoreNestedGit(wt: SessionWorktreeState, name: string): Promise<void> {
   const backup = nestedBackupPath(wt);
   try {
@@ -1238,7 +1244,8 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     if (await this.findBranchWithoutFolder(context) === null) {
       const error = missingWorktree(wt!);
       // A queda pode ter ocorrido antes de o comando informar onde guardou o histórico.
-      if (await inspectPath(nestedBackupPath(wt!))) error.message += ` O histórico dos repositórios internos está em ${nestedBackupPath(wt!)}.`;
+      const backup = await findNestedBackup(wt!);
+      if (backup) error.message += ` O histórico dos repositórios internos está em ${backup}.`;
       throw error;
     }
     return withFileLock(path.join(parent, ".apply.lock"), "aplicação da worktree", async () => {
@@ -1247,8 +1254,8 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
       }
       await this.recreateFromBranch(context);
       const result = await this.applyLocked(context, await this.assertSafeWorktree(context), options.includeNested);
-      const backup = nestedBackupPath(wt!);
-      return result.applied && await inspectPath(backup) ? { ...result, nestedBackup: backup } : result;
+      const nestedBackup = result.applied ? await findNestedBackup(wt!) : undefined;
+      return nestedBackup ? { ...result, nestedBackup } : result;
     });
   }
 
