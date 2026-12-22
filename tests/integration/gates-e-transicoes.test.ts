@@ -636,3 +636,134 @@ it("--worktree: a reversão descarta o que só o trabalho rejeitado produziu", a
     expect(state.artifacts.spec).toBe(approvedFirst ? "v1" : undefined);
   }
 });
+
+it.each([
+  ["on_reject", 'gate = "approval"\non_reject = "a"\nmax_attempts = 5', "PARECER"],
+  ["on_fail", 'on_fail = "a"\nmax_attempts = 5', "DEFEITO"],
+  ["veredito", '[stages.on]\nvolta = "a"\nok = "next"', "ACHADO"],
+  ["rejeição da própria etapa", "", "PARECER"],
+])("leva à retomada o parecer de %s quando o destino falha por conta própria", async (kind, extra, expected) => {
+  const self = kind === "rejeição da própria etapa";
+  const { engine, runtime, scripts, sessionStore, workingDirectory } = await setup({
+    p: stage("a", `max_attempts = 2${self ? '\ngate = "approval"' : ""}`) + stage("m") + (self ? "" : stage("b", extra)) });
+  let broken = true;
+  scripts.a = req => broken && req.attempt === 2 ? { status: "failed", output: "", error: "rede" } : { output: "ok" };
+  scripts.b = () => !broken ? { output: "VERDICT: ok" }
+    : kind === "on_fail" ? { status: "failed", output: "", error: "DEFEITO" } : { output: "ACHADO\nVERDICT: volta" };
+  const state = await engine.run({ workingDirectory, task: "t", workflowId: "p",
+    approvalHandler: answers({ action: "revise", feedback: "PARECER" }) });
+  expect(state).toMatchObject({ status: "failed", stageStatuses: { a: "failed", m: "pending" } });
+
+  const plan = await buildResumePlan((await sessionStore!.get(state.runId))!);
+  expect(plan.fromStage).toBe("a");
+  expect(plan.initialFeedback).toContain(expected);
+
+  broken = false;
+  runtime.calls.length = 0;
+  const resumed = await engine.run({ ...plan, approvalHandler: answers() });
+  expect(resumed.status).toBe("completed");
+  expect(runtime.calls.map(call => call.stageId)).toEqual(self ? ["a", "m"] : ["a", "m", "b"]);
+  expect(runtime.calls[0]?.prompt).toContain(expected);
+  // Entregue e atendido, o parecer não volta em outra retomada.
+  expect((await sessionStore!.get(resumed.runId))?.pendingJump).toBeUndefined();
+});
+
+it.each([
+  ["on_reject", 'gate = "approval"\non_reject = "a"\nmax_attempts = 5', "PARECER"],
+  ["on_fail", 'on_fail = "a"\nmax_attempts = 5', "DEFEITO"],
+])("a etapa que devolveu o trabalho por %s roda de novo na retomada, mesmo com uma versão já aprovada", async (kind, extra, expected) => {
+  const { engine, runtime, scripts, sessionStore, workingDirectory } = await setup({
+    p: stage("a", "max_attempts = 2") +
+      stage("b", `${extra}\n[[stages.outputs]]\nkey = "bk"\nmode = "capture"`) +
+      stage("c", 'gate = "approval"\non_reject = "b"\nmax_attempts = 5') });
+  for (const blocked of [false, true]) {
+    let broken = true;
+    let runs = 0;
+    scripts.a = req => broken && !blocked && req.attempt === 2 ? { status: "failed", output: "", error: "rede" } : { output: "ok" };
+    scripts.b = () => broken && ++runs > 1 && kind === "on_fail"
+      ? { status: "failed", output: "", error: "DEFEITO" } : { output: "ok" };
+    const refuse = { action: "revise" as const, feedback: "PARECER" };
+    const state = await engine.run({ workingDirectory, task: "t", workflowId: "p", approvalHandler: request =>
+      request.stageId === "c" || request.attempt > 1 ? refuse : { action: "approve" } });
+    expect(state.status).toBe("failed");
+    const plan = await buildResumePlan((await sessionStore!.get(state.runId))!);
+    expect(plan.fromStage).toBe("a");
+    expect(plan.initialFeedback).toContain(expected);
+    broken = false;
+    runtime.calls.length = 0;
+    expect((await engine.run({ ...plan, approvalHandler: answers() })).status).toBe("completed");
+    expect(runtime.calls.map(call => call.stageId)).toEqual(["a", "b", "c"]);
+  }
+});
+
+it.each([
+  ["on_reject", 'gate = "approval"\non_reject = "a"\nmax_attempts = 5', "PARECER", 1],
+  ["veredito", '[stages.on]\nvolta = "a"\nok = "next"', "ACHADO", 1],
+  ["on_reject com destino que falha", 'gate = "approval"\non_reject = "a"\nmax_attempts = 5', "PARECER", 2],
+])("o parecer barrado dentro do sub-workflow chega à nova tentativa do pai e à retomada: %s", async (kind, extra, expected, attempts) => {
+  const { engine, runtime, scripts, sessionStore, workingDirectory } = await setup({
+    filho: stage("a", `max_attempts = ${attempts}`) + stage("b", extra),
+    meio: `[dependencies]\nfilho = "../filho"\n[[stages]]\nid = "interno"\ntitle = "interno"\nkind = "workflow"\nworkflow = "filho"\nmax_attempts = 1\n`,
+    p: `[dependencies]\nmeio = "../meio"\n[[stages]]\nid = "externo"\ntitle = "externo"\nkind = "workflow"\nworkflow = "meio"\nmax_attempts = 2\n`,
+  });
+  let broken = true;
+  scripts.a = req => broken && req.attempt === 2 ? { status: "failed", output: "", error: "rede" } : { output: "ok" };
+  scripts.b = () => ({ output: broken ? "ACHADO\nVERDICT: volta" : "VERDICT: ok" });
+  const state = await engine.run({ workingDirectory, task: "t", workflowId: "p",
+    approvalHandler: () => ({ action: "revise", feedback: "PARECER" }) });
+  expect(state.status).toBe("failed");
+  const first = attempts === 1 ? 2 : 3;
+  expect(runtime.calls.map(call => call.stageId)).toEqual(attempts === 1 ? ["a", "b", "a", "b"] : ["a", "b", "a", "a", "b", "a"]);
+  expect(runtime.calls[0]?.prompt).not.toContain(expected);
+  expect(runtime.calls[first]?.prompt).toContain(expected);
+
+  const plan = await buildResumePlan((await sessionStore!.get(state.runId))!);
+  expect(plan.fromStage).toBe("externo");
+  expect(plan.initialFeedback).toContain(expected);
+  broken = false;
+  runtime.calls.length = 0;
+  expect((await engine.run({ ...plan, approvalHandler: answers() })).status).toBe("completed");
+  expect(runtime.calls[0]?.prompt).toContain(expected);
+});
+
+it("o parecer já atendido dentro do sub-workflow não volta quando outra etapa falha", async () => {
+  const { engine, runtime, scripts, sessionStore, workingDirectory } = await setup({
+    filho: stage("a", "max_attempts = 2") + stage("b", 'gate = "approval"\non_reject = "a"\nmax_attempts = 2') + stage("c", "max_attempts = 1"),
+    p: `[dependencies]\nfilho = "../filho"\n[[stages]]\nid = "externo"\ntitle = "externo"\nkind = "workflow"\nworkflow = "filho"\nmax_attempts = 2\n`,
+  });
+  scripts.c = { status: "failed", output: "", error: "rede" };
+  const state = await engine.run({ workingDirectory, task: "t", workflowId: "p",
+    approvalHandler: answers({ action: "revise", feedback: "PARECER" }) });
+  expect(state.status).toBe("failed");
+  expect(runtime.calls.map(call => call.stageId)).toEqual(["a", "b", "a", "b", "c", "a", "b", "c"]);
+  expect(runtime.calls.map(call => call.prompt.includes("PARECER"))).toEqual([false, false, true, false, false, false, false, false]);
+  expect((await buildResumePlan((await sessionStore!.get(state.runId))!)).initialFeedback).toBeUndefined();
+});
+
+it("for_each: o parecer barrado em um item chega à nova tentativa do lote com o item identificado", async () => {
+  const { engine, runtime, workingDirectory } = await setup({
+    filho: stage("a", "max_attempts = 1") + stage("b", 'gate = "approval"\non_reject = "a"\nmax_attempts = 5'),
+    p: `[dependencies]\nfilho = "../filho"\n[[stages]]\nid = "lote"\ntitle = "lote"\nkind = "workflow"\nworkflow = "filho"\nfor_each = "itens"\nmax_attempts = 2\n[[stages.inputs]]\nkey = "itens"\n`,
+  });
+  const state = await engine.run({ workingDirectory, task: "t", workflowId: "p", initialArtifacts: { itens: { content: '["x","y"]' } },
+    approvalHandler: answers({ action: "approve" }, { action: "revise", feedback: "PARECER" }) });
+  expect(state.status).toBe("completed");
+  // O item x foi aprovado e não roda de novo.
+  expect(runtime.calls.map(call => call.stageId)).toEqual(["a", "b", "a", "b", "a", "b"]);
+  expect(runtime.calls[4]?.prompt).toMatch(/etapa "a" do item "item-2":\nPARECER/);
+});
+
+it("abortar o sub-workflow antes de atender o parecer o leva à retomada", async () => {
+  const { engine, runtime, sessionStore, workingDirectory } = await setup({
+    filho: stage("a", gate) + stage("b", `${gate}\non_reject = "a"`),
+    p: `[dependencies]\nfilho = "../filho"\n[[stages]]\nid = "externo"\ntitle = "externo"\nkind = "workflow"\nworkflow = "filho"\n`,
+  });
+  const state = await engine.run({ workingDirectory, task: "t", workflowId: "p",
+    approvalHandler: answers({ action: "approve" }, { action: "revise", feedback: "PARECER" }, { action: "abort" }) });
+  expect(state.status).toBe("aborted");
+  const plan = await buildResumePlan((await sessionStore!.get(state.runId))!);
+  expect(plan.fromStage).toBe("externo");
+  runtime.calls.length = 0;
+  expect((await engine.run({ ...plan, approvalHandler: answers() })).status).toBe("completed");
+  expect(runtime.calls[0]?.prompt).toContain("PARECER");
+});

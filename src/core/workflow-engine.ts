@@ -1427,9 +1427,21 @@ export class WorkflowEngine {
         ? `Etapa "${target.id}" atingiu o limite de tentativas (${target.max_attempts}/${target.max_attempts}).`
         : undefined;
     };
-    const blockedJump = (targetIdx: number, feedback: string) => targetIdx <= cursor
-      ? { transition: { statuses: { ...stageStatuses }, invalidated: [], feedback, target: workflow.stages[targetIdx]!.id } }
-      : {};
+    // Parecer que ainda não foi atendido. Vai para a retomada e, em um sub-workflow que falha, para a etapa pai.
+    let pendingReview: { target: string; feedback: string } | undefined;
+    const settleReview = (stageId: string) => {
+      if (pendingReview?.target === stageId) pendingReview = undefined;
+    };
+    const returnTo = (targetIdx: number, feedback: string, blocked: boolean) => {
+      if (targetIdx > cursor) {
+        settleReview(workflow.stages[cursor]!.id);
+        return {};
+      }
+      const target = workflow.stages[targetIdx]!.id;
+      pendingReview = { target, feedback };
+      if (!blocked) for (const candidate of workflow.stages.slice(targetIdx)) stageStatuses[candidate.id] = "pending";
+      return { transition: { statuses: { ...stageStatuses }, invalidated: [], feedback, target } };
+    };
     options.signal?.throwIfAborted();
     while (cursor < workflow.stages.length) {
       options.signal?.throwIfAborted();
@@ -1724,6 +1736,7 @@ export class WorkflowEngine {
 
           if (optionalAction === "skip") {
             feedbackByStage.delete(stage.id);
+            settleReview(stage.id);
             stageStatuses[stage.id] = "skipped";
             const skippedResult: StageExecutionResult = {
               stageId: stage.id,
@@ -2231,6 +2244,11 @@ export class WorkflowEngine {
           }
         };
         let childFrameResult: WorkflowFrameResult | undefined;
+        // Parecer que o sub-workflow não chegou a atender: vale para a próxima tentativa desta etapa.
+        let childReview: string | undefined;
+        const noteChildReview = (review: WorkflowFrameResult["pendingReview"], itemId?: string) => {
+          if (review) childReview = `Parecer pendente para a etapa "${review.target}"${itemId ? ` do item "${itemId}"` : ""}:\n${review.feedback}`;
+        };
         let childAborted = false;
         let scriptTruncated = false;
         let stageDeliveredInputs: string[] | undefined;
@@ -2512,6 +2530,7 @@ export class WorkflowEngine {
                   });
 
                   if (itemResult.terminalFailure) terminalFailure = true;
+                  noteChildReview(itemResult.pendingReview, item.id);
                   if (itemResult.status === "aborted") {
                     childAborted = true;
                     failedItemId = item.id;
@@ -2681,6 +2700,7 @@ export class WorkflowEngine {
             }
 
             terminalFailure = childFrameResult.terminalFailure;
+            noteChildReview(childFrameResult.pendingReview);
             if (childFrameResult.status === "aborted") {
               childAborted = true;
               runtimeResponse = {
@@ -4040,6 +4060,7 @@ export class WorkflowEngine {
             timestamp: new Date().toISOString(),
             ...stageScope,
             result: abortedResult,
+            ...(childReview ? returnTo(cursor, [batchFeedback.get(stage.id), childReview].filter(Boolean).join("\n\n"), true) : {}),
           });
           frameStatus = "aborted";
           lastStageOutput = runtimeResponse.output;
@@ -4598,6 +4619,7 @@ export class WorkflowEngine {
                   `A etapa "${stage.id}" possui aprovação obrigatória (gate_allow_skip = false) e não pode ser pulada.`;
               } else {
                 if (stage.kind === "workflow") clearStageCheckpoints(stage.id);
+                settleReview(stage.id);
                 await discardDrafts();
                 await commitStageCheckpoint();
                 stageStatuses[stage.id] = "skipped";
@@ -4672,7 +4694,7 @@ export class WorkflowEngine {
                 timestamp: new Date().toISOString(),
                 ...stageScope,
                 result: stageResult,
-                ...(limit ? blockedJump(targetIdx, reviewFeedback) : {}),
+                ...returnTo(targetIdx, reviewFeedback, Boolean(limit)),
               });
               if (budgetLimit) break;
               // A revisão humana mantém a conversa limpa para receber o feedback.
@@ -4761,7 +4783,7 @@ export class WorkflowEngine {
           const feedbackDeFalha = `A etapa "${stage.id}" falhou na tentativa ${attempt}:\n${
             effectiveError && extractLegacyStatus(diagnostico) === "FAIL" && !effectiveError.includes(diagnostico)
               ? `${effectiveError}\n${diagnostico}`
-              : effectiveError ?? runtimeResponse.output}`;
+              : effectiveError ?? runtimeResponse.output}${childReview ? `\n\n${childReview}` : ""}`;
           const failJumpLimit = failTargetIdx === undefined ? undefined : jumpLimit(failTargetIdx, cursor);
           if (failJumpLimit) effectiveError = stageResult.error = [effectiveError, failJumpLimit].filter(Boolean).join(" · ");
           // O bloco paralelo já foi restaurado acima.
@@ -4769,6 +4791,9 @@ export class WorkflowEngine {
             await discardDrafts();
             await commitStageCheckpoint();
           }
+          const retryFeedback = [batchFeedback.get(stage.id),
+            `A tentativa anterior (${attempt}) falhou:\n${effectiveError ?? runtimeResponse.output}`, childReview,
+          ].filter(Boolean).join("\n\n");
           stageStatuses[stage.id] = "failed";
           stageResults.push(stageResult);
           this.emit({
@@ -4776,7 +4801,10 @@ export class WorkflowEngine {
             timestamp: new Date().toISOString(),
             ...stageScope,
             result: stageResult,
-            ...(failJumpLimit ? blockedJump(failTargetIdx!, feedbackDeFalha) : {}),
+            // Repetir a própria etapa não substitui o parecer que ela já deve atender.
+            ...(failTargetIdx !== undefined && (failJumpLimit || failTargetIdx !== cursor)
+              ? returnTo(failTargetIdx, feedbackDeFalha, Boolean(failJumpLimit))
+              : childReview ? returnTo(cursor, retryFeedback, true) : {}),
           });
           lastStageOutput = runtimeResponse.output;
           lastStageError = effectiveError ?? runtimeResponse.output;
@@ -4805,9 +4833,8 @@ export class WorkflowEngine {
             cursor = failTargetIdx;
             continue;
           } else if (!budgetExhausted && !missingInputs.length && attempt < stage.max_attempts) {
-            const retryFeedback = `A tentativa anterior (${attempt}) falhou:\n${effectiveError ?? runtimeResponse.output}`;
             if (batchRejected) setReviewFeedback(stage.id, retryFeedback);
-            else feedbackByStage.set(stage.id, [batchFeedback.get(stage.id), retryFeedback].filter(Boolean).join("\n\n"));
+            else feedbackByStage.set(stage.id, retryFeedback);
             continue;
           }
 
@@ -4823,6 +4850,7 @@ export class WorkflowEngine {
 
         // Publish approved/completed artifacts into frame state (promoting staged workflow exports on approval)
         await publishedFiles.approve();
+        settleReview(stage.id);
         for (const key of keysToClearOnPublish) {
           delete artifacts[key];
           delete artifactRecords[key];
@@ -4929,6 +4957,7 @@ export class WorkflowEngine {
             if (reason || targetIdx === undefined) {
               reason ??= `Destino de veredito desconhecido "${resolvedVerdictTarget}".`;
               if (targetIdx !== undefined && targetIdx !== cursor) await commitStageCheckpoint();
+              if (targetIdx !== undefined && targetIdx <= cursor) pendingReview = { target: resolvedVerdictTarget, feedback };
               const limitMsg = `${reason} Veredito "${resolvedVerdict}" de "${stage.id}" para "${resolvedVerdictTarget}".`;
               stageStatuses[stage.id] = "failed";
               stageResult.status = "failed";
@@ -4953,6 +4982,7 @@ export class WorkflowEngine {
             stageStatuses[stage.id] = "completed";
             const invalidated: string[] = [];
             if (targetIdx <= cursor) {
+              pendingReview = { target: resolvedVerdictTarget, feedback };
               invalidateFrom(targetIdx);
               for (const candidate of workflow.stages.slice(targetIdx)) stageStatuses[candidate.id] = "pending";
               // Keep the findings that triggered the jump, discard superseded products.
@@ -5008,6 +5038,7 @@ export class WorkflowEngine {
       terminalFailure,
       output: lastStageOutput,
       error: lastStageError,
+      ...(frameStatus === "completed" ? {} : { pendingReview }),
       producedKeys,
       artifacts,
       artifactRecords,
@@ -5087,6 +5118,7 @@ interface WorkflowFrameResult {
   status: "completed" | "failed" | "aborted";
   output: string;
   error?: string;
+  pendingReview?: { target: string; feedback: string };
   producedKeys: Set<string>;
   artifacts: Record<string, string>;
   artifactRecords: Record<string, ArtifactRecord>;

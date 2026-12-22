@@ -684,8 +684,19 @@ export function resolveSessionsDir(homeDir = os.homedir()): string {
   return path.join(path.resolve(homeDir), ".devx", "sessions");
 }
 
+/**
+ * Etapa cujos artefatos o destino do salto pendente também recebe: a que publicou os achados do veredito ou o
+ * próprio destino. Quem devolveu o trabalho por rejeição ou falha só tem versões antigas, que fariam o motor
+ * pular a etapa na retomada, junto com a aprovação dela.
+ */
+function jumpFindingsStage(record: Pick<SessionRecord, "stageRuns" | "pendingJump">): string | undefined {
+  const { source, target } = record.pendingJump ?? {};
+  if (!source || source === target) return source;
+  return record.stageRuns.findLast(run => !run.parentStageKey && run.stageId === source)?.verdict ? source : undefined;
+}
+
 export function computeResumePoint(
-  record: Pick<SessionRecord, "status" | "stages" | "artifactRecords" | "artifacts" | "worktree" | "pendingJump">,
+  record: Pick<SessionRecord, "status" | "stages" | "stageRuns" | "artifactRecords" | "artifacts" | "worktree" | "pendingJump">,
 ): SessionResumePoint | undefined {
   if (record.status === "completed" || (record.worktree && record.worktree.status !== "active")) return undefined;
   if (record.stages.length === 0) return undefined;
@@ -702,7 +713,8 @@ export function computeResumePoint(
   const resumeIdx = jumpIdx >= 0 && jumpIdx <= targetIdx ? jumpIdx : targetIdx;
   const target = record.stages[resumeIdx]!;
   const priorStageIds = new Set(record.stages.slice(0, resumeIdx).map((s) => s.id));
-  if (jump?.target === target.id && jump.source) priorStageIds.add(jump.source);
+  const findings = jumpFindingsStage(record);
+  if (jump?.target === target.id && findings) priorStageIds.add(findings);
   const availableArtifacts: string[] = [];
 
   for (const [key, artifact] of Object.entries(record.artifactRecords ?? {})) {
@@ -859,9 +871,8 @@ export async function buildResumePlan(
   if (blocked) throw new Error(`A retomada não pode pular a aprovação obrigatória de "${blocked.id}".`);
   const priorStageIds = new Set(session.stages.slice(0, targetIdx).map((s) => s.id));
 
-  if (session.pendingJump?.target === fromStage && session.pendingJump.source) {
-    priorStageIds.add(session.pendingJump.source);
-  }
+  const findings = jumpFindingsStage(session);
+  if (session.pendingJump?.target === fromStage && findings) priorStageIds.add(findings);
   const initialArtifacts: Record<string, { path?: string; content?: string }> = Object.create(null);
   const loadedArtifacts: ResumePlan["loadedArtifacts"] = [];
 
