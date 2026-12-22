@@ -2863,7 +2863,7 @@ export class WorkflowEngine {
           options.signal?.throwIfAborted();
           if (!shared.runtimeStarted) {
             shared.runtimeStarted = true;
-            await this.runtime.start?.();
+            await startRuntime(this.runtime, options.signal);
           }
           options.signal?.throwIfAborted();
           const effortForParallel = async (
@@ -3301,7 +3301,7 @@ export class WorkflowEngine {
           const ensureRuntime = async () => {
             if (!shared.runtimeStarted) {
               shared.runtimeStarted = true; // stop also cleans up a partially started runtime.
-              await this.runtime.start?.();
+              await startRuntime(this.runtime, options.signal);
             }
             options.signal?.throwIfAborted();
           };
@@ -5092,6 +5092,20 @@ async function waitForApproval(
     return await Promise.race([cancelled, handler(request)]);
   } finally {
     signal.removeEventListener("abort", abort);
+  }
+}
+
+/** O aborto não espera o runtime iniciar; quem encerra a inicialização pendente é stop(). */
+async function startRuntime(runtime: AgentRuntime, signal?: AbortSignal): Promise<void> {
+  if (!runtime.start) return;
+  signal?.throwIfAborted();
+  let abort!: () => void;
+  const cancelled = new Promise<never>((_, reject) => { abort = () => reject(signal!.reason); });
+  signal?.addEventListener("abort", abort, { once: true });
+  try {
+    await Promise.race([runtime.start(), cancelled]);
+  } finally {
+    signal?.removeEventListener("abort", abort);
   }
 }
 

@@ -760,6 +760,32 @@ function stageTimeout(): number {
   return Number.isSafeInteger(ms) && ms > 0 && ms <= 2_147_483_647 ? ms : 600_000;
 }
 
+/** Iniciar o cliente ou listar modelos leva segundos; sem limite, uma falha do SDK prenderia a execução e stop(). */
+const CONNECTION_TIMEOUT_MS = 60_000;
+/** Depois de stop(), quanto ainda se espera por uma dessas chamadas. */
+const CLOSING_GRACE_MS = 5_000;
+
+async function limitConnection<T>(call: Promise<T>, action: string, closing: AbortSignal): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let expire!: () => void;
+  const expired = new Promise<never>((_, reject) => {
+    expire = () => reject(new Error(`O Copilot não respondeu a tempo ao ${action}.`));
+  });
+  const arm = (ms: number) => {
+    clearTimeout(timer);
+    timer = setTimeout(expire, ms);
+  };
+  const close = () => arm(CLOSING_GRACE_MS);
+  arm(closing.aborted ? CLOSING_GRACE_MS : CONNECTION_TIMEOUT_MS);
+  closing.addEventListener("abort", close, { once: true });
+  try {
+    return await Promise.race([call, expired]);
+  } finally {
+    clearTimeout(timer);
+    closing.removeEventListener("abort", close);
+  }
+}
+
 export class CopilotSdkRuntime implements AgentRuntime {
   readonly name = "copilot-sdk-2.0";
   private readonly options: CopilotSdkRuntimeOptions;
@@ -802,10 +828,13 @@ export class CopilotSdkRuntime implements AgentRuntime {
       ? this.options.clientFactory()
       : new CopilotClient(this.options.clientOptions ?? { mode: "coding-agent" });
     try {
-      await client.start();
+      await limitConnection(client.start(), "iniciar", this.closing.signal);
       return client;
     } catch (error) {
-      await client.stop().catch(() => {});
+      // stop() cancela a inicialização, mas também pode ficar à espera dela.
+      await limitConnection(client.stop(), "encerrar", AbortSignal.abort()).catch(() => {
+        void Promise.resolve(client.forceStop?.()).catch(() => {});
+      });
       throw error;
     }
   }
@@ -830,7 +859,8 @@ export class CopilotSdkRuntime implements AgentRuntime {
   }
 
   async listModels(): Promise<RuntimeModelInfo[]> {
-    const models = await this.withClient((client) => client.listModels());
+    const models = await this.withClient((client) =>
+      limitConnection(client.listModels(), "listar modelos", this.closing.signal));
     return models.map((m) => ({
       id: m.id,
       name: m.name || m.id,

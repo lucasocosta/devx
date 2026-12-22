@@ -44,7 +44,7 @@ devx models effort reset [agente]    # remove esforço global configurado
 > Na TUI, pressione **`Ctrl+P`** para escolher modelo e esforço. Pressione **Enter** para salvar ou **Espaço** para aplicar só na próxima execução. Salvar modelo ou esforço em `~/.devx/config.toml` **preserva integralmente** `[sandbox]`, `[permissions]`, `[budget]`, `[context]`, `[mcp_servers.*]` e placeholders `${VAR}`.
 
 ### Variáveis de ambiente da CLI
-- `DEVX_STAGE_TIMEOUT_MS`: tempo limite (em milissegundos) de cada tentativa de etapa no Copilot SDK, da abertura da sessão até a resposta, sem contar a espera por você (padrão: `600000` = 10 minutos).
+- `DEVX_STAGE_TIMEOUT_MS`: tempo limite (em milissegundos) de cada tentativa de etapa no Copilot SDK, da abertura da sessão até a resposta, sem contar a espera por você (padrão: `600000` = 10 minutos). A conexão com o Copilot e a consulta de modelos têm um limite próprio de 60 segundos cada.
 
 ### Contexto Automático do Projeto (`[project_context]`)
 Por padrão, o `devx` descobre **uma única vez por execução** (em workflows com agentes LLM) os arquivos `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md` e `.devx/instructions.md`, nessa ordem de precedência crescente, com teto seguro de `16000` caracteres (preservando os arquivos mais específicos primeiro e bloqueando symlinks/caminhos externos). Você pode ajustar ou desativar em `config.toml`:

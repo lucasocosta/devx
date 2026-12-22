@@ -6,10 +6,12 @@ import type { CopilotClient, PermissionRequest } from "@microsoft/copilot-sdk";
 import {
   buildCopilotSessionOptions,
   CopilotSdkRuntime,
+  createHarness,
   createSdkPermissionHandler,
   evaluatePermissionRequest,
   loadDevxConfig,
   LocalSandbox,
+  MockAgentRuntime,
   PermissionSessionMemory,
   resolvePermissionPolicy,
   resolveSandboxConfig,
@@ -869,6 +871,67 @@ describe("criação de sessão pendente", () => {
     await runtime.start();
     await runtime.stop();
     expect(client.stop).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["start", "listModels"] as const)("%s sem resposta tem limite e não prende stop()", async method => {
+    vi.useFakeTimers();
+    try {
+      const never = () => new Promise<never>(() => {});
+      const client = { start: vi.fn(async () => {}), listModels: vi.fn(async () => []), stop: vi.fn(async () => []), [method]: vi.fn(never) };
+      const runtime = new CopilotSdkRuntime({ clientFactory: () => client as unknown as CopilotClient });
+      const settled = vi.fn();
+      const wait = async (call: Promise<unknown>, before: number, after: number) => {
+        settled.mockClear();
+        const result = call.then(() => "ok", (error: Error) => error.message).finally(settled);
+        await vi.advanceTimersByTimeAsync(before);
+        expect(settled).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(after);
+        expect(settled).toHaveBeenCalled();
+        return result;
+      };
+      expect(await wait(runtime.listModels(), 59_000, 2_000)).toContain("não respondeu a tempo");
+
+      // Depois de stop(), resta só uma tolerância curta para a chamada em andamento.
+      const listing = runtime.listModels().catch((error: Error) => error.message);
+      await vi.advanceTimersByTimeAsync(0);
+      client.stop.mockClear();
+      expect(await wait(runtime.stop(), 4_000, 2_000)).toBe("ok");
+      expect(await listing).toContain("não respondeu a tempo");
+      expect(client.stop).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("força o encerramento do cliente que não inicia nem responde a stop()", async () => {
+    vi.useFakeTimers();
+    try {
+      const never = vi.fn(() => new Promise<never>(() => {}));
+      const forceStop = vi.fn(async () => {});
+      const runtime = new CopilotSdkRuntime({
+        clientFactory: () => ({ start: never, stop: never, forceStop }) as unknown as CopilotClient,
+      });
+      const failed = expect(runtime.start()).rejects.toThrow("não respondeu a tempo ao iniciar");
+      await vi.advanceTimersByTimeAsync(66_000);
+      await failed;
+      expect(forceStop).toHaveBeenCalledOnce();
+      await runtime.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("abortar a execução não espera o runtime iniciar", async () => {
+    const controller = new AbortController();
+    const runtime = new MockAgentRuntime();
+    const stop = vi.fn(async () => {});
+    Object.assign(runtime, { stop, start: () => { queueMicrotask(() => controller.abort(new Error("cancelado"))); return new Promise(() => {}); } });
+    const dir = await makeTempDir("devx-start-");
+    const { engine } = createHarness({ workingDirectory: dir, homeDir: dir, runtime });
+    const state = await engine.run({ task: "corrigir texto", workflowId: "quick-fix", workingDirectory: dir,
+      autoApprove: true, signal: controller.signal }).catch((error: Error) => error);
+    expect(state instanceof Error ? state.message : state.status).toMatch(/cancelado|aborted/);
+    expect(stop).toHaveBeenCalledOnce();
   });
 
   it("stop() libera o rewind à espera da retomada", async () => {
