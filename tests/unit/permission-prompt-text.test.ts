@@ -151,6 +151,35 @@ describe("texto exibido para aprovação", () => {
     expect(performance.now() - started).toBeLessThan(3_000);
   }, 120_000);
 
+  it.each([
+    ["nomes seguidos", "token="],
+    ["nomes seguidos de uma parte já oculta", "token=[oculto]"],
+    ["aspas que não fecham", "token=\""],
+    ["atribuições encadeadas", "x=; "],
+    ["atribuições sem espaço", "a=;"],
+  ])("processa um texto muito longo em tempo proporcional ao tamanho: %s", (_name, unit) => {
+    const command = `${unit.repeat(Math.ceil(300_000 / unit.length))}; reboot`;
+    const startedAt = performance.now();
+    const shown = sanitizePermissionText(command);
+    sanitizePermissionText(command, undefined, "text");
+    expect(performance.now() - startedAt).toBeLessThan(4_000);
+    expect(shown.endsWith("; reboot")).toBe(true);
+    expect(shown.length).toBeGreaterThan(200_000);
+  }, 60_000);
+
+  it("processa muitos nomes de variável em tempo proporcional ao tamanho", () => {
+    const command = Array.from({ length: 30_000 }, (_, index) => `;$a${index}=1`).join("");
+    const startedAt = performance.now();
+    expect(sanitizePermissionText(command)).toBe(command);
+    expect(performance.now() - startedAt).toBeLessThan(4_000);
+  }, 60_000);
+
+  it("avalia cada valor de um trecho com muitos nomes", () => {
+    const names = "token=/x/".repeat(5_000);
+    expect(sanitizePermissionText(`${names}password=abc12345; reboot`)).toBe(`${names}password=[oculto]; reboot`);
+    expect(sanitizePermissionText(`${names}password=abc12345/; $password`)).toBe(`${names}password=abc12345/; $password`);
+  });
+
   it("torna visíveis espaços especiais e caracteres sem desenho", () => {
     expect(sanitizePermissionText("./npm\u00a0test a\u3164b a\u2800b a\ufe0fb a\u3000b"))
       .toBe("./npm\\xa0test a\\u{3164}b a\\u{2800}b a\\u{fe0f}b a\\u{3000}b");

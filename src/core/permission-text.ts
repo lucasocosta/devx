@@ -35,7 +35,7 @@ const COMMAND_START = new RegExp(
 const ASSIGNMENT = /\w+\+?=(?:"[^"]*"|'[^']*'|[^\s"'])*/y;
 const EXPANSION = /["']*[$`]/y;
 /** Só um texto feito para isso esgota a análise. O que ficar sem analisar aparece por inteiro. */
-const analysisBudget = (text: string) => 1_000_000 + 50 * text.length;
+const analysisBudget = (text: string, base = 1_000_000) => base + 50 * text.length;
 const PLAIN_URL = new RegExp(`^[a-z][a-z0-9+.-]*://[^\\s;|<>$\`(){}\\\\${NEWLINE}]+$`, "i");
 
 /** Forma típica de credencial, que não se confunde com um programa, caminho ou palavra. */
@@ -170,7 +170,7 @@ function maskAfterNames(text: string, names: RegExp, use?: DataUse): string {
   const stateAt = quoteTracker(text);
   const parts: string[] = [];
   let cursor = 0;
-  let budget = analysisBudget(text);
+  let budget = analysisBudget(text, 300_000_000);
   for (const match of matches) {
     if (budget < 0) break;
     const nameEnd = match.index + match[0].length;
