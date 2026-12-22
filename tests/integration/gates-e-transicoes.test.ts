@@ -136,10 +136,11 @@ it("retoma sessões anteriores à marcação do sub-workflow somente com a decis
   const base = { workingDirectory, task: "t", workflowId: "p", initialArtifacts: itens };
   const first = await engine.run({ ...base, approvalHandler: answers() });
   const second = await engine.run({ ...await buildResumePlan((await sessionStore!.get(first.runId))!), autoApprove: true });
-  // A v1.1.0 gravava gateAllowSkip = true na etapa que contém o sub-workflow.
+  // A v1.1.0 gravava gateAllowSkip = true na etapa que contém o sub-workflow e não listava as aprovações.
   const legacy = async (runId: string, change: (record: SessionRecord) => void = () => {}) => {
     const record = (await sessionStore!.get(runId))!;
     record.stages[0]!.gateAllowSkip = true;
+    delete record.stages[0]!.mandatoryApprovals;
     change(record);
     await sessionStore!.save(record);
   };

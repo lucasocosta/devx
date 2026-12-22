@@ -1,4 +1,4 @@
-import { redactSecrets } from "./redact.js";
+import { redactSecrets, redactSecretsInPayload } from "./redact.js";
 import { lstat, mkdir, rm } from "node:fs/promises";
 import { stripVTControlCharacters } from "node:util";
 import path from "node:path";
@@ -78,6 +78,7 @@ import type {
   EventScopeMeta,
   ForEachCompletedItemCheckpoint,
   ForEachStageCheckpoint,
+  GateAction,
   GateDecision,
   HarnessEvent,
   HarnessEventListener,
@@ -627,25 +628,41 @@ export class WorkflowEngine {
   }
 
   /** Confere na sessão retomada se a aprovação obrigatória da etapa já foi decidida. */
-  private async wasApprovalSettled(session: SessionRecord, stageId: string, approval: MandatoryApproval): Promise<boolean> {
-    const visited = new Set<string>();
-    for (let current: SessionRecord | undefined = session; current && !visited.has(current.runId);) {
-      visited.add(current.runId);
-      const prior = current.stages.find(stage => stage.id === stageId);
+  private async wasApprovalSettled(
+    session: SessionRecord, stage: WorkflowDefinition["stages"][number], approval: MandatoryApproval,
+  ): Promise<boolean> {
+    for await (const current of this.resumeChain(session)) {
+      if (current.workflowId !== session.workflowId || current.complexity !== session.complexity) return false;
+      const prior = current.stages.find(item => item.id === stage.id);
       if (!prior || (prior.status !== "completed" && prior.status !== "skipped")) return false;
-      if (prior.gateAllowSkip === false) return true;
-      if (!approval.workflowId) return false;
-      // Até a v1.1.0 a sessão não marcava a aprovação do sub-workflow. Exija a decisão registrada.
-      if (prior.status === "completed") {
-        return current.decisions.some(decision => decision.action === "approve" && decision.kind !== "optional_stage" &&
-          decision.stageId === approval.stageId && decision.callPath?.startsWith(`${stageId}#`) &&
-          decision.callPath.split("/").at(-2) === approval.workflowId);
-      }
-      const parent: SessionRecord | undefined = current.resumedFromRunId
-        ? await this.sessionStore?.get(current.resumedFromRunId) : undefined;
-      current = parent?.workflowId === session.workflowId && parent.complexity === session.complexity ? parent : undefined;
+      // A sessão só conclui a etapa depois de pedir as aprovações que ela declarava ao começar.
+      if (prior.mandatoryApprovals) return prior.mandatoryApprovals.includes(approvalIdentity(approval));
+      if (prior.kind && prior.kind !== stage.kind) return false;
+      // Em um sub-workflow, a marcação antiga não diz qual aprovação havia. Exija a decisão registrada.
+      if (stage.kind !== "workflow") return prior.gateAllowSkip === false;
+      if (prior.status === "completed") return this.hasRecordedApproval(current, approval);
     }
     return false;
+  }
+
+  /** Procura a decisão tomada nesta mesma aprovação e, se ela fica em um lote, em todos os itens dele. */
+  private async hasRecordedApproval(session: SessionRecord, approval: MandatoryApproval): Promise<boolean> {
+    const place = (callPath: string) => forEachCheckpointKey(callPath).replace(/\/item\[[^/]*\]/g, "");
+    const batch = session.stageRuns.findLast(run => run.status === "completed" && run.forEachProgress &&
+      approval.callPath.startsWith(`${place(run.callPath ?? run.stageId)}/`))?.forEachProgress;
+    const decided = new Map<string, GateAction>();
+    for await (const current of this.resumeChain(session)) {
+      if (current.workflowId !== session.workflowId || current.complexity !== session.complexity) break;
+      const latest = new Map<string, GateAction>();
+      for (const { kind, action, stageId, callPath = stageId } of current.decisions) {
+        if (kind !== "optional_stage" && place(callPath) === approval.callPath) latest.set(forEachCheckpointKey(callPath), action);
+      }
+      for (const [key, action] of latest) if (!decided.has(key)) decided.set(key, action);
+      // Itens reaproveitados foram decididos em sessões anteriores.
+      if (!batch?.reused || decided.size >= batch.total) break;
+    }
+    return (batch ? decided.size >= batch.total : decided.has(approval.callPath)) &&
+      [...decided.values()].every(action => action === "approve");
   }
 
   private async executeSelection(
@@ -769,8 +786,9 @@ export class WorkflowEngine {
       for (const item of workflow.stages.slice(0, targetIdx)) {
         for (const approval of this.workflowRegistry.findMandatoryApprovals(workflowEntry, [item], [selection.complexity])) {
           if (previous?.workflowId !== workflow.id || previous.complexity !== selection.complexity ||
-              !(await this.wasApprovalSettled(previous, item.id, approval))) {
-            throw new Error(`--from-stage não pode pular a aprovação obrigatória "${approval.path}".`);
+              !(await this.wasApprovalSettled(previous, item, approval))) {
+            throw new Error(`--from-stage não pode pular a aprovação obrigatória "${approval.path}". ` +
+              `Para que ela seja pedida, comece por --from-stage ${item.id}.`);
           }
         }
       }
@@ -1098,24 +1116,27 @@ export class WorkflowEngine {
         ...(resolvedBudget ? { budget: resolvedBudget } : {}),
         ...(state.attachments ? { attachments: state.attachments } : {}),
         ...(state.projectContextSources ? { projectContextSources: state.projectContextSources } : {}),
-        stages: workflow.stages.map((s) => ({
-          id: s.id,
-          title: s.title,
-          agent:
-            s.kind === "script"
-              ? "script"
-              : s.kind === "workflow"
-                ? (s.workflow ?? "workflow")
-                : s.kind === "parallel"
-                  ? "parallel"
-                  : (s.agent ?? "agent"),
-          gate: s.gate,
+        stages: workflow.stages.map((s) => {
           // Inclui as aprovações dos sub-workflows, para que a retomada também as reconheça.
-          gateAllowSkip: s.gate_allow_skip &&
-            !this.workflowRegistry.findMandatoryApprovals(workflowEntry, [s], [selection.complexity]).length,
-          kind: s.kind,
-          ...(s.optional ? { optional: true, optionalDefault: s.optional_default ?? "skip" } : {}),
-        })),
+          const approvals = this.workflowRegistry.findMandatoryApprovals(workflowEntry, [s], [selection.complexity]);
+          return {
+            id: s.id,
+            title: s.title,
+            agent:
+              s.kind === "script"
+                ? "script"
+                : s.kind === "workflow"
+                  ? (s.workflow ?? "workflow")
+                  : s.kind === "parallel"
+                    ? "parallel"
+                    : (s.agent ?? "agent"),
+            gate: s.gate,
+            gateAllowSkip: s.gate_allow_skip && !approvals.length,
+            mandatoryApprovals: approvals.map(approvalIdentity),
+            kind: s.kind,
+            ...(s.optional ? { optional: true, optionalDefault: s.optional_default ?? "skip" } : {}),
+          };
+        }),
       });
 
       for (const item of preloadedEvents) {
@@ -5283,6 +5304,18 @@ interface WorkflowFrameResult {
   producedKeys: Set<string>;
   artifacts: Record<string, string>;
   artifactRecords: Record<string, ArtifactRecord>;
+}
+
+/**
+ * Identifica o que é aprovado: o lugar na árvore e, em sub-workflows, o trabalho que a etapa define.
+ * Títulos, modelos e limites ficam de fora, para que ajustá-los não peça a aprovação outra vez.
+ */
+function approvalIdentity({ callPath, workflowId, stage }: MandatoryApproval): string {
+  const { kind, agent, workflow, command, script, for_each, branches, prompt_template, inputs, outputs, artifact_key } = stage;
+  const { gate, gate_message, on } = stage;
+  return sha256Hex(JSON.stringify([callPath, kind, workflowId || kind === "workflow" ? redactSecretsInPayload({
+    agent, workflow, command, script, for_each, branches, prompt_template, inputs, outputs, artifact_key, gate, gate_message, on,
+  }) : null]));
 }
 
 async function waitForApproval(

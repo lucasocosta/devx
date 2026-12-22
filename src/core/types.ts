@@ -666,6 +666,7 @@ export type HarnessEvent =
         agent: string;
         gate: GateMode;
         gateAllowSkip?: boolean;
+        mandatoryApprovals?: string[];
         kind?: StageExecutionKind;
         optional?: boolean;
         optionalDefault?: OptionalStageDefault;
