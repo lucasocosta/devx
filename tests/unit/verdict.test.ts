@@ -385,6 +385,17 @@ it.each(["answer", "timeout", "active", "cancel", "throw", "abort"])("SDK pausa 
   }
 });
 
+it("reconhece a cerca aberta na linha de um item de lista", () => {
+  for (const list of [
+    "- ```bash\n  npm test\n  ```", "1. ```\n   npm test\n   ```\n2. ```\n   npm run lint\n   ```", "10) ~~~\n    npm test\n    ~~~",
+    "- a\n  - ```\n    npm test\n    ```", "- ```\n  npm test", "* ```npm test```",
+  ]) {
+    expect(extractLegacyStatus(`${list}\nSTATUS: FAIL`), list).toBe("FAIL");
+    expect(extractLegacyStatus(`${list}\r\n\r\nSTATUS: FAIL`.replaceAll(/\r?\n/g, "\r\n")), list).toBe("FAIL");
+  }
+  expect(extractLegacyStatus("- ```\n  STATUS: FAIL\n\n  STATUS: FAIL\n  ```\nSTATUS: PASS")).toBe("PASS");
+});
+
 it("não trata código inline de três crases como abertura de cerca", () => {
   const body = (command: string) => `${command}\n2 testes falharam.\nSTATUS: FAIL\nVERDICT: patch`;
   for (const command of ["```npm test```", "   ````npm test```` agora", "``` a ` b"]) {
