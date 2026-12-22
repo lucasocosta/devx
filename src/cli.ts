@@ -1408,6 +1408,17 @@ export async function runCli(argv: string[]): Promise<number> {
       }
       const wtCtx = createExistingWorktreeContext(latest.worktree);
 
+      if (action !== "diff" && ["active", "kept"].includes(latest.worktree.status)) {
+        // Uma retomada continua na mesma worktree: descartá-la pela sessão antiga apagaria o trabalho da nova.
+        const newer = (await sessionStore.list({ all: true })).find(item => item.runId !== latest.runId &&
+          item.worktree?.worktreePath === latest.worktree!.worktreePath && ["active", "kept"].includes(item.worktree.status) &&
+          Date.parse(item.startedAt) > Date.parse(latest.startedAt));
+        if (newer) {
+          printError(`A sessão "${newer.runId}" retomou esta worktree e tem as alterações mais recentes. Execute \`devx worktree ${action} ${newer.runId}\`.`);
+          return 1;
+        }
+      }
+
       if (action === "diff") {
         if (latest.worktree.status === "applied" || latest.worktree.status === "discarded") {
           printError(

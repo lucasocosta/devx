@@ -96,6 +96,26 @@ it("não exclui a sessão se uma queda impediu de registrar as alterações fina
   expect(await cli("history", "delete", runId)).toMatchObject({ code: 0 });
 });
 
+it("não descarta a worktree por uma sessão antiga depois que outra a retomou", async () => {
+  const repo = await repository("projeto");
+  const { runId, worktreePath } = await runInWorktree(repo);
+  // A sessão antiga parou no meio, e a retomada concluiu na mesma worktree.
+  const store = new SessionStore();
+  const record = (await store.get(runId))!;
+  const old = { ...record, runId: "run-antiga01", status: "aborted" as const,
+    startedAt: new Date(Date.parse(record.startedAt) - 60_000).toISOString() };
+  await store.save(old);
+  await writeFile(path.join(worktreePath, "novo.txt"), "ok\n");
+
+  for (const action of ["discard", "apply"]) {
+    expect(await cli("worktree", action, old.runId, ...(action === "discard" ? ["--yes"] : []))).toMatchObject({ code: 1, text: expect.stringContaining(`devx worktree ${action} ${runId}`) });
+  }
+  expect(await readFile(path.join(worktreePath, "novo.txt"), "utf8")).toBe("ok\n");
+  expect(await cli("worktree", "apply", runId)).toMatchObject({ code: 0 });
+  expect(await cli("worktree", "discard", old.runId, "--yes")).toMatchObject({ code: 0 });
+  expect(await cli("history", "delete", old.runId)).toMatchObject({ code: 0 });
+});
+
 it("não exclui sessões cuja worktree ainda existe e indica como resolvê-las", async () => {
   const repo = await repository("projeto");
   const pending = await runInWorktree(repo);
