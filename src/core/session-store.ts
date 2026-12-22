@@ -263,7 +263,14 @@ export interface SessionSummary {
   error?: string;
 }
 
-const DEVX_VERSION: string = createRequire(import.meta.url)("../../package.json").version;
+function devxVersion(): string {
+  try {
+    return createRequire(import.meta.url)("../../package.json").version;
+  } catch {
+    return "?"; // Código empacotado fora da estrutura do pacote.
+  }
+}
+
 
 /** Registro que não pôde ser lido. A assinatura do arquivo indica quando tentar de novo. */
 interface UnreadableRecord {
@@ -1954,7 +1961,7 @@ export class SessionStore {
       const stat = await lstat(this.sessionFilePath(runId, ext)).catch(() => undefined);
       return stat ? `${stat.ino}:${stat.size}:${stat.ctimeMs}` : "-";
     }));
-    return [DEVX_VERSION, ...parts].join("/");
+    return [devxVersion(), ...parts].join("/");
   }
 
   private async cachedIndex(): Promise<SessionIndex | undefined> {
