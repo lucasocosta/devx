@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  buildResumePlan,
   RecordReplayRuntime,
   MockAgentRuntime,
   SessionStore,
@@ -661,4 +662,57 @@ prompt_template = "{{task}}"
       expect(state.stageResults[0]?.error).toContain("Orçamento excedido");
     }
   });
+});
+
+it("soma toda a cadeia de retomadas no orçamento, mesmo quando as sessões anteriores não tinham teto", async () => {
+  const cadeia = async (tetos: Array<number | undefined>, apagar?: number) => {
+    const homeDir = await makeTempDir("devx-cadeia-home-");
+    const workDir = await makeTempDir("devx-cadeia-work-");
+    const pkgDir = path.join(homeDir, "pkg-cadeia");
+    await mkdir(pkgDir);
+    await writeFile(path.join(pkgDir, "workflow.toml"), `id = "cadeia"
+name = "Cadeia"
+description = "Duas etapas"
+[[stages]]
+id = "um"
+title = "Um"
+agent = "planner"
+prompt_template = "Um"
+[[stages]]
+id = "dois"
+title = "Dois"
+agent = "developer"
+max_attempts = 1
+prompt_template = "Dois"
+`);
+    const store = new WorkflowStore({ homeDir });
+    await store.add(pkgDir);
+    const sessionStore = new SessionStore({ homeDir });
+    const runtime = new MockAgentRuntime({ scripts: { dois: { status: "failed", output: "", error: "quebrou", aiCredits: 0.5 } } });
+    const { engine } = createHarness({ workingDirectory: workDir, homeDir, runtime, sessionStore });
+    const sessoes: Array<{ anterior?: number; chamadas: number }> = [];
+    let runId: string | undefined;
+    const ids: string[] = [];
+    for (const maxCalls of tetos) {
+      const antes = runtime.calls.length;
+      const plano = runId
+        ? await buildResumePlan((await sessionStore.get(runId))!, { homeDir })
+        : { task: "Cadeia", workflowId: "cadeia", workingDirectory: workDir };
+      const state = await engine.run({ ...plano, autoApprove: true, ...(maxCalls ? { maxCalls } : {}) });
+      runId = state.runId;
+      ids.push(runId);
+      sessoes.push({ anterior: state.budget?.previousUsage?.calls, chamadas: runtime.calls.length - antes });
+      if (apagar === ids.length) await rm(path.join(homeDir, ".devx", "sessions", `${ids[0]}.jsonl`));
+    }
+    return sessoes;
+  };
+
+  expect(await cadeia([undefined, undefined, 3])).toEqual([
+    { anterior: undefined, chamadas: 2 }, { anterior: undefined, chamadas: 1 }, { anterior: 3, chamadas: 0 },
+  ]);
+  // Uma sessão intermediária com teto já guarda o acumulado e não pode ser somada de novo.
+  expect((await cadeia([undefined, undefined, 9, 9])).at(-1)).toEqual({ anterior: 4, chamadas: 1 });
+  expect((await cadeia([undefined, 3])).at(-1)).toEqual({ anterior: 2, chamadas: 1 });
+  // Se a sessão mais antiga saiu do histórico, conta o que ainda existe.
+  expect((await cadeia([undefined, undefined, 9], 2)).at(-1)).toEqual({ anterior: 1, chamadas: 1 });
 });

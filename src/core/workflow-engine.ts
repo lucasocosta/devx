@@ -10,7 +10,7 @@ import {
   normalizeElicitationSchema,
   validateElicitationResponse,
 } from "./elicitation.js";
-import { budgetUsage, accumulateUsage, createEmptyUsageMetrics, formatPtBrNumber } from "./usage.js";
+import { budgetUsage, accumulateUsage, createEmptyUsageMetrics, formatPtBrNumber, mergeUsageMetrics } from "./usage.js";
 import {
   findMissingRequiredSections,
   formatRelativeArtifactPath,
@@ -98,6 +98,7 @@ import type {
   UserInputHandler,
   UserInputRecord,
   UserInputRequest,
+  UsageMetrics,
   WorkflowRunState,
   WorktreeFinalizeAction,
   WorktreeFinalizeHandler,
@@ -526,6 +527,20 @@ export class WorkflowEngine {
     }
   }
 
+  /** Soma a cadeia de retomadas: sessões sem teto não guardam o consumo das anteriores. */
+  private async accumulatedUsage(session: SessionRecord): Promise<UsageMetrics> {
+    let usage = budgetUsage(session.usage, session.budget);
+    const seen = new Set<string>();
+    for (let current = session; !current.budget?.previousUsage && current.resumedFromRunId && !seen.has(current.runId);) {
+      seen.add(current.runId);
+      const earlier = await this.sessionStore?.get(current.resumedFromRunId).catch(() => undefined);
+      if (!earlier || seen.has(earlier.runId)) break;
+      usage = mergeUsageMetrics(budgetUsage(earlier.usage, earlier.budget), usage);
+      current = earlier;
+    }
+    return usage;
+  }
+
   private async runWorkflow(options: WorkflowRunOptions): Promise<WorkflowRunState> {
     const runId = `run-${randomUUID().slice(0, 8)}`;
     const startedAt = new Date().toISOString();
@@ -761,7 +776,7 @@ export class WorkflowEngine {
     const resolvedBudget: RunBudget | undefined =
       resolvedMaxAiCredits !== undefined || resolvedMaxCalls !== undefined
         ? {
-            ...(previous ? { previousUsage: budgetUsage(previous.usage, previous.budget) } : {}),
+            ...(previous ? { previousUsage: await this.accumulatedUsage(previous) } : {}),
             ...(resolvedMaxAiCredits !== undefined ? { maxAiCredits: resolvedMaxAiCredits } : {}),
             ...(resolvedMaxCalls !== undefined ? { maxCalls: resolvedMaxCalls } : {}),
           }

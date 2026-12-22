@@ -71,7 +71,7 @@ max_calls = 12
 
 - **Ordem de precedência:** flag da CLI (`--max-credits` / `--max-calls`) > `config.toml` (projeto > global) > `[budget]` no `workflow.toml`.
 - Antes de iniciar qualquer nova etapa `agent` (incluindo retries, saltos, itens de `for_each`, sub-workflows filhos e branches de `parallel`), o motor verifica o consumo acumulado deduplicado da execução. Ao atingir ou ultrapassar o limite, a execução encerra de forma limpa e terminal (`failed`, sem disparar retry nem `on_fail`).
-- A retomada com `devx resume` inclui o consumo das sessões anteriores no orçamento. Cada limite segue a precedência acima e, se ausente nas três fontes, mantém o valor salvo. Para continuar após esgotar o orçamento, informe um teto maior. As estatísticas do histórico contam o consumo de cada sessão uma vez.
+- A retomada com `devx resume` inclui no orçamento o consumo das sessões anteriores da cadeia que ainda estão no histórico, mesmo que elas não tivessem teto. Cada limite segue a precedência acima e, se ausente nas três fontes, mantém o valor salvo. Para continuar após esgotar o orçamento, informe um teto maior. As estatísticas do histórico contam o consumo de cada sessão uma vez.
 - Em `parallel`, cada ramo em preparação reserva uma chamada até terminar.
 - **Nota sobre contabilização:** os créditos e chamadas são reportados ao fim de cada turno/chamada do provedor; portanto, em execução paralela ou durante um turno já em andamento pode haver um pequeno excedente antes de bloquear a próxima etapa.
 
