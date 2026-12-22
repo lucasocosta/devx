@@ -38,6 +38,13 @@ const EXPANSION = /["']*[$`]/y;
 const analysisBudget = (text: string, base = 1_000_000) => base + 50 * text.length;
 const PLAIN_URL = new RegExp(`^[a-z][a-z0-9+.-]*://[^\\s;|<>$\`(){}\\\\${NEWLINE}]+$`, "i");
 
+/** Formatos conhecidos de credencial. */
+export const KNOWN_TOKEN = /\b(?:github_pat_|gh[pousr]_|sk-|AKIA|ASIA)[\w-]{16,}/g;
+/** Pastas seguidas de um nome com forma de token, como "bin/ghp_...": um token não tem barras. */
+const RELATIVE_PATH = /^(?:[\w.+-]{1,64}\/)+(?:github_pat_|gh[pousr]_|sk-|AKIA|ASIA)[\w-]{16,}(?:[./][\w./-]*)?$/;
+/** A palavra depois do nome é o programa, como em "exec -a nome programa". */
+const RUNS_NEXT = /(?:^|[\s;|&({"'/])(?:exec\s+-a|(?:sudo|doas|runuser)\s+-u|env\s+-u)\s+$/;
+
 /** Forma típica de credencial, que não se confunde com um programa, caminho ou palavra. */
 export function looksLikeCredential(value: string): boolean {
   if (value.includes(MASK)) value = value.replaceAll(MASK, "");
@@ -45,6 +52,7 @@ export function looksLikeCredential(value: string): boolean {
   if (value.length < 8 || /\s/.test(value) || !/\d/.test(value) || !/[a-z]/i.test(value)) return false;
   if (/^[a-z][a-z_+-]*\d*(?:\.\d+)+$/i.test(value) || /^[.~]/.test(value)) return false;
   if (/\.(?:[cm]?[jt]s|py|sh|rb|pl|ps1|bat|cmd|exe|com)$/i.test(value)) return false;
+  if (RELATIVE_PATH.test(value) && !value.split("/").slice(0, -1).some(looksLikeCredential)) return false;
   return !/[/\\]/.test(value) ||
     (value.length >= 20 && !/^(?:[/\\]|[a-z]:)/i.test(value) && /[a-z]/.test(value) && /[A-Z]/.test(value));
 }
@@ -154,7 +162,7 @@ function runAt(pattern: RegExp, text: string, index: number): string {
  * Oculta só o trecho literal da credencial. A partir da primeira construção que o shell
  * possa executar ou expandir, o texto fica visível. Na dúvida entre credencial e comando, mostra.
  */
-function maskAfterNames(text: string, names: RegExp, use?: DataUse): string {
+function maskAfterNames(text: string, names: RegExp, use?: DataUse, isPath = false): string {
   const command = use !== undefined;
   const matches = [...text.matchAll(names)];
   if (!matches.length) return text;
@@ -208,11 +216,14 @@ function maskAfterNames(text: string, names: RegExp, use?: DataUse): string {
     }
     budget -= match.index - wordStart + run.length;
     if (!run) continue;
+    // Um arquivo pode se chamar "secret santa.txt"; o pedido precisa dizer qual é.
+    if (isPath && /^\s+$/.test(separator) && (!looksLikeCredential(run) || /[a-z]\.[a-z]\w{1,4}$/i.test(run))) continue;
 
     let masked = MASK;
     if (command) {
       if (variable && !(quote && opens && /=/.test(separator))) continue;
       if (!quoted && !variable && /=\s+$/.test(separator)) continue;
+      if (launches && !quoted && /^\s+$/.test(separator) && RUNS_NEXT.test(text.slice(Math.max(0, wordStart - 40), wordStart))) continue;
       const attached = quoted || variable || !spaced;
       // Em "./token mkfs.ext4", o nome é o próprio programa e o valor pode ser outro comando.
       const invoked = !attached &&
@@ -263,12 +274,12 @@ function showInvisible(char: string): string {
 /**
  * Prepara textos de permissão para tela, eventos e histórico.
  * `kind: "command"` nunca oculta algo que o shell possa executar ou expandir.
- * `kind: "text"` serve a caminhos, URLs e descrições, que não são executados.
+ * `kind: "text"` serve a URLs e descrições, que não são executadas, e `kind: "path"`, a caminhos de arquivos.
  */
 export function sanitizePermissionText(
   text: string,
   redact?: (value: string) => string,
-  kind: "command" | "text" = "command",
+  kind: "command" | "text" | "path" = "command",
 ): string {
   let cleaned = (redact ? redact(text) : text)
     // Removê-los esconderia texto que o shell recebe, como o conteúdo de uma sequência de escape.
@@ -279,6 +290,6 @@ export function sanitizePermissionText(
   const use = kind === "command" && !PLAIN_URL.test(cleaned) ? dataUse(cleaned) : undefined;
   cleaned = maskUrlCredentials(cleaned, use);
   cleaned = maskAfterNames(cleaned, BEARER, use);
-  cleaned = maskAfterNames(cleaned, CREDENTIAL_NAME, use);
+  cleaned = maskAfterNames(cleaned, CREDENTIAL_NAME, use, kind === "path");
   return redact ? redact(cleaned) : cleaned;
 }

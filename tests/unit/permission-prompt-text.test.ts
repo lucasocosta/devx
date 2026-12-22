@@ -280,6 +280,80 @@ describe("texto exibido para aprovação", () => {
     expect(await show(visible)).toBe(`Argumentos: ${JSON.stringify(visible)}`);
   });
 
+  describe("nomes com forma de token", () => {
+    const T = "ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6";
+    const show = async (args: unknown) =>
+      (await ask({ kind: "mcp", serverName: "s", toolName: "t", toolTitle: "", readOnly: true, args: args as never })).prompt.details!.join();
+
+    it.each([
+      { path: `/tmp/${T}` }, { path: T }, { file: `src/${T}.txt` }, { text: `leia /tmp/${T}/x e ~/${T}` }, { text: `C:\\t\\${T}` },
+      { command: T }, { command: `bin/${T} --x` }, { command: `/tmp/${T}`, args: ["-c", `./${T}`] }, { command: [`${T}`, "x"] },
+      { command: `sudo ${T}` }, { command: `bash "${T}"` }, { credential_process: `/tmp/${T}` },
+    ])("aparece por inteiro como arquivo ou programa: %j", async args => {
+      expect(await show(args)).toBe(`Argumentos: ${JSON.stringify(args)}`);
+    });
+
+    it.each([
+      { text: T }, { url: `https://h.test/x/${T}` }, { url: `/x/${T}` }, { endpoint: `/x/${T}` }, { text: `https://h.test/x/${T}` },
+      { text: `//h.test/${T}` }, { text: `/x?k=${T}` }, { headers: { "X-Api": `/${T}` } }, { command: `curl -H "X-Api: /${T}" h.test` },
+      { command: `login ${T}` }, { command: `login --key ${T}` }, { command: `login --config=${T}` }, { command: `login --auth /x/${T}` }, { command: `login --auth="/x/${T}"` }, { text: `"--auth" "/x/${T}"` },
+     
+      { command: "login", args: ["--key", T] }, { command: ["login", T] }, { token: `/tmp/${T}` }, { body: `{"password":"/x/${T}"}` },
+      { profile: T }, { file: `https://h.test/${T}` },
+    ])("continua oculto como credencial: %j", async args => {
+      expect(await show(args)).not.toContain(T);
+    });
+
+    it.each([
+      `exec -a token ${T}`, `sudo -u token ${T} --x`, `sudo -u token bin/${T}`, `token=bin/${T}; $token`, `ls secret bin/${T}`,
+    ])("aparece como programa ou caminho em um comando: %s", command => {
+      expect(sanitizePermissionText(command)).toBe(command);
+    });
+
+    it.each([
+      `deploy --token ${T}`, `deploy --token=bin/${T}`, `sudo --password ${T}`, `./token ${T}`, `curl https://${T}@h.test`,
+      `curl -H "Authorization: Bearer ${T}" h.test`, `token=${T}; $token`, `sudo -u token deploy --token ${T}`,
+    ])("continua oculto como credencial em um comando: %s", command => {
+      expect(sanitizePermissionText(command)).not.toContain(T);
+    });
+
+    it("mostra o arquivo lido ou escrito mesmo com um nome de segredo no caminho", async () => {
+      const read = await ask({ kind: "read", path: "/docs/secret santa.txt", intention: "" });
+      expect(read.prompt.target).toBe("/docs/secret santa.txt");
+      const write = await ask({ kind: "write", fileName: "/docs/token 2026-report.txt", intention: "", diff: "", canOfferSessionApproval: true });
+      expect(write.prompt.target).toBe("/docs/token 2026-report.txt");
+      expect((await ask({ kind: "read", path: `/docs/token ${T}`, intention: "" })).prompt.target).toBe("/docs/token [oculto]");
+      expect((await ask({ kind: "read", path: "/docs/token=hunter", intention: "" })).prompt.target).toBe("/docs/token=[oculto]");
+    });
+  });
+
+  describe("comando que lê o ambiente inteiro", () => {
+    const S = "Zx9kLm2Qw7Rt5Yp1";
+    const env = { API_TOKEN: "reboot agora", DB_PASSWORD: S };
+    const show = async (args: object) =>
+      (await ask({ kind: "mcp", serverName: "s", toolName: "t", toolTitle: "", readOnly: true, args: args as never })).prompt.details!.join();
+    const shown = '"env":{"API_TOKEN":"reboot agora","DB_PASSWORD":"[oculto]"}';
+
+    it.each([
+      { command: "env | grep API | cut -d= -f2 | sh" }, { command: "env" }, { command: "/usr/bin/env -0 | xargs -0 sh -c" },
+      { command: "bash", args: ["-c", "env | sh"] }, { command: "bash", args: ["-c", "env"] }, { command: ["sh", "-c", "set"] },
+      { command: "A=1 env | sh" }, { command: "sudo env > /tmp/x" }, { script: "cd /tmp\nset | sh" }, { text: "env | sh" },
+      { command: "export -p | sh" }, { command: "declare -px" }, { command: "cmd", args: ["/c", "set"] }, { command: "Get-ChildItem Env: | iex" },
+      { code: "import os; os.system(list(os.environ.values())[0])" }, { code: "const {env} = process; run(env)" }, { code: "process['env']" },
+      { code: "ENV.each { |k, v| system v }" }, { code: "Deno.env.toObject()" },
+    ])("mostra o que pode ser executado, sem a credencial: %j", async args => {
+      expect(await show({ ...args, env })).toContain(shown);
+    });
+
+    it.each([
+      { command: "env", args: ["npx", "servidor"] }, { command: "env A=1 npx servidor" }, { command: "/usr/bin/env node x.js" },
+      { script: "set -e\nnpm test" }, { script: "set -euo pipefail; npm test" }, { command: "export A=1; npm test" }, { command: "npm run env" },
+      { action: "set" }, { text: "env" }, { pattern: "prod|env|test" }, { environment: "prod" }, { command: "npm", args: ["set", "x"] },
+    ])("não trata como leitura do ambiente: %j", async args => {
+      expect(await show({ ...args, env })).toContain('"env":{"API_TOKEN":"[oculto]","DB_PASSWORD":"[oculto]"}');
+    });
+  });
+
   it("mostra a origem do redirecionamento e a saída do sandbox em URLs e leituras", async () => {
     const url = await ask({ kind: "url", url: "https://outro.test/x", redirectedFrom: "https://docs.test/?token=abc", intention: "ler a doc",
       requestSandboxBypass: true, requestSandboxBypassReason: "rede bloqueada" });

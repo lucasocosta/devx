@@ -20,7 +20,7 @@ import type {
   RuntimeSandboxConfig,
   SandboxMode,
 } from "./types.js";
-import { looksLikeCredential, maskParts, sanitizePermissionText } from "./permission-text.js";
+import { KNOWN_TOKEN, looksLikeCredential, maskParts, sanitizePermissionText } from "./permission-text.js";
 
 export { sanitizePermissionText };
 
@@ -370,19 +370,51 @@ const PROGRAM_ARG = /(?:helper|process|command|cmd|exec|executable|program|scrip
 /** O valor pode chegar a um shell; nesse caso ele aparece mesmo em um campo de senha. */
 const ACTIVE_ARG = /\$[({]|[<>]\(|&&|[`;|\r\n]/;
 /** Outro argumento lê variáveis: um campo com nome de segredo, como em env, pode guardar o comando que ele executa. */
-const READS_VARIABLE = /\$\{?[!a-z_]|%\w+%|![a-z_]\w*!|\b(?:printenv|getenv|environ|process\.env)\b/i;
+const READS_VARIABLE = new RegExp(
+  "\\$\\{?[!a-z_]|%\\w+%|![a-z_]\\w*!|\\b(?:printenv|getenvb?|environb?|process\\W{1,4}env|GetEnvironmentVariables?|(?:Deno|Bun)\\.env)\\b|" +
+  "\\benv\\b[^;]{0,80}=\\s*process\\b|\\bENV(?:\\[|\\.(?:to_|each|values|fetch|map|select|find|sort))|%ENV\\b|" +
+  "\\b(?:gci|get-childitem|get-item|gi|dir|ls)\\s{1,20}(?:-\\w+\\s{1,20}){0,4}[\"']?env:|\\b(?:compgen\\s+-[ve]|export\\s+-p|(?:declare|typeset)\\s+-[a-z]*[px])\\b", "i");
+/** Um comando que mostra o ambiente inteiro: "env" e "set" sem um programa ou uma opção do shell em seguida. */
+const DUMPS_ENV = "(?:^|[;|&({`\"'\\r\\n]|(?:^|\\s)(?:-[a-z]*c|/[ck])\\s|\\b(?:sudo|doas|exec|command|then|do|else|time|nohup)\\s)\\s{0,20}" +
+  "(?:\\w+=[^\\s;|&]*\\s{1,20}){0,5}(?:[\\w.~-]*/){0,20}" +
+  "(?:env(?:\\.exe)?(?:\\s{1,20}(?:-u\\s+\\w+|-[\\w-]+|\\w+=[^\\s;|&]*)){0,20}|set|export)\\s{0,20}";
+/** Em um campo executado, basta o comando; em outro, "set" pode ser só uma palavra e a saída precisa seguir para outro programa. */
+const DUMPS_ENV_COMMAND = new RegExp(`${DUMPS_ENV}(?:$|[;|&)}\`"'<>\\r\\n])`, "i");
+const DUMPS_ENV_TEXT = new RegExp(
+  `${DUMPS_ENV}(?:\\|\\s*(?:\\w*sh|e?grep|sed|awk|cut|tr|head|tail|sort|xargs|while|python[\\d.]*|perl|node|ruby|php)\\b|>\\s*[\\w./~])`, "i");
+const EXECUTED_ARG = /(?:command|cmd|exec|executable|program|script|code|shell|bash|run)$|^arg[sv]$/i;
+/** Endereços e cabeçalhos: uma barra ali não indica um arquivo local. */
+const REMOTE_ARG = /ur[il]s?$|endpoint|route|href|headers?$|query|params?$|cookie/i;
+const FILE_ARG = /(?:path|(?<!pro)file(?:name)?|dir(?:ectory)?|cwd|folder)s?$/i;
+const LAUNCHER = /^(?:\S*\/)?(?:sudo|doas|exec|env|nohup|time|(?:ba|z|da)?sh|node|python[\d.]*|perl|ruby|php|source|\.)$/i;
+const PROGRAM_NAME_ARG = /(?:command|cmd|exec|executable|program|binary)$/i;
+type ArgPlace = "remote" | "file" | "program" | "other";
 /** Credenciais reconhecíveis em textos livres: formatos conhecidos e campos de um JSON embutido. */
-const KNOWN_TOKEN = /\b(?:github_pat_|gh[pousr]_|sk-|AKIA|ASIA)[\w-]{16,}/g;
 const JSON_FIELD = /("([\w-]{1,64})"\s*:\s*")([^"\\\s]+)(?=")/g;
 
-function maskKnownCredentials(text: string): string {
+/** O trecho com forma de token faz parte de um caminho ou é o programa: ocultá-lo esconderia o que será usado. */
+function namesFile(text: string, offset: number, place: ArgPlace): boolean {
+  if (place === "remote") return false;
+  let start = offset;
+  while (start > 0 && offset - start < 1_024 && !/[\s"'`]/.test(text[start - 1]!)) start--;
+  const before = text.slice(start, offset);
+  const previous = text.slice(Math.max(0, start - 80), start).replace(/["'`\\=\s]+$/, "").replace(/^.*[\s"'`]/s, "");
+  // Valor de cabeçalho, de um campo de JSON ou de uma opção com nome de segredo.
+  if (/:["'`\\\s]*$/.test(text.slice(Math.max(0, start - 8), start)) || (/^-/.test(previous) && SECRET_ARG.test(previous))) return false;
+  if (/^(?:[~.]{0,2}[\\/](?![\\/])|[a-z]:[\\/]|\\\\\w)[^?#&=@,;|<>:]*$/i.test(before)) return true;
+  if (place === "other" || !/^(?:[\w.+ -]{1,64}[\\/])*$/.test(before)) return false;
+  const first = !text.slice(0, start).trim();
+  return place === "file" ? first : first || (before !== "" && !previous.startsWith("-")) || LAUNCHER.test(previous);
+}
+
+function maskKnownCredentials(text: string, place: ArgPlace): string {
   // Se algo no texto pode ser executado, um trecho com forma de credencial também pode fazer parte.
   if (ACTIVE_ARG.test(text) || /\$/.test(text)) return text;
   return text
     .replace(JSON_FIELD, (field, start: string, key: string, value: string) =>
       SECRET_ARG.test(key) && looksLikeCredential(value) ? `${start}[oculto]` : field)
-    .replace(KNOWN_TOKEN, token =>
-      /^A[KS]IA[A-Z\d]{16}$/.test(token) || (/\d/.test(token) && /[A-Z]/.test(token)) ? "[oculto]" : token);
+    .replace(KNOWN_TOKEN, (token, offset: number, whole: string) =>
+      namesFile(whole, offset, place) ? token : /^A[KS]IA[A-Z\d]{16}$/.test(token) || (/\d/.test(token) && /[A-Z]/.test(token)) ? "[oculto]" : token);
 }
 
 /** Mostra os argumentos por inteiro: é por eles que se sabe o que a chamada fará. */
@@ -394,30 +426,47 @@ function describeArgs(label: string, args: unknown, redact?: (value: string) => 
     return names.test(key) ||
       (key === "value" && [name, label].some(item => typeof item === "string" && names.test(item)));
   };
-  const reads = (value: unknown): boolean => typeof value === "string" ? READS_VARIABLE.test(value)
-    : typeof value === "object" && value !== null &&
-      Object.entries(value).some(([key, item]) => !isNamed(SECRET_ARG, value, key) && reads(item));
-  const readsVariable = reads(args);
+  const readsText = (value: string, executed: boolean) =>
+    READS_VARIABLE.test(value) || (executed ? DUMPS_ENV_COMMAND : DUMPS_ENV_TEXT).test(value);
+  const reads = (value: unknown, executed: boolean): boolean => {
+    if (typeof value === "string") return readsText(value, executed);
+    if (typeof value !== "object" || value === null) return false;
+    // "env" seguido de um programa, em outro item ou no campo ao lado, não mostra o ambiente.
+    const words = (item: unknown) => Array.isArray(item) && item.every(word => typeof word === "string") ? item as string[] : undefined;
+    const list = words(value);
+    if (list && executed) return list.some(word => readsText(word, false)) || readsText(list.join(" "), true);
+    const entries = Object.entries(value).filter(([key]) => !isNamed(SECRET_ARG, value, key));
+    const command = entries.find(([key, item]) => PROGRAM_NAME_ARG.test(key) && typeof item === "string");
+    const args = entries.find(([key, item]) => /^arg(?:s|v|uments)$/i.test(key) && words(item));
+    if (command && args && readsText([command[1], ...words(args[1])!].join(" "), true)) return true;
+    return entries.some(([key, item]) =>
+      reads(item, command && args && [command, args].some(([name]) => name === key) ? false : EXECUTED_ARG.test(key)));
+  };
+  const placeOf = (outer: ArgPlace, key: string): ArgPlace => outer === "remote" || REMOTE_ARG.test(key) ? "remote"
+    : FILE_ARG.test(key) ? "file" : PROGRAM_NAME_ARG.test(key) ? "program" : "other";
+  const readsVariable = reads(args, false);
   // Texto, e não um objeto: duas chaves que só diferem em espaços ficariam iguais e uma esconderia a outra.
-  const render = (value: unknown, secret: boolean, runs: boolean): string => {
+  const render = (value: unknown, secret: boolean, runs: boolean, place: ArgPlace): string => {
     if (typeof value === "string") {
       if (secret && value && !ACTIVE_ARG.test(value)) {
         const known = redact ? redact(value) : value;
         const masked = runs ? maskParts(known) : "[oculto]";
         if (masked !== known) return JSON.stringify(sanitizePermissionText(masked, redact));
       }
-      return JSON.stringify(sanitizePermissionText(maskKnownCredentials(value), redact));
+      return JSON.stringify(sanitizePermissionText(maskKnownCredentials(value, place), redact));
     }
     if (typeof value === "number" && secret) return '"[oculto]"';
-    if (Array.isArray(value)) return `[${value.map(item => render(item, secret, runs)).join()}]`;
+    if (Array.isArray(value)) return `[${value.map((item, index) =>
+      // Em ["programa", "--opção", "valor"], só o primeiro item é o programa.
+      render(item, secret, runs, place === "program" && index > 0 ? "other" : place)).join()}]`;
     if (typeof value !== "object" || value === null) return JSON.stringify(value) ?? "null";
     return `{${Object.entries(value).filter(([, item]) => item !== undefined).map(([key, item]) => {
       const named = isNamed(SECRET_ARG, value, key);
       const program = readsVariable || ((secret || named) && isNamed(PROGRAM_ARG, value, key)) || (runs && !named);
-      return `${JSON.stringify(sanitizePermissionText(key, redact))}:${render(item, secret || named, program)}`;
+      return `${JSON.stringify(sanitizePermissionText(key, redact))}:${render(item, secret || named, program, placeOf(place, key))}`;
     }).join()}}`;
   };
-  const shown = render(args, false, readsVariable);
+  const shown = render(args, false, readsVariable, "other");
   return shown === "{}" ? [] : [`${label}: ${shown}`];
 }
 
@@ -428,6 +477,7 @@ export function describeSdkPermissionRequest(
   redact?: (value: string) => string,
 ): PermissionEvaluationDescriptor {
   const clean = (value: string) => sanitizePermissionText(value, redact, "text");
+  const cleanPath = (value: string) => sanitizePermissionText(value, redact, "path");
   const promptManaged =
     invocation.promptRequest && ["commands", "read", "write", "url", "workflow"].includes(invocation.promptRequest.kind) &&
       "managedApprovalRequired" in invocation.promptRequest
@@ -444,7 +494,7 @@ export function describeSdkPermissionRequest(
 
   switch (request.kind) {
     case "read": {
-      const target = clean(request.path || ".");
+      const target = cleanPath(request.path || ".");
       const resolvedPath = request.resolvedPath ?? request.path;
       const withinWorkspace = isPathWithinWorkspace(request.path, workingDirectory) &&
         isPathWithinWorkspace(resolvedPath, workingDirectory);
@@ -456,7 +506,7 @@ export function describeSdkPermissionRequest(
         matchCandidates: [request.path, rel, ...(request.resolvedPath ? [request.resolvedPath] : [])],
         summary: `Ler "${target}"`,
         sessionRuleKey: `sdk:read:${path.dirname(rel) || "."}`,
-        sessionRuleLabel: `leitura em "${clean(path.dirname(rel) || ".")}"`,
+        sessionRuleLabel: `leitura em "${cleanPath(path.dirname(rel) || ".")}"`,
         details: [...(request.intention ? [clean(request.intention)] : []), ...sandboxExit],
         managedApprovalRequired,
         requireOnce: !withinWorkspace,
@@ -464,7 +514,7 @@ export function describeSdkPermissionRequest(
       };
     }
     case "write": {
-      const target = clean(request.fileName || "(arquivo)");
+      const target = cleanPath(request.fileName || "(arquivo)");
       const targetPaths = [request.fileName, ...(request.resolvedPath ? [request.resolvedPath] : [])];
       const edits = (request.fileEdits ?? []).map(edit =>
         [edit.before?.path, edit.after?.path].filter((file): file is string => Boolean(file)));
@@ -475,7 +525,7 @@ export function describeSdkPermissionRequest(
         files.set(id, [...(files.get(id) ?? []), file, normalizeMatchPath(file, workingDirectory)]);
       }
       const shown = new Set(targetPaths.map(file => canonicalPath(file ?? "", workingDirectory)));
-      const others = [...files].filter(([id]) => !shown.has(id)).map(([, names]) => clean(names[1] || names[0]!));
+      const others = [...files].filter(([id]) => !shown.has(id)).map(([, names]) => cleanPath(names[1] || names[0]!));
       const dirs = [...new Set([...files.values()].map(names => path.posix.dirname(names[1]!) || "."))];
       const [dir] = dirs as [string];
       return {
@@ -489,7 +539,7 @@ export function describeSdkPermissionRequest(
         noSession: request.canOfferSessionApproval === false,
         sessionRuleKey: `sdk:write:${dir}`,
         sessionRuleKeys: dirs.map(name => `sdk:write:${name}`),
-        sessionRuleLabel: `escrita em ${dirs.map(name => `"${clean(name)}"`).join(", ")}`,
+        sessionRuleLabel: `escrita em ${dirs.map(name => `"${cleanPath(name)}"`).join(", ")}`,
         details: [
           ...others.map(file => `Também altera "${file}"`),
           ...(request.intention ? [clean(request.intention)] : []),
