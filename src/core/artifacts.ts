@@ -1,5 +1,6 @@
 import { constants, lstat, mkdir, open, unlink } from "node:fs/promises";
 import path from "node:path";
+import { linesOutsideFences } from "./markdown.js";
 
 export interface ArtifactPathContext {
   artifactsDir?: string;
@@ -235,16 +236,8 @@ export function findMissingRequiredSections(content: string, requiredSections: s
   const normalize = (line: string) => line.trim().normalize("NFD").replace(/\p{M}/gu, "")
     .toLowerCase().replace(/\s+/g, " ").replace(/^(#{1,6} )\d+[.)] +/, "$1").replace(/ +#+$/, "");
   const headings = new Set<string>();
-  let fence: string | undefined;
-  for (const line of content.split(/\r?\n/)) {
-    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if (fence) {
-      if (marker?.[1]?.startsWith(fence) && !marker[2]?.trim()) fence = undefined;
-    } else if (marker) {
-      fence = marker[1];
-    } else if (!/^( {4}|\t)/.test(line)) {
-      headings.add(normalize(line));
-    }
+  for (const line of linesOutsideFences(content)) {
+    if (!/^( {4}|\t)/.test(line)) headings.add(normalize(line));
   }
   return requiredSections.filter((required) => !headings.has(normalize(required)));
 }

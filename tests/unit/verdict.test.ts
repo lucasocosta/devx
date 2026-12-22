@@ -384,3 +384,18 @@ it.each(["answer", "timeout", "active", "cancel", "throw", "abort"])("SDK pausa 
     vi.useRealTimers();
   }
 });
+
+it("não trata código inline de três crases como abertura de cerca", () => {
+  const body = (command: string) => `${command}\n2 testes falharam.\nSTATUS: FAIL\nVERDICT: patch`;
+  for (const command of ["```npm test```", "   ````npm test```` agora", "``` a ` b"]) {
+    expect(extractLegacyStatus(body(command)), command).toBe("FAIL");
+    expect(extractStageVerdict(body(command))?.matched, command).toBe("patch");
+  }
+  // Cercas reais, inclusive a de tis com crases na info string, continuam ocultando o conteúdo.
+  for (const opening of ["```", "```txt", "~~~", "~~~ a`b```"]) {
+    expect(extractLegacyStatus(body(opening)), opening).toBeUndefined();
+    expect(extractStageVerdict(body(opening)), opening).toBeUndefined();
+  }
+  // Dentro de um bloco aberto, a linha inline é conteúdo e não o encerra.
+  expect(extractLegacyStatus("```\n```npm test```\nSTATUS: FAIL\n```\nSTATUS: PASS")).toBe("PASS");
+});

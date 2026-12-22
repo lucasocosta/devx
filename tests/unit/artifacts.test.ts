@@ -61,3 +61,9 @@ it("preserves equals in CLI values and rejects duplicate or unsafe keys and inva
     expect(() => parseCliArgs(args)).toThrow();
   }
 });
+
+it("reconhece seções depois de código inline com três crases, mas não dentro de blocos", () => {
+  const sections = ["## Objetivo", "## Requisitos"];
+  expect(findMissingRequiredSections("## Objetivo\n\n```npm test```\n\n## Requisitos\n- a\n", sections)).toEqual([]);
+  expect(findMissingRequiredSections("## Objetivo\n\n~~~ a`b```\n## Requisitos\n~~~\n", sections)).toEqual(["## Requisitos"]);
+});
