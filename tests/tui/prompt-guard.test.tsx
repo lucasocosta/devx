@@ -68,6 +68,7 @@ afterEach(() => {
 async function start() {
   let handlers: Handlers | undefined;
   const intervene = vi.fn(async () => "queued" as const);
+  const interrupted = vi.fn();
   const engine = {
     subscribe: () => () => {},
     intervene,
@@ -76,7 +77,7 @@ async function start() {
       return new Promise(() => {});
     },
   } as unknown as WorkflowEngine;
-  const app = render(<HarnessApp engine={engine} runtimeName="mock" sandboxKind="local" fullScreen
+  const app = render(<HarnessApp engine={engine} runtimeName="mock" sandboxKind="local" fullScreen onInterrupt={interrupted}
     runOptions={{ task: "teste", workflowId: "quick-fix", workingDirectory: process.cwd() }} />);
   cleanup = () => app.unmount();
   Object.defineProperties(app.stdout, { rows: { value: 24, configurable: true }, columns: { value: 80, configurable: true } });
@@ -97,7 +98,7 @@ async function start() {
     await sleep(5);
     return decided;
   };
-  return { app, type, press, open, intervene, handlers: handlers! };
+  return { app, type, press, open, intervene, interrupted, handlers: handlers! };
 }
 
 const frameFits = (frame: string) => {
@@ -353,7 +354,7 @@ describe("Ctrl+C com pedido aberto", () => {
   });
 
   it.each([false, true])("encerra a TUI durante um formulário, como nas outras telas (rascunho aberto: %s)", async (draft) => {
-    const { app, type, handlers } = await start();
+    const { app, type, interrupted, handlers } = await start();
     if (draft) await type("nota");
     const decided = vi.fn();
     void handlers.elicitationHandler({ ...scope, id: "f1", requestId: "f1", message: "Preencha",
@@ -363,16 +364,18 @@ describe("Ctrl+C com pedido aberto", () => {
     // Sem ouvinte de teclado, o Ink foi desmontado e o processo pode terminar.
     await waitFor(() => expect(app.stdin.listenerCount("readable")).toBe(0));
     expect(handlers.signal!.aborted).toBe(true);
+    expect(interrupted).toHaveBeenCalledOnce();
     expect(decided).toHaveBeenCalledWith({ action: "cancel" });
   });
 
   it("encerra a TUI durante o login MCP, como nas outras telas", async () => {
-    const { app, type, handlers } = await start();
+    const { app, type, interrupted, handlers } = await start();
     void handlers.mcpLoginHandler("jira", "https://jira.example.org", new AbortController().signal);
     await waitFor(() => expect(app.lastFrame()).toContain("https://jira.example.org"));
     await type("\x03");
     await waitFor(() => expect(app.stdin.listenerCount("readable")).toBe(0));
     expect(handlers.signal!.aborted).toBe(true);
+    expect(interrupted).toHaveBeenCalledOnce();
   });
 
   it("aborta a permissão mesmo com rascunho", async () => {
@@ -381,5 +384,13 @@ describe("Ctrl+C com pedido aberto", () => {
     const decided = await open("permissão");
     await type("\x03");
     await waitFor(() => expect(decided).toHaveBeenCalledWith({ action: "abort" }));
+  });
+
+  it("vários Ctrl+C lidos de uma vez valem por um", async () => {
+    const { app, type, interrupted, handlers } = await start();
+    await type("\x03\x03\x03");
+    await waitFor(() => expect(app.stdin.listenerCount("readable")).toBe(0));
+    expect(handlers.signal!.aborted).toBe(true);
+    expect(interrupted).toHaveBeenCalledOnce();
   });
 });

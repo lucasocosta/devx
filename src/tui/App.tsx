@@ -1932,7 +1932,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const handleRawInput = useCallback((input: string, key: Key) => {
     // O Esc sozinho chega ao tratador com atraso; o momento da digitação é este.
     if (key.escape && !activePromptRef.current) noteTyping();
-    mouseInput.handle(input, key);
+    // Vários Ctrl+C lidos de uma vez, comuns com a máquina ocupada, chegam ao Ink como texto.
+    if (/^\x03+$/.test(input)) mouseInput.handle("c", { ...key, ctrl: true });
+    else mouseInput.handle(input, key);
   }, [mouseInput, noteTyping]);
   useInput(handleRawInput);
   // Ink 5 discards End in useInput, so read just that key before normalization.
