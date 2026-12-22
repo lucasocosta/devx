@@ -353,3 +353,24 @@ it("mantém o parecer do pai para os itens restantes de um lote aninhado", async
   expect(t.executados.slice(3)).toEqual(["item-1", "item-2", "item-2", "item-3"]);
   expect(t.prompts.slice(3).every(p => p.includes("corrija RUIM"))).toBe(true);
 });
+
+it("preserva os itens íntegros do checkpoint mesmo se o próximo item falhar", async () => {
+  const quebrados = new Set(["item-3"]);
+  const t = await setup({ item: ITEM, principal: fluxo("principal", lote(1)) },
+    id => quebrados.has(id) ? undefined : `Feito ${id}`);
+  const state = await t.run();
+  // Só o segundo item não confere: histórico alterado ou gravado com outro cálculo de hash.
+  const record = (await t.sessionStore.get(state.runId))!;
+  record.forEachCheckpoints!.lote!.completedItems[1]!.exportsHash = "outro";
+  await t.sessionStore.save(record);
+  quebrados.add("item-2");
+  t.limpar();
+  const segunda = await t.resume(state);
+  expect(segunda.status).toBe("failed");
+  expect(t.executados).toEqual(["item-2"]);
+  expect((await t.sessionStore.get(segunda.runId))?.forEachCheckpoints?.lote?.completedItems.map(item => item.id)).toEqual(["item-1"]);
+  quebrados.clear();
+  t.limpar();
+  expect((await t.resume(segunda)).status).toBe("completed");
+  expect(t.executados).toEqual(["item-2", "item-3"]);
+});

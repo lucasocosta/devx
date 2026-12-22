@@ -2385,8 +2385,30 @@ export class WorkflowEngine {
                     requiredExports.some(key => !Object.hasOwn(entry.exports, key))) break;
                 completedById.set(item.id, entry);
               }
+              const saveCompleted = () => {
+                const checkpoint: ForEachStageCheckpoint = {
+                  stageId: stage.id,
+                  fingerprint,
+                  completedItems: orderedItems
+                    .filter((it) => completedById.has(it.id))
+                    .map((it) => completedById.get(it.id)!),
+                };
+                shared.forEachCheckpoints.set(forEachKey, checkpoint);
+                rootState.forEachCheckpoints ??= {};
+                rootState.forEachCheckpoints[forEachKey] = structuredClone(checkpoint);
+                this.emit({
+                  type: "for_each.checkpoint",
+                  timestamp: new Date().toISOString(),
+                  ...stageScope,
+                  stageId: stage.id,
+                  stageKey: forEachKey,
+                  checkpoint: structuredClone(checkpoint),
+                });
+              };
               if (existingCheckpoint && completedById.size !== existingCheckpoint.completedItems.length) {
-                clearCheckpoint(forEachKey);
+                // Os itens íntegros antes do primeiro inválido continuam valendo, mesmo se o próximo falhar.
+                if (completedById.size) saveCompleted();
+                else clearCheckpoint(forEachKey);
               }
 
               const parentKey = stageCallPath ?? `${stage.id}#${attempt}`;
@@ -2518,24 +2540,7 @@ export class WorkflowEngine {
                     completedAt: new Date().toISOString(),
                   });
 
-                  const updatedCheckpoint: ForEachStageCheckpoint = {
-                    stageId: stage.id,
-                    fingerprint,
-                    completedItems: orderedItems
-                      .filter((it) => completedById.has(it.id))
-                      .map((it) => completedById.get(it.id)!),
-                  };
-                  shared.forEachCheckpoints.set(forEachKey, updatedCheckpoint);
-                  rootState.forEachCheckpoints ??= {};
-                  rootState.forEachCheckpoints[forEachKey] = structuredClone(updatedCheckpoint);
-                  this.emit({
-                    type: "for_each.checkpoint",
-                    timestamp: new Date().toISOString(),
-                    ...stageScope,
-                    stageId: stage.id,
-                    stageKey: forEachKey,
-                    checkpoint: structuredClone(updatedCheckpoint),
-                  });
+                  saveCompleted();
                   await this.activeRecorder?.flush(true);
                 }
               } finally {
