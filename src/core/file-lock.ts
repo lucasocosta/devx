@@ -104,6 +104,25 @@ async function release(lockPath: string, owner: string): Promise<void> {
   }
 }
 
+/**
+ * Renova a trava só se ainda for deste dono: renovar a de quem a assumiu impediria descartá-la se ele for
+ * encerrado. Quem a assume cria outro arquivo, então a data muda pelo mesmo arquivo aberto que foi lido.
+ */
+async function renew(lockPath: string, owner: string): Promise<void> {
+  // No Windows, mudar a data exige abrir também para escrita.
+  const handle = await open(lockPath, "r+").catch(() => undefined);
+  if (!handle) return;
+  try {
+    if (await handle.readFile("utf8") !== owner) return;
+    const now = new Date();
+    await handle.utimes(now, now);
+  } catch {
+    // Uma falha passageira não encerra a operação; a próxima renovação tenta de novo.
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
 async function inspect(lockPath: string): Promise<LockSnapshot | undefined> {
   const stat = await lstat(lockPath);
   if (!stat.isFile()) return undefined;
@@ -253,8 +272,8 @@ export class LockLostError extends Error {
 export async function assertLockHeld(lockPath?: string): Promise<void> {
   for (let lease = leases.getStore(); lease; lease = lease.outer) {
     if (lease.released || (lockPath !== undefined && lease.lockPath !== lockPath)) continue;
-    const now = new Date();
-    await utimes(lease.lockPath, now, now).catch(() => {});
+    await renew(lease.lockPath, lease.owner);
+    // Depois de renovar: outro processo pode ter assumido a trava entre as duas operações.
     const current = await readFile(lease.lockPath, "utf8").catch((err) => {
       if (errorCode(err) === "ENOENT") return undefined;
       throw err;
@@ -317,12 +336,7 @@ export async function withFileLock<T>(lockPath: string, label: string, operation
   let outer = leases.getStore();
   while (outer?.released) outer = outer.outer;
   const lease: Lease = { lockPath, label, owner, released: false, outer };
-  const renewal = setInterval(async () => {
-    // Renovar a trava de quem a assumiu impediria descartá-la se ele for encerrado.
-    if (await readFile(lockPath, "utf8").catch(() => null) !== owner) return;
-    const now = new Date();
-    await utimes(lockPath, now, now).catch(() => {});
-  }, LOCK_RENEW_MS);
+  const renewal = setInterval(() => renew(lockPath, owner), LOCK_RENEW_MS);
   renewal.unref();
   try {
     return await leases.run(lease, operation);

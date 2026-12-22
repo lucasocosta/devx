@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -8,7 +8,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertLockHeld, LockLostError, withFileLock } from "../../src/core/file-lock.js";
 
 // Executa uma ação de outro processo no instante em que a trava seria removida.
-const race = vi.hoisted((): { guard?: () => Promise<void>; opened: string[]; read: string[] } => ({ opened: [], read: [] }));
+const race = vi.hoisted((): {
+  guard?: () => Promise<void>; afterRead?: { file: string; action: () => Promise<void> }; opened: string[]; read: string[];
+} => ({ opened: [], read: [] }));
 vi.mock("node:fs/promises", async (original) => {
   const fs = await original<typeof import("node:fs/promises")>();
   const link = async (...args: Parameters<typeof fs.link>) => {
@@ -19,13 +21,30 @@ vi.mock("node:fs/promises", async (original) => {
     }
     return fs.link(...args);
   };
+  /** Executa a ação logo depois da leitura, pelo caminho ou pelo arquivo aberto. */
+  const finishRead = async (file: string) => {
+    const pending = race.afterRead;
+    if (pending?.file !== file) return;
+    race.afterRead = undefined;
+    await pending.action();
+  };
   const open = async (...args: Parameters<typeof fs.open>) => {
     race.opened.push(String(args[0]));
-    return fs.open(...args);
+    const handle = await fs.open(...args);
+    const read = handle.readFile.bind(handle) as (...all: unknown[]) => Promise<unknown>;
+    return Object.assign(handle, {
+      readFile: async (...all: unknown[]) => {
+        const content = await read(...all);
+        await finishRead(String(args[0]));
+        return content;
+      },
+    });
   };
   const readFile = async (...args: Parameters<typeof fs.readFile>) => {
     race.read.push(String(args[0]));
-    return fs.readFile(...args);
+    const content = await fs.readFile(...args);
+    await finishRead(String(args[0]));
+    return content;
   };
   return { ...fs, link, open, readFile, default: { ...fs, link, open, readFile } };
 });
@@ -43,6 +62,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   race.guard = undefined;
+  race.afterRead = undefined;
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -369,18 +389,51 @@ describe("trava assumida por outro processo", () => {
   });
   const pauseTick = () => new Promise((done) => setImmediate(done));
 
-  it("não renova a trava do novo dono", async () => {
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
-    try {
+  /** As duas renovações: a de antes de cada gravação e a periódica. */
+  const renewals: Array<[string, () => Promise<unknown>]> = [
+    ["antes de gravar", () => expect(assertLockHeld()).rejects.toThrow(LockLostError)],
+    ["periódica", async () => {
+      vi.advanceTimersByTime(15_000);
+      await new Promise((done) => setTimeout(done, 50));
+    }],
+  ];
+
+  describe.each(renewals)("renovação %s", (_, renew) => {
+    beforeEach(() => { vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] }); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it("não renova a trava do novo dono", async () => {
       await withFileLock(lock, "teste", async () => {
         await writeFile(lock, other);
         await utimes(lock, 1, 1);
-        vi.advanceTimersByTime(15_000);
-        await new Promise((done) => setTimeout(done, 50));
+        await renew();
         expect((await lstat(lock)).mtimeMs).toBe(1_000);
       });
-    } finally {
-      vi.useRealTimers();
-    }
+    });
+
+    it("não renova a trava assumida logo depois da consulta ao dono", async () => {
+      await withFileLock(lock, "teste", async () => {
+        race.afterRead = {
+          file: lock,
+          action: async () => {
+            await rename(lock, `${lock}.anterior`);
+            await writeFile(lock, other);
+            await utimes(lock, 1, 1);
+          },
+        };
+        await renew();
+        expect(race.afterRead).toBeUndefined();
+        expect((await lstat(lock)).mtimeMs).toBe(1_000);
+      });
+      expect(await readFile(lock, "utf8")).toBe(other);
+    });
+  });
+
+  it("a consulta antes de gravar renova a trava do próprio dono", async () => {
+    await withFileLock(lock, "teste", async () => {
+      await utimes(lock, 1, 1);
+      await assertLockHeld();
+      expect(Date.now() - (await lstat(lock)).mtimeMs).toBeLessThan(10_000);
+    });
   });
 });
