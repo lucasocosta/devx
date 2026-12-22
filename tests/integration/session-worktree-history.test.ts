@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { SessionStore } from "../../src/index.js";
+import { createExistingWorktreeContext, GitWorktreeSandbox, SessionStore } from "../../src/index.js";
 import { runCli } from "../../src/cli.js";
 
 const execFileAsync = promisify(execFile);
@@ -76,6 +76,23 @@ it("não exclui a sessão se a pasta sumiu, mas as alterações continuam na bra
   await expect(cli("history", "delete", runId)).rejects.toThrow(/devx worktree apply .* ou `devx worktree discard/);
   expect(JSON.parse((await cli("history", "prune", "--cwd", repo, "--json")).text)).toMatchObject({ removed: [], keptWorktrees: [runId] });
   expect(await cli("worktree", "discard", runId, "--yes")).toMatchObject({ code: 0 });
+  expect(await cli("history", "delete", runId)).toMatchObject({ code: 0 });
+});
+
+it("não exclui a sessão se uma queda impediu de registrar as alterações finais, já na branch", async () => {
+  const repo = await repository("projeto");
+  const { runId, worktreePath } = await runInWorktree(repo);
+  await writeFile(path.join(worktreePath, "novo.txt"), "ok\n");
+  // Manter só a branch, com a queda depois de remover a pasta e antes de gravar a sessão.
+  const { worktree } = (await new SessionStore().get(runId))!;
+  await new GitWorktreeSandbox({ existingWorktree: worktree })
+    .keepBranch(createExistingWorktreeContext(worktree!), { removeWorktreeDir: true });
+  await expect(access(worktreePath)).rejects.toThrow();
+
+  await expect(cli("history", "delete", runId)).rejects.toThrow(/ainda tem alterações/);
+  expect(JSON.parse((await cli("history", "prune", "--cwd", repo, "--json")).text)).toMatchObject({ removed: [], keptWorktrees: [runId] });
+  expect(await cli("worktree", "apply", runId)).toMatchObject({ code: 0 });
+  expect(await readFile(path.join(repo, "novo.txt"), "utf8")).toBe("ok\n");
   expect(await cli("history", "delete", runId)).toMatchObject({ code: 0 });
 });
 

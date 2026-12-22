@@ -131,6 +131,11 @@ function checkpointMessage(meta: { stageId: string; attempt: number }): string {
   return `devx checkpoint: ${meta.stageId} (tentativa ${meta.attempt})`;
 }
 
+async function isFinalCheckpoint({ originalRoot, headCommit }: SessionWorktreeState, tip: string): Promise<boolean> {
+  const log = await runGit(["log", "-1", "--no-show-signature", "--format=%P%n%ae%n%s", tip], originalRoot).then(result => result.stdout.trim(), () => "");
+  return log === `${headCommit}\ndevx@local\n${checkpointMessage(FINAL_CHECKPOINT)}`;
+}
+
 interface TreeEntry {
   mode: string;
   oid: string;
@@ -851,8 +856,7 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
   /** Aceita como último checkpoint o commit "final" que uma queda impediu de registrar na sessão. */
   private async adoptFinalCheckpoint(wt: SessionWorktreeState, tip: string): Promise<boolean> {
     if (tip === wt.headCommit) return true;
-    const log = await runGit(["log", "-1", "--no-show-signature", "--format=%P%n%ae%n%s", tip], wt.originalRoot).then(result => result.stdout.trim(), () => "");
-    if (log !== `${wt.headCommit}\ndevx@local\n${checkpointMessage(FINAL_CHECKPOINT)}`) return false;
+    if (!await isFinalCheckpoint(wt, tip)) return false;
     wt.headCommit = tip;
     return true;
   }
@@ -1324,10 +1328,11 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
 }
 
 /** Alterações que só existem na branch: com a pasta ausente, `apply` e `discard` a recriam a partir dela. */
-export async function hasRecoverableBranch({ branch, originalRoot, baseCommit, headCommit }: SessionWorktreeState): Promise<boolean> {
-  if (headCommit === baseCommit) return false;
-  return runGit(["rev-parse", "--verify", "--quiet", "refs/heads/" + branch], originalRoot)
-    .then(({ stdout }) => stdout.trim() === headCommit, () => false);
+export async function hasRecoverableBranch(wt: SessionWorktreeState): Promise<boolean> {
+  const tip = await runGit(["rev-parse", "--verify", "--quiet", "refs/heads/" + wt.branch], wt.originalRoot)
+    .then(({ stdout }) => stdout.trim(), () => "");
+  if (!tip) return false;
+  return tip === wt.headCommit ? tip !== wt.baseCommit : isFinalCheckpoint(wt, tip);
 }
 
 export function createExistingWorktreeContext(
