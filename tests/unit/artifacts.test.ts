@@ -66,4 +66,8 @@ it("reconhece seções depois de código inline com três crases, mas não dentr
   const sections = ["## Objetivo", "## Requisitos"];
   expect(findMissingRequiredSections("## Objetivo\n\n```npm test```\n\n## Requisitos\n- a\n", sections)).toEqual([]);
   expect(findMissingRequiredSections("## Objetivo\n\n~~~ a`b```\n## Requisitos\n~~~\n", sections)).toEqual(["## Requisitos"]);
+  // A cerca aberta em um item de lista termina com ele, mesmo sem marcador, e também quando o conteúdo está sem recuo.
+  expect(findMissingRequiredSections("## Objetivo\n- a\n\n  ```\n  npm test\n\n## Requisitos\n", sections)).toEqual([]);
+  expect(findMissingRequiredSections("## Objetivo\n1. a\n   ```\nnpm test\n   ```\n## Requisitos\n", sections)).toEqual([]);
+  expect(findMissingRequiredSections("## Objetivo\n- a\n  ```\n  ## Requisitos\n", sections)).toEqual(["## Requisitos"]);
 });

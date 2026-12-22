@@ -1,4 +1,4 @@
-import { linesOutsideFences } from "./markdown.js";
+import { fenceReadings } from "./markdown.js";
 
 export const RESERVED_TRANSITION_TARGETS = new Set([
   "next",
@@ -15,8 +15,12 @@ export type ReservedTransitionTarget = "next" | "gate" | "fail" | "complete";
  * positivos de STATUS ou veredito.
  */
 export function stripNonDirectiveLines(text: string): string[] {
+  return directiveLines(fenceReadings(text)[0]!.lines);
+}
+
+function directiveLines(lines: string[]): string[] {
   const result: string[] = [];
-  for (const line of linesOutsideFences(text)) {
+  for (const line of lines) {
     if (/^\s*>/.test(line)) continue;
     const trimmed = line.trim();
     if (trimmed && !/^(?: {4}| {0,3}\t)/.test(line)) {
@@ -46,11 +50,17 @@ function unwrapSimpleMarkdown(line: string): string {
 
 /**
  * Extrai o último marcador legado `STATUS: PASS` ou `STATUS: FAIL` em linha própria,
- * ignorando blocos de código cercados e citações Markdown.
+ * ignorando blocos de código cercados e citações Markdown. Se as cercas admitem mais de uma
+ * leitura, FAIL em qualquer uma prevalece.
  */
 export function extractLegacyStatus(text: string): "PASS" | "FAIL" | undefined {
+  const found = fenceReadings(text).map(({ lines }) => lastLegacyStatus(lines));
+  return found.includes("FAIL") ? "FAIL" : found[0];
+}
+
+function lastLegacyStatus(lines: string[]): "PASS" | "FAIL" | undefined {
   let found: "PASS" | "FAIL" | undefined;
-  for (const line of stripNonDirectiveLines(text)) {
+  for (const line of directiveLines(lines)) {
     const clean = unwrapSimpleMarkdown(line);
     const match = clean.match(
       /^(?:\*\*|__)?STATUS(?:\*\*|__)?\s*:\s*(?:\*\*|__)?(PASS|FAIL)(?:\*\*|__)?(?:\s*(?:[-–—:(].*)?)?$/i,
@@ -70,7 +80,8 @@ export interface ExtractedVerdict {
 /**
  * Extrai o último marcador `<FIELD>: <valor>` em linha própria fora de blocos de
  * código cercados e citações Markdown. Quando `allowedValues` é informado, resolve
- * a chave canônica de forma insensível a maiúsculas/minúsculas.
+ * a chave canônica de forma insensível a maiúsculas/minúsculas. Se as cercas admitem
+ * leituras com vereditos diferentes, nenhum é aceito.
  */
 export function extractStageVerdict(
   text: string,
@@ -82,15 +93,20 @@ export function extractStageVerdict(
     `^(?:\\*\\*|__)?${escapedField}(?:\\*\\*|__)?\\s*:\\s*(?:(\\*\\*|__))?([a-zA-Z0-9][a-zA-Z0-9_-]*?)\\1$`,
     "i",
   );
-  let lastRaw: string | undefined;
-  for (const line of stripNonDirectiveLines(text)) {
-    const clean = unwrapSimpleMarkdown(line);
-    const match = clean.match(pattern);
-    if (match) {
-      lastRaw = match[2]!;
+  const lastMarker = (lines: string[]) => {
+    let raw: string | undefined;
+    for (const line of directiveLines(lines)) {
+      const match = unwrapSimpleMarkdown(line).match(pattern);
+      if (match) raw = match[2]!;
     }
-  }
+    return raw;
+  };
+  const [strict, ...others] = fenceReadings(text);
+  const lastRaw = lastMarker(strict!.lines);
   if (!lastRaw) return undefined;
+  // Outra leitura não conta se só ela deixa uma cerca aberta até o fim.
+  const plausible = others.filter(({ open }) => strict!.open || !open);
+  if (plausible.some(({ lines }) => lastMarker(lines)?.toLowerCase() !== lastRaw.toLowerCase())) return undefined;
   if (!allowedValues || allowedValues.length === 0) {
     return { raw: lastRaw, matched: lastRaw.toLowerCase() };
   }

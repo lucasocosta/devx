@@ -396,6 +396,53 @@ it("reconhece a cerca aberta na linha de um item de lista", () => {
   expect(extractLegacyStatus("- ```\n  STATUS: FAIL\n\n  STATUS: FAIL\n  ```\nSTATUS: PASS")).toBe("PASS");
 });
 
+describe("cerca não encerrada dentro de um item de lista", () => {
+  it("termina com o item, pelas regras de CommonMark", () => {
+    for (const list of [
+      "- Testes:\n\n  ```bash\n  npm test\n",
+      "- Testes:\n  ~~~\n  npm test",
+      "1. Testes:\n   ```\n   npm test\n\n2. Lint: ok",
+      "10) Testes:\n\n    ```\n    npm test\n",
+      "- a\n  - b\n\n    ```bash\n    npm test\n  - c",
+      "-\tTestes:\n\n\t```\n\tnpm test\n",
+      // "b" continua o parágrafo do item, então a cerca ainda pertence a ele.
+      "- a\nb\n  ```\n  npm test",
+    ]) {
+      for (const end of ["\n", "\r\n"]) {
+        const text = `${list}\nSTATUS: FAIL\nVERDICT: patch`.replaceAll("\n", end);
+        expect(extractLegacyStatus(text), text).toBe("FAIL");
+        expect(extractStageVerdict(text)?.matched, text).toBe("patch");
+      }
+    }
+  });
+
+  it("não encerra blocos que não pertencem ao item", () => {
+    for (const list of [
+      "- a\n\nTexto:\n  ```\n  npm test", "2024. fim\n\n  ```\n  npm test", "- a\n***\n  ```\n  npm test", "-a\n  ```\n  npm test",
+    ]) {
+      expect(extractLegacyStatus(`${list}\nSTATUS: FAIL\n  \`\`\`\nSTATUS: PASS`), list).toBe("PASS");
+    }
+    // Uma cerca completa no item continua ocultando exemplos.
+    expect(extractLegacyStatus("- Exemplo:\n\n  ```\n  STATUS: FAIL\n\n  STATUS: FAIL\n  ```\n\nSTATUS: PASS")).toBe("PASS");
+  });
+
+  it("não perde uma falha quando o conteúdo do bloco está sem o recuo do item", () => {
+    const loose = (end: string) => `1. Rodei:\n   \`\`\`\nnpm test\n   \`\`\`\n${end}`;
+    expect(extractLegacyStatus(loose("STATUS: FAIL"))).toBe("FAIL");
+    expect(extractLegacyStatus(`${loose("2. Rodei:")}\n   \`\`\`\nnpm run lint\n   \`\`\`\nSTATUS: FAIL`)).toBe("FAIL");
+    expect(extractLegacyStatus("- ```\nnpm test\n```\nSTATUS: FAIL")).toBe("FAIL");
+    expect(extractLegacyStatus("- a\n  ```\n  npm test\nSTATUS: FAIL\n```\nfim")).toBe("FAIL");
+    expect(extractLegacyStatus("- a\n    ```\n    npm test\n  STATUS: FAIL")).toBe("FAIL");
+  });
+
+  it("recusa o veredito quando as leituras possíveis divergem", () => {
+    // O autor pode ter citado o veredito como saída de um comando.
+    expect(extractStageVerdict("1. Saída:\n   ```\nVERDICT: pass\n   ```\nNão aprovado.")).toBeUndefined();
+    // Com os blocos seguintes completos, só a leitura de CommonMark faz sentido.
+    expect(extractStageVerdict("- a\n  ```bash\n  npm test\n\n## Log\n```\nlog\n```\n\nVERDICT: patch")?.matched).toBe("patch");
+  });
+});
+
 it("não trata código inline de três crases como abertura de cerca", () => {
   const body = (command: string) => `${command}\n2 testes falharam.\nSTATUS: FAIL\nVERDICT: patch`;
   for (const command of ["```npm test```", "   ````npm test```` agora", "``` a ` b"]) {

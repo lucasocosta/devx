@@ -1,25 +1,133 @@
+export interface FenceReading {
+  /** Linhas fora de blocos cercados. */
+  lines: string[];
+  /** Uma cerca ficou aberta até o fim do texto. */
+  open: boolean;
+  /** `lines` inclui o conteúdo de cercas sem fechamento. */
+  unclosed?: boolean;
+}
+
+/** Evita custo quadrático em uma linha com milhares de marcadores de lista. */
+const MAX_NESTING = 100;
+
+const expandTabs = (line: string) =>
+  line.replace(/^[^\t]*\t.*$/, () => {
+    let out = "";
+    for (const char of line) out += char === "\t" ? " ".repeat(4 - (out.length % 4)) : char;
+    return out;
+  });
+
 /**
- * Linhas fora de blocos cercados, pelas regras de CommonMark. A info string de uma cerca de
- * crases não contém crases: uma linha como "```npm test```" é código inline e não abre bloco.
- * A cerca aberta na linha de um item de lista ("- ```bash") termina, no máximo, com o item.
+ * Lê as cercas pelas regras de CommonMark. A info string de uma cerca de crases não contém
+ * crases: uma linha como "```npm test```" é código inline e não abre bloco. Uma cerca dentro de
+ * um item de lista termina, no máximo, com o item. Com `loose`, só o marcador a encerra.
  */
-export function linesOutsideFences(text: string): string[] {
+function readFences(text: string, loose: boolean) {
   const lines: string[] = [];
-  let open: { marker: string; indent: number } | undefined;
+  // Como `lines`, mas com o conteúdo das cercas de listas que nenhum marcador encerrou.
+  const visible: string[] = [];
+  let hidden: string[] = [];
+  // Coluna em que começa o conteúdo de cada item de lista aberto.
+  let items: number[] = [];
+  let open: { marker: string; column: number } | undefined;
+  let paragraph = false;
+  let quoted = false;
+  let emptyItem = false;
+  let unfinished = "";
+  let dangling = false;
   for (const line of text.split(/\r?\n/)) {
-    if (open && line.trim() && line.search(/\S/) < open.indent) open = undefined;
+    const source = expandTabs(line);
+    const blank = !source.trim();
+    let start = source.search(/\S/);
     if (open) {
-      const marker = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line.slice(open.indent))?.[1];
-      if (marker?.startsWith(open.marker)) open = undefined;
+      if (blank || loose || start >= open.column) {
+        const marker = start - open.column <= 3 && /^(`{3,}|~{3,})\s*$/.exec(source.trimStart())?.[1];
+        if (marker && marker.startsWith(open.marker)) open = undefined;
+        else hidden.push(line);
+        continue;
+      }
+      unfinished = open.marker;
+      for (const item of hidden) visible.push(item);
+      open = undefined;
+    }
+    if (blank) {
+      if (emptyItem) items.pop();
+      emptyItem = paragraph = quoted = false;
+      lines.push(line);
+      visible.push(line);
       continue;
     }
-    const [, item = "", marker, info = ""] =
-      /^( {0,3}(?:(?:[-*+]|\d{1,9}[.)]) {1,4})*)(`{3,}|~{3,})(.*)$/.exec(line) ?? [];
-    if (marker && !(marker.startsWith("`") && info.includes("`"))) {
-      open = { marker, indent: item.trim() ? item.length : 0 };
-    } else {
+    emptyItem = false;
+    let matched = items.filter((column) => column <= start);
+    let nextParagraph = false;
+    for (;;) {
+      const column = matched.at(-1) ?? 0;
+      const lazy: boolean = paragraph && (quoted || matched.length < items.length);
+      const rest = source.slice(start);
+      if (start - column >= 4) {
+        if (lazy) matched = items;
+        nextParagraph = paragraph;
+        break;
+      }
+      const fence = /^(?:(`{3,})([^`]*)|(~{3,})(.*))$/.exec(rest);
+      if (fence) {
+        const marker = fence[1] ?? fence[3]!;
+        open = { marker, column };
+        hidden = [];
+        dangling ||= Boolean(unfinished) && marker.startsWith(unfinished) && !(fence[2] ?? fence[4])!.trim();
+        break;
+      }
+      if (rest.startsWith(">")) {
+        // Só o texto comum da citação continua na linha seguinte sem ">".
+        quoted = nextParagraph = /^>\s{0,4}(?![-+*]\s|\d+[.)]\s|[#>`~])\S/.test(rest);
+        break;
+      }
+      if (/^(?:([-*_])\s*)(?:\1\s*){2,}$|^#{1,6}(?:\s|$)/.test(rest)) break;
+      const item = /^(?:[-+*]|(\d{1,9})[.)])(\s+|$)/.exec(rest);
+      const content = item ? rest.slice(item[0].length) : "";
+      // Um item vazio, ou numerado a partir de outro número, não interrompe um parágrafo.
+      const interrupts = !paragraph || lazy || (content !== "" && Number(item?.[1] ?? 1) === 1);
+      if (!item || !interrupts || matched.length >= MAX_NESTING) {
+        if (lazy) matched = items;
+        // "===" ou "-" sob um parágrafo faz dele um título.
+        nextParagraph = !(paragraph && !lazy && /^(?:=+|-+)\s*$/.test(rest));
+        break;
+      }
+      const marker = item[0].length - item[2]!.length;
+      const wide = !content || item[2]!.length > 4;
+      matched = [...matched, start + (wide ? marker + 1 : item[0].length)];
+      items = matched;
+      paragraph = quoted = false;
+      if (!content) {
+        emptyItem = true;
+        break;
+      }
+      start += item[0].length;
+    }
+    items = matched;
+    paragraph = nextParagraph;
+    quoted &&= paragraph;
+    if (!open) {
       lines.push(line);
+      visible.push(line);
     }
   }
-  return lines;
+  if (open && (open.column || dangling)) for (const item of hidden) visible.push(item);
+  return { lines, visible, open: Boolean(open), dangling };
+}
+
+/**
+ * Leituras possíveis das cercas do texto; a primeira é a de CommonMark. As outras cobrem erros
+ * comuns em listas, para que um marcador de falha não suma sem aviso:
+ * - Um item termina com a cerca aberta e um marcador sem info string aparece depois. Ele abre um
+ *   bloco novo, mas o autor pode ter escrito o conteúdo sem recuo e querer fechar o anterior.
+ * - Nenhum marcador encerra a cerca, e o texto depois dela pode não ser código.
+ */
+export function fenceReadings(text: string): FenceReading[] {
+  const strict = readFences(text, false);
+  const readings = strict.dangling ? [strict, readFences(text, true)] : [strict];
+  return readings.flatMap(({ lines, visible, open }) => [
+    { lines, open },
+    ...(visible.length > lines.length ? [{ lines: visible, open, unclosed: true }] : []),
+  ]);
 }
