@@ -336,6 +336,31 @@ sys.exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1)`;
     }, 30_000,
   );
 
+  // Sob setsid o terminal não controla o processo: o sistema não envia SIGHUP, e só a escrita falha.
+  it.skipIf(!hasPython)("o fechamento de um terminal que não controla o processo encerra a TUI", async () => {
+    await slowWorkflow(waiting);
+    const terminal = `
+import os, pty, select, subprocess, sys, time
+os.environ.pop("CI", None) # com a variável, mesmo vazia, o Ink só desenha no final
+master, slave = pty.openpty()
+child = subprocess.Popen(sys.argv[2:], stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+os.close(slave)
+limit = time.time() + 20
+while not os.path.exists(sys.argv[1]) and time.time() < limit:
+    if select.select([master], [], [], 0.05)[0]: os.read(master, 65536)
+os.close(master)
+try: sys.exit(child.wait(10))
+except subprocess.TimeoutExpired:
+    child.kill()
+    sys.exit(99)`;
+    const { out, closed, file } = start(
+      ["-c", terminal, path.join(project, "pids.txt"), process.execPath, ...cli(...args)], "python3");
+    const { script } = await pids(file);
+    expect(await closed, out.stderr).toBe(129);
+    await vi.waitFor(async () => expect(await alive(script)).toBe(false));
+    expect(await sessions()).toMatchObject([{ status: "aborted" }]);
+  }, 40_000);
+
   it.each([
     ["nohup", "bash", 'nohup "$@"; exit $?'],
     ["nohup em um script", "sh", `nohup sh -c '"$@"; exit $?' sh "$@"; exit $?`],
