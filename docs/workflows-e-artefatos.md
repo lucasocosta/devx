@@ -170,6 +170,7 @@ prompt_template = "Esclareça ambiguidades antes do plano: {{task}}"
 ```
 
 - **Modo `legacy` (padrão) vs. `elicitation`**: omitir `ask_user_mode` (ou usar `"legacy"`) mantém 100% do comportamento de pergunta única/opções; definir `ask_user_mode = "elicitation"` habilita formulários estruturados (`string`, `enum`/`oneOf`, `boolean`, `number`/`integer`, `array`, campos `required`) na TUI (`ElicitationPrompt`, compatível com 80×24) e na CLI `--headless` com terminal interativo. Digite `cancelar` ou `recusar` para responder ao agente. EOF interrompe a etapa.
+- **Campos sem resposta**: na TUI e na CLI, um campo opcional que você não preencheu é omitido, inclusive uma lista com `minItems`. Um campo obrigatório de escolha ou sim/não exige resposta explícita. Só o `default` declarado no schema conta como resposta prévia. Na TUI, o campo mostra `(sem resposta)`; `Espaço` escolhe a opção à mostra e `Backspace` limpa a escolha.
 - O formulário aceita até 32 campos e 100 opções por campo, listas de opções com `enum` ou `anyOf`, limites numéricos e de comprimento e formatos `email`, `uri`, `date` e `date-time`. Pedidos de redirecionamento por URL são recusados.
 - O devx desativa a coleta de formulários em CI, com `--non-interactive`, com `-y` ou sem terminal interativo. Não solicite credenciais nos formulários. As respostas ficam no histórico e nas gravações.
 - **Permissões mínimas**: em agentes somente leitura (ex.: `tools = ["view", "grep", "glob"]`), apenas `ask_user` é acrescentada ao agente principal — sem abrir shell/escrita nem alterar subagentes.

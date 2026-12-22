@@ -1,7 +1,7 @@
 import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Box, Text } from "ink";
 import wrapAnsi from "wrap-ansi";
-import { eraseLast, useModalInput, useTerminalSize, type ModalInput } from "../input.js";
+import { eraseLast, useModalInput, usePasteGuard, useTerminalSize, type ModalInput } from "../input.js";
 import {
   getArrayEnumOptions,
   getFieldEnumOptions,
@@ -29,21 +29,21 @@ interface FieldEntry {
   arrayOptions?: Array<{ value: string; label: string }>;
 }
 
-function buildInitialDrafts(entries: FieldEntry[]): Record<string, string | boolean | string[]> {
-  const drafts: Record<string, string | boolean | string[]> = {};
+/** `undefined` indica campo sem resposta: só o default do schema conta como escolha prévia. */
+type Drafts = Record<string, string | boolean | string[] | undefined>;
+
+function buildInitialDrafts(entries: FieldEntry[]): Drafts {
+  const drafts: Drafts = {};
   for (const entry of entries) {
     const { key, field, enumOptions } = entry;
     if (field.type === "boolean") {
-      drafts[key] = typeof field.default === "boolean" ? field.default : false;
+      drafts[key] = typeof field.default === "boolean" ? field.default : undefined;
     } else if (field.type === "number" || field.type === "integer") {
       drafts[key] = typeof field.default === "number" ? String(field.default) : "";
     } else if (field.type === "array") {
-      drafts[key] = Array.isArray(field.default) ? [...field.default] : [];
+      drafts[key] = Array.isArray(field.default) ? [...field.default] : undefined;
     } else if (enumOptions && enumOptions.length > 0) {
-      const def = typeof field.default === "string" && enumOptions.some((o) => o.value === field.default)
-        ? field.default
-        : enumOptions[0]!.value;
-      drafts[key] = def;
+      drafts[key] = enumOptions.find((o) => o.value === field.default)?.value;
     } else {
       drafts[key] = typeof field.default === "string" ? field.default : "";
     }
@@ -53,13 +53,13 @@ function buildInitialDrafts(entries: FieldEntry[]): Record<string, string | bool
 
 function convertDraftsToContent(
   entries: FieldEntry[],
-  drafts: Record<string, string | boolean | string[]>,
+  drafts: Drafts,
 ): { ok: true; content: Record<string, ElicitationFieldValue | undefined> } | { ok: false; error: string } {
   const content: Record<string, ElicitationFieldValue | undefined> = {};
   for (const entry of entries) {
     const raw = drafts[entry.key];
     if (entry.field.type === "boolean") {
-      content[entry.key] = Boolean(raw);
+      content[entry.key] = typeof raw === "boolean" ? raw : undefined;
     } else if (entry.field.type === "number" || entry.field.type === "integer") {
       const text = typeof raw === "string" ? raw.trim() : "";
       if (!text) {
@@ -75,7 +75,9 @@ function convertDraftsToContent(
         content[entry.key] = parsed;
       }
     } else if (entry.field.type === "array") {
-      content[entry.key] = Array.isArray(raw) ? raw : [];
+      // Desmarcar tudo em uma lista opcional que exige mínimo equivale a não responder.
+      const omitted = Array.isArray(raw) && !raw.length && !entry.required && entry.field.minItems;
+      content[entry.key] = Array.isArray(raw) && !omitted ? raw : undefined;
     } else {
       const text = typeof raw === "string" ? raw : "";
       content[entry.key] = text.trim() ? text : undefined;
@@ -102,9 +104,7 @@ export const ElicitationPrompt: React.FC<ElicitationPromptProps> = ({
   }, [request.requestedSchema]);
 
   const [focusIndex, setFocusIndex] = useState(0);
-  const [drafts, setDrafts] = useState<Record<string, string | boolean | string[]>>(() =>
-    buildInitialDrafts(entries),
-  );
+  const [drafts, setDrafts] = useState<Drafts>(() => buildInitialDrafts(entries));
   const [validationError, setValidationError] = useState<string | null>(null);
   const [arrayCursor, setArrayCursor] = useState(0);
 
@@ -153,6 +153,7 @@ export const ElicitationPrompt: React.FC<ElicitationPromptProps> = ({
     });
   }, []);
 
+  const isPaste = usePasteGuard();
   const handleInput = useCallback(
     (
       input: string,
@@ -208,6 +209,9 @@ export const ElicitationPrompt: React.FC<ElicitationPromptProps> = ({
       }
 
       const idx = focusRef.current;
+      const focused = currentEntries[idx];
+      const choice = !focused || focused.field.type === "boolean" || focused.enumOptions || focused.arrayOptions;
+      if (choice && isPaste(input, key)) return;
 
       // Action buttons
       if (idx >= currentEntries.length) {
@@ -235,9 +239,18 @@ export const ElicitationPrompt: React.FC<ElicitationPromptProps> = ({
       const entry = currentEntries[idx]!;
       const currentVal = draftsRef.current[entry.key];
 
+      if (choice && (key.backspace || key.delete)) {
+        const next = { ...draftsRef.current, [entry.key]: undefined };
+        draftsRef.current = next;
+        setDrafts(next);
+        setValidationError(null);
+        return;
+      }
+
       if (entry.field.type === "boolean") {
         if (input === " " || key.leftArrow || key.rightArrow) {
-          const next = { ...draftsRef.current, [entry.key]: !Boolean(currentVal) };
+          const value = currentVal === undefined ? !key.leftArrow : !currentVal;
+          const next = { ...draftsRef.current, [entry.key]: value };
           draftsRef.current = next;
           setDrafts(next);
           setValidationError(null);
@@ -257,7 +270,8 @@ export const ElicitationPrompt: React.FC<ElicitationPromptProps> = ({
         const opts = entry.enumOptions;
         const curIdx = Math.max(0, opts.findIndex((o) => o.value === currentVal));
         if (key.leftArrow || key.rightArrow || input === " ") {
-          const delta = key.leftArrow ? -1 : 1;
+          // Espaço em um campo sem resposta escolhe a opção que está à mostra.
+          const delta = key.leftArrow ? -1 : currentVal === undefined && input === " " ? 0 : 1;
           const nextOpt = opts[(curIdx + delta + opts.length) % opts.length]!;
           const next = { ...draftsRef.current, [entry.key]: nextOpt.value };
           draftsRef.current = next;
@@ -325,7 +339,7 @@ export const ElicitationPrompt: React.FC<ElicitationPromptProps> = ({
         setValidationError(null);
       }
     },
-    [submitForm],
+    [isPaste, submitForm],
   );
 
   useModalInput(handleInput, modalInput);
@@ -381,10 +395,14 @@ export const ElicitationPrompt: React.FC<ElicitationPromptProps> = ({
             const reqMark = entry.required ? "*" : "";
             let valueRender: string;
             if (entry.field.type === "boolean") {
-              valueRender = val ? "[x Sim]" : "[  Não]";
+              valueRender = val === undefined
+                ? focused ? "(sem resposta) Espaço/→ sim · ← não" : "(sem resposta)"
+                : val ? "[x Sim]" : "[  Não]";
             } else if (entry.enumOptions) {
               const found = entry.enumOptions.find((o) => o.value === val);
-              valueRender = `< ${found?.label ?? String(val ?? "")} >`;
+              valueRender = found
+                ? `< ${found.label} >`
+                : focused ? `(sem resposta) < ${entry.enumOptions[0]?.label ?? ""} > Espaço escolhe` : "(sem resposta)";
             } else if (entry.arrayOptions) {
               const selected = Array.isArray(val) ? val : [];
               valueRender = entry.arrayOptions
@@ -451,7 +469,7 @@ export const ElicitationPrompt: React.FC<ElicitationPromptProps> = ({
 
         <Box marginTop={0}>
           <Text dimColor wrap="truncate-end">
-            Tab/↑↓ navegar · Espaço/←→ alternar · Ctrl+S confirmar · Esc cancelar
+            ↑↓ navega · Espaço/←→ alterna · Bksp limpa · Ctrl+S envia · Esc cancela
           </Text>
         </Box>
       </Box>
