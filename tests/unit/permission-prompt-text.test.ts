@@ -119,3 +119,61 @@ describe("texto exibido para aprovação", () => {
     expect(odd.prompt.target).toBe("https://x.test/?token=$(reboot)");
   });
 });
+
+describe("SecretFilter e variáveis de env", () => {
+  const filterFor = (env: Record<string, string>, servers: unknown = {}) => {
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    const secrets = new SecretFilter();
+    secrets.collect(servers, Object.keys(env));
+    vi.unstubAllEnvs();
+    return secrets;
+  };
+
+  it.each([
+    "test", "1", "true", "production", "8080", "48291377", "20.11.1", "pt_BR.UTF-8", "us-east-1", "amd64",
+    "feature/ajuste-login", "acme/app", "https://staging.exemplo.com/api/v2", "/home/dev01/projeto", "C:\\Projetos\\app2",
+  ])("não filtra o valor comum %s", value => {
+    const secrets = filterFor({ DEVX_T_VALOR: value });
+    expect(secrets.active).toBe(false);
+    expect(secrets.redact(`cobertura 41% de 12 testes em ${value}`)).toBe(`cobertura 41% de 12 testes em ${value}`);
+  });
+
+  it.each([
+    "wJalrXUtnFEMI/K7MDENG/bPxRfi", "4f2a9c1b7d3e8a60", "senha-abc123", "postgres://app:senha@db/x",
+    "https://hooks.exemplo.com/services/T01AB2/xyz", "Server=db;Password=hunter", "Abcdefghijklmnop", "Segredo!@#", "123456789012",
+  ])("filtra o valor plausível %s em qualquer posição", value => {
+    expect(filterFor({ DEVX_T_VALOR: value }).redact(`a${value}b`)).toBe("a[oculto]b");
+  });
+
+  it("filtra valores curtos plausíveis só como palavra inteira", () => {
+    expect(filterFor({ DEVX_T_VALOR: "abc123" }).redact("use abc123, não xabc1234")).toBe("use [oculto], não xabc1234");
+  });
+
+  it.each(["JIRA_TOKEN", "DB_PASSWORD", "API_KEY", "GITHUB_PAT", "DB_PWD", "accessToken"])(
+    "filtra por inteiro, com qualquer tamanho, a variável %s", name => {
+      expect(filterFor({ [name]: "k" }).redact("k ok 1")).toBe("[oculto] o[oculto] 1");
+    });
+
+  it("filtra por inteiro placeholders de MCP", () => {
+    vi.stubEnv("DEVX_T_HOST", "test");
+    const secrets = new SecretFilter();
+    secrets.collect({ a: { url: "https://${DEVX_T_HOST}/mcp" } });
+    vi.unstubAllEnvs();
+    expect(secrets.redact("latest")).toBe("la[oculto]");
+  });
+
+  it("preserva identificadores estruturais, mas não dados com o mesmo nome de chave", () => {
+    const secrets = new SecretFilter();
+    secrets.add("test");
+    const ids = { stageId: "test", callPath: "a/test#1", agentId: "test", toolCallId: "test-1", toolName: "test",
+      rootStageId: "test", parentStageKey: "test", runId: "test", timestamp: "test" };
+    expect(secrets.payload({ type: "tool.started", ...ids, args: { stageId: "test", id: "test" }, argsSummary: "test" }))
+      .toEqual({ type: "tool.started", ...ids, args: { stageId: "[oculto]", id: "[oculto]" }, argsSummary: "[oculto]" });
+    expect(secrets.payload({ output: "test", sdkSessionId: "test", userInputs: [
+      { id: "test", stageId: "test", answer: "test", fields: { id: "test" } }] }))
+      .toEqual({ output: "[oculto]", sdkSessionId: "test", userInputs: [
+        { id: "test", stageId: "test", answer: "[oculto]", fields: { id: "[oculto]" } }] });
+    expect(secrets.payload({ data: { toolCallId: "test", arguments: { toolCallId: "test" }, accounting: { usageId: "test" } } }))
+      .toEqual({ data: { toolCallId: "test", arguments: { toolCallId: "[oculto]" }, accounting: { usageId: "test" } } });
+  });
+});

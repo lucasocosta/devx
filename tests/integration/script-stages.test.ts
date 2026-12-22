@@ -13,6 +13,8 @@ import {
   buildSanitizedEnv,
   createHarness,
   parseTomlString,
+  type AgentRuntime,
+  type HarnessEvent,
 } from "../../src/index.js";
 
 describe("Fase 1: ScriptExecutor & Script Stages (kind='script')", () => {
@@ -426,4 +428,79 @@ it("keeps scripts mocked when recording and blocked during replay", async () => 
     expect(repState.status).toBe("failed");
     expect(repState.stageResults[0]?.error).toContain("replay");
   } finally { await cleanup(); }
+});
+
+it("variáveis comuns em env não corrompem artefatos, saídas nem a ligação dos eventos com a etapa", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "devx-env-comum-"));
+  vi.stubEnv("NODE_ENV", "test");
+  vi.stubEnv("CI", "1");
+  vi.stubEnv("DEVX_T_TOKEN", "tes");
+  try {
+    const dir = path.join(root, ".devx", "workflows");
+    await mkdir(dir, { recursive: true });
+    const text = "cobertura: 41% de 12 testes em tests/api.test.ts e src/latest.ts";
+    await writeFile(path.join(root, "medir.mjs"), `console.log(${JSON.stringify(text)});`);
+    const workflow = (id: string, env: string) => `
+id = "${id}"
+name = "Env"
+description = "Variáveis comuns"
+
+[[stages]]
+id = "medir"
+kind = "script"
+title = "Medir"
+command = ["node", "medir.mjs"]
+env = ${env}
+gate = "none"
+
+[[stages.outputs]]
+key = "metrics"
+path = "metrics.md"
+mode = "capture"
+
+[[stages]]
+id = "test"
+title = "Testar"
+agent = "developer"
+gate = "none"
+prompt_template = "Use {{artifacts.metrics}}"
+`;
+    await writeFile(path.join(dir, "comum.toml"), workflow("comum", '["NODE_ENV", "CI"]'));
+    await writeFile(path.join(dir, "secreto.toml"), workflow("secreto", '["DEVX_T_TOKEN"]'));
+    const runtime: AgentRuntime = {
+      name: "fake",
+      executeStage: async req => {
+        const base = { timestamp: new Date().toISOString(), stageId: req.stageId, agentId: req.agent.id };
+        req.emit({ ...base, type: "tool.started", toolCallId: "test-1", toolName: "bash", args: { command: "npm test" } });
+        req.emit({ ...base, type: "tool.completed", toolCallId: "test-1", toolName: "bash", success: true });
+        return { status: "passed", output: "STATUS: PASS\nCorrigido src/latest.ts linha 114", invokedSkills: [] };
+      },
+    };
+    const { engine } = createHarness({
+      workingDirectory: root, homeDir: root, workflowDirs: [dir], runtime, scriptExecutor: new LocalScriptExecutor(),
+    });
+    const run = async (workflowId: string) => {
+      const events: HarnessEvent[] = [];
+      const stop = engine.subscribe(event => events.push(event));
+      const state = await engine.run({
+        task: "medir", workingDirectory: root, workflowId, autoApprove: true, permissions: { mode: "approve-all" },
+      });
+      stop();
+      const tools = events.filter(event => event.type === "tool.started" && event.toolName === "bash");
+      return { state, tools, disk: await readFile(path.join(root, "metrics.md"), "utf8") };
+    };
+
+    const common = await run("comum");
+    expect(common.disk).toContain(text);
+    expect(common.state.stageResults[1]?.output).toContain("src/latest.ts linha 114");
+    expect(common.tools).toMatchObject([{ stageId: "test", toolCallId: "test-1", args: { command: "npm test" } }]);
+
+    // Um segredo que coincide com o ID só oculta o conteúdo.
+    const secret = await run("secreto");
+    expect(secret.disk).toContain("em [oculto]ts/api.[oculto]t.ts e src/la[oculto]t.ts");
+    expect(secret.tools).toMatchObject([{ stageId: "test", toolCallId: "test-1", args: { command: "npm [oculto]t" } }]);
+  } finally {
+    vi.unstubAllEnvs();
+    await rm(root, { recursive: true, force: true });
+  }
 });

@@ -88,9 +88,40 @@ export function resolveSandboxConfig(
   };
 }
 
+const SECRET_NAME =
+  /TOKEN|SECRET|PASSW(?:OR)?D|PASSPHRASE|PASSCODE|SENHA|MNEMONIC|SEED|CREDENTIAL|COOKIE|BEARER|OAUTH|AUTHORIZATION|JWT|WEBHOOK|SIGNATURE|(?:KEYS?|CREDS?|AUTH|PASS|PAT|PIN|OTP|DSN|SALT|_PWD)(?:_|$)/i;
+const COMMON_VALUE = /^(?:x86_64|x64|amd64|arm64|aarch64|win32|utf-?8|es\d{1,4}|v?\d{1,11}(?:\.\d{1,11})*(?:[a-z]{1,2})?)$/i;
+const COMMON_SEGMENT = /^(?!\p{L}{16})(?:\p{Lu}?\p{Ll}{1,15}|\p{Lu}{1,15}|\p{Lu}?\p{Ll}{2,}(?:\p{Lu}\p{Ll}{2,}){1,3}|v?\d{1,11})$/u;
+
+/**
+ * Valores de `env` sem nome de segredo só são filtrados quando podem ser credenciais. Palavras,
+ * números de até 11 dígitos, versões, caminhos e URLs formados só por eles ficam visíveis.
+ */
+function mayBeSecret(value: string): boolean {
+  if (COMMON_VALUE.test(value)) return false;
+  // Usuário e senha na URL, ou parâmetros, podem carregar credenciais formadas por palavras.
+  if (/:\/\/[^/\s?#]*@|:\/\/[^\s]*[?#]/.test(value)) return true;
+  const isPath = /^(?:[/~]|\.{1,2}[/\\]|[a-z]:[/\\])/i.test(value);
+  return value.split(/[\s\-_./\\:,@+~]+/).some(part =>
+    part !== "" && !COMMON_SEGMENT.test(part) && !COMMON_VALUE.test(part) &&
+    !(isPath && /^\p{L}{2,15}\d{1,3}$/u.test(part)));
+}
+
+/** Identificadores que ligam eventos a etapas, ferramentas e sessões. */
+const STRUCTURAL_KEYS = new Set([
+  "id", "parentId", "timestamp", "runId", "callPath", "rootStageId", "parentStageKey", "stageId",
+  "workflowId", "rootWorkflowId", "childWorkflowId", "agentId", "parentAgentId", "toolCallId",
+  "parentToolCallId", "toolName", "requestId", "usageId", "apiCallId", "sourceSessionId",
+  "sessionId", "sdkSessionId", "aiCreditsStatus",
+]);
+/** Fora destes objetos, uma chave "id" pode ser dado do usuário ou argumento de ferramenta. */
+const STRUCTURAL_CONTAINERS = new Set(["data", "accounting", "request", "record", "userInputs"]);
+
 /** Per-run values stay in memory only. Filter before truncating or normalizing. */
 export class SecretFilter {
   private readonly values = new Set<string>();
+  /** Valores curtos sem nome de segredo: só como palavra inteira. */
+  private readonly words = new Map<string, RegExp>();
 
   add(value?: string) {
     if (value) this.values.add(value);
@@ -100,24 +131,42 @@ export class SecretFilter {
     for (const match of JSON.stringify(servers ?? {}).matchAll(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g)) {
       this.add(process.env[match[1]!]);
     }
-    for (const key of env) this.add(process.env[key]);
+    for (const key of env) {
+      const value = process.env[key];
+      if (!value) continue;
+      if (SECRET_NAME.test(key)) this.add(value);
+      else if (!mayBeSecret(value)) continue;
+      else if (value.length >= 8) this.add(value);
+      else {
+        this.words.set(value, new RegExp(
+          `(?<![\\p{L}\\p{N}_])${value.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&")}(?![\\p{L}\\p{N}_])`, "gu"));
+      }
+    }
   }
 
-  get active() { return this.values.size > 0; }
+  get active() { return this.values.size + this.words.size > 0; }
 
   redact = (text: string) => {
     for (const secret of [...this.values].sort((a, b) => b.length - a.length)) {
       text = text.replaceAll(secret, "[oculto]");
     }
+    for (const word of this.words.values()) text = text.replace(word, "[oculto]");
     return text;
   };
 
   payload<T>(data: T): T {
     if (!this.active) return data;
-    // Keep protocol discriminants intact, even for short credentials.
-    return JSON.parse(JSON.stringify(data, (key, value) =>
-      typeof value === "string" && !["type", "status", "kind", "sessionMode"].includes(key)
-        ? this.redact(value) : value));
+    const filter = (value: unknown, structural: boolean): unknown => {
+      if (typeof value === "string") return this.redact(value);
+      if (Array.isArray(value)) return value.map(item => filter(item, structural));
+      if (!value || typeof value !== "object") return value;
+      return Object.fromEntries(Object.entries(value).map(([key, item]) => [key,
+        // Keep protocol discriminants intact, even for short credentials.
+        typeof item === "string" && (["type", "status", "kind", "sessionMode"].includes(key) ||
+          (structural && STRUCTURAL_KEYS.has(key)))
+          ? item : filter(item, structural && STRUCTURAL_CONTAINERS.has(key))]));
+    };
+    return filter(JSON.parse(JSON.stringify(data)), true) as T;
   }
 }
 

@@ -38,6 +38,11 @@ Instale workflows de fontes confiáveis e revise o código antes de executar. A 
 - **Sem shell**: `shell: false` sempre na criação do processo.
 - **Ambiente sanitizado**: apenas variáveis básicas do sistema (`PATH`, `HOME`, `TMPDIR`, etc.) são herdadas por padrão. Variáveis de injeção (`NODE_OPTIONS`, `LD_PRELOAD`, `PYTHONPATH`, etc.) são bloqueadas.
 - **Allowlist explícita**: para passar segredos ou variáveis do projeto (ex.: `JIRA_TOKEN`, `DATABASE_URL`), declare seus nomes em `env = ["JIRA_TOKEN"]`.
+- **Filtro de segredos**: o devx troca por `[oculto]`, nas saídas, eventos e artefatos capturados, os valores das variáveis declaradas:
+  - Se o nome indicar um segredo (`TOKEN`, `SECRET`, `PASSWORD`, `KEY`, `AUTH`, `PAT` e semelhantes), ou se um servidor MCP usar a variável em `${VAR}`, o valor é sempre filtrado, com qualquer tamanho.
+  - Nas demais, só valores que pareçam credenciais são filtrados: os que misturam letras e dígitos ou símbolos, palavras com mais de 15 letras, números com 12 dígitos ou mais e URLs com usuário, senha ou parâmetros. Com menos de 8 caracteres, apenas como palavra inteira.
+  - Palavras, números menores, versões, caminhos e URLs comuns, como `NODE_ENV=test` e `CI=1`, ficam visíveis. Se uma senha for formada só por palavras, use um nome de variável que indique segredo.
+  - Identificadores de etapa, ferramenta e sessão nunca são alterados.
 - **Timeout e cancelamento**: todo script respeita `timeout_ms` e encerra a árvore de processos em caso de timeout ou cancelamento (`Ctrl+C` / abort).
 - **Mock e Replay**:
   - Com `--mock`, o `MockScriptExecutor` simula scripts sem disparar processos reais.
