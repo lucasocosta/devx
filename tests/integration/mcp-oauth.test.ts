@@ -1,9 +1,16 @@
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import type { CopilotClient } from "@microsoft/copilot-sdk";
 import { expect, it, vi } from "vitest";
 import { McpRegistry } from "../../src/core/mcp-registry.js";
-import { authorize, mcpCommand } from "../../src/runtime/mcp-oauth.js";
+import { CopilotSdkRuntime, createHarness, RecordReplayRuntime, SessionStore } from "../../src/index.js";
+import * as oauth from "../../src/runtime/mcp-oauth.js";
+
+const { authorize, mcpCommand } = oauth;
 
 it("autentica MCP com PKCE, rejeita state errado, reutiliza e renova a credencial", async () => {
   let secret: string | null = null,
@@ -195,5 +202,78 @@ it.each(["leitura", "gravação"])("cancela o login mesmo com o cofre sem respos
   } finally {
     server.close();
     server.closeAllConnections();
+  }
+});
+
+it("oculta a credencial obtida no login em pedidos, eventos, sessão e cassette", async () => {
+  const token = "credencialopacadologin";
+  const root = await mkdtemp(path.join(os.tmpdir(), "devx-oauth-secret-"));
+  const homeDir = path.join(root, "home");
+  const workflows = path.join(root, "workflows");
+  await mkdir(path.join(homeDir, ".devx"), { recursive: true });
+  await mkdir(workflows);
+  await writeFile(
+    path.join(homeDir, ".devx", "config.toml"),
+    '[mcp_servers.demo]\ntype = "http"\nurl = "https://example.org/mcp"\n',
+  );
+  const stage = (id: string, extra = "") =>
+    `[[stages]]\nid = "${id}"\ntitle = "${id}"\nagent = "developer"\ngate = "none"\nprompt_template = "x"\n${extra}`;
+  await writeFile(
+    path.join(workflows, "w.toml"),
+    'id = "w"\nname = "W"\ndescription = "d"\n' + stage("com-mcp", 'mcp_servers = ["demo"]\n') + stage("seguinte"),
+  );
+  let sessions = 0;
+  const client = {
+    start: async () => {},
+    stop: async () => [],
+    createSession: async (options: any) => {
+      const sessionId = `s${++sessions}`;
+      return {
+        sessionId,
+        on: () => () => {},
+        disconnect: async () => {},
+        sendAndWait: async () => {
+          await options.permissions.onRequest(
+            { kind: "shell", fullCommandText: `echo ${token} | sort`, intention: `usar ${token}`, commands: [] },
+            { sessionId },
+          );
+          return { type: "assistant.message", data: { content: `eco ${token}` } };
+        },
+      };
+    },
+  } as unknown as CopilotClient;
+  const login = vi.spyOn(oauth, "authorize").mockResolvedValue(token);
+  const cassettePath = path.join(root, "cassette.jsonl");
+  const runtime = new RecordReplayRuntime({
+    mode: "record",
+    cassettePath,
+    innerRuntime: new CopilotSdkRuntime({ clientFactory: () => client }),
+  });
+  const sessionStore = new SessionStore({ homeDir });
+  const { engine } = createHarness({
+    workingDirectory: root, workflowDirs: [workflows], homeDir, sessionStore, runtime,
+  });
+  const published: unknown[] = [];
+  engine.subscribe((event) => { published.push(event); });
+  const permissionHandler = vi.fn(async (request: { target: string }) => {
+    published.push(request);
+    return { action: "approve_once" as const };
+  });
+  try {
+    const state = await engine.run({
+      task: "t", workingDirectory: root, workflowId: "w", permissions: { mode: "ask" }, permissionHandler,
+    });
+    await runtime.stop();
+    expect(state.status).toBe("completed");
+    expect(login).toHaveBeenCalledTimes(1);
+    const commands = permissionHandler.mock.calls.map(([request]) => request.target).filter((t) => t.startsWith("echo"));
+    expect(commands).toEqual(["echo [oculto] | sort", "echo [oculto] | sort"]);
+    const session = await readFile(path.join(homeDir, ".devx", "sessions", `${state.runId}.jsonl`), "utf8");
+    const cassette = await readFile(cassettePath, "utf8");
+    expect(cassette).toContain("eco [oculto]");
+    expect(JSON.stringify([published, state]) + session + cassette).not.toContain(token);
+  } finally {
+    login.mockRestore();
+    await rm(root, { recursive: true, force: true });
   }
 });

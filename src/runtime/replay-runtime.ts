@@ -188,6 +188,8 @@ export class RecordReplayRuntime implements AgentRuntime {
   private readonly innerRuntime?: AgentRuntime;
   private recordedInteractions: RecordedStageInteraction[] = [];
   private inFlightRecordKeys = new Set<string>();
+  /** Credenciais obtidas em qualquer etapa: uma etapa seguinte também pode repeti-las. */
+  private readonly obtainedSecrets = new Set<string>();
   private replayMap = new Map<string, RecordedStageInteraction>();
   private loaded = false;
   private replayVersion?: CassetteFile["version"];
@@ -328,8 +330,14 @@ export class RecordReplayRuntime implements AgentRuntime {
         const secrets = new SecretFilter();
         for (const item of request.attachments ?? []) if (item.kind === "blob") secrets.add(item.data);
         secrets.collect(request.mcpServers, request.customTools?.flatMap(tool => tool.env));
+        for (const value of this.obtainedSecrets) secrets.add(value);
         const response = secrets.payload(await this.innerRuntime!.executeStage({
           ...request,
+          onSecret: (value) => {
+            this.obtainedSecrets.add(value);
+            secrets.add(value);
+            request.onSecret?.(value);
+          },
           onShellAuthenticationRequest: request.onShellAuthenticationRequest && (async req => {
             const response = await request.onShellAuthenticationRequest!(req);
             if (response.action === "accept" && req.inputKind !== "confirm") secrets.add(response.value);

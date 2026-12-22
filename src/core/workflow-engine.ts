@@ -3946,6 +3946,7 @@ export class WorkflowEngine {
                 onElicitationRequest,
                 ...(!stage.isolated && options.attachments?.length ? { attachments: await verifyAttachments(options.attachments, options.workingDirectory) } : {}),
                 onMcpLogin: options.mcpLoginHandler,
+                onSecret: (value) => secrets.add(value),
                 onShellAuthenticationRequest,
                 permissionHandler: sdkPermissionHandler,
                 permissionPolicy: options.permissions,

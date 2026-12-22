@@ -887,7 +887,10 @@ export class CopilotSdkRuntime implements AgentRuntime {
       const { authorize } = await import("./mcp-oauth.js");
       try {
         const token = await authorize(id, url, { signal: request.signal, prompt: request.onMcpLogin });
-        if (token) tokens.set(id, { endpoint: resolved.url, token });
+        if (token) {
+          tokens.set(id, { endpoint: resolved.url, token });
+          request.onSecret?.(token);
+        }
       } catch (error) {
         return {
           status: "failed", output: "", invokedSkills: [],
