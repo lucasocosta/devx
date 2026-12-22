@@ -112,6 +112,8 @@ export interface StageRunRequest {
      */
     customToolScriptRoots?: Record<string, string>;
     onMcpLogin?: import("./mcp-oauth.js").LoginPrompt;
+    /** Credencial obtida durante a etapa, para ocultar em pedidos, eventos e sessões. */
+    onSecret?: (value: string) => void;
     mcpServers?: Record<string, McpServerDefinition>;
     projectContext?: LoadedProjectContext;
     scriptExecutor?: ScriptExecutor;

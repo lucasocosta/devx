@@ -2046,8 +2046,14 @@ const isDirectExecution = Boolean(process.argv[1]) &&
 if (isDirectExecution) {
     for (const stream of [process.stdout, process.stderr]) {
         stream.on("error", (error) => {
-            if (!isClosedOutput(error) && !isClosedTerminal(error, stream))
-                throw error;
+            if (!isClosedTerminal(error, stream)) {
+                if (!isClosedOutput(error))
+                    throw error;
+            }
+            else if (stream === process.stdout) {
+                // Sem terminal de controle, como sob setsid, o sistema não envia o sinal, e a TUI ficaria aberta.
+                process.emit("SIGHUP", "SIGHUP");
+            }
         });
     }
     if (isHangupIgnored())

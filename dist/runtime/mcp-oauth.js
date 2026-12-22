@@ -67,6 +67,12 @@ export async function authorize(id, url, options = {}) {
         AbortSignal.timeout(180_000),
         ...(options.signal ? [options.signal] : []),
     ]);
+    // Um cofre à espera de desbloqueio pode nunca responder.
+    const interruptible = (operation) => new Promise((resolve, reject) => {
+        signal.throwIfAborted();
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        operation.then(resolve, reject);
+    });
     const local = url.protocol === "http:";
     safeUrl(url, local);
     const store = options.store ?? (await vault(id, url).catch(() => undefined));
@@ -74,7 +80,7 @@ export async function authorize(id, url, options = {}) {
     let readable = false;
     try {
         if (store) {
-            grant = JSON.parse((await store.getPassword()) ?? "{}");
+            grant = JSON.parse((await interruptible(store.getPassword())) ?? "{}");
             readable = true;
         }
     }
@@ -193,7 +199,7 @@ export async function authorize(id, url, options = {}) {
         if (!token || (await probe(token)))
             throw new LoginError(`O MCP "${id}" não aceitou a autorização.`);
         signal.throwIfAborted();
-        await store.setPassword(JSON.stringify(grant)).catch(() => {
+        await interruptible(store.setPassword(JSON.stringify(grant))).catch(() => {
             throw vaultError();
         });
         return token;

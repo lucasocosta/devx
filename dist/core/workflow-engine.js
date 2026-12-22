@@ -297,6 +297,21 @@ export class WorkflowEngine {
                 ? await this.sessionStore?.get(current.resumedFromRunId).catch(() => undefined) : undefined;
         }
     }
+    /** Etapa que produziu, em alguma sessão da cadeia, o artefato que a retomada carregou. Vazio se o usuário o forneceu. */
+    async artifactProducer(session, key) {
+        let loaded;
+        for await (const item of this.resumeChain(session)) {
+            const record = item.artifactRecords[key];
+            if (!record || item.workflowId !== session.workflowId)
+                return undefined;
+            if (loaded && (loaded.relativePath ? record.relativePath !== loaded.relativePath : record.content !== loaded.content))
+                return undefined;
+            if (record.source !== "preloaded")
+                return record.stageId;
+            loaded = record;
+        }
+        return undefined;
+    }
     /** Soma a cadeia de retomadas: sessões sem teto não guardam o consumo das anteriores. */
     async accumulatedUsage(session) {
         let usage;
@@ -639,6 +654,14 @@ export class WorkflowEngine {
                 for (const [key, spec] of Object.entries(options.initialArtifacts)) {
                     ArtifactKeySchema.parse(key);
                     const normalized = typeof spec === "string" ? { path: spec } : spec;
+                    if (typeof spec !== "string" && options.fromStage && previous?.workflowId === workflow.id) {
+                        // Uma versão antiga que veio de outra retomada não dispensa a etapa que será refeita nem a aprovação dela.
+                        // Só os achados de uma etapa com veredito também servem às etapas anteriores a ela.
+                        const producer = await this.artifactProducer(previous, key);
+                        const stageIdx = workflow.stages.findIndex(stage => stage.id === producer);
+                        if (stageIdx > workflow.stages.findIndex(stage => stage.id === options.fromStage) && !workflow.stages[stageIdx].on)
+                            continue;
+                    }
                     let content;
                     let resolvedPath;
                     let relativePath;
@@ -3431,6 +3454,7 @@ export class WorkflowEngine {
                                     onElicitationRequest,
                                     ...(!stage.isolated && options.attachments?.length ? { attachments: await verifyAttachments(options.attachments, options.workingDirectory) } : {}),
                                     onMcpLogin: options.mcpLoginHandler,
+                                    onSecret: (value) => secrets.add(value),
                                     onShellAuthenticationRequest,
                                     permissionHandler: sdkPermissionHandler,
                                     permissionPolicy: options.permissions,
@@ -4171,6 +4195,9 @@ export class WorkflowEngine {
                                 result: stageResult,
                                 ...returnTo(targetIdx, reviewFeedback, Boolean(limit)),
                             });
+                            // Mesmo sem nova tentativa: a retomada refaz os itens de um lote rejeitado em vez de reaproveitá-los.
+                            if (targetIdx <= cursor)
+                                invalidateFrom(targetIdx);
                             if (budgetLimit)
                                 break;
                             // A revisão humana mantém a conversa limpa para receber o feedback.
@@ -4189,8 +4216,6 @@ export class WorkflowEngine {
                             }
                             if (limit)
                                 break;
-                            if (targetIdx <= cursor)
-                                invalidateFrom(targetIdx);
                             setReviewFeedback(targetId, reviewFeedback);
                             cursor = targetIdx;
                             continue;

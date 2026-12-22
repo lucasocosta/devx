@@ -49,6 +49,8 @@ export declare class RecordReplayRuntime implements AgentRuntime {
     private readonly innerRuntime?;
     private recordedInteractions;
     private inFlightRecordKeys;
+    /** Credenciais obtidas em qualquer etapa: uma etapa seguinte também pode repeti-las. */
+    private readonly obtainedSecrets;
     private replayMap;
     private loaded;
     private replayVersion?;

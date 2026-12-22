@@ -169,6 +169,8 @@ export declare class WorkflowEngine {
     run(options: WorkflowRunOptions): Promise<WorkflowRunState>;
     /** A sessão e as que ela retomou, da mais recente para a mais antiga, enquanto estiverem no histórico. */
     private resumeChain;
+    /** Etapa que produziu, em alguma sessão da cadeia, o artefato que a retomada carregou. Vazio se o usuário o forneceu. */
+    private artifactProducer;
     /** Soma a cadeia de retomadas: sessões sem teto não guardam o consumo das anteriores. */
     private accumulatedUsage;
     private runWorkflow;

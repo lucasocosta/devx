@@ -346,17 +346,17 @@ async function protectPatchTargets(wt, operation) {
                 await remove();
             for (const folder of [...newDirs].reverse())
                 await rmdir(folder).catch(() => { });
-            const missingDirs = [];
             for (const folder of oldDirs.keys()) {
-                if (await inspectPath(folder))
-                    continue;
-                await mkdir(folder, { mode: 0o700 });
-                missingDirs.push(folder);
+                if (!await inspectPath(folder))
+                    await mkdir(folder, { mode: 0o700 });
             }
             for (const recreate of restore)
                 await recreate();
-            for (const folder of missingDirs.reverse())
-                await chmod(folder, oldDirs.get(folder));
+            // O Git também pode ter removido e recriado uma pasta, com outras permissões.
+            for (const [folder, mode] of [...oldDirs].reverse()) {
+                if ((await inspectPath(folder))?.mode !== mode)
+                    await chmod(folder, mode);
+            }
             throw error;
         }
     }
