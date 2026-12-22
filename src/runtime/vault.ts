@@ -18,8 +18,8 @@ try {
 
 /**
  * A biblioteca do cofre bloqueia a thread que a chama e, presa, impede até o encerramento normal do
- * processo. Por isso ela roda em uma thread do processo auxiliar, que se mata se o devx sumir. O Ctrl+C
- * do terminal chega aos dois, e só o devx decide o que fazer com ele.
+ * processo. Por isso ela roda em uma thread do processo auxiliar, que se mata se o devx sumir. Só o devx
+ * decide o que fazer com o Ctrl+C: no Windows, o do terminal chega aos dois.
  */
 const HELPER = `
 const { Worker } = require("node:worker_threads");
@@ -46,6 +46,8 @@ function call(service: string, account: string, method: Method, args: string[], 
       stdio: ["ignore", "ignore", "ignore", "ipc"],
       env: { ...process.env, NODE_OPTIONS: "" },
       windowsHide: true,
+      // Fora do grupo do terminal: um Ctrl+C antes de o auxiliar tratar o sinal interromperia uma gravação.
+      detached: process.platform !== "win32",
     });
     const settle = (finish: () => void) => {
       clearTimeout(timer);

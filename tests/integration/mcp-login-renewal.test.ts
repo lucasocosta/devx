@@ -209,3 +209,46 @@ it("a trava pode ser cancelada e não é mantida enquanto a pessoa está no nave
   expect(server.state.refreshedBy).toEqual([]);
   expect(await authorize("demo", server.endpoint, { store })).toBe(server.state.access);
 });
+
+it("cancelar durante a troca do token de renovação não perde a credencial nem espera um cofre mudo", async () => {
+  let controller = new AbortController();
+  let sent = 0;
+  const server = await strictServer({
+    refresh: async () => {
+      sent++;
+      controller.abort();
+    },
+  });
+  const store = memoryStore();
+  // Como o cofre real, uma gravação interrompida não acontece.
+  const slow = {
+    ...store,
+    getPassword: async () => store.secret,
+    setPassword: (value: string, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        store.secret = value;
+        resolve();
+      }, 100);
+      signal?.addEventListener("abort", () => {
+        clearTimeout(timer);
+        reject(signal.reason);
+      });
+    }),
+  };
+  await authorize("demo", server.endpoint, { store, browser, prompt: async () => true });
+  expire(server);
+  await expect(authorize("demo", server.endpoint, { store: slow, signal: controller.signal }))
+    .rejects.toThrow("Login MCP cancelado.");
+  expect(sent).toBe(1);
+  expect(await authorize("demo", server.endpoint, { store })).toBe(server.state.access);
+  expect(sent).toBe(1);
+
+  expire(server);
+  controller = new AbortController();
+  const mute = { ...slow, setPassword: () => new Promise<void>(() => {}) };
+  const started = Date.now();
+  await expect(authorize("demo", server.endpoint, { store: mute, signal: controller.signal }))
+    .rejects.toThrow("Login MCP cancelado.");
+  expect(Date.now() - started).toBeLessThan(4_000);
+  expect(await readdir(locks)).toEqual([]);
+});

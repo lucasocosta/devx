@@ -87,7 +87,7 @@ it.runIf(process.platform === "linux")("um Ctrl+C encerra o devx com o D-Bus mud
   const child = spawn(process.execPath, ["--import", "tsx", "src/cli.ts", "mcp", "login", "demo", "--cwd", root], {
     env: { ...process.env, HOME: root, DBUS_SESSION_BUS_ADDRESS: `unix:path=${path.join(root, "bus")}` },
     stdio: "pipe",
-    // Grupo próprio: como no terminal, o Ctrl+C chega ao devx e ao processo auxiliar.
+    // Grupo próprio: como no terminal, o Ctrl+C vai para o grupo do devx.
     detached: true,
   });
   let output = "";
@@ -99,4 +99,24 @@ it.runIf(process.platform === "linux")("um Ctrl+C encerra o devx com o D-Bus mud
   const [code] = await once(child, "exit", { signal: AbortSignal.timeout(4_000) });
   expect(output).toContain("Login MCP cancelado.");
   expect(code).toBe(1);
+}, 20_000);
+
+it.runIf(process.platform !== "win32")("Ctrl+C do terminal não interrompe uma gravação que o devx decidiu concluir", async () => {
+  const { root, file } = await library(`
+    exports.Entry = class { setPassword(value) { fs.writeFileSync(root + "/gravado", value); } };`);
+  const module = new URL("../../src/runtime/vault.ts", import.meta.url).href;
+  const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    const { openVault } = await import(${JSON.stringify(module)});
+    process.on("SIGINT", () => {});
+    console.log("pronto");
+    await openVault("servico", "conta", { library: ${JSON.stringify(file)} }).setPassword("novo")
+      .then(() => console.log("gravou"), () => console.log("falhou"));
+  `], { stdio: ["ignore", "pipe", "ignore"], detached: true });
+  onTestFinished(() => { try { process.kill(-child.pid!, "SIGKILL"); } catch { /* já encerrou */ } });
+  await once(child.stdout, "data");
+  const interrupts = setInterval(() => { try { process.kill(-child.pid!, "SIGINT"); } catch { /* já encerrou */ } }, 5);
+  onTestFinished(() => clearInterval(interrupts));
+  const [result] = await once(child.stdout, "data", { signal: AbortSignal.timeout(10_000) });
+  expect(String(result).trim()).toBe("gravou");
+  expect(await readFile(path.join(root, "gravado"), "utf8")).toBe("novo");
 }, 20_000);

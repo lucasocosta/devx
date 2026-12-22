@@ -45,7 +45,13 @@ const interruptible = <T>(signal: AbortSignal, operation: Promise<T>) =>
     else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
   });
 
-/** Um processo por vez altera cada credencial. Nunca envolve a espera pelo navegador. */
+/** Prazo, depois do cancelamento, para concluir uma renovação já enviada ao servidor. */
+const COMMIT_GRACE_MS = 2_000;
+
+/**
+ * Um processo por vez altera cada credencial. Nunca envolve a espera pelo navegador. O cancelamento
+ * interrompe a espera pela trava; depois de obtida, é a operação que o trata.
+ */
 async function exclusive<T>(key: string, signal: AbortSignal, operation: () => Promise<T>): Promise<T> {
   const lock = path.join(os.homedir(), ".devx", "locks", `mcp-${key}.lock`);
   while (true) {
@@ -57,11 +63,14 @@ async function exclusive<T>(key: string, signal: AbortSignal, operation: () => P
     signal.throwIfAborted();
     let acquired = false;
     try {
-      return await interruptible(signal, withFileLock(lock, "credencial MCP", async () => {
-        signal.throwIfAborted();
-        acquired = true;
-        return operation();
-      }));
+      return await new Promise<T>((resolve, reject) => {
+        withFileLock(lock, "credencial MCP", async () => {
+          signal.throwIfAborted();
+          acquired = true;
+          return operation();
+        }).then(resolve, reject);
+        signal.addEventListener("abort", () => { if (!acquired) reject(signal.reason); }, { once: true });
+      });
     } catch (error) {
       signal.throwIfAborted();
       if (acquired) throw error;
@@ -131,6 +140,11 @@ export async function authorize(id: string, url: URL, options: Options = {}): Pr
     AbortSignal.timeout(180_000),
     ...(options.signal ? [options.signal] : []),
   ]);
+  // O servidor pode já ter trocado o token de renovação: interromper a troca ou a gravação perderia a credencial.
+  const commit = new AbortController();
+  signal.addEventListener("abort", () => {
+    setTimeout(() => commit.abort(signal.reason), COMMIT_GRACE_MS).unref();
+  }, { once: true });
   const local = url.protocol === "http:";
   safeUrl(url, local);
   const key = credentialKey(id, url);
@@ -140,8 +154,7 @@ export async function authorize(id: string, url: URL, options: Options = {}): Pr
     return JSON.parse((await interruptible(signal, store.getPassword(signal))) ?? "{}");
   };
   const save = async (value: Grant) => {
-    signal.throwIfAborted();
-    await interruptible(signal, store.setPassword(JSON.stringify(value), signal)).catch(() => {
+    await interruptible(commit.signal, store.setPassword(JSON.stringify(value), commit.signal)).catch(() => {
       throw vaultError();
     });
   };
@@ -153,12 +166,12 @@ export async function authorize(id: string, url: URL, options: Options = {}): Pr
   } catch {
     /* Public servers can still work without an OS vault. */
   }
-  const request: typeof fetch = async (input, init) => {
+  const request = async (input: Parameters<typeof fetch>[0], init?: RequestInit, limit = signal) => {
     safeUrl(new URL(input instanceof Request ? input.url : input), local);
     return fetch(input, {
       ...init,
       redirect: "error",
-      signal: AbortSignal.any([signal, ...(init?.signal ? [init.signal] : []), AbortSignal.timeout(15000)]),
+      signal: AbortSignal.any([limit, ...(init?.signal ? [init.signal] : []), AbortSignal.timeout(15000)]),
     });
   };
   async function probe(token?: string) {
@@ -245,7 +258,10 @@ export async function authorize(id: string, url: URL, options: Options = {}): Pr
       redirectToAuthorization: refuse,
     };
     try {
-      await auth(provider, params);
+      await auth(provider, {
+        ...params,
+        fetchFn: (input, init) => request(input, init, init?.method === "POST" ? commit.signal : signal),
+      });
     } catch (error) {
       signal.throwIfAborted();
       for (const wait of [0, 1000]) {
@@ -269,7 +285,7 @@ export async function authorize(id: string, url: URL, options: Options = {}): Pr
     if (!readable) throw vaultError();
     const { auth, extractWWWAuthenticateParams } = await import("@modelcontextprotocol/sdk/client/auth.js");
     const { resourceMetadataUrl, scope } = extractWWWAuthenticateParams(response);
-    const params = { serverUrl: url, scope, resourceMetadataUrl, fetchFn: request };
+    const params = { serverUrl: url, scope, resourceMetadataUrl, fetchFn: (input: string | URL, init?: RequestInit) => request(input, init) };
     if (grant.tokens?.refresh_token) {
       const renewed = await exclusive(key, signal, () => renew(params));
       if (renewed) return renewed;
