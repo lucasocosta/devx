@@ -607,6 +607,16 @@ export async function checkGitWorktreeReadiness(
   };
 }
 
+/** A sessão ainda tem uma worktree a aplicar, manter ou descartar. */
+function isOpen(wt: SessionWorktreeState): boolean {
+  return wt.enabled && ["active", "kept"].includes(wt.status);
+}
+
+function missingWorktree(wt: SessionWorktreeState): Error {
+  return new Error(`A pasta e a branch "${wt.branch}" da worktree não existem mais. ` +
+    "Confira se as alterações já estão no repositório original e encerre a sessão com `devx worktree discard`.");
+}
+
 export class GitWorktreeSandbox implements CheckpointableSandbox {
   readonly kind = "git-worktree" as const;
   private readonly worktreesRoot: string;
@@ -1106,11 +1116,19 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
   }
 
   async applyToOriginal(context: SandboxContext): Promise<WorktreeApplyResult> {
-    await this.recreateFromBranch(context);
-    const wt = await this.assertSafeWorktree(context);
-
-    return withFileLock(path.join(path.dirname(wt.worktreePath), ".apply.lock"), "aplicação da worktree",
-      () => this.applyLocked(context, wt));
+    const wt = context.worktree;
+    if (!wt || !isOpen(wt)) await this.assertSafeWorktree(context);
+    // Outra aplicação da mesma sessão pode estar removendo a pasta: antes da trava, só confira os caminhos.
+    const parent = await this.managedParent(wt!);
+    if (await realpath(parent).catch(() => parent) !== parent) throw new Error("Destino de worktree existente ou redirecionado.");
+    if (await this.findBranchWithoutFolder(context) === null) throw missingWorktree(wt!);
+    return withFileLock(path.join(parent, ".apply.lock"), "aplicação da worktree", async () => {
+      if (!isOpen(wt!) || await this.findBranchWithoutFolder(context) === null) {
+        return { applied: false, reason: "Outra operação simultânea já aplicou ou descartou a worktree desta sessão. Confira as alterações no repositório original." };
+      }
+      await this.recreateFromBranch(context);
+      return this.applyLocked(context, await this.assertSafeWorktree(context));
+    });
   }
 
   private async applyLocked(context: SandboxContext, wt: SessionWorktreeState): Promise<WorktreeApplyResult> {
@@ -1226,10 +1244,7 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     const tip = await this.findBranchWithoutFolder(context);
     if (tip === undefined) return;
     const wt = context.worktree!;
-    if (tip === null) {
-      throw new Error(`A pasta e a branch "${wt.branch}" da worktree não existem mais. ` +
-        "Confira se as alterações já estão no repositório original e encerre a sessão com `devx worktree discard`.");
-    }
+    if (tip === null) throw missingWorktree(wt);
     if (!await this.adoptFinalCheckpoint(wt, tip)) {
       throw new Error(`A pasta da worktree não existe mais e a branch "${wt.branch}" diverge do último checkpoint salvo. ` +
         "Integre a branch manualmente ou, para descartá-la, apague-a com o Git e repita `devx worktree discard`.");
@@ -1243,15 +1258,22 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
   /** Commit da branch quando a pasta não existe, null sem a branch, ou undefined quando a pasta existe. */
   private async findBranchWithoutFolder(context: SandboxContext): Promise<string | null | undefined> {
     const wt = context.worktree;
-    if (!wt?.enabled || !["active", "kept"].includes(wt.status) || !wt.worktreePath || await inspectPath(wt.worktreePath)) return undefined;
+    if (!wt || !isOpen(wt) || !wt.worktreePath || await inspectPath(wt.worktreePath)) return undefined;
     checkOid(wt.headCommit);
+    await this.managedParent(wt);
+    const refs = await runGit(["for-each-ref", "--format=%(objectname)", "refs/heads/" + wt.branch], wt.originalRoot);
+    return refs.stdout.trim() || null;
+  }
+
+  /** Pasta que contém a worktree, conferida pelos metadados da sessão mesmo se a worktree não existir. */
+  private async managedParent(wt: SessionWorktreeState): Promise<string> {
+    if (!wt.originalRoot) throw new Error("Metadados de worktree inválidos.");
     const [realRoot, realOriginal] = await Promise.all([this.resolveCanonicalWorktreesRoot(false), realpath(wt.originalRoot)]);
     const parent = path.join(realRoot, createHash("sha256").update(realOriginal).digest("hex").slice(0, 12));
     if (realOriginal !== wt.originalRoot || !/^devx\/[a-z0-9_-]+$/i.test(wt.branch) || wt.worktreePath !== path.join(parent, wt.branch.slice(5))) {
       throw new Error("Operação bloqueada: caminho ou branch fora da worktree gerenciada.");
     }
-    const refs = await runGit(["for-each-ref", "--format=%(objectname)", "refs/heads/" + wt.branch], realOriginal);
-    return refs.stdout.trim() || null;
+    return parent;
   }
 
   private async removeWorktreeAndBranch(

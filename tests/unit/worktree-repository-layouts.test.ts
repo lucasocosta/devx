@@ -396,6 +396,23 @@ describe("limpeza interrompida da worktree", () => {
     expect(other.wt.status).toBe("discarded");
   });
 
+  it("aplica uma única vez quando a mesma sessão é aplicada ao mesmo tempo", async () => {
+    for (const removed of [false, true]) for (const shared of [false, true]) {
+      const { repo, homeDir, sandbox, ctx, dir, wt } = await setup();
+      await write(dir, { "app.txt": "alterado\n", "novo.txt": "novo\n" });
+      if (removed) await sandbox.keepBranch(ctx, { removeWorktreeDir: true });
+      const contexts = [ctx, shared ? ctx : structuredClone(ctx), shared ? ctx : structuredClone(ctx)];
+      const results = await Promise.all(contexts.map(context => new GitWorktreeSandbox({ homeDir }).applyToOriginal(context)));
+      expect(results.filter(result => result.applied)).toHaveLength(1);
+      for (const result of results.filter(item => !item.applied)) expect(result.reason).toMatch(/já aplicou ou descartou a worktree/);
+      expect(await read(repo, "app.txt")).toBe("alterado\n");
+      expect(await git(["status", "--porcelain"], repo)).toBe("M app.txt\n?? novo.txt");
+      expect(await git(["branch", "--list", wt.branch], repo)).toBe("");
+      expect(await git(["worktree", "list", "--porcelain"], repo)).not.toContain(wt.branch);
+      expect(await readdir(path.dirname(dir))).toEqual([]);
+    }
+  });
+
   it("reconhece o checkpoint final gravado antes de uma queda, mas não commits de terceiros", async () => {
     for (const removed of [false, true]) {
       const { repo, sandbox, ctx, dir, wt } = await setup();
