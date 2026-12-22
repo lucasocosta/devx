@@ -547,13 +547,53 @@ const print = (text: string) => console.log(sanitizeTerminalDiffText(text));
 const printError = (text: string) => console.error(sanitizeTerminalDiffText(text));
 const printWarning = (text: string) => console.warn(sanitizeTerminalDiffText(text));
 
-export function createApprovalPrompt() {
+/** Interrupções mais próximas que isto são o mesmo Ctrl+C, repassado por npm ou npx. */
+const SAME_INTERRUPT_MS = 250;
+
+/**
+ * Interrupção da execução headless: a primeira aborta o motor, que grava a sessão;
+ * a seguinte encerra o processo na hora.
+ */
+function watchInterruptions() {
+  const controller = new AbortController();
+  let exitCode: number | undefined;
+  let interruptedAt = 0;
+  const abort = (code: number, reason: string) => {
+    if (exitCode !== undefined) {
+      if (Date.now() - interruptedAt >= SAME_INTERRUPT_MS) process.exit(code);
+      return;
+    }
+    exitCode = code;
+    interruptedAt = Date.now();
+    printError(`\n[interrupção] ${reason}. Salvando a sessão; Ctrl+C de novo encerra na hora.`);
+    controller.abort();
+  };
+  const interrupt = () => abort(130, "Ctrl+C");
+  const terminate = () => abort(143, "SIGTERM");
+  process.on("SIGINT", interrupt);
+  process.on("SIGTERM", terminate);
+  return {
+    signal: controller.signal,
+    interrupt,
+    exitCode: () => exitCode,
+    dispose() {
+      process.off("SIGINT", interrupt);
+      process.off("SIGTERM", terminate);
+    },
+  };
+}
+
+/** `onInterrupt` recebe o Ctrl+C digitado em um pedido, quando o terminal não gera SIGINT. */
+export function createApprovalPrompt(onInterrupt?: () => void) {
   let rl: ReturnType<typeof createInterface> | undefined;
   let lines: AsyncIterator<string> | undefined;
   async function read(prompt: string) {
     if (!rl) {
       rl = createInterface({ input: inputStream, output: outputStream });
-      rl.on("SIGINT", () => rl?.close());
+      rl.on("SIGINT", () => {
+        onInterrupt?.();
+        rl?.close();
+      });
       lines = rl[Symbol.asyncIterator]();
     }
     outputStream.write(sanitizeTerminalDiffText(prompt));
@@ -945,6 +985,7 @@ export function createApprovalPrompt() {
           for (const ch of text) {
             if (ch === "\u0003" || ch === "\u001b") {
               finish({ action: "cancel" });
+              if (ch === "\u0003") onInterrupt?.();
               return;
             }
             if (ch === "\r" || ch === "\n") {
@@ -1909,10 +1950,13 @@ export async function runCli(argv: string[]): Promise<number> {
     if (resumeBanner) {
       print(resumeBanner);
     }
+    const interruption = watchInterruptions();
+    let startedRunId: string | undefined;
     const unsubscribe = harness.engine.subscribe((event) => {
       const indent = "callPath" in event && event.callPath ? "  ".repeat(Math.floor(event.callPath.split("/").length / 2)) : "";
       switch (event.type) {
         case "workflow.started": {
+          startedRunId = event.runId;
           print(
             `[workflow] ${event.workflowName} (${event.workflowId}) | complexidade=${complexityLabels[event.complexity]}`,
           );
@@ -1994,7 +2038,7 @@ export async function runCli(argv: string[]): Promise<number> {
           print(`[fim] workflow ${statusLabels[event.state.status]} (${event.state.runId})`);
           if (event.state.stopReason) {
             printError(`[parada] ${event.state.stopReason}`);
-            print(`[retomada] devx resume ${event.state.runId} · novas tentativas`);
+            if (!interruption.signal.aborted) print(`[retomada] devx resume ${event.state.runId} · novas tentativas`);
           }
           if (event.state.usage && event.state.usage.calls > 0) {
             print(`[uso] ${formatUsageDetails(event.state.usage)}`);
@@ -2006,8 +2050,10 @@ export async function runCli(argv: string[]): Promise<number> {
       }
     });
 
-    const approval = createApprovalPrompt();
+    const approval = createApprovalPrompt(interruption.interrupt);
+    interruption.signal.addEventListener("abort", approval.close, { once: true });
     const state = await harness.engine.run({
+      signal: interruption.signal,
       task: effectiveTask,
       workingDirectory: effectiveCwd,
       workflowId: effectiveWorkflowId,
@@ -2039,11 +2085,22 @@ export async function runCli(argv: string[]): Promise<number> {
         parsed.nonInteractive || parsed.autoApprove || !inputStream.isTTY || !outputStream.isTTY
           ? undefined
           : approval.askShellAuth,
+    }).catch((error: unknown) => {
+      if (!interruption.signal.aborted) throw error;
+      if (error !== interruption.signal.reason) printError(error instanceof Error ? error.message : String(error));
+      return undefined;
     }).finally(() => {
       unsubscribe();
       approval.close();
+      interruption.dispose();
     });
 
+    const interrupted = interruption.exitCode();
+    if (interrupted !== undefined && state?.status !== "completed") {
+      // stderr: o Ctrl+C também encerra quem lê stdout, como em `devx run ... | tee`.
+      if (startedRunId) printError(`[retomada] devx resume ${startedRunId} · novas tentativas`);
+      return interrupted;
+    }
     return state?.status === "completed" ? 0 : 1;
   }
 

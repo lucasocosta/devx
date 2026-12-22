@@ -1,10 +1,11 @@
-import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { spawn, spawnSync } from "node:child_process";
+import { access, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { WorkflowStore } from "../../src/index.js";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { withFileLock } from "../../src/core/file-lock.js";
+import { SessionStore, WorkflowStore } from "../../src/index.js";
 
 let project: string;
 let home: string;
@@ -80,5 +81,132 @@ console.log("RESPOSTA:" + JSON.stringify(answer));
     expect(prompts).not.toMatch(controls);
     expect(child.stderr).not.toMatch(controls);
     expect((JSON.parse(answer!) as { answer: string }).answer).toBe("\x1b]52;c;QUJD\x07\x1b[2J\x9bum");
+  }, 30_000);
+});
+
+/** Workflow com um gate, uma etapa demorada e outra que não pode começar. */
+async function slowWorkflow(script = "setTimeout(() => {}, 25000)") {
+  await workflow("lento", `
+id = "lento"
+name = "Lento"
+description = "teste"
+
+[[stages]]
+id = "um"
+title = "Um"
+kind = "script"
+command = ["node", "-e", "console.log('ok')"]
+gate = "approval"
+
+[[stages]]
+id = "dois"
+title = "Dois"
+kind = "script"
+command = ["node", "-e", ${JSON.stringify(`console.log('RODANDO'); require('fs').writeFileSync('dois.txt', ''); ${script}`)}]
+
+[[stages]]
+id = "tres"
+title = "Tres"
+kind = "script"
+command = ["node", "-e", "require('fs').writeFileSync('tres.txt', '')"]
+`);
+}
+
+/** Processo real da CLI; `until` espera um texto na saída ou um arquivo do projeto. */
+function start(args: string[]) {
+  const child = spawn(process.execPath, args, { env: env(), stdio: "pipe" });
+  const out = { stdout: "", stderr: "" };
+  child.stdout.on("data", (data) => (out.stdout += String(data)));
+  child.stderr.on("data", (data) => (out.stderr += String(data)));
+  const closed = new Promise<number | null>((resolve) => child.on("close", resolve));
+  onTestFinished(() => { child.kill("SIGKILL"); });
+  const until = (check: () => void | Promise<void>) => vi.waitFor(check, { timeout: 20_000, interval: 20 });
+  return {
+    child, out, closed,
+    see: (text: string) => until(() => expect(out.stdout + out.stderr).toContain(text)),
+    file: (name: string) => until(() => access(path.join(project, name))),
+  };
+}
+
+const sessions = () => new SessionStore({ homeDir: home, workingDirectory: project }).list();
+const files = () => readdir(project);
+
+describe("interrupção de --headless", () => {
+  const run = (...extra: string[]) => cli("run", "teste", "-w", "lento", "--headless", ...extra);
+
+  async function expectAborted(out: { stdout: string; stderr: string }) {
+    const [session] = await sessions();
+    expect(session).toMatchObject({ status: "aborted" });
+    expect((out.stdout + out.stderr).split(`[retomada] devx resume ${session!.runId}`)).toHaveLength(2);
+    expect(out.stderr).not.toMatch(/\n\s+at /);
+    expect(await files()).not.toContain("tres.txt");
+  }
+
+  // O Windows não entrega sinais a outro processo: kill() encerra o destino na hora.
+  it.skipIf(process.platform === "win32").each([["SIGINT", 130], ["SIGTERM", 143]] as const)(
+    "um %s entre pedidos aborta, grava a sessão e termina com %i",
+    async (signal, code) => {
+      await slowWorkflow();
+      const { child, out, closed, file } = start(run("-y", "--allow-all"));
+      await file("dois.txt");
+      child.kill(signal);
+      expect(await closed).toBe(code);
+      await expectAborted(out);
+    }, 30_000,
+  );
+
+  it.skipIf(process.platform === "win32")("um SIGINT com um pedido aberto por pipe também aborta", async () => {
+    await slowWorkflow();
+    const { child, out, closed, see } = start(run("--allow-all"));
+    await see("[q] Abortar:");
+    child.kill("SIGINT");
+    expect(await closed).toBe(130);
+    await expectAborted(out);
+  }, 30_000);
+
+  it.skipIf(process.platform === "win32")("o segundo Ctrl+C encerra sem esperar a etapa", async () => {
+    await slowWorkflow();
+    const { child, out, closed, file, see } = start(run("-y", "--allow-all"));
+    await file("dois.txt");
+    // Com a trava do histórico ocupada, a primeira interrupção não consegue terminar.
+    await withFileLock(path.join(home, ".devx", "sessions", ".sessions.lock"), "histórico", async () => {
+      child.kill("SIGINT");
+      await see("[interrupção]");
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(child.exitCode).toBeNull();
+      child.kill("SIGINT");
+      expect(await closed).toBe(130);
+    });
+    expect(out.stderr).not.toContain("[retomada]");
+  }, 30_000);
+
+  // Um terminal em modo raw entrega Ctrl+C como tecla, sem sinal.
+  const withTerminal = (args: string[]) => ["--import", "tsx", "--input-type=module", "-e", `
+Object.assign(process.stdin, { isTTY: true, setRawMode: () => process.stdin });
+process.stdout.isTTY = true;
+const { runCli } = await import(${JSON.stringify(pathToFileURL(path.resolve("src/cli.ts")).href)});
+process.exitCode = await runCli(${JSON.stringify(args)});
+process.stdin.destroy();
+`];
+
+  it("Ctrl+C digitado em um pedido aborta a execução", async () => {
+    await slowWorkflow();
+    const { child, out, closed, see } = start(withTerminal(run("--allow-all").slice(3)));
+    await see("[q] Abortar:");
+    child.stdin.write("\x03");
+    expect(await closed).toBe(130);
+    await expectAborted(out);
+    expect(await files()).not.toContain("dois.txt");
+  }, 30_000);
+
+  it("Ctrl+C digitado depois de um pedido respondido aborta a etapa seguinte", async () => {
+    await slowWorkflow();
+    const { child, out, closed, see, file } = start(withTerminal(run("--allow-all").slice(3)));
+    await see("[q] Abortar:");
+    child.stdin.write("a\r");
+    await file("dois.txt");
+    child.stdin.write("\x03");
+    expect(await closed).toBe(130);
+    await expectAborted(out);
   }, 30_000);
 });

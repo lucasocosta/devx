@@ -141,6 +141,10 @@ Quando um pedido (gate, permissão, pergunta, formulário, senha ou finalizaçã
 | `devx history [list \| show \| stats \| delete \| prune \| migrate]` | Consulta histórico de sessões e métricas de gastos (`~/.devx/sessions/`, filtrado pelo projeto ou `--all`) |
 | `devx resume <runId>` | Retoma a primeira etapa pendente ou reexecuta a etapa indicada por `--from-stage` |
 
+### Interrupção em `--headless`
+
+Um `Ctrl+C`, em um pedido (inclusive de senha) ou entre pedidos, aborta a execução: a etapa ativa é cancelada, a sessão é gravada como abortada e a CLI mostra em stderr o comando `devx resume <runId>`. O código de saída é 130. `SIGTERM` faz o mesmo e termina com 143. Um segundo `Ctrl+C` encerra o processo na hora, sem esperar a gravação.
+
 
 ### Contexto automático e diagnóstico
 
