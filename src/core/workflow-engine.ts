@@ -1171,6 +1171,8 @@ export class WorkflowEngine {
         if (record.path) publishedFiles.publish(record.path, record.content);
       }
 
+      // Uma queda na primeira etapa não pode deixar a sessão sem os artefatos recebidos.
+      await this.activeRecorder?.flush();
       preparing = false;
       let savedReviews = initialReviews;
       const rootResult = await this.executeWorkflowFrame(shared, {

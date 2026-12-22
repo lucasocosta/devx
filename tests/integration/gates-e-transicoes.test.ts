@@ -940,3 +940,19 @@ it.each([false, true])("o parecer interno chega ao destino de on_fail e à próx
   expect((await engine.run({ ...plan, approvalHandler: answers() })).status).toBe("completed");
   expect(withParecer(runtime.calls)).toEqual(["corrigir!", "a!", "b", "c"]);
 });
+
+it("a sessão já tem os artefatos recebidos quando a primeira etapa começa", async () => {
+  const { engine, scripts, sessionStore, workingDirectory } = await setup({ p: stage("a") });
+  const save = sessionStore!.save.bind(sessionStore);
+  let saved: SessionRecord | undefined;
+  sessionStore!.save = async record => {
+    const copy = structuredClone(record);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    await save(copy);
+    saved = copy;
+  };
+  let content: string | undefined;
+  scripts.a = () => { content = saved?.artifactRecords.itens?.content; return { output: "ok" }; };
+  await engine.run({ workingDirectory, task: "t", workflowId: "p", initialArtifacts: { itens: { content: "RECEBIDO" } }, approvalHandler: answers() });
+  expect(content).toBe("RECEBIDO");
+});
