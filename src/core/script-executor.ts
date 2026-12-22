@@ -1,6 +1,7 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import path from "node:path";
 import { assertRegularFileUnderRoot } from "./artifacts.js";
+import { isLiveProcess } from "./file-lock.js";
 
 export interface ScriptExecutionRequest {
   /** Lookup label for mock/logging (e.g. "stage:ci-check", "hook:after:validate", "tool:jira"). */
@@ -208,18 +209,27 @@ function boundedOutput(limit: number) {
   };
 }
 
+/**
+ * Sinaliza o grupo do script. Enquanto restar um processo no grupo, o sistema não reutiliza o PID do líder:
+ * se o líder terminou e o PID existe, ele já é de um processo alheio. Lança se o grupo não existir.
+ */
+function killGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  const exited = child.exitCode !== null || child.signalCode !== null;
+  if (child.pid && !(exited && isLiveProcess(child.pid))) process.kill(-child.pid, signal);
+}
+
 // Uma saída forçada (process.exit) não espera o prazo do SIGTERM: o que ainda roda é encerrado aqui.
-const runningGroups = new Set<number>();
+const runningGroups = new Set<ChildProcess>();
 function killRunningGroups(): void {
-  for (const pid of runningGroups) {
-    try { process.kill(-pid, "SIGKILL"); } catch { /* group already gone */ }
+  for (const child of runningGroups) {
+    try { killGroup(child, "SIGKILL"); } catch { /* group already gone */ }
   }
 }
-function trackGroup(pid: number): () => void {
+function trackGroup(child: ChildProcess): () => void {
   if (!runningGroups.size) process.on("exit", killRunningGroups);
-  runningGroups.add(pid);
+  runningGroups.add(child);
   return () => {
-    runningGroups.delete(pid);
+    runningGroups.delete(child);
     if (!runningGroups.size) process.off("exit", killRunningGroups);
   };
 }
@@ -286,20 +296,19 @@ export class LocalScriptExecutor implements ScriptExecutor {
         });
         return;
       }
-      const untrackGroup = useProcessGroup && child.pid ? trackGroup(child.pid) : undefined;
+      const untrackGroup = useProcessGroup && child.pid ? trackGroup(child) : undefined;
 
       const terminateChild = () => {
         // The leader can exit while descendants still own its output pipes.
-        const killGroup = (signal: NodeJS.Signals) => {
-          if (!child.pid) return;
+        const terminateGroup = (signal: NodeJS.Signals) => {
           try {
-            process.kill(-child.pid, signal);
+            killGroup(child, signal);
           } catch {
             if (child.exitCode === null && child.signalCode === null) child.kill(signal);
           }
         };
         if (useProcessGroup) {
-          killGroup("SIGTERM");
+          terminateGroup("SIGTERM");
         } else if (child.pid && child.exitCode === null && child.signalCode === null) {
           const taskkill = path.join(process.env.SystemRoot ?? "C:/Windows", "System32", "taskkill.exe");
           const killer = spawn(taskkill, ["/PID", String(child.pid), "/T", "/F"], {
@@ -308,7 +317,7 @@ export class LocalScriptExecutor implements ScriptExecutor {
           killer.on("error", () => child.kill());
         }
         killTimer = setTimeout(() => {
-          if (useProcessGroup) killGroup("SIGKILL");
+          if (useProcessGroup) terminateGroup("SIGKILL");
           else if (child.exitCode === null && child.signalCode === null) child.kill();
           // A detached descendant may still hold a duplicated pipe.
           child.stdin.destroy();
@@ -339,8 +348,8 @@ export class LocalScriptExecutor implements ScriptExecutor {
         if (killTimer) {
           clearTimeout(killTimer);
           // close can arrive before grace expires when descendants ignore stdio.
-          if (useProcessGroup && child.pid) {
-            try { process.kill(-child.pid, "SIGKILL"); } catch { /* group already gone */ }
+          if (useProcessGroup) {
+            try { killGroup(child, "SIGKILL"); } catch { /* group already gone */ }
           }
         }
         request.signal?.removeEventListener("abort", onAbort);
