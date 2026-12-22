@@ -543,6 +543,19 @@ export class WorkflowEngine {
     }
   }
 
+  /** Etapa que produziu, em alguma sessão da cadeia, o artefato que a retomada carregou. Vazio se o usuário o forneceu. */
+  private async artifactProducer(session: SessionRecord, key: string): Promise<string | undefined> {
+    let loaded: ArtifactRecord | undefined;
+    for await (const item of this.resumeChain(session)) {
+      const record = item.artifactRecords[key];
+      if (!record || item.workflowId !== session.workflowId) return undefined;
+      if (loaded && (loaded.relativePath ? record.relativePath !== loaded.relativePath : record.content !== loaded.content)) return undefined;
+      if (record.source !== "preloaded") return record.stageId;
+      loaded = record;
+    }
+    return undefined;
+  }
+
   /** Soma a cadeia de retomadas: sessões sem teto não guardam o consumo das anteriores. */
   private async accumulatedUsage(session: SessionRecord): Promise<UsageMetrics> {
     let usage: UsageMetrics | undefined;
@@ -932,6 +945,13 @@ export class WorkflowEngine {
         for (const [key, spec] of Object.entries(options.initialArtifacts)) {
           ArtifactKeySchema.parse(key);
           const normalized = typeof spec === "string" ? { path: spec } : spec;
+          if (typeof spec !== "string" && options.fromStage && previous?.workflowId === workflow.id) {
+            // Uma versão antiga que veio de outra retomada não dispensa a etapa que será refeita nem a aprovação dela.
+            // Só os achados de uma etapa com veredito também servem às etapas anteriores a ela.
+            const producer = await this.artifactProducer(previous, key);
+            const stageIdx = workflow.stages.findIndex(stage => stage.id === producer);
+            if (stageIdx > workflow.stages.findIndex(stage => stage.id === options.fromStage) && !workflow.stages[stageIdx]!.on) continue;
+          }
           let content: string;
           let resolvedPath: string | undefined;
           let relativePath: string | undefined;

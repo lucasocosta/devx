@@ -768,6 +768,53 @@ it("abortar o sub-workflow antes de atender o parecer o leva à retomada", async
   expect(runtime.calls[0]?.prompt).toContain("PARECER");
 });
 
+it.each(["", 'on_reject = "a"\n'])("uma retomada que recomeça antes não reaproveita versões carregadas de outra retomada (%s)", async onReject => {
+  const output = (key: string) => `[[stages.outputs]]\nkey = "${key}"\npath = "docs/${key}.md"\nmode = "capture"`;
+  const { engine, runtime, scripts, sessionStore, workingDirectory } = await setup({ p: stage("a", `max_attempts = 1\n${output("ak")}`) +
+    stage("b", `${gate}\n${output("bk")}`) + stage("c", `${gate}\n${onReject}[[stages.inputs]]\nkey = "extra"\nrequired = false`) });
+  let broken: string | undefined = "c";
+  let version = 0;
+  for (const id of ["a", "b", "c"]) scripts[id] = () =>
+    broken === id ? { status: "failed", output: "", error: "rede" } : { output: `${id}${++version}` };
+  const next = async (state: WorkflowRunState, fromStage?: string) =>
+    buildResumePlan((await sessionStore!.get(state.runId))!, { fromStage });
+
+  const first = await engine.run({ workingDirectory, task: "t", workflowId: "p", approvalHandler: answers(),
+    initialArtifacts: { extra: { content: "do usuário" } } });
+  expect(first).toMatchObject({ status: "failed", stageStatuses: { a: "completed", b: "completed", c: "failed" } });
+
+  // A segunda sessão carrega "a" e "b" e para antes de refazê-las.
+  broken = onReject ? "a" : undefined;
+  const second = await engine.run({ ...await next(first),
+    approvalHandler: answers(onReject ? { action: "revise", feedback: "PARECER" } : { action: "abort" }) });
+  expect(second.status).not.toBe("completed");
+
+  broken = undefined;
+  runtime.calls.length = 0;
+  const gates: string[] = [];
+  const third = await engine.run({ ...await next(second, onReject ? undefined : "a"),
+    approvalHandler: request => { gates.push(request.stageId); return { action: "approve" }; } });
+  expect(third.status).toBe("completed");
+  expect(runtime.calls.map(call => call.stageId)).toEqual(["a", "b", "c"]);
+  expect(gates).toEqual(["b", "c"]);
+  expect(third.artifacts.bk).not.toBe(first.artifacts.bk);
+  expect(third.artifacts.extra).toBe("do usuário");
+});
+
+it("os artefatos fornecidos pelo usuário ainda dispensam a etapa em uma cadeia de retomadas", async () => {
+  const { engine, runtime, scripts, sessionStore, workingDirectory } = await setup({ p: stage("a") +
+    stage("b", '[[stages.outputs]]\nkey = "bk"\nmode = "capture"') + stage("c") });
+  let broken = true;
+  scripts.a = scripts.c = () => broken ? { status: "failed", output: "", error: "rede" } : { output: "ok" };
+  let state = await engine.run({ workingDirectory, task: "t", workflowId: "p", initialArtifacts: { bk: { content: "do usuário" } } });
+  for (const last of [false, true]) {
+    broken = !last;
+    state = await engine.run({ ...await buildResumePlan((await sessionStore!.get(state.runId))!) });
+  }
+  expect(state).toMatchObject({ status: "completed", artifacts: { bk: "do usuário" } });
+  expect(runtime.calls.map(call => call.stageId)).not.toContain("b");
+});
+
 it("os achados do veredito chegam à retomada mesmo se o destino também devolver o trabalho a si mesmo", async () => {
   const { engine, runtime, scripts, sessionStore, workingDirectory } = await setup({
     filho: stage("x", "max_attempts = 1") + stage("y", 'gate = "approval"\non_reject = "x"'),
