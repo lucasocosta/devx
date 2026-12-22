@@ -56,6 +56,9 @@ const MAX_ARTIFACT_CONTENT_CHARS = 262_144;
 const MAX_SUMMARY_TASK_CHARS = 400;
 /** Conversões por posse da trava. Outros processos esperam no máximo 5 s para gravar. */
 const MIGRATION_BATCH = 50;
+/** Nome que atomicWrite dá ao arquivo antes de publicá-lo. */
+const TEMPORARY_FILE =
+  /^(?:\.index-dirty|[a-zA-Z0-9_-]{3,80}\.jsonl?)\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/;
 
 export const SessionIdSchema = z
   .string()
@@ -2099,8 +2102,17 @@ export class SessionStore {
     return unreadable.map((item) => item.runId).sort();
   }
 
-  /** Exige a trava de gravação: também converte registros legados. */
+  /** Restos de gravações interrompidas, que podem guardar uma sessão inteira. Só quem tem a trava grava. */
+  private async removeTemporaryFilesUnsafe(): Promise<void> {
+    for (const entry of await readdir(this.sessionsDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !TEMPORARY_FILE.test(entry.name)) continue;
+      await rm(path.join(this.sessionsDir, entry.name), { force: true }).catch(() => {});
+    }
+  }
+
+  /** Exige a trava de gravação: também converte registros legados e remove arquivos temporários. */
   private async readIndexUnsafe(): Promise<SessionIndex> {
+    await this.removeTemporaryFilesUnsafe();
     const cached = await this.cachedIndex();
     if (cached) return cached;
     await this.migrateLegacyUnsafe();

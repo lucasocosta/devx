@@ -17,6 +17,7 @@ import {
   mergeUsageMetrics,
   type SessionRecord,
 } from "../../src/index.js";
+import { withFileLock } from "../../src/core/file-lock.js";
 
 const INDEX_LAYOUT = { kind: "index", fields: ["sessions"] };
 const readIndex = (raw: string) => (decodeJsonl(raw, INDEX_LAYOUT) as { sessions: unknown[] }).sessions;
@@ -431,6 +432,55 @@ it("serializa instâncias, repara o índice e rejeita IDs inseguros, vazios ou a
   await store.prune({ keep: 1 });
   await expect(store.delete(" ")).rejects.toThrow(/ID/);
   expect(await store.list()).toHaveLength(1);
+});
+
+describe("arquivos temporários de gravações interrompidas", () => {
+  const id = "5c30e1ed-7879-4c22-9114-88e82bb4ec85";
+  const leftovers = [`run-morta.jsonl.${id}.tmp`, `run-morta.json.${id}.tmp`, `index.jsonl.${id}.tmp`, `.index-dirty.${id}.tmp`];
+  const others = ["notas.tmp", `notas.txt.${id}.tmp`, `run-morta.jsonl.${id}.tmp.bak`, "run-morta.jsonl.copia.tmp"];
+
+  async function interrupted() {
+    const store = new SessionStore({ homeDir: tmpHome });
+    await store.save(makeSyntheticSession({ runId: "run-abc1" }));
+    await store.save(makeSyntheticSession({ runId: "run-abc2" }));
+    for (const name of [...leftovers, ...others]) await writeFile(path.join(store.sessionsDir, name), "conteúdo da sessão");
+    await mkdir(path.join(store.sessionsDir, `run-pasta.jsonl.${id}.tmp`));
+    return store;
+  }
+  const temporary = async (store: SessionStore) =>
+    (await readdir(store.sessionsDir)).filter(name => name.includes(".tmp") && !name.startsWith("run-pasta")).sort();
+
+  it.each([
+    ["delete", (store: SessionStore) => store.delete("run-abc1")],
+    ["prune", (store: SessionStore) => store.prune({ all: true })],
+    ["save", (store: SessionStore) => store.save(makeSyntheticSession({ runId: "run-abc3" }))],
+  ] as const)("%s remove só os do devx", async (_name, operation) => {
+    const store = await interrupted();
+    await operation(store);
+    expect(await temporary(store)).toEqual([...others].sort());
+    expect(await readdir(store.sessionsDir)).toContain(`run-pasta.jsonl.${id}.tmp`);
+  });
+
+  it("não toca em arquivos enquanto outra gravação tem a trava", async () => {
+    const store = await interrupted();
+    let pruned: Promise<unknown> | undefined;
+    await withFileLock(path.join(store.sessionsDir, ".sessions.lock"), "histórico", async () => {
+      pruned = store.prune({ all: true });
+      await new SessionStore({ homeDir: tmpHome }).list();
+      await new Promise(resolve => setTimeout(resolve, 150));
+      expect(await temporary(store)).toEqual([...leftovers, ...others].sort());
+    });
+    await pruned;
+    expect(await temporary(store)).toEqual([...others].sort());
+  });
+
+  it("gravações simultâneas não removem o temporário uma da outra", async () => {
+    const runIds = Array.from({ length: 12 }, (_, index) => `run-par${index}`);
+    await Promise.all(runIds.map(runId => new SessionStore({ homeDir: tmpHome }).save(makeSyntheticSession({ runId }))));
+    const store = new SessionStore({ homeDir: tmpHome });
+    expect((await store.list()).map(item => item.runId).sort()).toEqual([...runIds].sort());
+    expect(await temporary(store)).toEqual([]);
+  });
 });
 
 it("recalcula a retomada e exclui artefatos posteriores e caminhos inseguros", async () => {
