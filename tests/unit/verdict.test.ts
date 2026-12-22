@@ -442,6 +442,17 @@ describe("cerca não encerrada dentro de um item de lista", () => {
     expect(extractLegacyStatus("- a\n  ```\n  npm test\n\n~~~\nSTATUS: FAIL\n~~~\n\nSTATUS: PASS")).toBe("PASS");
   });
 
+  it("reconhece a cerca na linha de um item numerado logo abaixo de um parágrafo", () => {
+    for (const fence of ["```", "~~~"]) {
+      const text = `1. Rodei os testes:\n${fence}bash\nnpm test\n${fence}\nDois falharam.\n2. ${fence}bash\n   npm run lint\n   ${fence}\n\nSTATUS: FAIL\nVERDICT: patch`;
+      expect(extractLegacyStatus(text)).toBe("FAIL");
+      expect(extractStageVerdict(text)?.matched).toBe("patch");
+      expect(extractLegacyStatus(`Exemplo:\n2. ${fence}\n   STATUS: FAIL\n   ${fence}\nSTATUS: PASS`)).toBe("PASS");
+    }
+    // Sem cerca, a linha continua o parágrafo e não abre um item.
+    expect(extractLegacyStatus("Lançado em\n2024. fim\n  ```\n  npm test\nSTATUS: FAIL\n  ```\nSTATUS: PASS")).toBe("PASS");
+  });
+
   it("aceita o veredito depois de um bloco do item fechado sem recuo", () => {
     const text = (verdict: string) => `- Testes:\n  \`\`\`bash\n  npm test\n\`\`\`\n\n${verdict}`;
     expect(extractStageVerdict(text("VERDICT: pass"))?.matched).toBe("pass");

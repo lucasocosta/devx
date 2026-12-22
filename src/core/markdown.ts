@@ -85,8 +85,10 @@ function readFences(text: string, loose: boolean) {
       if (/^(?:([-*_])\s*)(?:\1\s*){2,}$|^#{1,6}(?:\s|$)/.test(rest)) break;
       const item = /^(?:[-+*]|(\d{1,9})[.)])(\s+|$)/.exec(rest);
       const content = item ? rest.slice(item[0].length) : "";
-      // Um item vazio, ou numerado a partir de outro número, não interrompe um parágrafo.
-      const interrupts = !paragraph || lazy || (content !== "" && Number(item?.[1] ?? 1) === 1);
+      // Um item vazio, ou numerado a partir de outro número, não interrompe um parágrafo. A exceção é
+      // "2. ```bash": lido como texto, o fechamento dele abriria um bloco e esconderia o resto da resposta.
+      const interrupts = !paragraph || lazy ||
+        (content !== "" && (Number(item?.[1] ?? 1) === 1 || /^(?:`{3,}[^`]*|~{3,}.*)$/.test(content)));
       if (!item || !interrupts || matched.length >= MAX_NESTING) {
         if (lazy) matched = items;
         // "===" ou "-" sob um parágrafo faz dele um título.
