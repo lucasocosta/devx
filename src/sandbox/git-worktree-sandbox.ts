@@ -1402,6 +1402,13 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
   }
 }
 
+/** Sem a pasta e sem a branch, não resta nada a aplicar ou descartar. */
+export async function isWorktreeGone(wt: SessionWorktreeState): Promise<boolean> {
+  if (await inspectPath(wt.worktreePath)) return false;
+  return runGit(["for-each-ref", "--format=%(objectname)", "refs/heads/" + wt.branch], wt.originalRoot)
+    .then(({ stdout }) => !stdout.trim(), () => false);
+}
+
 /** Alterações que só existem na branch: com a pasta ausente, `apply` e `discard` a recriam a partir dela. */
 export async function hasRecoverableBranch(wt: SessionWorktreeState): Promise<boolean> {
   const tip = await runGit(["rev-parse", "--verify", "--quiet", "refs/heads/" + wt.branch], wt.originalRoot)

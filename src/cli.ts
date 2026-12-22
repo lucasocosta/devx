@@ -44,6 +44,7 @@ import {
   MockAgentRuntime,
   migrateCassette,
   GitWorktreeSandbox,
+  isWorktreeGone,
   sanitizeTerminalDiffText,
   SessionIdSchema,
   createExistingWorktreeContext,
@@ -1431,14 +1432,33 @@ export async function runCli(argv: string[]): Promise<number> {
       }
       const wtCtx = createExistingWorktreeContext(latest.worktree);
 
-      if (action !== "diff" && ["active", "kept"].includes(latest.worktree.status)) {
-        // Uma retomada continua na mesma worktree: descartá-la pela sessão antiga apagaria o trabalho da nova.
-        const newer = (await sessionStore.list({ all: true })).find(item => item.runId !== latest.runId &&
-          item.worktree?.worktreePath === latest.worktree!.worktreePath && ["active", "kept"].includes(item.worktree.status) &&
-          Date.parse(item.startedAt) > Date.parse(latest.startedAt));
-        if (newer) {
-          printError(`A sessão "${newer.runId}" retomou esta worktree e tem as alterações mais recentes. Execute \`devx worktree ${action} ${newer.runId}\`.`);
-          return 1;
+      if (["active", "kept"].includes(latest.worktree.status)) {
+        // As retomadas continuam na mesma worktree, e só a sessão que a encerra registra isso.
+        const others = (await sessionStore.list({ all: true })).filter(item => item.runId !== latest.runId &&
+          item.worktree?.worktreePath === latest.worktree!.worktreePath);
+        if (await isWorktreeGone(latest.worktree)) {
+          const closedBy = others.find(item => item.worktree!.status === "applied") ??
+            others.find(item => item.worktree!.status === "discarded");
+          if (closedBy) {
+            const status = closedBy.worktree!.status;
+            const message = `A worktree da sessão "${targetId}" já foi ${status === "applied" ? "aplicada" : "descartada"} pela sessão "${closedBy.runId}".`;
+            if (action === "diff" || (action === "apply" && status === "discarded")) {
+              printError(message);
+              return 1;
+            }
+            latest.worktree.status = status;
+            await sessionStore.save(latest);
+            print(action === "discard" && status === "applied" ? `${message} Não há o que descartar.` : message);
+            return 0;
+          }
+        } else if (action !== "diff") {
+          // Descartar pela sessão antiga apagaria o trabalho da mais recente.
+          const newer = others.find(item => ["active", "kept"].includes(item.worktree!.status) &&
+            Date.parse(item.startedAt) > Date.parse(latest.startedAt));
+          if (newer) {
+            printError(`A sessão "${newer.runId}" retomou esta worktree e tem as alterações mais recentes. Execute \`devx worktree ${action} ${newer.runId}\`.`);
+            return 1;
+          }
         }
       }
 

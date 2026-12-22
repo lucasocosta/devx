@@ -116,6 +116,38 @@ it("não descarta a worktree por uma sessão antiga depois que outra a retomou",
   expect(await cli("history", "delete", old.runId)).toMatchObject({ code: 0 });
 });
 
+it.each(["apply", "discard"] as const)("depois de %s em uma cadeia de retomadas, as sessões antigas indicam quem encerrou a worktree", async final => {
+  const repo = await repository("projeto");
+  const { runId, worktreePath } = await runInWorktree(repo);
+  const store = new SessionStore();
+  const record = (await store.get(runId))!;
+  const chain = ["run-cadeia01", "run-cadeia02", "run-cadeia03", "run-cadeia04"];
+  for (const [idx, id] of chain.entries()) {
+    await store.save({ ...record, runId: id, status: "aborted",
+      startedAt: new Date(Date.parse(record.startedAt) - 60_000 * (chain.length - idx)).toISOString() });
+  }
+  await writeFile(path.join(worktreePath, "novo.txt"), "ok\n");
+  const yes = (action: string) => action === "discard" ? ["--yes"] : [];
+
+  // Com a worktree aberta, a indicação é sempre a sessão mais recente.
+  expect(await cli("worktree", "discard", chain[0]!, "--yes")).toMatchObject({ code: 1, text: expect.stringContaining(`devx worktree discard ${runId}`) });
+  expect(await cli("worktree", final, runId, ...yes(final))).toMatchObject({ code: 0 });
+
+  const done = `já foi ${final === "apply" ? "aplicada" : "descartada"} pela sessão "${runId}"`;
+  for (const [idx, [action, code]] of ([["diff", 1], ["discard", 0], ["apply", final === "apply" ? 0 : 1]] as const).entries()) {
+    const result = await cli("worktree", action, chain[idx]!, ...yes(action));
+    expect(result).toMatchObject({ code, text: expect.stringContaining(done) });
+    expect(result.text).not.toContain("devx worktree");
+    expect(result.text).not.toContain("✓");
+  }
+  // Encerrada pela sessão antiga, ela também deixa de constar como ativa.
+  expect((await store.get(chain[1]!))?.worktree?.status).toBe(final === "apply" ? "applied" : "discarded");
+
+  // Sem a sessão que a encerrou no histórico, não resta nada a descartar nem outra sessão a indicar.
+  for (const id of [runId, chain[1]!, chain[2]!]) expect(await cli("history", "delete", id)).toMatchObject({ code: 0 });
+  expect(await cli("worktree", "discard", chain[0]!, "--yes")).toMatchObject({ code: 0 });
+});
+
 it("não exclui sessões cuja worktree ainda existe e indica como resolvê-las", async () => {
   const repo = await repository("projeto");
   const pending = await runInWorktree(repo);
