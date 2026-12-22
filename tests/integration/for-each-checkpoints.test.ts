@@ -111,6 +111,26 @@ async function setup(flows: Record<string, string>, fazer?: (id: string, n: numb
 const progresso = (state: WorkflowRunState) =>
   state.stageResults.filter(r => r.stageId === "lote").map(r => r.forEachProgress?.reused);
 
+it("reaproveita itens concluídos com saída vazia quando a etapa não declara outputs", async () => {
+  const efeitos: string[] = [];
+  let falha = true;
+  const t = await setup({ item: EFEITO, principal: fluxo("principal", lote(1, "")) }, undefined, {
+    efeito: req => {
+      const id = JSON.parse(req.stdin!).artifacts.item_id as string;
+      efeitos.push(id);
+      return { exitCode: falha && id === "item-3" ? 1 : 0, stdout: "" };
+    },
+  });
+  const state = await t.run();
+  expect(state.status).toBe("failed");
+  efeitos.length = 0;
+  falha = false;
+  const retomado = await t.resume(state);
+  expect(retomado.status).toBe("completed");
+  expect(efeitos).toEqual(["item-3"]);
+  expect(progresso(retomado)).toEqual([2]);
+});
+
 it("reaproveita os itens mesmo quando o histórico oculta segredos nas saídas, na tarefa e na lista", async () => {
   const token = `ghp_${"a1B2".repeat(8)}`;
   const itens = JSON.stringify([

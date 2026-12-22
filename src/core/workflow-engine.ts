@@ -2355,9 +2355,11 @@ export class WorkflowEngine {
                 : ["__output__"];
               for (const entry of reusableCompleted) {
                 const item = orderedItems[completedById.size];
+                // Sem saídas declaradas, a resposta do item pode ser vazia (ex.: script silencioso).
                 if (!item || persistedText(entry.id) !== persistedText(item.id) ||
                     entry.exportsHash !== hashItemExports(entry.exports) ||
-                    Object.values(entry.exports).some(value => !value.trim() || value.endsWith(" caracteres truncados no histórico]")) ||
+                    Object.values(entry.exports).some(value =>
+                      (stage.outputs.length > 0 && !value.trim()) || value.endsWith(" caracteres truncados no histórico]")) ||
                     requiredExports.some(key => !Object.hasOwn(entry.exports, key))) break;
                 completedById.set(item.id, entry);
               }
