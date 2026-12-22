@@ -173,7 +173,7 @@ it.runIf(process.platform === "linux")("um Ctrl+C encerra o devx com o D-Bus mud
 }, 20_000);
 
 /** Executa uma gravação em um processo cujo `spawn` foi trocado por `fake` e devolve o que ele imprimiu. */
-async function saveWith(fake: string, library: string) {
+async function saveWith(fake: string, library: string, platform: string = process.platform) {
   const module = new URL("../../src/runtime/vault.ts", import.meta.url).href;
   const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
     import cp from "node:child_process";
@@ -184,7 +184,7 @@ async function saveWith(fake: string, library: string) {
     syncBuiltinESMExports();
     const { openVault } = await import(${JSON.stringify(module)});
     const controller = new AbortController();
-    const result = await openVault("servico", "conta", { library: ${JSON.stringify(library)}, timeoutMs: 8_000 })
+    const result = await openVault("servico", "conta", { library: ${JSON.stringify(library)}, timeoutMs: 8_000, platform: "${platform}" })
       .setPassword("novo", controller.signal).then(() => "gravou", (error) => error.message);
     controller.abort();
     console.log(result, births);
@@ -208,12 +208,15 @@ const interrupted = `const helper = spawn(...args);
 it.each([
   // No Windows, o sinal não aparece no fim do processo, só o código.
   ...(process.platform === "win32" ? [] : [["Linux e macOS",
-    `const helper = spawn(...args); if (births === 1) helper.kill("SIGINT"); return helper;`]]),
-  ["Windows", interrupted],
-])("um Ctrl+C no instante em que o processo auxiliar nasce não perde a gravação (%s)", async (_system, fake) => {
+    `const helper = spawn(...args); if (births === 1) helper.kill("SIGINT"); return helper;`, "linux"]]),
+  ["Windows", interrupted, "win32"],
+])("um Ctrl+C no instante em que o processo auxiliar nasce não perde a gravação (%s)", async (_system, fake, platform) => {
   const { root, file } = await library(`
-    exports.Entry = class { setPassword(value) { fs.appendFileSync(root + "/gravado", value); } };`);
-  expect(await saveWith(fake, file)).toBe("gravou 2 0");
+    exports.Entry = class {
+      getPassword() { return null; }
+      setPassword(value) { fs.appendFileSync(root + "/gravado", value); }
+    };`);
+  expect(await saveWith(fake, file, platform)).toBe("gravou 2 0");
   expect(await readFile(path.join(root, "gravado"), "utf8")).toBe("novo");
 }, 20_000);
 
