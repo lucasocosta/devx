@@ -1341,6 +1341,7 @@ export class WorkflowEngine {
     const stageAttempts = new Map<string, number>();
     const correctingFormat = new Set<string>();
     const feedbackByStage = new Map<string, string>();
+    const batchFeedback = new Map<string, string>();
     if (isRoot && options.fromStage && options.initialFeedback) {
       feedbackByStage.set(options.fromStage, options.initialFeedback);
     }
@@ -1423,6 +1424,7 @@ export class WorkflowEngine {
       // Inclui os lotes aninhados nos sub-workflows chamados pela etapa.
       const clearStageCheckpoints = (stageId: string) => {
         const own = batchKey(stageId);
+        batchFeedback.delete(stageId);
         for (const key of [...shared.forEachCheckpoints.keys()]) {
           if (key === own || key.startsWith(own + "/")) clearCheckpoint(key);
         }
@@ -2032,7 +2034,7 @@ export class WorkflowEngine {
             verdictTarget?: string;
             suffix?: string;
           },
-        ): Promise<{ ok: true } | { ok: false; error: string }> => {
+        ): Promise<{ ok: true } | { ok: false; error: string; denied?: true }> => {
           for (let i = 0; i < hooks.length; i++) {
             const hook = hooks[i]!;
             const hookContext = getContext();
@@ -2061,7 +2063,7 @@ export class WorkflowEngine {
               ],
             });
             if (!trust.ok) {
-              return { ok: false, error: trust.error };
+              return { ok: false, error: trust.error, denied: true };
             }
             const callPrefixToken = stageCallPath ?? `${stage.id}-${attempt}`;
             const toolCallId = `hook-${phase}-${callPrefixToken}-${i + 1}${hookContext.suffix ? `-${hookContext.suffix}` : ""}`;
@@ -4317,13 +4319,19 @@ export class WorkflowEngine {
         };
 
         // Run deterministic `after` hooks BEFORE the HITL approval gate
+        let hookDenied = false;
         if (effectiveStatus === "passed" && stage.after.length > 0) {
           const afterRes = await runHooks("after", stage.after, buildAfterHookContext);
           if (!afterRes.ok) {
             effectiveStatus = "failed";
             effectiveError = afterRes.error;
+            hookDenied = Boolean(afterRes.denied);
           }
         }
+
+        // Contrato ou hook reprovou o resultado completo: os itens precisam rodar de novo com o parecer.
+        const batchRejected = effectiveStatus === "failed" && childFrameResult?.status === "completed" && !hookDenied;
+        if (batchRejected) clearStageCheckpoints(stage.id);
 
         const durationMs = Date.now() - stageStartMs;
         const stageResult: StageExecutionResult = {
@@ -4747,10 +4755,11 @@ export class WorkflowEngine {
             cursor = failTargetIdx;
             continue;
           } else if (!budgetExhausted && !missingInputs.length && attempt < stage.max_attempts) {
-            feedbackByStage.set(
-              stage.id,
-              `A tentativa anterior (${attempt}) falhou:\n${effectiveError ?? runtimeResponse.output}`,
-            );
+            const retryFeedback = `A tentativa anterior (${attempt}) falhou:\n${effectiveError ?? runtimeResponse.output}`;
+            // Se o lote parar antes de ser refeito por inteiro, os itens restantes ainda precisam do parecer.
+            const pending = stage.for_each && !batchRejected ? batchFeedback.get(stage.id) : undefined;
+            if (batchRejected) batchFeedback.set(stage.id, retryFeedback);
+            feedbackByStage.set(stage.id, [pending, retryFeedback].filter(Boolean).join("\n\n"));
             continue;
           }
 

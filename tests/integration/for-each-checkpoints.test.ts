@@ -111,6 +111,69 @@ async function setup(flows: Record<string, string>, fazer?: (id: string, n: numb
 const progresso = (state: WorkflowRunState) =>
   state.stageResults.filter(r => r.stageId === "lote").map(r => r.forEachProgress?.reused);
 
+it("refaz os itens com o parecer quando o hook after reprova o lote completo", async () => {
+  let hooks = 0;
+  const t = await setup({ item: ITEM, principal: fluxo("principal", lote(2, SAIDA + HOOK)) }, undefined,
+    { valida: () => ++hooks === 1 ? { exitCode: 1, stderr: "corrija RUIM" } : { exitCode: 0 } });
+  const state = await t.run('["a","b"]');
+  expect(state.status).toBe("completed");
+  expect(t.executados).toEqual(["item-1", "item-2", "item-1", "item-2"]);
+  expect(t.prompts.slice(2).every(p => p.includes("corrija RUIM"))).toBe(true);
+  expect(progresso(state)).toEqual([0, 0]);
+  expect(state.forEachCheckpoints ?? {}).toEqual({});
+});
+
+it("refaz os itens com o parecer quando o contrato de saída reprova o agregado", async () => {
+  const t = await setup({ item: ITEM, principal: fluxo("principal",
+    lote(2, `${SAIDA}required_sections = ["## Evidências"]\n`)) }, (id, n) => n === 1 ? `Feito ${id}` : `## Evidências\n${id}`);
+  const state = await t.run('["a","b"]');
+  expect(state.status).toBe("completed");
+  expect(t.executados).toEqual(["item-1", "item-2", "item-1", "item-2"]);
+  expect(t.prompts[3]).toContain("não contém as seções obrigatórias");
+});
+
+it("a retomada refaz o lote cujo hook reprovou todas as tentativas", async () => {
+  let reprova = true;
+  const t = await setup({ item: ITEM, principal: fluxo("principal", lote(1, SAIDA + HOOK)) }, undefined,
+    { valida: () => ({ exitCode: reprova ? 1 : 0 }) });
+  const state = await t.run('["a","b"]');
+  expect(state.status).toBe("failed");
+  t.limpar();
+  reprova = false;
+  expect((await t.resume(state)).status).toBe("completed");
+  expect(t.executados).toEqual(["item-1", "item-2"]);
+});
+
+it("mantém o parecer do hook para os itens restantes se um item falhar ao refazer o lote", async () => {
+  let hooks = 0;
+  const t = await setup({ item: ITEM, principal: fluxo("principal", lote(3, SAIDA + HOOK)) },
+    (id, n) => id === "item-2" && n === 2 ? undefined : `Feito ${id}`,
+    { valida: () => ++hooks === 1 ? { exitCode: 1, stderr: "corrija RUIM" } : { exitCode: 0 } });
+  const state = await t.run();
+  expect(state.status).toBe("completed");
+  expect(t.executados.slice(3)).toEqual(["item-1", "item-2", "item-2", "item-3"]);
+  expect(t.prompts.slice(3).every(p => p.includes("corrija RUIM"))).toBe(true);
+  expect(t.prompts[5]).toContain("quebrou item-2");
+});
+
+it("reaproveita os itens concluídos quando um item falha ou quando o hook não teve permissão para rodar", async () => {
+  const t = await setup({ item: ITEM, principal: fluxo("principal", lote(2)) },
+    (id, n) => id === "item-2" && n === 1 ? undefined : `Feito ${id}`);
+  const state = await t.run();
+  expect(state.status).toBe("completed");
+  expect(t.executados).toEqual(["item-1", "item-2", "item-2", "item-3"]);
+  expect(progresso(state)).toEqual([0, 1]);
+
+  const h = await setup({ item: ITEM, principal: fluxo("principal", lote(1, SAIDA + HOOK)) });
+  const negado = await h.run('["a","b"]', { permissions: { mode: "deny-all" } });
+  expect(negado.status).toBe("failed");
+  expect(negado.stageResults.at(-1)?.forEachProgress?.completed).toBe(2);
+  h.limpar();
+  const retomado = await h.resume(negado, { permissions: { mode: "approve-all" } });
+  expect(retomado.status).toBe("completed");
+  expect(h.executados).toEqual([]);
+});
+
 it("reaproveita um lote aninhado na nova tentativa do pai e na retomada", async () => {
   const quebra = new Set(["item-1:1", "item-4:1"]);
   const t = await setup({
@@ -154,6 +217,33 @@ it("não mistura o progresso de pais diferentes que chamam o mesmo lote", async 
   const saida = (chave: string) => state.forEachCheckpoints![chave]!.completedItems.map(item => item.exports.res);
   expect(saida("um/meio/lote")).toEqual(["Feito item-1 1", "Feito item-2 1"]);
   expect(saida("dois/meio/lote")).toEqual(["Feito item-1 2", "Feito item-2 2"]);
+});
+
+it("o parecer do pai refaz o lote aninhado, na mesma tentativa e após um salto para trás", async () => {
+  let hooks = 0;
+  const comHook = await setup({
+    item: ITEM,
+    meio: fluxo("meio", lote(1)),
+    principal: fluxo("principal", pai("entrega", 2, HOOK), `meio = "../pkg-meio"`),
+  }, undefined, { valida: () => ++hooks === 1 ? { exitCode: 1, stderr: "corrija RUIM" } : { exitCode: 0 } });
+  expect((await comHook.run('["a","b"]')).status).toBe("completed");
+  expect(comHook.executados).toEqual(["item-1", "item-2", "item-1", "item-2"]);
+  expect(comHook.prompts[3]).toContain("corrija RUIM");
+
+  // on_fail volta a uma etapa anterior ao lote: o progresso parcial dele deixa de valer.
+  const salto = await setup({
+    item: ITEM,
+    meio: fluxo("meio", lote(1)),
+    principal: fluxo("principal", `[[stages]]
+id = "preparar"
+title = "Preparar"
+agent = "planner"
+max_attempts = 2
+prompt_template = "Prepare"
+${pai("entrega", 2, "").replace('max_attempts = 2', 'max_attempts = 2\non_fail = "preparar"')}`, `meio = "../pkg-meio"`),
+  }, (id, n) => id === "item-2" && n === 1 ? undefined : `Feito ${id}`);
+  expect((await salto.run('["a","b"]')).status).toBe("completed");
+  expect(salto.executados).toEqual(["item-1", "item-2", "item-1", "item-2"]);
 });
 
 it("aceita chaves de checkpoint gravadas por versões anteriores", async () => {
