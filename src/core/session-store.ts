@@ -1042,12 +1042,20 @@ export class SessionRecorder {
 
   private async writeCheckpoints(): Promise<void> {
     // Coalesce events received during disk I/O instead of retaining one full copy per event.
+    let retried = false;
     while (this.dirty) {
       this.dirty = false;
       try {
         await this.store.save(this.buildSnapshot());
         this.checkpointFailed = false;
+        retried = false;
       } catch (error) {
+        // Só esta execução grava esta sessão: com a trava de volta, a gravação recomeça sobre o índice atual.
+        if (error instanceof LockLostError && !retried) {
+          retried = true;
+          this.dirty = true;
+          continue;
+        }
         this.checkpointFailed = true;
         if (!this.warned) console.warn("Não foi possível salvar o histórico da sessão.", error);
         this.warned = true;
@@ -1938,7 +1946,10 @@ export class SessionStore {
       await writeFile(tmpPath, content, { flag: "wx", mode: 0o600, flush });
       // Quem assume a trava apaga os temporários antes de ler: se ela se perder depois desta consulta, a renomeação falha.
       await assertLockHeld(this.lockPath);
-      await rename(tmpPath, targetPath);
+      await rename(tmpPath, targetPath).catch(async (error) => {
+        await assertLockHeld(this.lockPath);
+        throw error;
+      });
     } finally {
       await rm(tmpPath, { force: true }).catch(() => {});
     }

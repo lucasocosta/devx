@@ -103,6 +103,31 @@ describe("histórico", () => {
     expect(await readFile(file(store, ".sessions.lock"), "utf8")).toBe(OTHER);
   });
 
+  it.each([
+    ["antes de publicar a sessão", "writeFile"],
+    ["entre a consulta à trava e a renomeação", "rename"],
+  ])("a execução grava de novo a sessão se perder a trava %s, e mantém as de quem a assumiu", async (_, name) => {
+    const store = new SessionStore({ homeDir: home });
+    const recorder = store.createRecorder({ workingDirectory: home, runtimeName: "mock", sandboxKind: "local" });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      suspended.at = (operation, target) => operation === name && path.basename(target).startsWith("run-2222bbbb.jsonl.");
+      suspended.takeover = elsewhere(saveElsewhere(store));
+      recorder.onEvent({
+        type: "workflow.started", timestamp: "2026-12-18T11:00:00.000Z", runId: "run-2222bbbb", task: "em andamento",
+        workflowId: "feature", workflowName: "Entrega", complexity: "standard", stages: [],
+      });
+      // for_each, ask_user e reutilização param a execução se este flush falhar.
+      await recorder.flush(true);
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+    expect(suspended.at).toBeUndefined();
+    const saved = await new SessionStore({ homeDir: home }).list({ all: true });
+    expect(saved.map((item) => item.task)).toEqual(["em andamento", "nova"]);
+  });
+
   it("a conversão para e informa a perda da trava, sem remover o original", async () => {
     const store = new SessionStore({ homeDir: home });
     await mkdir(store.sessionsDir, { recursive: true });
