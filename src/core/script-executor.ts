@@ -413,6 +413,11 @@ export class MockScriptExecutor implements ScriptExecutor {
     this.handlers = handlers;
   }
 
+  /** Indica se quem criou o executor definiu respostas. Sem elas, todo script simulado termina com sucesso. */
+  get hasHandlers(): boolean {
+    return Object.keys(this.handlers).length > 0;
+  }
+
   async execute(request: ScriptExecutionRequest): Promise<ScriptExecutionResult> {
     this.calls.push(request);
     const handler =

@@ -647,6 +647,8 @@ export class WorkflowRegistry {
     toolRegistry?: ToolRegistry,
     options: {
       validateToolDefinitions?: boolean;
+      /** Confere também os scripts das etapas e hooks. Os de workflows sem pasta própria ficam neste projeto. */
+      scriptsFrom?: string;
       mcpRegistry?: McpRegistry;
       validateMcpDefinitions?: boolean;
       entry?: ResolvedWorkflowEntry;
@@ -703,13 +705,19 @@ export class WorkflowRegistry {
           errors.push(`${prefix}O salto ${origin} da etapa "${stage.id}" para "${target}" não pode ignorar a aprovação obrigatória "${blocked.path}".`);
         }
       }
-      if (options.validateToolDefinitions && entry?.scriptRoot) {
+      const scriptRoot = options.validateToolDefinitions || options.scriptsFrom ? entry?.scriptRoot ?? options.scriptsFrom : undefined;
+      if (scriptRoot) {
         for (const item of [stage, ...stage.before, ...stage.after]) {
           if (!item.script) continue;
           try {
-            await resolveScriptInvocation({ script: item.script, workingDirectory: entry.scriptRoot });
+            await resolveScriptInvocation({ script: item.script, workingDirectory: scriptRoot });
           } catch (err) {
-            errors.push(`${prefix}Etapa "${stage.id}", script "${item.script}": ${err instanceof Error ? err.message : err}`);
+            const missing = (err as NodeJS.ErrnoException)?.code === "ENOENT";
+            // No projeto, o script pode ser a saída declarada de uma etapa anterior.
+            if (missing && !entry?.scriptRoot && workflow.stages.slice(0, index).some(prior =>
+              prior.outputs.some(output => output.path && path.normalize(output.path) === path.normalize(item.script!)))) continue;
+            errors.push(`${prefix}Etapa "${stage.id}", script "${item.script}": ${
+              missing ? `arquivo não encontrado em "${path.resolve(scriptRoot, item.script)}".` : err instanceof Error ? err.message : err}`);
           }
         }
       }

@@ -1,7 +1,9 @@
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   BlockedScriptExecutor,
   LocalScriptExecutor,
@@ -10,6 +12,7 @@ import {
   RecordReplayRuntime,
   TomlValidationError,
   WorkflowDefinitionSchema,
+  WorkflowStore,
   buildSanitizedEnv,
   createHarness,
   parseTomlString,
@@ -503,4 +506,98 @@ prompt_template = "Use {{artifacts.metrics}}"
     vi.unstubAllEnvs();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+describe("simulação de workflow com script ausente", () => {
+  const scriptStage = (id: string, script: string, extra = "") =>
+    `[[stages]]\nid = "${id}"\ntitle = "${id}"\nkind = "script"\nscript = "${script}"\n${extra}\n`;
+  const agentStage = (id: string, extra = "") => `[[stages]]\nid = "${id}"\ntitle = "${id}"\nagent = "developer"\nprompt_template = "x"\n${extra}\n`;
+  const head = (id: string) => `id = "${id}"\nname = "${id}"\ndescription = "teste"\n`;
+  let root: string;
+  let homeDir: string;
+  let workingDirectory: string;
+  beforeEach(async () => {
+    root = await mkdtemp(path.join(os.tmpdir(), "devx-script-ausente-"));
+    homeDir = path.join(root, "home");
+    workingDirectory = path.join(root, "projeto");
+    await mkdir(path.join(workingDirectory, ".devx", "workflows"), { recursive: true });
+  });
+  afterEach(() => rm(root, { recursive: true, force: true }));
+
+  /** Instala os pacotes na ordem informada. `files` são os scripts que existem. */
+  const install = async (packages: Record<string, { toml: string; files?: string[] }>) => {
+    for (const [id, { toml, files = [] }] of Object.entries(packages)) {
+      await mkdir(path.join(root, id, "scripts"), { recursive: true });
+      await writeFile(path.join(root, id, "workflow.toml"), head(id) + toml);
+      for (const file of files) await writeFile(path.join(root, id, "scripts", file), "process.exit(9);\n");
+    }
+    const store = new WorkflowStore({ homeDir });
+    for (const id of Object.keys(packages)) await store.add(path.join(root, id));
+  };
+  const loose = (id: string, toml: string) => writeFile(path.join(workingDirectory, ".devx", "workflows", `${id}.toml`), head(id) + toml);
+  const simulate = async (workflowId: string, runtime: AgentRuntime = new MockAgentRuntime(), scriptExecutor?: MockScriptExecutor) => {
+    const looseDir = path.join(workingDirectory, ".devx", "workflows");
+    const harness = createHarness({ homeDir, workingDirectory, runtime, scriptExecutor,
+      ...(existsSync(path.join(looseDir, `${workflowId}.toml`)) ? { workflowDirs: [looseDir] } : {}) });
+    const events: HarnessEvent[] = [];
+    harness.engine.subscribe(event => events.push(event));
+    const result = await harness.engine.run({ task: "t", workingDirectory, workflowId, autoApprove: true })
+      .then(state => state.status, (error: Error) => error.message);
+    return { result, events, sessions: await harness.sessionStore!.list({ all: true }) };
+  };
+
+  it("falha antes de executar qualquer etapa, com a etapa e o caminho, em pacotes, hooks e sub-workflows", async () => {
+    await install({
+      neto: { toml: scriptStage("conferir", "scripts/some.mjs") },
+      gancho: { toml: agentStage("fazer", '[[stages.after]]\nname = "h"\nscript = "scripts/hook.mjs"') },
+      raiz: { toml: `[dependencies]\nneto = "../neto"\n` + agentStage("antes") +
+        `[[stages]]\nid = "filho"\ntitle = "filho"\nkind = "workflow"\nworkflow = "neto"\n` },
+    });
+    await loose("avulso", agentStage("antes") + scriptStage("rodar", "scripts/projeto.mjs"));
+    for (const [id, stage, script] of [["neto", "conferir", "scripts/some.mjs"], ["gancho", "fazer", "scripts/hook.mjs"],
+      ["raiz", "conferir", "scripts/some.mjs"], ["avulso", "rodar", "scripts/projeto.mjs"]] as const) {
+      const runtime = new MockAgentRuntime();
+      const { result, events, sessions } = await simulate(id, runtime);
+      expect(result).toContain(`Etapa "${stage}", script "${script}": arquivo não encontrado em "`);
+      expect(result).toContain(path.join(...script.split("/")));
+      expect({ events, calls: runtime.calls, sessions }).toEqual({ events: [], calls: [], sessions: [] });
+    }
+  });
+
+  it("continua a simular scripts presentes, saídas de etapas anteriores e respostas definidas em teste", async () => {
+    await install({ ok: { toml: scriptStage("rodar", "scripts/ok.mjs"), files: ["ok.mjs"] } });
+    expect((await simulate("ok")).result).toBe("completed");
+
+    await loose("gerado", agentStage("gerar", '[[stages.outputs]]\nkey = "codigo"\nmode = "capture"\npath = "scripts/gerado.mjs"') +
+      scriptStage("rodar", "scripts/gerado.mjs"));
+    expect((await simulate("gerado")).result).toBe("completed");
+
+    await loose("avulso", scriptStage("rodar", "scripts/projeto.mjs"));
+    const scripted = new MockScriptExecutor({ "scripts/projeto.mjs": { stdout: "ok" } });
+    expect((await simulate("avulso", undefined, scripted)).result).toBe("completed");
+  });
+
+  it("reproduz um cassette mesmo sem o script, que a reprodução nunca executa", async () => {
+    const toml = agentStage("fazer") + scriptStage("extra", "scripts/extra.mjs", "optional = true");
+    const cassettePath = path.join(root, "gravacao.jsonl");
+    await install({ misto: { toml, files: ["extra.mjs"] } });
+    const record = new RecordReplayRuntime({ mode: "record", cassettePath, innerRuntime: new MockAgentRuntime() });
+    expect((await simulate("misto", record)).result).toBe("completed");
+
+    homeDir = path.join(root, "outra-maquina");
+    await rm(path.join(root, "misto", "scripts"), { recursive: true });
+    await new WorkflowStore({ homeDir }).add(path.join(root, "misto"));
+    expect((await simulate("misto")).result).toContain('Etapa "extra", script "scripts/extra.mjs"');
+    expect((await simulate("misto", new RecordReplayRuntime({ mode: "replay", cassettePath }))).result).toBe("completed");
+  });
+
+  it("a CLI termina com código 1 em --mock", async () => {
+    await install({ quebrado: { toml: scriptStage("rodar", "scripts/projeto.mjs") } });
+    const child = spawnSync(process.execPath, ["--import", "tsx", "src/cli.ts", "run", "t", "-w", "quebrado", "--mock", "--headless", "-y", "--cwd", workingDirectory], {
+      encoding: "utf8", timeout: 30_000, env: { ...process.env, HOME: homeDir, USERPROFILE: homeDir, DEVX_HOME: "" },
+    });
+    expect(child.status).toBe(1);
+    expect(child.stderr).toContain('Etapa "rodar", script "scripts/projeto.mjs": arquivo não encontrado');
+    expect(child.stdout).not.toContain("[etapa");
+  }, 40_000);
 });

@@ -45,7 +45,7 @@ Instale workflows de fontes confiáveis e revise o código antes de executar. A 
   - Identificadores de etapa, ferramenta e sessão nunca são alterados.
 - **Timeout e cancelamento**: todo script respeita `timeout_ms` e encerra a árvore de processos em caso de timeout ou cancelamento (`Ctrl+C` / abort).
 - **Mock e Replay**:
-  - Com `--mock`, o `MockScriptExecutor` simula scripts sem disparar processos reais.
+  - Com `--mock`, o `MockScriptExecutor` simula scripts sem disparar processos reais. Antes de começar, o motor confere se os scripts das etapas e dos hooks existem, inclusive nos sub-workflows, e recusa a simulação indicando a etapa e o caminho. Em um TOML avulso, carregado pela API com `workflowDirs`, o script fica no projeto e só pode faltar se for a saída declarada de uma etapa anterior (`path` em `[[stages.outputs]]`). Os scripts das ferramentas customizadas são conferidos por `devx validate` e `devx doctor`.
   - Com `--replay`, o `BlockedScriptExecutor` bloqueia execução real de scripts para garantir reprodução 100% offline.
 
 ---

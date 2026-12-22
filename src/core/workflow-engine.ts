@@ -636,7 +636,12 @@ export class WorkflowEngine {
       this.agentRegistry,
       this.skillRegistry,
       this.toolRegistry,
-      { mcpRegistry: this.mcpRegistry, entry: workflowEntry },
+      {
+        mcpRegistry: this.mcpRegistry, entry: workflowEntry,
+        // Simulado, um script ausente passaria por concluído. Na execução real, a própria etapa falha.
+        ...(this.runtime.scriptMode === "mock" && this.scriptExecutor instanceof MockScriptExecutor && !this.scriptExecutor.hasHandlers
+          ? { scriptsFrom: normalizeWorkingDirectory(options.workingDirectory) } : {}),
+      },
     );
     if (!refCheck.valid) {
       throw new Error(
