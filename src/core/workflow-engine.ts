@@ -2932,9 +2932,9 @@ export class WorkflowEngine {
                 const branchModel =
                   options.modelOverride ??
                   branch.model ??
-                  options.agentModelOverrides?.[branchAgent.id] ??
-                  branchAgent.model ??
                   workflow.default_model ??
+                  agentModel(branchAgent.id) ??
+                  branchAgent.model ??
                   options.defaultModel;
                 const branchEffort = await effortForParallel(branchAgent, branch.reasoning_effort, branchModel);
 

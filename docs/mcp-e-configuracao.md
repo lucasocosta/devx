@@ -28,6 +28,8 @@ tester = "low"
 - **Modelo**: `--model` da CLI → `stage.model` → `workflow.default_model` → `[agent_models].<agente>` → `agent.model` → `default_model` do config.
 - **Nível de raciocínio**: `--effort` da CLI → `stage.reasoning_effort` → `workflow.default_reasoning_effort` → `[agent_efforts].<agente>` → `agent.reasoning_effort` → `default_reasoning_effort` do config.
 
+Os ramos de `parallel` seguem a mesma ordem, com `model` e `reasoning_effort` do ramo no lugar dos campos da etapa.
+
 ### Comandos rápidos da CLI
 ```bash
 devx models                          # lista modelos disponíveis na conta Copilot + config global
