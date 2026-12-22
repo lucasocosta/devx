@@ -145,8 +145,8 @@ command = ["node", "-e", "require('fs').writeFileSync('tres.txt', '')"]
 }
 
 /** Processo real da CLI; `until` espera um texto na saída ou um arquivo do projeto. */
-function start(args: string[], program = process.execPath) {
-  const child = spawn(program, args, { env: env(), stdio: "pipe" });
+function start(args: string[], program = process.execPath, extraEnv: NodeJS.ProcessEnv = {}) {
+  const child = spawn(program, args, { env: { ...env(), ...extraEnv }, stdio: "pipe" });
   const out = { stdout: "", stderr: "" };
   child.stdout.on("data", (data) => (out.stdout += String(data)));
   child.stderr.on("data", (data) => (out.stderr += String(data)));
@@ -242,6 +242,79 @@ describe("interrupção de --headless", () => {
     expect(await closed).toBe(130);
     await expectAborted(out);
   }, 30_000);
+});
+
+describe("código de saída da TUI", () => {
+  // Com CI definida, mesmo vazia, o Ink só desenha a última tela.
+  const tui = (...args: string[]) => start(withTerminal([...args, "--cwd", project]), process.execPath, { CI: "0" });
+  const run = (...extra: string[]) => tui("run", "teste", "-w", "lento", ...extra);
+
+  it("Ctrl+C durante uma etapa termina com 130, também ao retomar", async () => {
+    await slowWorkflow();
+    const first = run("--allow-all", "-y");
+    await first.file("dois.txt");
+    first.child.stdin.write("\x03");
+    expect(await first.closed, first.out.stderr).toBe(130);
+    const [session] = await sessions();
+    expect(session).toMatchObject({ status: "aborted" });
+
+    await rm(path.join(project, "dois.txt"));
+    const second = tui("resume", session!.runId, "--allow-all", "-y");
+    await second.file("dois.txt");
+    second.child.stdin.write("\x03");
+    expect(await second.closed, second.out.stderr).toBe(130);
+    expect(await files()).not.toContain("tres.txt");
+  }, 60_000);
+
+  it.each([["Ctrl+C", "\x03", 130], ["[q]", "q", 1]] as const)("%s em um gate encerra a execução com o código da tecla", async (_name, key, code) => {
+    await slowWorkflow();
+    const { child, out, closed, see } = run("--allow-all");
+    await see("[q] Abortar");
+    child.stdin.write(key);
+    expect(await closed, out.stderr).toBe(code);
+    expect(await sessions()).toMatchObject([{ status: "aborted" }]);
+    expect(await files()).not.toContain("dois.txt");
+  }, 30_000);
+
+  it.each([["Ctrl+C", "\x03", 130], ["[q]", "q", 1]] as const)("%s em um pedido de permissão encerra a execução com o código da tecla", async (_name, key, code) => {
+    await slowWorkflow();
+    const { child, out, closed, see } = run();
+    await see("[a/s/p/n/q]");
+    child.stdin.write(key);
+    expect(await closed, out.stderr).toBe(code);
+    expect(await sessions()).toMatchObject([{ status: "aborted" }]);
+  }, 30_000);
+
+  it.each([["concluída", "0", 0], ["com falha", "process.exit(3)", 1]] as const)("uma execução %s mantém o código", async (_name, script, code) => {
+    await slowWorkflow(script);
+    const { out, closed } = run("--allow-all", "-y");
+    expect(await closed, out.stderr).toBe(code);
+  }, 30_000);
+
+  it("na TUI interativa, só o Ctrl+C durante a tarefa termina com 130", async () => {
+    await slowWorkflow("setTimeout(() => {}, require('fs').existsSync('lenta') ? 25000 : 0)");
+    for (const key of ["\x03", "\x1b"]) {
+      const idle = tui("tui", "-w", "lento");
+      await idle.see("\x1b[?1006h");
+      idle.child.stdin.write(key);
+      expect(await idle.closed, idle.out.stderr).toBe(0);
+    }
+    const { child, out, closed, file, see } = tui("tui", "-w", "lento", "--allow-all", "-y");
+    await see("\x1b[?1006h");
+    child.stdin.write("primeira");
+    await see("primeira");
+    child.stdin.write("\r");
+    await see("Execução encerrada");
+    // O sucesso da primeira tarefa não responde pela segunda.
+    await writeFile(path.join(project, "lenta"), "");
+    await rm(path.join(project, "dois.txt"));
+    child.stdin.write("segunda");
+    await see("segunda");
+    child.stdin.write("\r");
+    await file("dois.txt");
+    child.stdin.write("\x03");
+    expect(await closed, out.stderr).toBe(130);
+  }, 60_000);
 });
 
 it("Ctrl+C na finalização da worktree indica como aplicá-la, pois não há etapa a retomar", async () => {

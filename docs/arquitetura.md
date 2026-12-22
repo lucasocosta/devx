@@ -141,6 +141,17 @@ Quando um pedido (gate, permissão, pergunta, formulário, senha ou finalizaçã
 | `devx history [list \| show \| stats \| delete \| prune \| migrate]` | Consulta histórico de sessões e métricas de gastos (`~/.devx/sessions/`, filtrado pelo projeto ou `--all`) |
 | `devx resume <runId>` | Retoma a primeira etapa pendente ou reexecuta a etapa indicada por `--from-stage` |
 
+### Código de saída da TUI
+
+| Como terminou | `devx run` e `devx resume` | `devx` (TUI interativa) |
+| --- | --- | --- |
+| `Ctrl+C` durante a execução, inclusive em um pedido | 130 | 130 |
+| Execução concluída | 0 | 0 |
+| Falha ou `[q]` / `Esc` que aborta a execução | 1 | 1, se foi a última tarefa |
+| Saída sem tarefa em andamento | – | o da última tarefa, ou 0 se não houve nenhuma |
+
+`Ctrl+C` em um pedido de senha cancela só a autenticação e não altera o código. Na TUI interativa, `Ctrl+C` em um pedido de permissão aborta a tarefa e mantém a TUI aberta.
+
 ### Interrupção em `--headless`
 
 Um `Ctrl+C`, em um pedido (inclusive de senha) ou entre pedidos, aborta a execução: a etapa ativa é cancelada, a sessão é gravada como abortada e a CLI mostra em stderr o comando `devx resume <runId>`. Se só faltava finalizar a worktree, mostra `devx worktree apply <runId>` e `devx worktree discard <runId>`. O código de saída é 130. `SIGTERM` faz o mesmo e termina com 143. Um segundo `Ctrl+C` encerra o processo e os scripts em execução na hora, sem esperar a gravação.

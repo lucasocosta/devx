@@ -132,6 +132,8 @@ export interface HarnessAppProps {
   fullScreen?: boolean;
   onComplete?: (state: WorkflowRunState) => void;
   onError?: (error: Error) => void;
+  /** Ctrl+C durante uma execução, antes de fechar a TUI ou de abortar pelo pedido de permissão. */
+  onInterrupt?: () => void;
 }
 
 export function parseAutopilotCommand(raw: string): "toggle" | "on" | "off" | null {
@@ -167,6 +169,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   fullScreen = false,
   onComplete,
   onError,
+  onInterrupt,
 }) => {
   const { exit } = useApp();
   const { stdout } = useStdout();
@@ -1470,7 +1473,11 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const handleGlobalInput = useCallback(
     (input: string, key: Key) => {
       const interrupt = key.ctrl && input === "c";
+      const notifyInterrupt = () => {
+        if (modeRef.current === "running") onInterrupt?.();
+      };
       if (pendingElicitationRef.current && interrupt) {
+        notifyInterrupt();
         exit();
         return;
       }
@@ -1493,6 +1500,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       }
       if (loginRef.current) {
         if (interrupt) {
+          notifyInterrupt();
           exit();
         } else if (key.escape) {
           if (!loginRef.current.confirm && Date.now() - lastPromptAt.current < IGNORED_TYPING_MS) return;
@@ -1515,11 +1523,12 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         setAutopilotStateRef.current(!autopilotEnabledRef.current);
         return;
       }
+      if (interrupt) notifyInterrupt();
       if (pendingPermissionRef.current || pendingElicitationRef.current) {
         modalInput.current?.(input, key);
         return;
       }
-      if (key.ctrl && input === "c") {
+      if (interrupt) {
         exit();
         return;
       }
@@ -1909,6 +1918,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       ensureRowVisible,
       exit,
       interactiveLoop,
+      onInterrupt,
       openAgentModalForStageKey,
       sessionStore,
       toggleStageExpanded,
