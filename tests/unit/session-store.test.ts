@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, symlink, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, symlink, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -594,4 +594,46 @@ it("redige respostas humanas, formulários, erros e orientações no registro e 
   await rm(path.join(store.sessionsDir, "index.jsonl"));
   expect((await store.list())[0]?.task).toBe("Configure [REDACTED]");
   expect(await readFile(path.join(store.sessionsDir, "index.jsonl"), "utf8")).not.toContain(secret);
+});
+
+it("preserva identificadores e caminhos que lembram uma chave, sem deixar de redigir o texto livre", async () => {
+  const id = "sk-pagamentos-servico-backend";
+  const dir = path.join(projectA, id);
+  await mkdir(dir);
+  const store = new SessionStore({ homeDir: tmpHome });
+  const usage = createEmptyUsageMetrics();
+  const record = makeSyntheticSession({
+    runId: `run-${id}`, resumedFromRunId: id, workingDirectory: dir, workflowId: id, status: "failed", task: `Ajuste ${id}`,
+    stages: [{ id, title: id, agent: "planner", gate: "none", status: "failed" }],
+    stageRuns: [{
+      key: `${id}#1`, stageId: id, stageTitle: "Etapa", agentId: "planner", attempt: 1, gate: "none", status: "failed",
+      callPath: `${id}#1`, startedAt: "2026-12-18T10:00:00.000Z", startedAtMs: 1, requiredSkills: [], optionalSkills: [],
+      loadedSkills: [], invokedSkills: [], subagents: [], tools: [], toolCounts: { total: 0, ok: 0, error: 0 }, usage, output: id,
+    }],
+    timeline: [{ kind: "stage", id: "tl-1", stageKey: `${id}#1` }],
+    pendingJump: { target: id, source: id, feedback: id },
+    artifactRecords: { spec: { key: "spec", content: id, path: path.join(dir, "spec.md"), relativePath: `${id}/spec.md`, stageId: id, source: "stage-file" } },
+    // As chaves de um formulário são livres e não protegem o valor.
+    userInputs: [{ id: "r1", timestamp: "2026-12-18T10:00:00.000Z", workflowId: id, stageId: id, attempt: 1, question: "?",
+      answer: id, wasFreeform: true, fields: { workingDirectory: id, branch: id, path: id } }],
+    worktree: { enabled: true, originalRoot: dir, worktreePath: path.join(dir, "wt"), branch: `devx/${id}`, status: "active",
+      baseCommit: "a".repeat(40), headCommit: "b".repeat(40),
+      checkpoints: [{ stageId: id, stageName: id, attempt: 1, beforeCommit: "a".repeat(40), afterCommit: "b".repeat(40),
+        filesChanged: 0, insertions: 0, deletions: 0, createdAt: "2026-12-18T10:00:00.000Z" }] },
+  });
+  await store.save(record);
+
+  const [listed] = await store.list({ workingDirectory: dir });
+  expect(listed).toMatchObject({ runId: record.runId, resumedFromRunId: id, workflowId: id, resumableFromStage: id,
+    task: "Ajuste [REDACTED]",
+    worktree: { originalRoot: dir, worktreePath: path.join(dir, "wt"), branch: `devx/${id}` } });
+  const saved = (await store.get(record.runId))!;
+  expect(saved.worktree).toEqual({ ...record.worktree, checkpoints: [{ ...record.worktree!.checkpoints[0], stageName: "[REDACTED]" }] });
+  expect(saved).toMatchObject({
+    workingDirectory: dir, resumePoint: { fromStage: id }, pendingJump: { target: id, source: id, feedback: "[REDACTED]" },
+    stages: [{ id, title: "[REDACTED]" }], stageRuns: [{ key: `${id}#1`, stageId: id, output: "[REDACTED]" }],
+    timeline: [{ stageKey: `${id}#1` }],
+    artifactRecords: { spec: { ...record.artifactRecords.spec, content: "[REDACTED]" } },
+    userInputs: [{ stageId: id, answer: "[REDACTED]", fields: { workingDirectory: "[REDACTED]", branch: "[REDACTED]", path: "[REDACTED]" } }],
+  });
 });

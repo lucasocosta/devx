@@ -1,4 +1,4 @@
-import { redactSecrets, redactSecretsInPayload } from "./redact.js";
+import { redactSecrets, redactSecretsInPayload, type KeepFields } from "./redact.js";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { constants, lstat, mkdir, open, readdir, rename, rm, writeFile } from "node:fs/promises";
@@ -276,6 +276,41 @@ export const SESSION_JSONL: JsonlLayout = {
   ],
 };
 const INDEX_JSONL: JsonlLayout = { kind: "index", fields: ["sessions"] };
+
+// Identificadores e caminhos que o devx usa para localizar o projeto, a worktree e as etapas. A redação
+// tem falsos positivos, como uma pasta "sk-learn-classification-demo", e o valor alterado deixaria a
+// sessão inacessível. Texto livre e respostas humanas nunca entram aqui.
+const STAGE_REF = { stageId: true, callPath: true } as const;
+const WORKTREE_REF = { originalRoot: true, worktreePath: true, branch: true } as const;
+const SUMMARY_STRUCTURE: KeepFields = {
+  runId: true, resumedFromRunId: true, workingDirectory: true, workflowId: true,
+  resumableFromStage: true, worktree: WORKTREE_REF,
+};
+const WORKTREE_STRUCTURE: KeepFields = {
+  ...WORKTREE_REF, baseCommit: true, headCommit: true, pendingTree: true,
+  checkpoints: { "*": { ...STAGE_REF, beforeCommit: true, afterCommit: true } },
+};
+const RECORD_STRUCTURE: KeepFields = {
+  ...SUMMARY_STRUCTURE,
+  artifactsDir: true,
+  worktree: WORKTREE_STRUCTURE,
+  stages: { "*": { id: true } },
+  stageRuns: { "*": {
+    ...STAGE_REF, key: true, childWorkflowId: true, rootStageId: true, parentStageKey: true, verdictTarget: true,
+    tools: { "*": { stageKey: true, stageId: true } },
+    producedArtifacts: { "*": { key: true, path: true, relativePath: true } },
+  } },
+  timeline: { "*": { stageKey: true } },
+  pendingJump: { target: true, source: true },
+  artifactRecords: { "*": { key: true, path: true, relativePath: true, stageId: true } },
+  interventions: { "*": { stageId: true } },
+  userInputs: { "*": { ...STAGE_REF, workflowId: true } },
+  permissionDecisions: { "*": { ...STAGE_REF, workflowId: true } },
+  decisions: { "*": STAGE_REF },
+  forEachCheckpoints: { "*": { stageId: true, fingerprint: true, completedItems: { "*": { id: true, exportsHash: true } } } },
+  reusableSessions: { "*": { stageKey: true, fingerprint: true } },
+  resumePoint: { fromStage: true, availableArtifacts: { "*": true }, worktree: WORKTREE_STRUCTURE },
+};
 
 /** Resultado da conversão do histórico JSON (até a v1.1.0) para JSON Lines. */
 export interface SessionMigrationReport {
@@ -1803,7 +1838,8 @@ export class SessionStore {
   }
 
   private async writeIndex(sessions: SessionSummary[]): Promise<void> {
-    const index: SessionIndexFile = redactSecretsInPayload({ version: SESSION_RECORD_VERSION, sessions });
+    const index: SessionIndexFile = redactSecretsInPayload(
+      { version: SESSION_RECORD_VERSION, sessions }, { sessions: { "*": SUMMARY_STRUCTURE } });
     await this.atomicWrite(this.indexPath, encodeJsonl(index, INDEX_JSONL));
     await rm(path.join(this.sessionsDir, ".index-dirty"), { force: true });
     await rm(path.join(this.sessionsDir, "index.json"), { force: true });
@@ -2007,7 +2043,7 @@ export class SessionStore {
 
   async save(record: SessionRecord): Promise<void> {
     SessionIdSchema.parse(record.runId);
-    record = redactSecretsInPayload(record);
+    record = redactSecretsInPayload(record, RECORD_STRUCTURE);
     const summary = summarizeSessionRecord(record);
     await this.enqueue(async () => {
       const current = await this.readIndexUnsafe();

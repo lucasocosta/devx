@@ -148,3 +148,21 @@ it("grava o cassette e conclui a execução mesmo se o SDK falhar ao encerrar", 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it("reproduz a gravação de um workflow cujo ID lembra uma chave e mantém o texto livre oculto", async () => {
+  const id = "sk-pagamentos-servico-backend";
+  const dir = await mkdtemp(path.join(os.tmpdir(), "devx-cassette-"));
+  try {
+    const cassettePath = path.join(dir, "c.jsonl");
+    await writeFile(path.join(dir, "fluxo.toml"),
+      `id = "${id}"\nname = "Fluxo"\ndescription = "d"\nversion = "1"\n[[stages]]\nid = "${id}"\ntitle = "Etapa"\nagent = "developer"\nprompt_template = "{{task}}"\n`);
+    const run = (runtime: RecordReplayRuntime) => createHarness({ workingDirectory: dir, workflowDirs: [dir], sessionStore: null, runtime })
+      .engine.run({ task: "Teste", workingDirectory: dir, workflowId: id, autoApprove: true });
+    const innerRuntime = new MockAgentRuntime({ defaultDelayMs: 0, scripts: { [id]: { output: `Use ${id}` } } });
+    expect((await run(new RecordReplayRuntime({ mode: "record", cassettePath, innerRuntime }))).status).toBe("completed");
+    const replayed = await run(new RecordReplayRuntime({ mode: "replay", cassettePath }));
+    expect(replayed.stageResults).toMatchObject([{ stageId: id, status: "passed", output: "Use [REDACTED]" }]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

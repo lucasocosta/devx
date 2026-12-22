@@ -140,6 +140,7 @@ describe("migração do histórico JSON para JSON Lines", () => {
     expect((await store.migrateLegacy()).migrated).toEqual(["run-a1"]);
     expect(withoutResume((await store.get("run-a1"))!)).toEqual(record);
     expect(await readFile(path.join(dir, "index.jsonl"), "utf8")).not.toContain(secret);
+    expect((await store.list({ workingDirectory: record.workingDirectory })).map((s) => s.runId)).toEqual(["run-a1"]);
   });
 
   it("lê uma sessão legada pelo ID mesmo sem converter e considera o arquivo mais recente se houver dois", async () => {

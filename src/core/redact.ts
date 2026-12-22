@@ -49,8 +49,23 @@ export function redactSecrets(text: string): string {
     .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, MASK);
 }
 
-/** Produz uma cópia JSON, incluindo strings dentro de listas de respostas. */
-export function redactSecretsInPayload<T>(data: T): T {
-  return JSON.parse(JSON.stringify(data, (_key, value: unknown) =>
-    typeof value === "string" ? redactSecrets(value) : value)) as T;
+/** Campos mantidos como estão: `true` preserva a string e "*" vale para itens de listas e mapas. */
+export interface KeepFields {
+  [field: string]: true | KeepFields;
+}
+
+/**
+ * Produz uma cópia JSON com todas as strings ocultadas, inclusive dentro de listas de respostas.
+ * `keep` indica, pela posição no documento, campos estruturais que não podem mudar.
+ */
+export function redactSecretsInPayload<T>(data: T, keep: KeepFields = {}): T {
+  const visit = (value: unknown, fields: true | KeepFields | undefined): unknown => {
+    if (typeof value === "string") return fields === true ? value : redactSecrets(value);
+    if (typeof value !== "object" || value === null) return value;
+    const inner = typeof fields === "object" ? fields : {};
+    if (Array.isArray(value)) return value.map((item) => visit(item, inner["*"]));
+    return Object.fromEntries(Object.entries(value).map(([key, item]) =>
+      [key, visit(item, Object.hasOwn(inner, key) ? inner[key] : inner["*"])]));
+  };
+  return visit(JSON.parse(JSON.stringify(data)), keep) as T;
 }

@@ -53,10 +53,13 @@ function sanitizeInteraction(item: RecordedStageInteraction, previousId?: string
   return { ...item, ...payload };
 }
 
+// Chaves que o replay compara com a etapa solicitada.
+const SCOPE = { workflowId: true, stageId: true, callPath: true, agentId: true, rootStageId: true, parentStageKey: true } as const;
+
 // Duas opções distintas não podem virar a mesma máscara. Para texto livre com
 // restrições de tamanho/formato, o replay aceita apenas o valor já mascarado.
 function redactInteraction(item: RecordedStageInteraction): RecordedStageInteraction {
-  const safe = redactSecretsInPayload(item);
+  const safe = redactSecretsInPayload(item, { ...SCOPE, key: true, events: { "*": SCOPE } });
   const records = [
     ...safe.events.flatMap(e => e.type === "user_input.resolved" ? [e.record] : []),
     ...(safe.response.userInputs ?? []),
