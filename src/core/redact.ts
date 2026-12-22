@@ -18,11 +18,12 @@ function redactPrivateKeys(text: string): string {
 /** Mascara formatos reconhecíveis de credenciais antes de gravar histórico ou cassettes. */
 export function redactSecrets(text: string): string {
   return redactPrivateKeys(text)
-    .replace(/(\bhttps?:\/\/)([^\s/?#]+)/gi, (url, scheme: string, authority: string) => {
+    // Qualquer esquema. O ":" final fica de fora: em "a://u:s@h,b://u:s@h" ele abre a URL seguinte.
+    .replace(/(:\/\/)([^\s/?#]*[^\s/?#:])/g, (url, separator: string, authority: string) => {
       const at = authority.lastIndexOf("@");
       const colon = authority.indexOf(":");
       if (colon < 0 || colon >= at) return url;
-      return scheme + authority.slice(0, colon + 1) + MASK + authority.slice(at);
+      return separator + authority.slice(0, colon + 1) + MASK + authority.slice(at);
     })
     .replace(/(\b(?:Authorization[ \t]*:[ \t]*)?Bearer[ \t]+)([A-Za-z0-9._~+/-]+=*)/gi,
       (match, prefix: string, token: string) => {
