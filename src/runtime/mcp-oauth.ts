@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { windowsMcpStore } from "./windows-mcp-store.js";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import type { OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
@@ -28,7 +29,8 @@ async function vault(id: string, url: URL): Promise<Store> {
   const key = createHash("sha256")
     .update(JSON.stringify([id, url.href]))
     .digest("hex");
-  return new AsyncEntry("devx-mcp", key);
+  const entry = (suffix: string) => new AsyncEntry("devx-mcp", key + suffix);
+  return process.platform === "win32" ? windowsMcpStore(entry) : entry("");
 }
 
 function safeUrl(url: URL, loopback: boolean) {
@@ -124,7 +126,7 @@ export async function authorize(id: string, url: URL, options: Options = {}): Pr
         return response;
       },
     });
-    const client = new Client({ name: "devx", version: "1.2.0" });
+    const client = new Client({ name: "devx", version: "1.2.1" });
     try {
       await client.connect(transport, { signal, timeout: 15000 });
       return undefined;
@@ -202,7 +204,7 @@ export async function authorize(id: string, url: URL, options: Options = {}): Pr
     if (!token || (await probe(token))) throw new LoginError(`O MCP "${id}" não aceitou a autorização.`);
     signal.throwIfAborted();
     await store.setPassword(JSON.stringify(grant)).catch(() => {
-      throw vaultError();
+      throw new LoginError("O MCP aceitou o login, mas o devx não conseguiu salvar a credencial no cofre do sistema.");
     });
     return token;
   } catch (e) {

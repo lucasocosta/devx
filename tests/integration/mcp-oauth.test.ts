@@ -124,6 +124,7 @@ it("lista sem divulgar segredos e remove somente a credencial MCP selecionada", 
   const remove = vi.fn(async () => true);
   vi.doMock("@napi-rs/keyring", () => ({
     AsyncEntry: class {
+      getPassword = async () => null;
       deleteCredential = remove;
     },
   }));

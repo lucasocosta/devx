@@ -3,6 +3,11 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [1.2.1] - 2026-12-22
+
+- No Windows, o devx divide credenciais OAuth grandes entre entradas do cofre do sistema. Credenciais salvas pela v1.2.0 continuam legíveis.
+- O login MCP agora informa quando o servidor aceitou a autenticação, mas a gravação da credencial falhou.
+
 ## [1.2.0] - 2026-12-22
 
 - Os comandos `devx mcp list`, `devx mcp login <id>` e `devx mcp logout <id>` permitem listar servidores e gerenciar o login OAuth pelo navegador para MCP HTTP sem headers estáticos.
