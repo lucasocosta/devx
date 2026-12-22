@@ -315,49 +315,102 @@ async function moveDirectory(from: string, to: string): Promise<void> {
   }
 }
 
+// Um pai que é link ou arquivo não leva ao caminho dentro do repositório: o destino conta como ausente.
+async function inspectTarget(root: string, name: string) {
+  let current = root;
+  for (const part of name.split("/").slice(0, -1)) {
+    current = path.join(current, part);
+    if (!(await inspectPath(current))?.isDirectory()) return undefined;
+  }
+  return inspectPath(path.join(root, name));
+}
+
+// O patch só pode trocar uma pasta por um arquivo se excluir tudo o que há nela.
+async function isEmptiedByPatch(root: string, name: string, deleted: Set<string>): Promise<boolean> {
+  const entries = await readdir(path.join(root, name), { withFileTypes: true });
+  for (const entry of entries) {
+    const child = `${name}/${entry.name}`;
+    if (!(entry.isDirectory() ? await isEmptiedByPatch(root, child, deleted) : deleted.has(child))) return false;
+  }
+  return entries.length > 0;
+}
+
 // Falhas de escrita podem ocorrer mesmo após --check. Guarde apenas os destinos do patch.
 async function protectPatchTargets<T>(wt: SessionWorktreeState, operation: () => Promise<T>): Promise<T> {
-  const names = await runGit([...diffArgs, "--no-renames", "--name-only", "-z", wt.baseCommit, wt.headCommit, "--"], wt.worktreePath);
+  const root = wt.originalRoot;
+  const status = (await runGit([...diffArgs, "--no-renames", "--name-status", "-z", wt.baseCommit, wt.headCommit, "--"], wt.worktreePath)).stdout.split("\0");
+  const deleted = new Set<string>();
+  const names: string[] = [];
+  for (let i = 0; i + 1 < status.length; i += 2) {
+    names.push(status[i + 1]!);
+    if (status[i] === "D") deleted.add(status[i + 1]!);
+  }
+  names.sort(); // "a" vem antes de "a/b".
   const dir = await mkdtemp(path.join(os.tmpdir(), "devx-apply-"));
+  const undo: Array<() => Promise<void>> = [];
   const restore: Array<() => Promise<void>> = [];
+  const oldDirs = new Map<string, number>();
   const newDirs = new Set<string>();
   try {
-    for (const name of names.stdout.split("\0").filter(Boolean)) {
-      const file = path.resolve(wt.originalRoot, name);
-      if (!isPathStrictlyInside(wt.originalRoot, file) || name.includes("\ufffd") || name.split("/").some(part => part.toLowerCase() === ".git")) {
+    for (const name of names) {
+      const file = path.resolve(root, name);
+      if (!isPathStrictlyInside(root, file) || name.includes("\ufffd") || name.split("/").some(part => part.toLowerCase() === ".git")) {
         throw new Error("Caminho do patch inválido.");
       }
-      let parent = wt.originalRoot;
+      let parent = root;
+      let missing = false;
       for (const part of name.split("/").slice(0, -1)) {
         parent = path.join(parent, part);
-        const info = await inspectPath(parent);
-        if (!info) newDirs.add(parent);
-        else if (!info.isDirectory()) throw new Error("Diretório do patch redirecionado ou inválido.");
-      }
-      const info = await inspectPath(file);
-      const backup = path.join(dir, String(restore.length));
-      if (info?.isFile()) await copyFile(file, backup);
-      else if (info && !info.isSymbolicLink()) throw new Error("Destino do patch incompatível.");
-      const link = info?.isSymbolicLink() ? await readlink(file) : undefined;
-      restore.push(async () => {
-        const current = await inspectPath(file);
-        if (current && info && current.ino === info.ino && current.ctimeMs === info.ctimeMs) return;
-        if (current) await unlink(file);
-        if (info) {
-          await mkdir(path.dirname(file), { recursive: true });
-          if (link !== undefined) await symlink(link, file);
-          else {
-            await copyFile(backup, file);
-            await chmod(file, info.mode);
-          }
+        const info = missing ? undefined : await inspectPath(parent);
+        if (info?.isDirectory()) {
+          oldDirs.set(parent, info.mode);
+          continue;
         }
+        // O patch exclui o arquivo ou link e cria uma pasta no lugar.
+        if (info && !deleted.has(path.relative(root, parent).split(path.sep).join("/"))) {
+          throw new Error("Diretório do patch redirecionado ou inválido.");
+        }
+        missing = true;
+        newDirs.add(parent);
+      }
+      const info = missing ? undefined : await inspectPath(file);
+      if (info?.isDirectory()) {
+        if (deleted.has(name) || !await isEmptiedByPatch(root, name, deleted)) {
+          throw new Error(`Destino do patch incompatível: a pasta "${displayPath(name)}" tem conteúdo que a worktree não exclui, como arquivos ignorados pelo Git. Mova-o e tente novamente.`);
+        }
+        oldDirs.set(file, info.mode);
+      } else if (info && !info.isFile() && !info.isSymbolicLink()) {
+        throw new Error("Destino do patch incompatível.");
+      }
+      const original = info?.isDirectory() ? undefined : info;
+      const backup = path.join(dir, String(undo.length));
+      if (original?.isFile()) await copyFile(file, backup);
+      const link = original?.isSymbolicLink() ? await readlink(file) : undefined;
+      undo.push(async () => {
+        const current = await inspectTarget(root, name);
+        if (current && original && current.ino === original.ino && current.ctimeMs === original.ctimeMs) return;
+        if (current && !current.isDirectory()) await unlink(file);
+        if (original) restore.push(async () => {
+          if (link !== undefined) return symlink(link, file);
+          await copyFile(backup, file);
+          await chmod(file, original.mode);
+        });
       });
     }
     try {
       return await operation();
     } catch (error) {
-      for (const undo of restore.reverse()) await undo();
+      // Tire tudo o que o patch criou antes de restaurar: um arquivo pode estar no lugar de uma pasta, e vice-versa.
+      for (const remove of undo) await remove();
       for (const folder of [...newDirs].reverse()) await rmdir(folder).catch(() => {});
+      const missingDirs: string[] = [];
+      for (const folder of oldDirs.keys()) {
+        if (await inspectPath(folder)) continue;
+        await mkdir(folder, { mode: 0o700 });
+        missingDirs.push(folder);
+      }
+      for (const recreate of restore) await recreate();
+      for (const folder of missingDirs.reverse()) await chmod(folder, oldDirs.get(folder)!);
       throw error;
     }
   } finally {

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -449,6 +449,110 @@ describe("limpeza interrompida da worktree", () => {
       expect(wt.status).toBe(action === "apply" ? "applied" : "discarded");
       expect(await read(repo, "app.txt")).toBe(action === "apply" ? "alterado\n" : "base\n");
       expect(await read(saved, "desconhecido.txt")).toBe("conteúdo não salvo\n");
+    }
+  });
+});
+
+describe("pasta e arquivo de mesmo nome", () => {
+  const files = { "d/a.txt": "a\n", "d/sub/b.txt": "b\n", "d.txt": "vizinho\n", "f": "arquivo\n" };
+  /** Conteúdo, destino dos links e permissões de tudo o que há no repositório, fora o .git. */
+  async function tree(root: string, dir = ""): Promise<string[]> {
+    const lines: string[] = [];
+    for (const entry of (await readdir(path.join(root, dir), { withFileTypes: true })).sort((a, b) => a.name < b.name ? -1 : 1)) {
+      if (!dir && entry.name === ".git") continue;
+      const name = path.posix.join(dir, entry.name);
+      const mode = posix ? ((await lstat(path.join(root, name))).mode & 0o777).toString(8) : "";
+      if (entry.isDirectory()) lines.push(`${name}/ ${mode}`, ...await tree(root, name));
+      else if (entry.isSymbolicLink()) lines.push(`${name} -> ${await readlink(path.join(root, name))}`);
+      else lines.push(`${name} ${mode} ${await read(root, name)}`);
+    }
+    return lines;
+  }
+  const replace = async (dir: string, name: string, content: Record<string, string> | string) => {
+    await rm(path.join(dir, name), { recursive: true });
+    if (typeof content === "string") await writeFile(path.join(dir, name), content);
+    else await write(path.join(dir, name), content);
+  };
+  const swaps: Array<[string, (dir: string) => Promise<unknown>]> = [
+    ["pasta por arquivo", dir => replace(dir, "d", "novo\n")],
+    ["arquivo por pasta", dir => replace(dir, "f", { "x/y.txt": "y\n", "z.txt": "z\n" })],
+    ["os dois ao mesmo tempo", async dir => {
+      await replace(dir, "d", "novo\n");
+      await replace(dir, "f", { "a.txt": "a\n" });
+      await write(dir, { "app.txt": "alterado\n", "outra/c.txt": "c\n" });
+    }],
+    ...(posix ? [
+      ["pasta por link", async (dir: string) => { await rm(path.join(dir, "d"), { recursive: true }); await symlink("fora", path.join(dir, "d")); }],
+      ["link por pasta", (dir: string) => replace(dir, "link", { "a.txt": "do patch\n" })],
+    ] satisfies typeof swaps : []),
+  ];
+  async function prepare() {
+    const outside = await makeTempDir("devx-layout-fora-");
+    await write(outside, { "a.txt": "de fora\n" });
+    const setupResult = await setup(files, async repo => {
+      await writeFile(path.join(repo, ".gitignore"), "*.log\n");
+      if (posix) {
+        await symlink(outside, path.join(repo, "link"));
+        await chmod(path.join(repo, "d", "sub"), 0o750);
+        await chmod(path.join(repo, "d", "a.txt"), 0o600);
+      }
+      await commitAll(repo);
+    });
+    return { ...setupResult, outside };
+  }
+
+  it.each(swaps)("aplica a troca de %s", async (_name, change) => {
+    const { repo, sandbox, ctx, dir, outside } = await prepare();
+    await change(dir);
+    const strip = (lines: string[]) => lines.map(line => line.replace(/ \d{3}(?= |$)/, ""));
+    const expected = strip((await tree(dir)).filter(line => !line.startsWith(".git ")));
+    expect(await sandbox.applyToOriginal(ctx)).toEqual({ applied: true });
+    expect(strip(await tree(repo))).toEqual(expected);
+    expect(await read(outside, "a.txt")).toBe("de fora\n");
+  });
+
+  it.each(swaps)("devolve o original se a limpeza falhar depois da troca de %s", async (_name, change) => {
+    const { repo, sandbox, ctx, dir, wt, outside } = await prepare();
+    const before = await tree(repo);
+    await change(dir);
+    await checkpoint(sandbox, ctx);
+    const lock = path.join(repo, ".git", "refs", "heads", wt.branch + ".lock");
+    await writeFile(lock, "");
+    expect(await sandbox.applyToOriginal(ctx)).toMatchObject({ applied: false, reason: expect.stringContaining("bloqueada") });
+    expect(await tree(repo)).toEqual(before);
+    expect(await read(outside, "a.txt")).toBe("de fora\n");
+    await rm(lock);
+    expect(await sandbox.applyToOriginal(ctx)).toEqual({ applied: true });
+  });
+
+  it.each(swaps)("devolve o original se o Git falhar no meio da troca de %s", async (_name, change) => {
+    const { repo, sandbox, ctx, dir, outside } = await prepare();
+    // O filtro só falha ao gravar o último arquivo do patch no original.
+    await git(["config", "filter.quebra.clean", "cat"], repo);
+    await git(["config", "filter.quebra.smudge", "false"], repo);
+    await git(["config", "filter.quebra.required", "true"], repo);
+    await mkdir(path.join(repo, ".git", "info"), { recursive: true });
+    await writeFile(path.join(repo, ".git", "info", "attributes"), "zz.txt filter=quebra\n");
+    const before = await tree(repo);
+    await change(dir);
+    await write(dir, { "zz.txt": "z\n" });
+    expect(await sandbox.applyToOriginal(ctx)).toMatchObject({ applied: false, reason: expect.stringContaining("não conseguiu gravar") });
+    expect(await tree(repo)).toEqual(before);
+    expect(await read(outside, "a.txt")).toBe("de fora\n");
+    expect(await sandbox.validateExisting(ctx)).toMatchObject({ ok: true });
+  });
+
+  it("recusa trocar uma pasta que tem conteúdo ignorado e não altera nada", async () => {
+    for (const extra of ["d/local.log", "d/sub/local.log", "d/vazia/", "d/interno/.git/HEAD.log"]) {
+      const { repo, sandbox, ctx, dir } = await prepare();
+      if (extra.endsWith("/")) await mkdir(path.join(repo, extra));
+      else await write(repo, { [extra]: "só existe aqui\n" });
+      const before = await tree(repo);
+      await replace(dir, "d", "novo\n");
+      const result = await sandbox.applyToOriginal(ctx);
+      expect(result, extra).toMatchObject({ applied: false, reason: expect.stringMatching(/pasta "d" tem conteúdo que a worktree não exclui/) });
+      expect(await tree(repo)).toEqual(before);
+      expect(await sandbox.validateExisting(ctx)).toMatchObject({ ok: true });
     }
   });
 });
