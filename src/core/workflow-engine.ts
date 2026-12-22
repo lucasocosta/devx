@@ -34,6 +34,7 @@ import {
 import {
   aggregateForEachOutputs,
   computeForEachFingerprint,
+  forEachCheckpointKey,
   formatCompletedItemsSummary,
   hashItemExports,
   parseAndOrderForEachItems,
@@ -637,12 +638,15 @@ export class WorkflowEngine {
     // A group is private to this execution; history resumes rebuild it from artifacts.
     const initialReusableSessions = Object.fromEntries(Object.entries(options.initialReusableSessions ?? {})
       .filter(([key]) => !key.startsWith("session-group:")));
+    // Sessões antigas guardam a tentativa do pai na chave; a mais recente prevalece.
+    const initialForEachCheckpoints = Object.fromEntries(Object.entries(options.initialForEachCheckpoints ?? {})
+      .map(([key, checkpoint]) => [forEachCheckpointKey(key), checkpoint]));
     const state: WorkflowRunState = {
       runId,
       ...(options.initialUserInputs?.length ? { userInputs: [...options.initialUserInputs] } : {}),
       ...(attachmentMetadata ? { attachments: attachmentMetadata } : {}),
-      ...(options.initialForEachCheckpoints && Object.keys(options.initialForEachCheckpoints).length > 0
-        ? { forEachCheckpoints: structuredClone(options.initialForEachCheckpoints) }
+      ...(Object.keys(initialForEachCheckpoints).length > 0
+        ? { forEachCheckpoints: structuredClone(initialForEachCheckpoints) }
         : {}),
       ...(Object.keys(initialReusableSessions).length > 0
         ? { reusableSessions: structuredClone(initialReusableSessions) }
@@ -865,7 +869,7 @@ export class WorkflowEngine {
             }),
       seenUsageIds: new Set(initialUsageKeys),
       forEachCheckpoints: new Map(
-        Object.entries(options.initialForEachCheckpoints ?? {}).map(([k, v]) => [k, structuredClone(v)]),
+        Object.entries(initialForEachCheckpoints).map(([k, v]) => [k, structuredClone(v)]),
       ),
       reusableSessions: new Map(
         Object.entries(initialReusableSessions).map(([k, v]) => [k, structuredClone(v)]),
@@ -1414,13 +1418,17 @@ export class WorkflowEngine {
           stageId: old.stageId, stageKey: key, checkpoint: { ...old, completedItems: [] },
         });
       };
-      const invalidateFrom = (target: number) => {
-        for (const candidate of workflow.stages.slice(target)) {
-          const prefix = frame.callPathPrefix ? `${frame.callPathPrefix}/${candidate.id}` : candidate.id;
-          for (const key of shared.forEachCheckpoints.keys()) {
-            if (key === prefix || key.startsWith(prefix + "#")) clearCheckpoint(key);
-          }
+      const batchKey = (stageId: string) =>
+        forEachCheckpointKey(frame.callPathPrefix ? `${frame.callPathPrefix}/${stageId}` : stageId);
+      // Inclui os lotes aninhados nos sub-workflows chamados pela etapa.
+      const clearStageCheckpoints = (stageId: string) => {
+        const own = batchKey(stageId);
+        for (const key of [...shared.forEachCheckpoints.keys()]) {
+          if (key === own || key.startsWith(own + "/")) clearCheckpoint(key);
         }
+      };
+      const invalidateFrom = (target: number) => {
+        for (const candidate of workflow.stages.slice(target)) clearStageCheckpoints(candidate.id);
       };
       const stageAgentLabel =
         stage.kind === "script"
@@ -2344,7 +2352,8 @@ export class WorkflowEngine {
                   Object.entries(baseChildArtifacts).map(([key, content]) => [key, persistedText(content)]),
                 ),
               });
-              const existingCheckpoint = shared.forEachCheckpoints.get(checkpointKey);
+              const forEachKey = batchKey(stage.id);
+              const existingCheckpoint = shared.forEachCheckpoints.get(forEachKey);
               const reusableCompleted =
                 existingCheckpoint && existingCheckpoint.fingerprint === fingerprint
                   ? existingCheckpoint.completedItems
@@ -2364,7 +2373,7 @@ export class WorkflowEngine {
                 completedById.set(item.id, entry);
               }
               if (existingCheckpoint && completedById.size !== existingCheckpoint.completedItems.length) {
-                clearCheckpoint(checkpointKey);
+                clearCheckpoint(forEachKey);
               }
 
               const parentKey = stageCallPath ?? `${stage.id}#${attempt}`;
@@ -2503,15 +2512,15 @@ export class WorkflowEngine {
                       .filter((it) => completedById.has(it.id))
                       .map((it) => completedById.get(it.id)!),
                   };
-                  shared.forEachCheckpoints.set(checkpointKey, updatedCheckpoint);
+                  shared.forEachCheckpoints.set(forEachKey, updatedCheckpoint);
                   rootState.forEachCheckpoints ??= {};
-                  rootState.forEachCheckpoints[checkpointKey] = structuredClone(updatedCheckpoint);
+                  rootState.forEachCheckpoints[forEachKey] = structuredClone(updatedCheckpoint);
                   this.emit({
                     type: "for_each.checkpoint",
                     timestamp: new Date().toISOString(),
                     ...stageScope,
                     stageId: stage.id,
-                    stageKey: checkpointKey,
+                    stageKey: forEachKey,
                     checkpoint: structuredClone(updatedCheckpoint),
                   });
                   await this.activeRecorder?.flush(true);
@@ -4543,7 +4552,7 @@ export class WorkflowEngine {
                 effectiveError = stageResult.error =
                   `A etapa "${stage.id}" possui aprovação obrigatória (gate_allow_skip = false) e não pode ser pulada.`;
               } else {
-                if (stage.for_each) clearCheckpoint(checkpointKey);
+                if (stage.kind === "workflow") clearStageCheckpoints(stage.id);
                 await discardDrafts();
                 await commitStageCheckpoint();
                 stageStatuses[stage.id] = "skipped";
@@ -4806,7 +4815,7 @@ export class WorkflowEngine {
           );
         }
 
-        if (stage.for_each) clearCheckpoint(checkpointKey);
+        if (stage.kind === "workflow") clearStageCheckpoints(stage.id);
 
         lastStageOutput = runtimeResponse.output;
 

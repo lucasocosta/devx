@@ -41,6 +41,14 @@ export function hashItemExports(exports: Record<string, string>): string {
 }
 
 /**
+ * Chave do checkpoint de um lote, sem as tentativas das etapas chamadoras, que
+ * recomeçam em 1 na retomada (`entrega#2/fluxo/lote` → `entrega/fluxo/lote`).
+ */
+export function forEachCheckpointKey(callPath: string): string {
+  return callPath.replace(/#\d+(?=\/|$)/g, "");
+}
+
+/**
  * Extrai JSON estrito de um artefato: aceita JSON puro OU um único bloco
  * cercado ```json ... ``` (sem ambiguidade). Rejeita múltiplos blocos ou texto livre.
  */

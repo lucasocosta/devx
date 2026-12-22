@@ -111,6 +111,72 @@ async function setup(flows: Record<string, string>, fazer?: (id: string, n: numb
 const progresso = (state: WorkflowRunState) =>
   state.stageResults.filter(r => r.stageId === "lote").map(r => r.forEachProgress?.reused);
 
+it("reaproveita um lote aninhado na nova tentativa do pai e na retomada", async () => {
+  const quebra = new Set(["item-1:1", "item-4:1"]);
+  const t = await setup({
+    item: ITEM,
+    meio: fluxo("meio", lote(1)),
+    principal: fluxo("principal", pai("entrega", 2), `meio = "../pkg-meio"`),
+  }, (id, n) => quebra.has(`${id}:${n}`) ? undefined : `Feito ${id}`);
+  const state = await t.run('["a","b","c","d"]');
+  expect(state.status).toBe("failed");
+  expect(t.executados).toEqual(["item-1", "item-1", "item-2", "item-3", "item-4"]);
+  expect(Object.keys(state.forEachCheckpoints!)).toEqual(["entrega/meio/lote"]);
+
+  t.limpar();
+  const retomado = await t.resume(state);
+  expect(retomado.status).toBe("completed");
+  expect(t.executados).toEqual(["item-4"]);
+  expect(retomado.artifacts.rel).toContain("Feito item-1");
+  expect((await t.sessionStore.get(retomado.runId))?.forEachCheckpoints).toBeUndefined();
+
+  // Na mesma execução, o retry do pai continua do item que falhou.
+  const r = await setup({
+    item: ITEM,
+    meio: fluxo("meio", lote(1)),
+    principal: fluxo("principal", pai("entrega", 2), `meio = "../pkg-meio"`),
+  }, (id, n) => id === "item-3" && n === 1 ? undefined : `Feito ${id}`);
+  expect((await r.run()).status).toBe("completed");
+  expect(r.executados).toEqual(["item-1", "item-2", "item-3", "item-3"]);
+});
+
+it("não mistura o progresso de pais diferentes que chamam o mesmo lote", async () => {
+  // "um" para no item-3 e salta para "dois", que chama o mesmo lote com as mesmas entradas.
+  const t = await setup({
+    item: ITEM,
+    meio: fluxo("meio", lote(1)),
+    principal: fluxo("principal", pai("um", 2).replace("max_attempts = 2", 'max_attempts = 2\non_fail = "dois"') +
+      pai("dois", 1, `path = "{{artifacts_dir}}/dois.md"\n`), `meio = "../pkg-meio"`),
+  }, (id, n) => id === "item-3" ? undefined : `Feito ${id} ${n}`);
+  const state = await t.run();
+  expect(state.status).toBe("failed");
+  expect(t.executados).toEqual(["item-1", "item-2", "item-3", "item-1", "item-2", "item-3"]);
+  const saida = (chave: string) => state.forEachCheckpoints![chave]!.completedItems.map(item => item.exports.res);
+  expect(saida("um/meio/lote")).toEqual(["Feito item-1 1", "Feito item-2 1"]);
+  expect(saida("dois/meio/lote")).toEqual(["Feito item-1 2", "Feito item-2 2"]);
+});
+
+it("aceita chaves de checkpoint gravadas por versões anteriores", async () => {
+  const t = await setup({
+    item: ITEM,
+    meio: fluxo("meio", lote(1)),
+    principal: fluxo("principal", pai("entrega", 1), `meio = "../pkg-meio"`),
+  }, (id, n) => id === "item-3" && n === 1 ? undefined : `Feito ${id}`);
+  const state = await t.run();
+  const record = (await t.sessionStore.get(state.runId))!;
+  const checkpoint = record.forEachCheckpoints!["entrega/meio/lote"]!;
+  record.forEachCheckpoints = {
+    "entrega#1/meio/lote": { ...checkpoint, completedItems: checkpoint.completedItems.slice(0, 1) },
+    "entrega#2/meio/lote": checkpoint,
+  };
+  await t.sessionStore.save(record);
+  t.limpar();
+  const retomado = await t.resume(state);
+  expect(retomado.status).toBe("completed");
+  expect(t.executados).toEqual(["item-3"]);
+  expect((await t.sessionStore.get(retomado.runId))?.forEachCheckpoints).toBeUndefined();
+});
+
 it("reaproveita itens concluídos com saída vazia quando a etapa não declara outputs", async () => {
   const efeitos: string[] = [];
   let falha = true;

@@ -828,7 +828,7 @@ export async function buildResumePlan(
   const eligibleForEach: Record<string, ForEachStageCheckpoint> = {};
   if (session.forEachCheckpoints) {
     for (const [stageId, checkpoint] of Object.entries(session.forEachCheckpoints)) {
-      if (stageId.split("#")[0] === fromStage && checkpoint.completedItems.length > 0) {
+      if (stageId.split(/[#/]/)[0] === fromStage && checkpoint.completedItems.length > 0) {
         eligibleForEach[stageId] = structuredClone(checkpoint);
       }
     }
