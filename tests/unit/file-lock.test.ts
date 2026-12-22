@@ -124,6 +124,54 @@ describe.skipIf(!existsSync("/proc/self/stat"))("no Linux", () => {
   });
 });
 
+describe("com outra visão do sistema", () => {
+  /** Carrega a trava como se /proc respondesse de outra forma. */
+  const loadWith = async (readlink: (file: string) => string, readFile?: (file: string) => string) => {
+    vi.resetModules();
+    vi.doMock("node:fs", async (original) => {
+      const fs = await original<typeof import("node:fs")>();
+      return { ...fs, readlinkSync: readlink, readFileSync: readFile ?? fs.readFileSync };
+    });
+    return import("../../src/core/file-lock.js");
+  };
+  const missing = () => { throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); };
+  afterEach(() => {
+    vi.doUnmock("node:fs");
+    vi.resetModules();
+  });
+
+  it("fora do Linux, a trava também diz onde o PID vale", async () => {
+    // Sem isso, o WSL procuraria entre os seus processos o PID de um devx do Windows com o mesmo nome de máquina.
+    const { withFileLock: elsewhere } = await loadWith(missing, missing);
+    let own: { ns?: string } = {};
+    await elsewhere(lock, "teste", async () => { own = JSON.parse(await readFile(lock, "utf8")); });
+    expect(own.ns).toBe(process.platform);
+  });
+
+  it.skipIf(!existsSync("/proc/self/stat"))("ignora um /proc em que o mesmo PID é de outro processo", async () => {
+    const parent = spawn("sh", ["-c", "sleep 0.2 & echo $!; exec sleep 30"], { stdio: ["ignore", "pipe", "ignore"] });
+    try {
+      const pid = Number(await new Promise<string>((done) => parent.stdout.once("data", (data) => done(String(data)))));
+      await vi.waitFor(async () => expect(await readFile(`/proc/${pid}/stat`, "utf8")).toContain(") Z "));
+      const { withFileLock: inside } = await loadWith((file) => file === "/proc/self" ? "1" : "pid:[2]");
+      let own: { start?: string } = {};
+      await inside(lock, "teste", async () => { own = JSON.parse(await readFile(lock, "utf8")); });
+      expect(own.start).toBeUndefined();
+
+      const held = JSON.stringify({ ...own, pid });
+      await writeFile(lock, held);
+      let entered = false;
+      const operation = inside(lock, "teste", async () => { entered = true; });
+      await new Promise((done) => setTimeout(done, 200));
+      expect(entered).toBe(false);
+      await rm(lock);
+      await operation;
+    } finally {
+      parent.kill("SIGKILL");
+    }
+  });
+});
+
 it("não remove a trava que outro processo assumiu depois da primeira leitura", async () => {
   await writeFile(lock, dead());
   const live = JSON.stringify({ pid: process.pid, host: os.hostname(), token: "novo" });

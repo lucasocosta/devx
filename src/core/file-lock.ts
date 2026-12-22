@@ -11,13 +11,26 @@ const LOCK_RENEW_MS = 15_000;
 
 interface LockOwner { pid?: number; host?: string; ns?: string; start?: string }
 
-/** Contêineres podem ter o mesmo nome de máquina, mas cada um numera os próprios processos. */
-const PID_NAMESPACE = (() => {
-  try { return readlinkSync("/proc/self/ns/pid"); } catch { return undefined; }
+/**
+ * Onde os PIDs deste processo valem. Contêineres, máquinas virtuais e o WSL podem ter o mesmo nome de
+ * máquina, mas cada um numera os próprios processos. Sempre gravado: sem ele, a trava é do devx 1.1.0.
+ */
+const PID_SPACE = (() => {
+  try {
+    return `${readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()}/${readlinkSync("/proc/self/ns/pid")}`;
+  } catch {
+    return process.platform;
+  }
+})();
+
+/** Um contêiner pode enxergar o /proc de fora, em que o mesmo número é de outro processo. */
+const PROC_MATCHES = (() => {
+  try { return readlinkSync("/proc/self") === String(process.pid); } catch { return false; }
 })();
 
 /** Estado e instante de início do processo, só no Linux. */
 function processStat(pid: number): { state?: string; start?: string } {
+  if (!PROC_MATCHES) return {};
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
     const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
@@ -81,7 +94,7 @@ function isAbandoned({ data, mtimeMs }: LockSnapshot): boolean {
   let owner: LockOwner | undefined;
   try { owner = JSON.parse(data); } catch { /* o dono pode estar no meio da escrita */ }
   const known = Number.isSafeInteger(owner?.pid) && owner!.pid! > 0 &&
-    (owner!.host ?? os.hostname()) === os.hostname() && (owner!.ns ?? PID_NAMESPACE) === PID_NAMESPACE;
+    (owner!.host ?? os.hostname()) === os.hostname() && (owner!.ns ?? PID_SPACE) === PID_SPACE;
   // Sem um PID que possa ser consultado daqui, só o tempo indica o abandono.
   return known ? !isLiveOwner(owner!) : Date.now() - mtimeMs > LOCK_STALE_MS;
 }
@@ -113,7 +126,7 @@ export async function withFileLock<T>(lockPath: string, label: string, operation
   await mkdir(path.dirname(lockPath), { recursive: true, mode: 0o700 });
   const deadline = Date.now() + LOCK_WAIT_MS;
   const owner = JSON.stringify({
-    pid: process.pid, host: os.hostname(), ns: PID_NAMESPACE, start: processStat(process.pid).start,
+    pid: process.pid, host: os.hostname(), ns: PID_SPACE, start: processStat(process.pid).start,
     token: randomUUID(), createdAt: Date.now(),
   });
   while (true) {
