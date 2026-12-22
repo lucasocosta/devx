@@ -14,6 +14,8 @@ As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang
 ### Adicionado
 
 - `devx history migrate [cassette.json...] [--dry-run] [--json]` converte sessões ou cassettes. O `devx doctor` informa conversões pendentes.
+- `devx worktree apply <runId> --include-nested` aplica como comuns os arquivos de repositórios Git criados dentro da worktree e guarda cada `.git` fora do projeto.
+- `secret_env`, em `[permissions]`, declara variáveis cujo valor é sempre tratado como segredo. Versões até a 1.2.0 recusam uma configuração com esta chave.
 
 ### Mudanças de comportamento
 
@@ -21,6 +23,8 @@ As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang
 - `--worktree` não aplica alterações quando há repositório Git aninhado ou submódulo alterado. A mensagem indica os caminhos e o que fazer.
 - `devx history delete` recusa, e `prune` preserva, sessões com worktree ou alterações recuperáveis. `prune --json` inclui `keptWorktrees`.
 - Em `--headless`, a execução interrompida termina com código 130 (Ctrl+C), 143 (SIGTERM) ou 141 (saída fechada pelo leitor), e o comando de retomada sai em stderr.
+- Na TUI, Ctrl+C durante a execução termina com código 130 em `devx run`, `devx resume` e `devx`. Antes, era 1.
+- `--mock` recusa um workflow cujo script de etapa ou hook não existe, em vez de concluir com sucesso.
 - Formulários na TUI exigem resposta explícita em escolhas obrigatórias e omitem campos opcionais sem resposta.
 - Ramos de `parallel` usam `default_model` do workflow antes de `[agent_models]`, como as etapas `agent`.
 - A seleção automática de workflow compara palavras inteiras.
@@ -38,6 +42,8 @@ As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang
 - Uma nova versão de artefato que não foi aprovada não substitui o arquivo aprovado. O rascunho fica em `.calls/`.
 - `--record` grava o cassette mesmo quando o encerramento do SDK falha, e essa falha vira aviso em vez de reprovar a execução.
 - A trava de um processo encerrado é recuperada na hora, não é tomada de outro contêiner, máquina virtual ou WSL com o mesmo nome, e o histórico da execução seguinte deixa de se perder.
+- Quem espera a trava do histórico é atendido por ordem de chegada, e um processo que grava sem pausa não impede mais os outros.
+- Um processo que ficou suspenso e perdeu a trava para, em vez de sobrescrever o histórico, o store de workflows ou a worktree do novo dono.
 
 #### Aprovações e segurança
 
@@ -47,6 +53,9 @@ As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang
 - Texto em digitação na TUI não responde a aprovações, permissões, perguntas ou senhas que abrem no meio da frase.
 - O pedido de permissão mostra os trechos que o shell pode executar, os argumentos de ferramentas e MCP e a origem de URLs redirecionadas.
 - `STATUS` e `VERDICT` são reconhecidos depois de código inline com três crases e de blocos dentro de listas. Antes, um teste reprovado podia passar.
+- Uma cerca de código esquecida aberta dentro de um item de lista não esconde mais o `STATUS` ou o `VERDICT` que vem depois. Se a formatação admitir vereditos diferentes, nenhum é aceito.
+- Comandos com tabulações aparecem inteiros nos pedidos de permissão e de senha.
+- O pedido de permissão mostra arquivos cujo nome tem forma de token e o conteúdo de campos com nome de segredo quando outro argumento lê o ambiente inteiro.
 - Senhas em URLs de qualquer esquema são ocultadas no histórico e nos cassettes.
 - Variáveis com `SEGREDO` ou `CREDENCIAL` no nome têm o valor filtrado por inteiro.
 - Comandos muito longos não travam mais o devx ao pedir permissão.
@@ -57,6 +66,8 @@ As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang
 - Um lote `for_each` reprovado por hook ou contrato é refeito com o parecer. A retomada reaproveita os itens concluídos em sub-workflows, com saída vazia, com texto ocultado e em projetos abertos por link simbólico.
 - `for_each` aceita blocos `json` cujas strings contêm três crases.
 - Pareceres de rejeição e orientações do desenvolvedor chegam ao agente mesmo após falhas, limites e retomadas.
+- Um parecer interno de sub-workflow é gravado na sessão assim que surge e sobrevive a uma queda antes do fim da etapa pai. Ele vai só para a etapa e o item que devem atendê-lo.
+- Uma queda no início da execução não deixa mais a sessão sem os artefatos recebidos nem o ponto de retomada.
 - O orçamento da retomada soma toda a cadeia de sessões, e a TUI o compara com o consumo da execução atual.
 - Editar no gate um relatório `mode = "file"` não faz a etapa perder o veredito.
 
@@ -78,6 +89,10 @@ As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang
 - Um registro de sessão ilegível não invalida o índice e pode ser removido com `devx history delete <id>`.
 - Expressões como "Bearer token" não são alteradas na tarefa salva.
 - Fechar o terminal encerra a execução e o script da etapa e grava a sessão, com código 129. Sob `nohup`, a execução continua.
+- Vários Ctrl+C lidos de uma só vez, comuns com a máquina ocupada, não são mais ignorados pela TUI.
+- Ctrl+C na confirmação de `devx worktree discard` cancela com código 130.
+- `devx worktree apply` e `discard` em uma sessão antiga indicam qual sessão já encerrou a worktree.
+- Acentos decompostos e tabulações não deslocam mais as bordas da TUI.
 - Arquivos temporários de gravações interrompidas do histórico são removidos na próxima gravação.
 
 #### Login MCP (v1.2.0)
@@ -86,6 +101,10 @@ As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang
 - Cancelar funciona mesmo quando o cofre de credenciais do sistema não responde, e a sessão é salva.
 - Uma mensagem em digitação na TUI não abre o navegador. Pedidos de login entram na mesma fila dos demais.
 - Esc mostra a execução como abortada, em vez de deixar a TUI em "EXECUTANDO". Ctrl+C encerra a TUI.
+- Um novo login depois de perder a renovação funciona também em servidores que exigem o endereço de retorno exato.
+- Execuções simultâneas renovam a mesma credencial uma de cada vez, sem invalidar uma à outra. Um cancelamento durante a renovação espera até 2 segundos para gravá-la.
+- Um cofre ou D-Bus que não responde não bloqueia mais o devx: o acesso roda em um processo auxiliar, com limite de tempo.
+- Outros pedidos aparecem e podem ser respondidos enquanto a TUI espera o navegador.
 
 ### Dependências
 

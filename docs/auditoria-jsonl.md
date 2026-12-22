@@ -190,24 +190,38 @@ A revisão encontrou problemas nas próprias correções, como uma trava que pod
 - Fechar o terminal deixava o script da etapa em execução.
 - A partir da segunda retomada, uma etapa com gate podia ser pulada com uma versão antiga da saída.
 - No login MCP da v1.2.0, a credencial podia aparecer em pedidos, sessões e cassettes se o agente a repetisse, e um cofre sem resposta impedia o cancelamento.
+- Se o terminal sumisse logo antes de a TUI fechar, o devx caía sem gravar a sessão nem encerrar o script.
+- O fim de um comando com tabulações podia ficar cortado no pedido de permissão.
+- No login MCP, um novo login podia ser recusado pela porta de retorno, duas execuções podiam invalidar a credencial uma da outra, e a espera do navegador escondia outros pedidos.
 - `vitest` 5 elimina os 3 avisos do `npm audit`, todos em dependências de desenvolvimento.
 
 ### Limites conhecidos
 
-- **Trava do histórico sem ordem de chegada.** Um processo que grava sem pausa pode impedir outro de obter a trava em 5 s. Ocorre também na v1.1.0.
-- **Trava entre máquinas ou contêineres.** O abandono é decidido pelo tempo. Se o dono ficar suspenso por mais de 60 s, outro contêiner pode assumir a trava.
-- **Repositório interno na worktree.** O conteúdo nunca é aplicado automaticamente; é preciso remover a pasta `.git` interna ou mover o repositório.
-- **Segredos com aparência comum.** Uma senha formada por palavras, em variável cujo nome não indique segredo, não é ocultada. A documentação orienta a usar nomes que indiquem segredo.
-- **Simulação não valida o pacote.** Um workflow cujo script não existe conclui com `--mock` e saída 0. `validate` e `doctor` apontam o problema.
-- **Testes da TUI sob carga.** Alguns esperam até 3 s e podem falhar com a CPU saturada, como na v1.1.0. Isolados, passam.
-- **Caminho com aparência de credencial.** No pedido de permissão, um trecho de caminho como `/tmp/ghp_...` aparece como `[oculto]`. O pedido continua exigindo decisão.
-- **Variável de ambiente em argumentos de MCP.** Um campo com nome de segredo continua `[oculto]` mesmo quando outro argumento lê o ambiente inteiro. O comando que o usa fica visível e exige decisão.
-- **Queda durante um sub-workflow.** Um parecer interno ainda não atendido se perde se o processo cair antes do fim da etapa pai.
-- **Código de saída na TUI.** Ctrl+C durante um script encerra com código 1, e não 130, como na v1.1.0. A sessão é gravada como abortada.
+Os limites da primeira versão deste relatório e os quatro defeitos do login MCP da v1.2.0 foram corrigidos ou reduzidos. O que resta:
 
-Defeitos da v1.2.0 no login MCP, encontrados ao incorporá-la e ainda abertos:
+**Travas**
 
-- **Novo login depois de perder a renovação.** O registro de cliente é reutilizado com outra porta de retorno. Um servidor que exija o endereço exato pode recusar. Contorno: `devx mcp logout <id>` antes do novo login.
-- **Renovação simultânea.** Dois processos que renovam a mesma credencial ao mesmo tempo podem fazer um deles falhar. A sessão pode ser retomada.
-- **D-Bus sem resposta.** No Linux, um serviço que aceita a conexão e não responde bloqueia o processo inteiro.
-- **Espera do navegador na TUI.** Ela esconde outro pedido aberto até o login terminar. O runtime atual não gera essa situação.
+- **Suspensão longa entre contêineres.** Um dono suspenso por mais de 60 s confere a trava antes de cada gravação e para se a perdeu. Resta a janela entre essa consulta e uma remoção, um comando do Git ou a troca de pasta da worktree. O agente também continua editando a worktree depois da perda.
+- **Versões até a 1.2.0 usadas ao mesmo tempo.** Elas não conhecem a fila da trava nem a trava da credencial MCP. A v1.1.0 pode esgotar os 5 s de espera enquanto a versão nova converte um histórico grande, como já ocorria.
+
+**Segredos e permissões**
+
+- **Senha formada por palavras.** Não há como reconhecê-la com certeza. Use um nome de variável que indique segredo ou declare a variável em `secret_env`.
+- **Conteúdo de arquivos e textos digitados.** O valor de um segredo não é filtrado em artefatos `mode = "file"`, no diff nem no que a pessoa digita. A aprovação precisa mostrar o arquivo real.
+- **Leitura do ambiente.** O pedido de permissão a reconhece pelo texto do comando. Um script externo ou um comando ofuscado não é reconhecido, mas continua visível e exige decisão.
+
+**Login MCP**
+
+- Se o processo for morto entre a resposta do servidor e a gravação no cofre, ou se um cancelamento passar de 2 s nesse ponto, a credencial renovada se perde e é preciso novo login.
+- Cada novo login pelo navegador registra outro cliente no servidor de autorização. O devx não apaga os anteriores.
+- Com o cofre sem resposta e sem cancelamento, a primeira consulta espera até 60 s, tempo reservado para desbloqueá-lo.
+
+**Worktree e retomada**
+
+- `--include-nested` não aceita repositórios dentro de outros, `.git` que seja arquivo ou link nem submódulos alterados. Eles continuam manuais.
+- Uma queda antes de o parecer chegar ao disco ainda o perde. Sessões de versões anteriores não têm esse registro.
+
+**Interface**
+
+- Emojis compostos, bandeiras e escritas com marcas sem forma única ainda deslocam a borda da TUI, por limite do Ink.
+- Um Ctrl+C lido no mesmo bloco que outras teclas chega como texto. Basta repeti-lo.
