@@ -341,6 +341,18 @@ describe("Pacote 2: CopilotSdkRuntime (readOnlyStrict, shell auth e sandbox)", (
     });
     expect(result).toMatchObject({ resultType: "failure" });
     expect(execute).not.toHaveBeenCalled();
+
+    const requests: PermissionRequest[] = [];
+    const visible = buildCopilotSessionOptions(makeStageRequest({
+      customTools: [{ id: "local_tool", command: ["echo"], description: "test", args: [], env: [],
+        parameters: { alvo: { type: "string", required: true } }, read_only: true, timeout_ms: 5000 }],
+      scriptExecutor: { name: "test", execute },
+      permissionHandler: request => { requests.push(request); return { kind: "approved" }; },
+    }));
+    await visible.tools!.definitions![0]!.handler({ alvo: "producao" }, {
+      sessionId: "s", toolCallId: "2", toolName: "local_tool", arguments: { alvo: "producao" },
+    });
+    expect(requests).toMatchObject([{ kind: "custom-tool", toolName: "local_tool", args: { alvo: "producao" } }]);
   });
 
   it("repassa onShellAuthenticationRequest, pausa relógio ativo e cancela em abort", async () => {

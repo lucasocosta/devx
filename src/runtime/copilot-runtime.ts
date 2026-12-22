@@ -8,6 +8,7 @@ import {
   type CreateSessionOptions,
   type CustomAgentConfig,
   type ElicitationHandler as SdkElicitationHandler,
+  type JsonValue,
   type MCPServerConfig,
   type PermissionHandler,
   type ResumeSessionOptions,
@@ -236,7 +237,7 @@ export interface CopilotScriptToolContext {
   agentId: string;
   exposure: ToolExposure;
   scriptExecutor: ScriptExecutor;
-  authorize?: (invocation: ToolInvocation) => Promise<boolean>;
+  authorize?: (invocation: ToolInvocation, args: unknown) => Promise<boolean>;
   signal?: AbortSignal;
 }
 
@@ -268,7 +269,7 @@ export function createCopilotScriptTool(
       }
 
       const signal = combineAbortSignals(ctx.signal, invocation?.signal);
-      if (!signal?.aborted && ctx.authorize && !await ctx.authorize(invocation)) {
+      if (!signal?.aborted && ctx.authorize && !await ctx.authorize(invocation, validation.value)) {
         const message = `Permissão negada para a ferramenta "${tool.id}".`;
         return { resultType: "failure", textResultForLlm: message, error: message };
       }
@@ -442,14 +443,14 @@ export function buildCopilotSessionOptions(
         agentId: request.agent.id,
         exposure,
         scriptExecutor: executor,
-        authorize: async invocation => {
+        authorize: async (invocation, args) => {
           const id = invocation?.toolCallId;
           if (id && approvedToolCalls.get(id) === tool.id) {
             approvedToolCalls.delete(id);
             return true;
           }
           const decision = await effectivePermissionHandler({
-            kind: "custom-tool", toolName: tool.id, toolDescription: tool.description,
+            kind: "custom-tool", toolName: tool.id, toolDescription: tool.description, args: args as JsonValue,
           }, { sessionId: invocation?.sessionId ?? "" });
           return (decision.kind === "attributed" ? decision.result : decision).kind === "approved";
         },

@@ -363,6 +363,27 @@ export interface PermissionEvaluationDescriptor {
   noSession?: boolean;
 }
 
+const SECRET_ARG = /password|passwd|secret|api[_-]?key|authorization|access[_-]?token|^token$/i;
+/** O valor pode chegar a um shell; nesse caso ele aparece mesmo em um campo de senha. */
+const ACTIVE_ARG = /\$[({]|[<>]\(|&&|[`;|\r\n]/;
+
+/** Mostra os argumentos por inteiro: é por eles que se sabe o que a chamada fará. */
+function describeArgs(label: string, args: unknown, redact?: (value: string) => string): string[] {
+  if (args === undefined || args === null) return [];
+  const visit = (value: unknown, secret: boolean): unknown => {
+    if (typeof value === "string") {
+      return secret && value && !ACTIVE_ARG.test(value) ? "[oculto]" : sanitizePermissionText(value, redact);
+    }
+    if (typeof value === "number") return secret ? "[oculto]" : value;
+    if (Array.isArray(value)) return value.map(item => visit(item, secret));
+    if (typeof value !== "object" || value === null) return value;
+    return Object.fromEntries(Object.entries(value).map(([key, item]) =>
+      [sanitizePermissionText(key, redact), visit(item, secret || SECRET_ARG.test(key))]));
+  };
+  const shown = JSON.stringify(visit(args, false));
+  return shown === "{}" ? [] : [`${label}: ${shown}`];
+}
+
 export function describeSdkPermissionRequest(
   request: PermissionRequest,
   invocation: SdkPermissionInvocation,
@@ -380,6 +401,10 @@ export function describeSdkPermissionRequest(
     ("requestSandboxPermissive" in request && request.requestSandboxPermissive) ||
     ("sandboxPathGrant" in request && request.sandboxPathGrant));
 
+  const sandboxExit = "requestSandboxBypass" in request && request.requestSandboxBypass
+    ? [`Solicita saída do sandbox${request.requestSandboxBypassReason ? `: ${clean(request.requestSandboxBypassReason)}` : ""}`]
+    : [];
+
   switch (request.kind) {
     case "read": {
       const target = clean(request.path || ".");
@@ -395,7 +420,7 @@ export function describeSdkPermissionRequest(
         summary: `Ler "${target}"`,
         sessionRuleKey: `sdk:read:${path.dirname(rel) || "."}`,
         sessionRuleLabel: `leitura em "${clean(path.dirname(rel) || ".")}"`,
-        details: request.intention ? [clean(request.intention)] : undefined,
+        details: [...(request.intention ? [clean(request.intention)] : []), ...sandboxExit],
         managedApprovalRequired,
         requireOnce: !withinWorkspace,
         withinWorkspaceRead: withinWorkspace,
@@ -431,9 +456,7 @@ export function describeSdkPermissionRequest(
         details: [
           ...others.map(file => `Também altera "${file}"`),
           ...(request.intention ? [clean(request.intention)] : []),
-          ...(request.requestSandboxBypass
-            ? [`Solicita saída do sandbox${request.requestSandboxBypassReason ? `: ${clean(request.requestSandboxBypassReason)}` : ""}`]
-            : []),
+          ...sandboxExit,
         ].filter(Boolean),
         managedApprovalRequired,
         // Uma edição sem caminho não pode ser mostrada nem comparada com as regras.
@@ -456,9 +479,7 @@ export function describeSdkPermissionRequest(
         details: [
           ...(request.intention ? [clean(request.intention)] : []),
           ...(request.warning ? [`Aviso: ${clean(request.warning)}`] : []),
-          ...(request.requestSandboxBypass
-            ? [`Solicita saída do sandbox${request.requestSandboxBypassReason ? `: ${clean(request.requestSandboxBypassReason)}` : ""}`]
-            : []),
+          ...sandboxExit,
         ].filter(Boolean),
         managedApprovalRequired,
       };
@@ -479,7 +500,11 @@ export function describeSdkPermissionRequest(
         summary: `Acessar URL: ${target}`,
         sessionRuleKey: `sdk:url:${host}`,
         sessionRuleLabel: `acesso à URL em "${clean(host)}"`,
-        details: request.intention ? [clean(request.intention)] : undefined,
+        details: [
+          ...(request.redirectedFrom ? [`Redirecionada de ${clean(request.redirectedFrom)}`] : []),
+          ...(request.intention ? [clean(request.intention)] : []),
+          ...sandboxExit,
+        ],
         managedApprovalRequired,
       };
     }
@@ -495,7 +520,7 @@ export function describeSdkPermissionRequest(
         summary: `Executar ferramenta MCP "${target}"`,
         sessionRuleKey: `sdk:mcp:${request.serverName}`,
         sessionRuleLabel: `ferramentas do servidor MCP "${serverName}"`,
-        details: request.toolTitle ? [clean(request.toolTitle)] : undefined,
+        details: [...(request.toolTitle ? [clean(request.toolTitle)] : []), ...describeArgs("Argumentos", request.args, redact)],
         managedApprovalRequired,
       };
     }
@@ -509,6 +534,7 @@ export function describeSdkPermissionRequest(
         summary: `Executar ferramenta customizada "${toolName}"`,
         sessionRuleKey: `sdk:custom-tool:${request.toolName}`,
         sessionRuleLabel: `ferramenta customizada "${toolName}"`,
+        details: describeArgs("Argumentos", request.args, redact),
         managedApprovalRequired,
       };
     }
@@ -522,6 +548,10 @@ export function describeSdkPermissionRequest(
         summary: `Executar hook "${hookName}"`,
         sessionRuleKey: `sdk:hook:${request.toolName}`,
         sessionRuleLabel: `hook "${hookName}"`,
+        details: [
+          ...(request.hookMessage ? [clean(request.hookMessage)] : []),
+          ...describeArgs("Argumentos da ferramenta", request.toolArgs, redact),
+        ],
         managedApprovalRequired,
       };
     }
@@ -535,6 +565,7 @@ export function describeSdkPermissionRequest(
         summary: `Operação de memória do agente (${action})`,
         sessionRuleKey: `sdk:memory:${action}`,
         sessionRuleLabel: `operações de memória (${action})`,
+        details: request.fact ? [clean(request.fact)] : undefined,
         managedApprovalRequired,
       };
     }
@@ -548,6 +579,7 @@ export function describeSdkPermissionRequest(
       return {
         category: "other", source: "sdk", target, matchCandidates: [],
         summary: target, sessionRuleKey: target, sessionRuleLabel: target,
+        details: "args" in request ? describeArgs("Argumentos", request.args, redact) : undefined,
         managedApprovalRequired, requireOnce: true,
       };
     }
