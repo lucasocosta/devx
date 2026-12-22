@@ -1150,7 +1150,12 @@ export class WorkflowEngine {
             });
             return { done: true };
           }
-          await checkpointSandbox.keepBranch(sandboxCtx, { removeWorktreeDir });
+          try {
+            await checkpointSandbox.keepBranch(sandboxCtx, { removeWorktreeDir });
+          } catch (error) {
+            if (!removeWorktreeDir) throw error;
+            return { done: false, applyError: { applied: false, reason: error instanceof Error ? error.message : String(error) } };
+          }
           this.emit({
             type: "worktree.finalized",
             timestamp: new Date().toISOString(),

@@ -73,6 +73,260 @@ afterEach(async () => {
   while (tempDirs.length > 0) await rm(tempDirs.pop()!, { recursive: true, force: true, maxRetries: 5 });
 });
 
+describe("worktree com repositórios Git internos", () => {
+  for (const commits of [true, false]) {
+    it(`não aplica nem remove a worktree com repositório aninhado ${commits ? "com" : "sem"} commits e aceita a correção do usuário`, async () => {
+      const { repo, sandbox, ctx, dir, wt } = await setup();
+      const inner = path.join(dir, "novo-app");
+      await initRepository(inner);
+      await write(inner, { "main.ts": "código\n" });
+      if (commits) await commitAll(inner);
+      expect((await checkpoint(sandbox, ctx)).filesChanged).toBe(1);
+      // A etapa seguinte muda apenas o conteúdo interno.
+      await write(inner, { "main.ts": "código final\n", "src/novo.ts": "novo\n" });
+      await checkpoint(sandbox, ctx, "s2");
+      await write(dir, { "app.txt": "alterado\n" });
+
+      const result = await sandbox.applyToOriginal(ctx);
+      expect(result.applied).toBe(false);
+      expect(result.reason).toMatch(/aninhado.*novo-app.*Remova a pasta \.git interna.*mova o repositório/);
+      await expect(sandbox.keepBranch(ctx, { removeWorktreeDir: true })).rejects.toThrow(/aninhado.*novo-app/);
+      expect(wt.status).toBe("active");
+      expect(await git(["status", "--porcelain"], repo)).toBe("");
+      expect(await git(["branch", "--list", wt.branch], repo)).toContain(wt.branch);
+      expect(await read(inner, "main.ts")).toBe("código final\n");
+
+      // Manter a pasta continua permitido e não impede uma aplicação posterior.
+      await sandbox.keepBranch(ctx);
+      expect(wt.status).toBe("kept");
+      await rm(path.join(inner, ".git"), { recursive: true, force: true, maxRetries: 5 });
+      expect(await sandbox.applyToOriginal(ctx)).toEqual({ applied: true });
+      expect(await read(repo, "app.txt")).toBe("alterado\n");
+      expect(await read(repo, "novo-app/main.ts")).toBe("código final\n");
+      expect(await read(repo, "novo-app/src/novo.ts")).toBe("novo\n");
+    });
+  }
+
+  it("aplica o restante depois que o repositório aninhado sai da worktree e descarta quando pedido", async () => {
+    const { repo, sandbox, ctx, dir } = await setup();
+    await initRepository(path.join(dir, "ferramentas", "lib"));
+    await write(dir, { "ferramentas/lib/x": "x", "novo.txt": "novo\n" });
+    await commitAll(path.join(dir, "ferramentas", "lib"));
+    await checkpoint(sandbox, ctx);
+    expect((await sandbox.applyToOriginal(ctx)).reason).toContain("ferramentas/lib");
+    await rm(path.join(dir, "ferramentas", "lib"), { recursive: true, force: true, maxRetries: 5 });
+    expect(await sandbox.applyToOriginal(ctx)).toEqual({ applied: true });
+    expect(await git(["status", "--porcelain", "-uall"], repo)).toBe("?? novo.txt");
+
+    const other = await setup();
+    await initRepository(path.join(other.dir, "novo-app"));
+    await other.sandbox.discard(other.ctx);
+    expect(await exists(other.dir)).toBe(false);
+    expect(await readdir(path.dirname(other.dir))).toEqual([]);
+  });
+
+  it("não bloqueia repositórios em pastas ignoradas e os preserva na reversão", async () => {
+    const { repo, sandbox, ctx, dir, wt } = await setup({ ".gitignore": "node_modules/\nvendor/\n" });
+    for (const name of ["node_modules/pacote", "vendor/lib"]) {
+      await initRepository(path.join(dir, name));
+      await write(path.join(dir, name), { "index.js": "x" });
+      await commitAll(path.join(dir, name));
+    }
+    await sandbox.restoreCheckpoint(ctx, wt.baseCommit);
+    expect(await read(dir, "vendor/lib/index.js")).toBe("x");
+    await write(dir, { "app.txt": "alterado\n" });
+    expect((await sandbox.getCumulativeDiff(ctx)).statText).not.toContain("Aviso");
+    expect(await sandbox.applyToOriginal(ctx)).toEqual({ applied: true });
+    expect(await git(["status", "--porcelain", "-uall"], repo)).toBe("M app.txt");
+  });
+
+  it("bloqueia .git interno em pasta versionada", async () => {
+    const { repo, sandbox, ctx, dir, wt } = await setup({ "backend/api.ts": "api\n" });
+    await initRepository(path.join(dir, "backend"));
+    await write(dir, { "backend/api.ts": "api 2\n" });
+    expect((await sandbox.applyToOriginal(ctx)).reason).toMatch(/aninhado.*backend/);
+    expect(wt.status).toBe("active");
+    await rm(path.join(dir, "backend", ".git"), { recursive: true, force: true, maxRetries: 5 });
+    expect(await sandbox.applyToOriginal(ctx)).toEqual({ applied: true });
+    expect(await read(repo, "backend/api.ts")).toBe("api 2\n");
+  });
+
+  it("mantém submódulos inalterados e bloqueia ponteiro, conteúdo ou remoção de submódulo", async () => {
+    const source = path.join(await makeTempDir("devx-layout-lib-"), "lib");
+    await initRepository(source);
+    await write(source, { "lib.ts": "lib\n" });
+    await commitAll(source);
+    const addLibrary = async (repo: string) => {
+      await git(["clone", "-c", "core.autocrlf=false", source, "lib"], repo);
+      await git(["-c", "advice.addEmbeddedRepo=false", "add", "lib"], repo);
+      await git(["commit", "-m", "lib"], repo);
+    };
+    // Submódulo não inicializado na worktree.
+    const first = await setup({}, addLibrary);
+    await write(first.dir, { "app.txt": "alterado\n" });
+    await checkpoint(first.sandbox, first.ctx);
+    expect(await first.sandbox.applyToOriginal(first.ctx)).toEqual({ applied: true });
+    expect(await read(first.repo, "lib/lib.ts")).toBe("lib\n");
+
+    const { repo, sandbox, ctx, dir, wt } = await setup({}, addLibrary);
+    const lib = path.join(dir, "lib");
+    // Arquivos na pasta de um submódulo não inicializado são invisíveis para o Git externo.
+    await write(lib, { "solto.ts": "solto\n" });
+    expect((await sandbox.applyToOriginal(ctx)).reason).toMatch(/Submódulo alterado.*lib/);
+    await rm(path.join(lib, "solto.ts"));
+    // Pasta removida.
+    await rm(lib, { recursive: true, force: true, maxRetries: 5 });
+    expect((await sandbox.applyToOriginal(ctx)).reason).toMatch(/Submódulo alterado.*lib/);
+    await mkdir(lib);
+    await git(["clone", "-c", "core.autocrlf=false", source, "."], lib);
+    expect((await sandbox.validateExisting(ctx)).ok).toBe(true);
+    // Conteúdo sem commit.
+    await write(lib, { "lib.ts": "alterado\n" });
+    expect((await sandbox.validateExisting(ctx)).ok).toBe(false);
+    await sandbox.recordPendingChanges(ctx);
+    expect((await sandbox.validateExisting(ctx)).ok).toBe(true);
+    await checkpoint(sandbox, ctx);
+    expect((await sandbox.validateExisting(ctx)).ok).toBe(true);
+    expect((await sandbox.applyToOriginal(ctx)).reason).toMatch(/Submódulo alterado.*lib/);
+    // Ponteiro alterado.
+    await git(["-c", "user.name=T", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-am", "novo"], lib);
+    await checkpoint(sandbox, ctx, "s2");
+    expect((await sandbox.applyToOriginal(ctx)).reason).toMatch(/Submódulo alterado.*lib/);
+    await git(["reset", "--hard", "HEAD~1"], lib);
+    // Volta ao estado original e conclui.
+    await write(dir, { "app.txt": "alterado\n" });
+    expect(await sandbox.applyToOriginal(ctx)).toEqual({ applied: true });
+    expect(wt.status).toBe("applied");
+    expect(await read(repo, "lib/lib.ts")).toBe("lib\n");
+    expect(await read(repo, "app.txt")).toBe("alterado\n");
+  });
+
+  it("mostra repositório sem commits no diff, registra a pendência e retoma", async () => {
+    const { repo, homeDir, sandbox, ctx, dir, wt } = await setup();
+    await initRepository(path.join(dir, "novo-app"));
+    await write(dir, { "novo-app/main.ts": "código\n", "outro.txt": "outro\n" });
+    for (const diff of [await sandbox.getCumulativeDiff(ctx), await sandbox.getStageDiff(ctx, wt.baseCommit)]) {
+      expect(diff.files.map(file => file.path)).toEqual(["novo-app", "outro.txt"]);
+      expect(diff.statText).toMatch(/Aviso: Repositório Git aninhado na worktree: novo-app/);
+    }
+    await sandbox.recordPendingChanges(ctx);
+    expect(wt.pendingTree).toBeTruthy();
+    expect(await sandbox.validateExisting(ctx)).toMatchObject({ ok: true });
+
+    const resumed = new GitWorktreeSandbox({ homeDir, existingWorktree: structuredClone(wt) });
+    const next = await resumed.prepare(repo);
+    expect(next.workingDirectory).toBe(dir);
+    await checkpoint(resumed, next);
+    expect(await read(dir, "novo-app/main.ts")).toBe("código\n");
+    expect(await resumed.validateExisting(next)).toMatchObject({ ok: true });
+    await write(dir, { "externo.txt": "x" });
+    expect(await resumed.validateExisting(next)).toMatchObject({ ok: false });
+  });
+
+  it("reverte repositórios internos criados na etapa e preserva os de etapas aprovadas", async () => {
+    const { sandbox, ctx, dir, wt } = await setup({ "backend/api.ts": "api\n", "web/w.ts": "web\n" });
+    const create = async (suffix: string, tracked: string) => {
+      await initRepository(path.join(dir, "vazio-" + suffix));
+      await initRepository(path.join(dir, "novo", "com-" + suffix));
+      await write(dir, { [`vazio-${suffix}/a`]: "a", [`novo/com-${suffix}/b`]: "b" });
+      await commitAll(path.join(dir, "novo", "com-" + suffix));
+      await initRepository(path.join(dir, tracked));
+    };
+    await create("aprovado", "backend");
+    const approved = await checkpoint(sandbox, ctx);
+    await create("rejeitado", "web");
+    // O agente também pode ter preparado o repositório no índice ou tirado um aprovado dele.
+    await git(["-c", "advice.addEmbeddedRepo=false", "add", "novo/com-rejeitado"], dir);
+    await git(["rm", "--cached", "-f", "novo/com-aprovado"], dir);
+    await sandbox.restoreCheckpoint(ctx, approved.afterCommit);
+
+    expect((await readdir(dir)).sort()).toEqual([".git", "app.txt", "backend", "novo", "vazio-aprovado", "web"]);
+    expect(await readdir(path.join(dir, "novo"))).toEqual(["com-aprovado"]);
+    expect(await read(dir, "vazio-aprovado/a")).toBe("a");
+    expect(await read(dir, "novo/com-aprovado/b")).toBe("b");
+    expect(await exists(path.join(dir, "backend", ".git"))).toBe(true);
+    expect(await readdir(path.join(dir, "web"))).toEqual(["w.ts"]);
+
+    // A reversão até a base remove também o que já havia entrado em checkpoint.
+    await sandbox.restoreCheckpoint(ctx, wt.baseCommit);
+    expect((await readdir(dir)).sort()).toEqual([".git", "app.txt", "backend", "web"]);
+    expect(await readdir(path.join(dir, "backend"))).toEqual(["api.ts"]);
+    expect((await sandbox.getCumulativeDiff(ctx)).filesChanged).toBe(0);
+  });
+
+  it("não apaga .git interno quando o checkpoint é de uma versão sem esse registro", async () => {
+    const { sandbox, ctx, dir, wt } = await setup({ "backend/api.ts": "api\n" });
+    await write(dir, { "app.txt": "etapa 1\n" });
+    await initRepository(path.join(dir, "backend"));
+    const old = await checkpoint(sandbox, ctx);
+    delete wt.checkpoints[0]!.nestedGitDirs;
+    await sandbox.restoreCheckpoint(ctx, old.afterCommit);
+    expect(await exists(path.join(dir, "backend", ".git"))).toBe(true);
+  });
+});
+
+describe("worktree com sparse-checkout", () => {
+  const files = { "apps/a.txt": "a\n", "apps/b.txt": "b\n", "libs/f.txt": "f\n", "libs/g.txt": "g\n" };
+  const cases = [
+    { name: "cone", args: ["set", "--cone", "apps"] },
+    { name: "sem cone", args: ["set", "--no-cone", "/app.txt", "/apps/"] },
+  ];
+
+  for (const { name, args } of cases) {
+    it(`mantém arquivos ausentes em checkpoint, diff, reversão, retomada e aplicação (${name})`, async () => {
+      const { repo, homeDir, sandbox, ctx, dir, wt } = await setup(files, repo => git(["sparse-checkout", ...args], repo));
+      expect(await exists(path.join(dir, "libs", "f.txt"))).toBe(false);
+      expect(await checkpoint(sandbox, ctx, "vazia")).toMatchObject({ filesChanged: 0 });
+      expect(await git(["status", "--porcelain"], dir)).toBe("");
+
+      await write(dir, { "apps/a.txt": "alterado\n", "libs/novo.txt": "novo\n" });
+      await rm(path.join(dir, "apps", "b.txt"));
+      expect((await sandbox.getCumulativeDiff(ctx)).files.map(file => [file.path, file.status])).toEqual([
+        ["apps/a.txt", "modified"], ["apps/b.txt", "deleted"], ["libs/novo.txt", "added"],
+      ]);
+      const saved = await checkpoint(sandbox, ctx);
+      expect(saved.filesChanged).toBe(3);
+      expect(await git(["status", "--porcelain"], dir)).toBe("");
+
+      await write(dir, { "apps/a.txt": "ruim\n", "libs/ruim.txt": "ruim\n" });
+      await sandbox.restoreCheckpoint(ctx, saved.afterCommit);
+      expect(await read(dir, "apps/a.txt")).toBe("alterado\n");
+      expect(await exists(path.join(dir, "libs", "ruim.txt"))).toBe(false);
+      expect(await exists(path.join(dir, "libs", "f.txt"))).toBe(false);
+
+      await sandbox.recordPendingChanges(ctx);
+      expect(wt.pendingTree).toBeUndefined();
+      expect(await sandbox.validateExisting(ctx)).toMatchObject({ ok: true });
+      await write(dir, { "libs/pendente.txt": "p\n" });
+      expect(await sandbox.validateExisting(ctx)).toMatchObject({ ok: false });
+      await sandbox.recordPendingChanges(ctx);
+      const resumed = new GitWorktreeSandbox({ homeDir, existingWorktree: wt });
+      const next = await resumed.prepare(repo);
+
+      await resumed.keepBranch(next);
+      expect(next.worktree!.status).toBe("kept");
+      expect(await git(["diff", "--name-status", next.worktree!.baseCommit, wt.branch], repo)).toBe(
+        "M\tapps/a.txt\nD\tapps/b.txt\nA\tlibs/novo.txt\nA\tlibs/pendente.txt");
+      expect(await resumed.applyToOriginal(next)).toEqual({ applied: true });
+      expect(await read(repo, "apps/a.txt")).toBe("alterado\n");
+      expect(await read(repo, "libs/novo.txt")).toBe("novo\n");
+      expect(await exists(path.join(repo, "apps", "b.txt"))).toBe(false);
+      expect(await git(["ls-files", "-v", "libs"], repo)).toBe("S libs/f.txt\nS libs/g.txt");
+    });
+  }
+
+  it("recupera uma sessão cujo índice perdeu as marcas de sparse-checkout", async () => {
+    const { repo, sandbox, ctx, dir } = await setup(files, repo => git(["sparse-checkout", "set", "--cone", "apps"], repo));
+    await write(dir, { "apps/a.txt": "alterado\n" });
+    await checkpoint(sandbox, ctx);
+    await git(["read-tree", "HEAD"], dir);
+    expect(await git(["status", "--porcelain"], dir)).toContain("libs/f.txt");
+    expect(await sandbox.validateExisting(ctx)).toMatchObject({ ok: true });
+    expect(await sandbox.applyToOriginal(ctx)).toEqual({ applied: true });
+    expect(await git(["status", "--porcelain"], repo)).toBe("M apps/a.txt");
+  });
+});
+
 describe("limpeza interrompida da worktree", () => {
   it("detecta a trava de packed-refs antes de remover a pasta e permite repetir", async () => {
     const { repo, sandbox, ctx, dir, wt } = await setup();
@@ -179,6 +433,9 @@ describe("nomes de arquivo no diff da worktree", () => {
     ]);
     expect(diff.statText.split("\n")).toHaveLength(3);
     expect(diff.statText).toContain('novo\\n"x"\\t | +2 -0');
+    await initRepository(path.join(dir, 'app\n"y"'));
+    expect((await sandbox.applyToOriginal(ctx)).reason).toContain('app\\n"y"');
+    await rm(path.join(dir, 'app\n"y"'), { recursive: true });
     expect(await sandbox.applyToOriginal(ctx)).toEqual({ applied: true });
     expect(await read(repo, 'novo\n"x"\t')).toBe("1\n2\n");
   });

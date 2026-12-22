@@ -1,7 +1,7 @@
 import { withFileLock } from "../core/file-lock.js";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rename, rm, rmdir, symlink, unlink } from "node:fs/promises";
+import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -83,9 +83,10 @@ function buildCleanGitEnv(): NodeJS.ProcessEnv {
 }
 
 const gitDefaults = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "color.ui=false",
-  "-c", "core.quotePath=false"];
+  "-c", "core.quotePath=false", "-c", "add.ignoreErrors=false"];
 const statusArgs = ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"];
-const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames"];
+const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames",
+  "--ignore-submodules=none", "--submodule=short"];
 
 function checkOid(value: string): void {
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value)) throw new Error("Identificador de commit inválido.");
@@ -94,14 +95,19 @@ function checkOid(value: string): void {
 async function runGit(
   args: string[],
   cwd: string,
-  options?: { index?: string },
+  options?: { index?: string; input?: string; maxBuffer?: number },
 ): Promise<{ stdout: string; stderr: string }> {
-  const result = await execFileAsync("git", [...gitDefaults, ...args], {
+  const running = execFileAsync("git", [...gitDefaults, ...args], {
     cwd,
     env: { ...buildCleanGitEnv(), ...(options?.index ? { GIT_INDEX_FILE: options.index } : {}) },
-    maxBuffer: GIT_MAX_BUFFER,
+    maxBuffer: options?.maxBuffer ?? GIT_MAX_BUFFER,
     encoding: "utf8",
   });
+  if (options?.input !== undefined) {
+    running.child.stdin?.on("error", () => {}); // O Git pode encerrar antes de ler toda a entrada.
+    running.child.stdin?.end(options.input);
+  }
+  const result = await running;
   return {
     stdout: result.stdout ?? "",
     stderr: result.stderr ?? "",
@@ -118,17 +124,166 @@ async function applyPatch(cwd: string, patch: Buffer, check: boolean) {
   });
 }
 
+const GITLINK = "160000";
+
+interface TreeEntry {
+  mode: string;
+  oid: string;
+  path: string;
+}
+
+function parseEntries(stdout: string): TreeEntry[] {
+  return stdout.split("\0").filter(Boolean).map(line => {
+    const tab = line.indexOf("\t");
+    const [mode = "", ...rest] = line.slice(0, tab).split(" ");
+    return { mode, oid: rest.find(value => value.length >= 40) ?? "", path: line.slice(tab + 1) };
+  });
+}
+
+// Pastas e gitlinks de uma árvore, sem listar os arquivos comuns.
+async function listDirectories(cwd: string, tree: string): Promise<TreeEntry[]> {
+  return parseEntries((await runGit(["ls-tree", "-r", "-d", "-z", tree], cwd)).stdout);
+}
+
+async function listGitlinks(cwd: string, tree: string): Promise<Map<string, string>> {
+  return new Map((await listDirectories(cwd, tree)).filter(entry => entry.mode === GITLINK).map(entry => [entry.path, entry.oid]));
+}
+
+async function isRepository(dir: string): Promise<boolean> {
+  const git = path.join(dir, ".git");
+  const info = await stat(git).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+    return undefined;
+  });
+  if (info?.isFile()) return (await readFile(git, "utf8")).startsWith("gitdir:");
+  return Boolean(info?.isDirectory() && (await inspectPath(path.join(git, "HEAD")) || await inspectPath(path.join(git, "objects"))));
+}
+
+async function innerHead(dir: string): Promise<string | undefined> {
+  return runGit(["--git-dir=" + path.join(dir, ".git"), "rev-parse", "--verify", "--quiet", "HEAD"], dir)
+    .then(result => result.stdout.trim(), () => undefined);
+}
+
+async function treeOf(cwd: string, commit = "HEAD"): Promise<string> {
+  return (await runGit(["rev-parse", "--verify", `${commit}^{tree}`], cwd)).stdout.trim();
+}
+
+// Sem oid, o caminho sai do índice.
+async function editGitlinks(wt: SessionWorktreeState, edits: Array<{ path: string; oid?: string }>, options: { index?: string } = {}): Promise<void> {
+  if (!edits.length) return;
+  const zero = "0".repeat(wt.baseCommit.length);
+  const input = edits.map(({ path: name, oid }) => `${oid ? GITLINK : "0"} ${oid ?? zero}\t${name}\0`).join("");
+  await runGit(["update-index", "-z", "--index-info"], wt.worktreePath, { ...options, input });
+}
+
+// Prepara no índice tudo o que está na worktree e devolve a árvore resultante.
+async function stageAll(wt: SessionWorktreeState, options: { index?: string } = {}): Promise<{ tree: string; sparse: boolean }> {
+  const cwd = wt.worktreePath;
+  await runGit(["read-tree", "HEAD"], cwd, options);
+  const [current, sparse] = await Promise.all([
+    listGitlinks(cwd, "HEAD"),
+    runGit(["config", "--type=bool", "--get", "core.sparseCheckout"], cwd).then(result => result.stdout.trim() === "true", () => false),
+  ]);
+  const base = current.size ? await listGitlinks(cwd, wt.baseCommit) : current;
+  // O Git também recusa um repositório interno com outro formato de hash.
+  const hasCommit = async (name: string) => (await innerHead(path.join(cwd, name)))?.length === wt.baseCommit.length;
+  const unborn: string[] = [];
+  const removed: Array<{ path: string }> = [];
+  for (const name of current.keys()) {
+    if (!await isRepository(path.join(cwd, name))) {
+      // Sem o .git interno, o Git ignoraria os arquivos enquanto o gitlink existisse.
+      if (!base.has(name)) removed.push({ path: name });
+    } else if (!await hasCommit(name)) unborn.push(name);
+  }
+  await editGitlinks(wt, removed, options);
+  // O Git só lista uma pasta não rastreada com barra final quando ela é outro repositório.
+  const others = (await runGit(["ls-files", "--others", "--exclude-standard", "-z"], cwd, options)).stdout.split("\0");
+  const added: Array<{ path: string; oid: string }> = [];
+  for (const name of others.filter(item => item.endsWith("/")).map(item => item.slice(0, -1))) {
+    if (await hasCommit(name)) continue;
+    // Um gitlink provisório mostra o repositório sem commits no diff e o preserva nas próximas reversões.
+    added.push({ path: name, oid: "1".padStart(wt.baseCommit.length, "0") });
+    unborn.push(name);
+  }
+  await editGitlinks(wt, added, options);
+
+  const add = { ...options, input: [".", ...unborn.map(name => `:(exclude,literal)${name}`)].map(spec => spec + "\0").join("") };
+  const pathspec = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+  await runGit(["add", "-A", ...pathspec], cwd, add).catch((error: { code?: unknown }) => {
+    // Código 1: há arquivos fora do sparse-checkout, incluídos abaixo.
+    if (!sparse || error.code !== 1) throw error;
+  });
+  // Fora do sparse-checkout, um arquivo ausente não foi excluído; inclua apenas os presentes.
+  if (sparse) await runGit(["add", "--sparse", "--ignore-removal", ...pathspec], cwd, add);
+  return { tree: (await runGit(["write-tree"], cwd, options)).stdout.trim(), sparse };
+}
+
 // Um índice privado inclui novos arquivos sem alterar a área de preparação do usuário.
-async function snapshot(cwd: string): Promise<string> {
+async function snapshot(wt: SessionWorktreeState): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), "devx-index-"));
   try {
-    const options = { index: path.join(dir, "index") };
-    await runGit(["read-tree", "HEAD"], cwd, options);
-    await runGit(["add", "-A", "--", "."], cwd, options);
-    return (await runGit(["write-tree"], cwd, options)).stdout.trim();
+    return (await stageAll(wt, { index: path.join(dir, "index") })).tree;
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+// Submódulos da base com commits, arquivos ou índice que o gitlink original não representa.
+async function findDirtySubmodules(wt: SessionWorktreeState, base?: Map<string, string>): Promise<string[]> {
+  const dirty: string[] = [];
+  for (const [name, oid] of base ?? await listGitlinks(wt.worktreePath, wt.baseCommit)) {
+    const dir = path.join(wt.worktreePath, name);
+    if (!(await inspectPath(dir))?.isDirectory()) continue;
+    if (await isRepository(dir)
+      ? await innerHead(dir) !== oid || (await runGit(statusArgs, dir)).stdout.trim()
+      : (await readdir(dir)).length) dirty.push(name);
+  }
+  return dirty;
+}
+
+// Pastas versionadas que também contêm um .git próprio.
+async function findNestedGitDirs(wt: SessionWorktreeState, entries: TreeEntry[]): Promise<string[]> {
+  const found = await Promise.all(entries.filter(entry => entry.mode !== GITLINK).map(async ({ path: name }) =>
+    await isRepository(path.join(wt.worktreePath, name)) ? name : undefined));
+  return found.filter(name => name !== undefined);
+}
+
+interface InnerRepositories {
+  gitlinks: string[];
+  gitDirs: string[];
+  submodules: string[];
+}
+
+async function findInnerRepositories(wt: SessionWorktreeState, tree: string): Promise<InnerRepositories> {
+  const [base, entries] = await Promise.all([
+    listGitlinks(wt.worktreePath, wt.baseCommit),
+    listDirectories(wt.worktreePath, tree),
+  ]);
+  const current = new Map(entries.filter(entry => entry.mode === GITLINK).map(entry => [entry.path, entry.oid]));
+  const [gitDirs, dirty] = await Promise.all([findNestedGitDirs(wt, entries), findDirtySubmodules(wt, base)]);
+  return {
+    gitlinks: [...current.keys()].filter(name => !base.has(name)),
+    gitDirs,
+    submodules: [...base].filter(([name, oid]) => current.get(name) !== oid || dirty.includes(name)).map(([name]) => name),
+  };
+}
+
+// Um patch não transporta repositórios internos. Informe o motivo antes de remover a única cópia.
+async function describeInnerRepositories(wt: SessionWorktreeState, tree: string): Promise<string | undefined> {
+  const { gitlinks, gitDirs, submodules } = await findInnerRepositories(wt, tree);
+  const nested = [...gitlinks, ...gitDirs];
+  const list = (names: string[]) => names.slice(0, 10).map(displayPath).join(", ") + (names.length > 10 ? ` e mais ${names.length - 10}` : "");
+  const reasons: string[] = [];
+  if (nested.length) {
+    reasons.push(`Repositório Git aninhado na worktree: ${list(nested)}. ` +
+      "O devx não aplica repositórios internos nem os remove, para não perder o conteúdo. " +
+      "Remova a pasta .git interna para incluir os arquivos ou mova o repositório para fora da worktree.");
+  }
+  if (submodules.length) {
+    reasons.push(`Submódulo alterado na worktree: ${list(submodules)}. ` +
+      "O devx não aplica mudanças em submódulos. Volte ao commit original dentro do submódulo, sem alterações pendentes, ou integre a branch manualmente.");
+  }
+  return reasons.length ? reasons.join(" ") : undefined;
 }
 
 async function inspectPath(file: string) {
@@ -693,11 +848,16 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     if (beforeCommit !== wt.headCommit || (await runGit(["rev-parse", "HEAD"], wt.worktreePath)).stdout.trim() !== beforeCommit) {
       throw new Error("HEAD diverge do último checkpoint salvo.");
     }
-    await runGit(["read-tree", "HEAD"], wt.worktreePath);
-    const statusRes = await runGit(statusArgs, wt.worktreePath);
+    const { tree, sparse } = await stageAll(wt);
+    if (sparse) {
+      // Depois de preparar tudo, só falta no disco o que está fora do sparse-checkout.
+      const missing = (await runGit(["ls-files", "--deleted", "-z"], wt.worktreePath, { maxBuffer: Infinity })).stdout;
+      if (missing) await runGit(["update-index", "--skip-worktree", "-z", "--stdin"], wt.worktreePath, { input: missing });
+    }
+    const { gitDirs: nestedGitDirs, submodules } = await findInnerRepositories(wt, tree);
     const now = new Date().toISOString();
 
-    if (!statusRes.stdout.trim()) {
+    if (tree === await treeOf(wt.worktreePath)) {
       const checkpoint: WorktreeCheckpoint = {
         stageId: meta.stageId,
         stageName: meta.stageName,
@@ -709,17 +869,17 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
         insertions: 0,
         deletions: 0,
         createdAt: now,
+        nestedGitDirs,
       };
+      if (submodules.length) wt.pendingTree = tree;
       wt.headCommit = beforeCommit;
       wt.checkpoints.push(checkpoint);
       return checkpoint;
     }
 
-    await runGit(["add", "-A", "--", "."], wt.worktreePath);
-
     const [nameStatusRes, numstatRes] = await Promise.all([
-      runGit([...diffArgs, "--cached", "--name-status", "-z"], wt.worktreePath),
-      runGit([...diffArgs, "--cached", "--numstat", "-z"], wt.worktreePath),
+      runGit([...diffArgs, "--name-status", "-z", beforeCommit, tree, "--"], wt.worktreePath),
+      runGit([...diffArgs, "--numstat", "-z", beforeCommit, tree, "--"], wt.worktreePath),
     ]);
     const files = parseNameStatusAndNumstat(nameStatusRes.stdout, numstatRes.stdout);
     const insertions = files.reduce((acc, f) => acc + f.insertions, 0);
@@ -756,8 +916,10 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
       insertions,
       deletions,
       createdAt: now,
+      nestedGitDirs,
     };
-    delete wt.pendingTree;
+    if (submodules.length) wt.pendingTree = tree;
+    else delete wt.pendingTree;
     wt.headCommit = afterCommit;
     wt.checkpoints.push(checkpoint);
     return checkpoint;
@@ -769,22 +931,25 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     toCommit?: string,
   ): Promise<WorktreeDiffSummary> {
     const wt = await this.assertSafeWorktree(context);
-    return this.computeDiff(wt.worktreePath, fromCommit, toCommit);
+    return this.computeDiff(wt, fromCommit, toCommit);
   }
 
   async getCumulativeDiff(context: SandboxContext): Promise<WorktreeDiffSummary> {
     const wt = await this.assertSafeWorktree(context);
-    return this.computeDiff(wt.worktreePath, wt.baseCommit);
+    return this.computeDiff(wt, wt.baseCommit);
   }
 
   private async computeDiff(
-    worktreePath: string,
+    wt: SessionWorktreeState,
     fromCommit: string,
     toCommit?: string,
   ): Promise<WorktreeDiffSummary> {
+    const { worktreePath } = wt;
     checkOid(fromCommit);
     if (toCommit !== undefined) checkOid(toCommit);
-    const rangeArgs = [fromCommit, toCommit ?? await snapshot(worktreePath), "--"];
+    const target = toCommit ?? await snapshot(wt);
+    const rangeArgs = [fromCommit, target, "--"];
+    const warning = toCommit === undefined ? await describeInnerRepositories(wt, target) : undefined;
 
     const [nameStatusRes, numstatRes, patchRes] = await Promise.all([
       runGit([...diffArgs, "--name-status", "-z", ...rangeArgs], worktreePath),
@@ -802,7 +967,7 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
         ? "Nenhuma alteração detectada."
         : `${files.length} ${files.length === 1 ? "arquivo alterado" : "arquivos alterados"}, +${insertions} -${deletions}`;
 
-    const statText = [summaryLine, ...files.map(file => {
+    const statText = [summaryLine, ...(warning ? [`Aviso: ${warning}`] : []), ...files.map(file => {
       const name = file.oldPath ? `${displayPath(file.oldPath)} → ${displayPath(file.path)}` : displayPath(file.path);
       return `${name} | ${file.status === "binary" ? "binário" : `+${file.insertions} -${file.deletions}`}`;
     })].join("\n");
@@ -827,10 +992,28 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
       throw new Error("Commit fora dos checkpoints da sessão.");
     }
     await runGit(["merge-base", "--is-ancestor", commit, "HEAD"], wt.worktreePath);
+    // Os repositórios internos do checkpoint ficam; os criados depois deixam o índice para que o clean os remova.
+    const entries = await listDirectories(wt.worktreePath, commit);
+    const gitlinks = new Map(entries.filter(entry => entry.mode === GITLINK).map(entry => [entry.path, entry.oid]));
+    const staged = (await runGit([...diffArgs, "--no-renames", "--cached", "--raw", "--no-abbrev", "-z", commit, "--"], wt.worktreePath)).stdout.split("\0");
+    const created: Array<{ path: string }> = [];
+    for (let i = 0; i + 1 < staged.length; i += 2) {
+      if (staged[i]!.split(" ")[1] === GITLINK && !gitlinks.has(staged[i + 1]!)) created.push({ path: staged[i + 1]! });
+    }
+    await editGitlinks(wt, [...created, ...[...gitlinks].map(([name, oid]) => ({ path: name, oid }))]);
     // Limpe antes de restaurar .gitignore, preservando arquivos ignorados durante a etapa.
-    await runGit(["clean", "-fd", "--", "."], wt.worktreePath);
+    await runGit(["clean", "-ffd", "--", "."], wt.worktreePath);
     await this.assertSafeWorktree(context);
     await runGit(["reset", "--hard", commit, "--"], wt.worktreePath);
+    const checkpoint = wt.checkpoints.findLast(cp => cp.afterCommit === commit);
+    // Sessões antigas não registram nestedGitDirs; nelas, preserve o .git encontrado.
+    const known = checkpoint ? checkpoint.nestedGitDirs : [];
+    if (known) {
+      for (const name of await findNestedGitDirs(wt, entries)) {
+        const dir = path.join(wt.worktreePath, name);
+        if (!known.includes(name) && await realpath(dir) === dir) await rm(path.join(dir, ".git"), { recursive: true, force: true, maxRetries: 3 });
+      }
+    }
     delete wt.pendingTree;
     wt.headCommit = commit;
   }
@@ -858,9 +1041,12 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
       };
     }
 
+    const tree = await snapshot(wt);
+    const blocked = await describeInnerRepositories(wt, tree);
+    if (blocked) return { applied: false, reason: blocked };
+
     // Commit any remaining uncommitted changes in the worktree so baseCommit..HEAD is complete.
-    const wtStatus = await runGit(statusArgs, wt.worktreePath);
-    if (wtStatus.stdout.trim()) {
+    if (tree !== await treeOf(wt.worktreePath)) {
       await this.createCheckpoint(context, {
         stageId: "final",
         stageName: "Alterações finais",
@@ -869,7 +1055,8 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     }
 
     const headCommit = await this.getHeadCommit(context);
-    if (headCommit !== wt.headCommit || (await runGit(statusArgs, wt.worktreePath)).stdout.trim()) {
+    const changed = (await runGit(statusArgs, wt.worktreePath)).stdout && await snapshot(wt) !== await treeOf(wt.worktreePath);
+    if (headCommit !== wt.headCommit || changed) {
       return { applied: false, reason: "A worktree mudou durante a aplicação. Revise as alterações." };
     }
 
@@ -926,8 +1113,10 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     await this.recreateFromBranch(context);
     const wt = await this.assertSafeWorktree(context);
     // Commit any pending changes in worktree before removing directory so branch has everything.
-    const wtStatus = await runGit(statusArgs, wt.worktreePath);
-    if (wtStatus.stdout.trim()) {
+    const tree = await snapshot(wt);
+    const blocked = options?.removeWorktreeDir ? await describeInnerRepositories(wt, tree) : undefined;
+    if (blocked) throw new Error(blocked);
+    if (tree !== await treeOf(wt.worktreePath)) {
       await this.createCheckpoint(context, {
         stageId: "final",
         stageName: "Alterações finais",
@@ -1008,7 +1197,8 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
   async recordPendingChanges(context: SandboxContext): Promise<void> {
     const wt = await this.assertSafeWorktree(context);
     delete wt.pendingTree;
-    if ((await runGit(statusArgs, wt.worktreePath)).stdout.trim()) wt.pendingTree = await snapshot(wt.worktreePath);
+    const tree = await snapshot(wt);
+    if (tree !== await treeOf(wt.worktreePath) || (await findDirtySubmodules(wt)).length) wt.pendingTree = tree;
   }
 
   async validateExisting(context: SandboxContext): Promise<WorktreeValidationResult> {
@@ -1085,11 +1275,9 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
       };
     }
 
-    const dirty = (await runGit(statusArgs, wt.worktreePath)).stdout.trim();
-    if (dirty || wt.pendingTree) {
-      if (!wt.pendingTree || await snapshot(wt.worktreePath) !== wt.pendingTree) {
-        return { ok: false, reason: "Alterações locais inesperadas na worktree desde a interrupção.", currentHead };
-      }
+    if (await snapshot(wt) !== (wt.pendingTree ?? await treeOf(wt.worktreePath)) ||
+        (!wt.pendingTree && (await findDirtySubmodules(wt)).length)) {
+      return { ok: false, reason: "Alterações locais inesperadas na worktree desde a interrupção.", currentHead };
     }
     return { ok: true, currentHead };
   }

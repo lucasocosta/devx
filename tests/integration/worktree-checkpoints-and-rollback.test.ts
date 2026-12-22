@@ -381,6 +381,94 @@ prompt_template = "Passo 2"
     expect(await readFile(path.join(repo, "s2.txt"), "utf8")).toBe("feito 2\n");
   });
 
+  it("repositório aninhado não é perdido ao finalizar e a sessão segue aplicável pela CLI", async () => {
+    const homeDir = os.homedir();
+    const repo = await initGitRepo();
+    const wfDir = await makeTempDir("devx-wt-nested-wf-");
+    await writeSimpleWorkflow(wfDir, `
+id = "scaffold"
+name = "Scaffold"
+description = "Cria um projeto com Git próprio"
+
+[[stages]]
+id = "s1"
+title = "Criar"
+agent = "developer"
+gate = "none"
+prompt_template = "Crie o projeto"
+
+[[stages]]
+id = "s2"
+title = "Editar"
+agent = "developer"
+gate = "none"
+prompt_template = "Edite o projeto"
+`);
+    const runtime: AgentRuntime = {
+      name: "mock-scaffold",
+      scriptMode: "mock",
+      async executeStage(req: StageRunRequest): Promise<StageRunResponse> {
+        const app = path.join(req.sandbox.workingDirectory, "novo-app");
+        if (req.stageId === "s1") {
+          await mkdir(app);
+          await git(["init"], app);
+          await git(["config", "core.autocrlf", "false"], app);
+        }
+        await writeFile(path.join(app, "main.ts"), `${req.stageId}\n`);
+        if (req.stageId === "s1") {
+          await git(["add", "-A"], app);
+          await git(["-c", "user.name=T", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-m", "scaffold"], app);
+        }
+        return { status: "passed", output: "ok", invokedSkills: [] };
+      },
+    };
+    const store = new SessionStore({ homeDir });
+    const warnings: string[] = [];
+    const run = (runId: string, options: Partial<Parameters<ReturnType<typeof createHarness>["engine"]["run"]>[0]>) => {
+      const harness = createHarness({
+        workingDirectory: repo, homeDir, workflowDirs: [wfDir], runtime, sessionStore: store,
+        sandbox: new GitWorktreeSandbox({ homeDir, runSlug: "scaffold", runId }),
+      });
+      harness.engine.subscribe(event => {
+        if (event.type === "runtime.warning") warnings.push(event.message);
+      });
+      return harness.engine.run({ task: "Criar projeto", workingDirectory: repo, workflowId: "scaffold", ...options });
+    };
+
+    const state = await run("nested1", { autoApprove: true, worktreeFinalize: "apply" });
+    expect(state.status).toBe("completed");
+    expect(state.worktree?.status).toBe("kept");
+    expect(state.worktree?.finalDiffSummary?.statText).toMatch(/Aviso: .*novo-app/);
+    expect(warnings.join("\n")).toMatch(/aninhado.*novo-app/);
+    const app = path.join(state.worktree!.worktreePath, "novo-app");
+    expect(await readFile(path.join(app, "main.ts"), "utf8")).toBe("s2\n");
+    expect(await git(["status", "--porcelain"], repo)).toBe("");
+
+    const seen: Array<string | undefined> = [];
+    const kept = await run("nested2", {
+      worktreeFinalizeHandler: request => {
+        seen.push(request.lastApplyError?.reason);
+        return seen.length === 1 ? { action: "keep", removeWorktreeDir: true } : { action: "discard" };
+      },
+    });
+    expect(kept.worktree?.status).toBe("discarded");
+    expect(seen).toEqual([undefined, expect.stringMatching(/aninhado.*novo-app/)]);
+
+    const output: string[] = [];
+    const log = vi.spyOn(console, "log").mockImplementation(text => { output.push(String(text)); });
+    const error = vi.spyOn(console, "error").mockImplementation(text => { output.push(String(text)); });
+    try {
+      expect(await runCli(["worktree", "apply", state.runId])).toBe(1);
+      expect(output.join("\n")).toMatch(/aninhado.*novo-app.*\.git interna/);
+      await rm(path.join(app, ".git"), { recursive: true, force: true, maxRetries: 5 });
+      expect(await runCli(["worktree", "apply", state.runId])).toBe(0);
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+    }
+    expect(await readFile(path.join(repo, "novo-app", "main.ts"), "utf8")).toBe("s2\n");
+  });
+
   it("CLI --mock --headless --worktree e subcomandos devx worktree list|diff|apply|discard", async () => {
     const repo = await initGitRepo();
     const logs: string[] = [];

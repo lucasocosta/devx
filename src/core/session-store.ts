@@ -515,6 +515,7 @@ const recordSchema = sessionMetadata.extend({
       deletions: z.number().int().nonnegative(),
       createdAt: z.string(),
       reverted: z.boolean().optional(),
+      nestedGitDirs: z.array(z.string()).optional(),
     })),
     finalDiffSummary: z.object({
       filesChanged: z.number().int().nonnegative(),

@@ -52,6 +52,8 @@ export interface WorktreeCheckpoint {
   deletions: number;
   createdAt: string;
   reverted?: boolean;
+  /** Pastas versionadas que já tinham um .git próprio neste ponto. Ausente em sessões antigas. */
+  nestedGitDirs?: string[];
 }
 
 export interface SessionWorktreeState {
