@@ -435,6 +435,22 @@ describe("cerca não encerrada dentro de um item de lista", () => {
     expect(extractLegacyStatus("- a\n    ```\n    npm test\n  STATUS: FAIL")).toBe("FAIL");
   });
 
+  it("não perde uma falha quando o conteúdo sem recuo tem outra cerca", () => {
+    for (const inner of ["~~~", "```diff"]) {
+      expect(extractLegacyStatus(`1. Rodei:\n   \`\`\`\nnpm test\n${inner}\n   \`\`\`\nSTATUS: FAIL`), inner).toBe("FAIL");
+    }
+    expect(extractLegacyStatus("- a\n  ```\n  npm test\n\n~~~\nSTATUS: FAIL\n~~~\n\nSTATUS: PASS")).toBe("PASS");
+  });
+
+  it("aceita o veredito depois de um bloco do item fechado sem recuo", () => {
+    const text = (verdict: string) => `- Testes:\n  \`\`\`bash\n  npm test\n\`\`\`\n\n${verdict}`;
+    expect(extractStageVerdict(text("VERDICT: pass"))?.matched).toBe("pass");
+    expect(extractStageVerdict(text("VERDICT: patch"))?.matched).toBe("patch");
+    // Sem outra leitura que feche o bloco, o veredito continua sendo código.
+    expect(extractStageVerdict("- Testes:\n  ```bash\n  VERDICT: pass")).toBeUndefined();
+    expect(extractStageVerdict(text("VERDICT: patch\n\n```\nVERDICT: pass\n```"))).toBeUndefined();
+  });
+
   it("recusa o veredito quando as leituras possíveis divergem", () => {
     // O autor pode ter citado o veredito como saída de um comando.
     expect(extractStageVerdict("1. Saída:\n   ```\nVERDICT: pass\n   ```\nNão aprovado.")).toBeUndefined();

@@ -33,7 +33,7 @@ function readFences(text: string, loose: boolean) {
   let paragraph = false;
   let quoted = false;
   let emptyItem = false;
-  let unfinished = "";
+  let unfinished = false;
   let dangling = false;
   for (const line of text.split(/\r?\n/)) {
     const source = expandTabs(line);
@@ -46,7 +46,7 @@ function readFences(text: string, loose: boolean) {
         else hidden.push(line);
         continue;
       }
-      unfinished = open.marker;
+      unfinished = true;
       for (const item of hidden) visible.push(item);
       open = undefined;
     }
@@ -74,7 +74,7 @@ function readFences(text: string, loose: boolean) {
         const marker = fence[1] ?? fence[3]!;
         open = { marker, column };
         hidden = [];
-        dangling ||= Boolean(unfinished) && marker.startsWith(unfinished) && !(fence[2] ?? fence[4])!.trim();
+        dangling ||= unfinished;
         break;
       }
       if (rest.startsWith(">")) {
@@ -119,8 +119,8 @@ function readFences(text: string, loose: boolean) {
 /**
  * Leituras possíveis das cercas do texto; a primeira é a de CommonMark. As outras cobrem erros
  * comuns em listas, para que um marcador de falha não suma sem aviso:
- * - Um item termina com a cerca aberta e um marcador sem info string aparece depois. Ele abre um
- *   bloco novo, mas o autor pode ter escrito o conteúdo sem recuo e querer fechar o anterior.
+ * - Um item termina com a cerca aberta e outra cerca aparece depois. Ela abre um bloco novo, mas
+ *   o autor pode ter escrito o conteúdo ou o fechamento do bloco anterior sem recuo.
  * - Nenhum marcador encerra a cerca, e o texto depois dela pode não ser código.
  */
 export function fenceReadings(text: string): FenceReading[] {

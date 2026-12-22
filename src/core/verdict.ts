@@ -102,7 +102,9 @@ export function extractStageVerdict(
     return raw;
   };
   const [strict, ...others] = fenceReadings(text);
-  const lastRaw = lastMarker(strict!.lines);
+  // Um fechamento sem o recuo do item abriria outro bloco até o fim e esconderia o veredito.
+  const closed = strict!.open ? others.find(({ open }) => !open) : undefined;
+  const lastRaw = lastMarker(strict!.lines) ?? (closed && lastMarker(closed.lines));
   if (!lastRaw) return undefined;
   // Outra leitura não conta se só ela deixa uma cerca aberta até o fim.
   const plausible = others.filter(({ open }) => strict!.open || !open);
