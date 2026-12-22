@@ -15,6 +15,22 @@ function redactPrivateKeys(text: string): string {
   return cursor ? parts.join("") + text.slice(cursor) : text;
 }
 
+// "Bearer token na API" é prosa. Só palavras conhecidas são poupadas: um token pode ser curto e
+// alfabético. A palavra precisa terminar ali, para não poupar "token-a1b2" nem "token.a1b2".
+const PROSE = "(?:" + [
+  "tokens?", "auth", "authenticat(?:ion|ed)", "authoriz(?:ation|ed)", "authoris(?:ation|ed)", "headers?",
+  "schemes?", "schemas?", "credentials?", "formats?", "prefix(?:es)?", "types?", "flows?", "strings?",
+  "values?", "support", "errors?", "challenges?", "a", "an", "and", "are", "as", "for", "from", "in", "is",
+  "must", "not", "of", "on", "or", "should", "the", "to", "via", "was", "when", "will", "with", "without",
+  "autenticação", "autenticad[ao]s?", "autorização", "autorizad[ao]s?", "cabeçalhos?", "esquemas?",
+  "credencial", "credenciais", "formatos?", "prefixos?", "tipos?", "fluxos?", "valor(?:es)?", "suporte",
+  "erros?", "ausentes?", "expirad[ao]s?", "inválid[ao]s?", "válid[ao]s?", "ao", "com", "como", "d[aeo]s?",
+  "deve", "e", "em", "foi", "n[ao]s?", "não", "o", "ou", "para", "pel[ao]s?", "por", "quando", "que",
+  "sem", "será", "via",
+].join("|") + ")(?!\\.*[\\p{L}\\p{M}\\p{N}_~+/=-])";
+const BEARER_HEADER = /(\bAuthorization[\\"'`]*[ \t]*[:=][ \t]*[\\"'`]*Bearer[ \t]+)[A-Za-z0-9._~+/-]+=*/gi;
+const BEARER = new RegExp(`(\\bBearer[ \\t]+)(?!${PROSE})([A-Za-z0-9._~+/-]+=*)`, "giu");
+
 /** Mascara formatos reconhecíveis de credenciais antes de gravar histórico ou cassettes. */
 export function redactSecrets(text: string): string {
   return redactPrivateKeys(text)
@@ -25,12 +41,9 @@ export function redactSecrets(text: string): string {
       if (colon < 0 || colon >= at) return url;
       return separator + authority.slice(0, colon + 1) + MASK + authority.slice(at);
     })
-    .replace(/(\b(?:Authorization[ \t]*:[ \t]*)?Bearer[ \t]+)([A-Za-z0-9._~+/-]+=*)/gi,
-      (match, prefix: string, token: string) => {
-        // Evita tratar uma palavra curta no fim da frase como credencial avulsa.
-        if (!prefix.includes(":") && /^[a-z]{1,12}\.$/i.test(token)) return match;
-        return prefix + MASK;
-      })
+    .replace(BEARER_HEADER, `$1${MASK}`)
+    // Evita tratar uma palavra curta no fim da frase como credencial avulsa.
+    .replace(BEARER, (match, prefix: string, token: string) => /^[a-z]{1,12}\.$/i.test(token) ? match : prefix + MASK)
     .replace(/\b(?:github_pat_|gh[pousr]_)[A-Za-z0-9_]{20,}/g, MASK)
     .replace(/\bsk-[A-Za-z0-9_-]{20,}/g, MASK)
     .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, MASK);

@@ -76,6 +76,22 @@ it("mascara a senha de URLs com qualquer esquema, inclusive sem usuário e em li
   }
 });
 
+it("poupa prosa depois de Bearer, em português e inglês, e mascara o restante", () => {
+  for (const text of [
+    "Implementar autenticação com Bearer token na API", "Bearer authentication flow", "use Bearer tokens, please",
+    "Suporte a Bearer autenticação", "o esquema Bearer é aceito", "Bearer e Basic", "Bearer não informado.", "BEARER TOKEN",
+    "Bearer token.\nDepois", "(Bearer token)", "Bearer inválido", "Bearer is required",
+  ]) expect(redactSecrets(text)).toBe(text);
+  for (const [text, expected] of [
+    ["Bearer segredo", "Bearer [REDACTED]"], ["Bearer tokenabc", "Bearer [REDACTED]"], ["Bearer token-a1b2", "Bearer [REDACTED]"],
+    ["Bearer token.a1b2", "Bearer [REDACTED]"], ["Bearer token1", "Bearer [REDACTED]"], ["Bearer auth=", "Bearer [REDACTED]"],
+    ["Authorization: Bearer token", "Authorization: Bearer [REDACTED]"],
+    ["authorization:bearer exemplo.", "authorization:bearer [REDACTED]"],
+    ['{"Authorization": "Bearer token"}', '{"Authorization": "Bearer [REDACTED]"}'],
+    ["Authorization=Bearer com", "Authorization=Bearer [REDACTED]"],
+  ] as const) expect(redactSecrets(text)).toBe(expected);
+});
+
 it("é idempotente", () => {
   const piece = fc.constantFrom("Bearer ", "Authorization: ", "token", "tokens", ".", "-", ":", "://", "@", "/", "=", " ", "\n", "é",
     "https", "redis", "u", "a1b2", "sk-", "x".repeat(24), "ghp_", "AKIA1234567890ABCDEF", "[REDACTED]", '"', ",",
