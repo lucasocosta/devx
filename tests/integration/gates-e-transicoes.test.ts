@@ -941,6 +941,53 @@ it.each([false, true])("o parecer interno chega ao destino de on_fail e à próx
   expect(withParecer(runtime.calls)).toEqual(["corrigir!", "a!", "b", "c"]);
 });
 
+it.each([
+  ["uma nova tentativa", "", ["z", "a", "b", "a!", "a!", "a!", "b"]],
+  ["on_fail para a própria etapa", 'on_fail = "a"', ["z", "a", "b", "a!", "a!", "a!", "b"]],
+  ["on_fail para uma etapa anterior", 'on_fail = "z"', ["z", "a", "b", "a!", "z", "a!", "z", "a!", "b"]],
+])("uma falha não descarta o parecer que a etapa deve atender: %s", async (_, extra, expected) => {
+  const body = stage("z", "max_attempts = 5") + stage("a", `max_attempts = 5\n${extra}`) + stage("b", `${gate}\non_reject = "a"`);
+  const { engine, runtime, scripts, sessionStore, workingDirectory } = await setup({
+    filho: body, raiz: body, pai: `[dependencies]\nfilho = "../filho"\n[[stages]]\nid = "externo"\ntitle = "externo"\nkind = "workflow"\nworkflow = "filho"\n`,
+  });
+  for (const workflowId of ["raiz", "pai"]) {
+    const { point, capture } = crashPoint(sessionStore!);
+    let runs = 0;
+    scripts.a = async () => {
+      runs += 1;
+      if (runs === 4) await capture();
+      return runs === 2 || runs === 3 ? { status: "failed", output: "", error: "rede" } : { output: "ok" };
+    };
+    runtime.calls.length = 0;
+    const state = await engine.run({ workingDirectory, task: "t", workflowId, approvalHandler: answers({ action: "revise", feedback: "PARECER" }) });
+    expect(state.status).toBe("completed");
+    expect(withParecer(runtime.calls), workflowId).toEqual(expected);
+    expect((await sessionStore!.get(state.runId))?.pendingReviews).toBeUndefined();
+
+    await sessionStore!.save(point.session!);
+    runtime.calls.length = 0;
+    const plan = await buildResumePlan((await sessionStore!.get(state.runId))!);
+    expect((await engine.run({ ...plan, approvalHandler: answers() })).status).toBe("completed");
+    const resumed = withParecer(runtime.calls);
+    expect(resumed.filter(call => call.startsWith("a")), workflowId).toEqual(["a!"]);
+    expect(resumed.filter(call => call.endsWith("!"))).toEqual(["a!"]);
+  }
+});
+
+it("o parecer de um sub-workflow chega à nova tentativa quando o contrato da etapa pai reprova o resultado", async () => {
+  const { engine, runtime, workingDirectory } = await setup({
+    filho: stage("a", "max_attempts = 5"),
+    p: `[dependencies]\nfilho = "../filho"\n[[stages]]\nid = "pai"\ntitle = "pai"\nkind = "workflow"\nworkflow = "filho"\nmax_attempts = 5\n` +
+      `[[stages.after]]\nname = "h"\nscript = "scripts/h.mjs"\n` + stage("b", `${gate}\non_reject = "pai"`),
+  }, () => {
+    let hooks = 0;
+    return { scriptExecutor: new MockScriptExecutor({ "scripts/h.mjs": () => ++hooks === 2 ? { exitCode: 1, stderr: "reprovado" } : { stdout: "ok" } }) };
+  });
+  const state = await engine.run({ workingDirectory, task: "t", workflowId: "p", approvalHandler: answers({ action: "revise", feedback: "PARECER" }) });
+  expect(state.status).toBe("completed");
+  expect(withParecer(runtime.calls)).toEqual(["a", "b", "a!", "a!", "b"]);
+});
+
 it("a sessão já tem os artefatos recebidos quando a primeira etapa começa", async () => {
   const { engine, scripts, sessionStore, workingDirectory } = await setup({ p: stage("a") });
   const save = sessionStore!.save.bind(sessionStore);

@@ -201,7 +201,7 @@ export interface SessionRecord {
   stages: SessionStageSummary[];
   stageRuns: SessionStageRunRecord[];
   pendingJump?: { target: string; feedback: string; source?: string };
-  /** Pareceres internos de sub-workflows ainda não atendidos. */
+  /** Pareceres ainda não atendidos que não cabem em pendingJump: os internos de sub-workflows e os anteriores a ele. */
   pendingReviews?: PendingReview[];
   timeline: SessionTimelineItem[];
   artifacts: Record<string, string>;
@@ -434,7 +434,7 @@ const recordSchema = sessionMetadata.extend({
   })),
   pendingJump: z.object({ target: z.string(), feedback: z.string(), source: z.string().optional() }).optional(),
   pendingReviews: z.array(z.object({
-    path: z.array(z.object({ stage: z.string(), item: z.string().optional() })).min(2), feedback: z.string(),
+    path: z.array(z.object({ stage: z.string(), item: z.string().optional() })).min(1), feedback: z.string(),
   })).optional(),
   stageRuns: z.array(z.object({
     key: z.string(), stageId: z.string(), stageTitle: z.string(), usage: usageSchema,

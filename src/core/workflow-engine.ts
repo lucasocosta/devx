@@ -1191,12 +1191,10 @@ export class WorkflowEngine {
         initialFeedback,
         reviews: initialReviews,
         onReviews: reviews => {
-          // Os da própria raiz são registrados pela transição da etapa.
-          const inner = reviews.filter(review => review.path.length > 1);
-          if (JSON.stringify(inner) === JSON.stringify(savedReviews)) return;
-          savedReviews = inner;
+          if (JSON.stringify(reviews) === JSON.stringify(savedReviews)) return;
+          savedReviews = reviews;
           shared.reviewsChanged = true;
-          this.emit({ type: "reviews.updated", timestamp: new Date().toISOString(), reviews: structuredClone(inner) });
+          this.emit({ type: "reviews.updated", timestamp: new Date().toISOString(), reviews: structuredClone(reviews) });
         },
       });
 
@@ -1440,12 +1438,12 @@ export class WorkflowEngine {
     const stageAttempts = new Map<string, number>();
     const correctingFormat = new Set<string>();
     const feedbackByStage = new Map<string, string>();
-    // Parecer que manda refazer uma etapa de sub-workflow. Se um item falhar no caminho, os itens
-    // restantes do lote (próprio ou aninhado) ainda precisam dele nas tentativas seguintes.
-    const batchFeedback = new Map<string, string>();
+    // Parecer que manda refazer uma etapa. Se ela falhar antes de concluir, as tentativas seguintes ainda precisam
+    // dele, assim como os itens restantes de um lote (próprio ou aninhado).
+    const reviewFeedback = new Map<string, string>();
     const setReviewFeedback = (stageId: string, feedback: string) => {
       feedbackByStage.set(stageId, feedback);
-      if (workflow.stages[stageIndexById.get(stageId) ?? -1]?.kind === "workflow") batchFeedback.set(stageId, feedback);
+      reviewFeedback.set(stageId, feedback);
     };
     if (options.fromStage && frame.initialFeedback) {
       setReviewFeedback(options.fromStage, frame.initialFeedback);
@@ -1505,23 +1503,36 @@ export class WorkflowEngine {
         ? `Etapa "${target.id}" atingiu o limite de tentativas (${target.max_attempts}/${target.max_attempts}).`
         : undefined;
     };
-    // Pareceres ainda não atendidos: o último desta execução, os recebidos da etapa pai e os dos sub-workflows
+    // Pareceres ainda não atendidos: os desta execução, os recebidos da etapa pai e os dos sub-workflows
     // das etapas daqui. Cada mudança chega à raiz e à sessão na hora, para que uma queda não os perca.
     const inherited = new Set(frame.reviews);
     let reviews: PendingReview[] = [...inherited];
+    // Na raiz, a sessão já registra o último retorno em pendingJump.
+    let jump: PendingReview | undefined;
+    if (options.fromStage && frame.initialFeedback) {
+      jump = { path: [{ stage: options.fromStage }], feedback: frame.initialFeedback };
+      reviews.push(jump);
+    }
     const setReviews = (next: PendingReview[]) => {
       reviews = next;
-      frame.onReviews(next);
+      frame.onReviews(isRoot ? next.filter(review => review !== jump) : next);
     };
     const settleReview = (stageId: string) => {
+      reviewFeedback.delete(stageId);
       if (reviews.some(review => review.path[0]!.stage === stageId)) {
         setReviews(reviews.filter(review => review.path[0]!.stage !== stageId));
       }
     };
-    const requireReview = (target: string, feedback: string) => setReviews([
-      ...reviews.filter(review => review.path.length > 1 || (inherited.has(review) && review.path[0]!.stage !== target)),
-      { path: [{ stage: target }], feedback },
-    ]);
+    const requireReview = (target: string, feedback: string) => {
+      jump = { path: [{ stage: target }], feedback };
+      shared.reviewsChanged = true;
+      setReviews([...reviews.filter(review => review.path.length > 1 || review.path[0]!.stage !== target), jump]);
+    };
+    // A etapa cumpriu os retornos feitos aqui. Se voltar a rodar, ainda deve atender os da etapa pai e os do sub-workflow dela.
+    const dropOwnReview = (stageId: string) => {
+      reviewFeedback.delete(stageId);
+      reviews = reviews.filter(review => review.path.length > 1 || inherited.has(review) || review.path[0]!.stage !== stageId);
+    };
     const isInnerReview = ({ path: [step, ...rest] }: PendingReview, stageId: string, itemId?: string) =>
       rest.length > 0 && step!.stage === stageId &&
       (itemId === undefined || persistedText(step!.item ?? "") === persistedText(itemId));
@@ -1529,6 +1540,7 @@ export class WorkflowEngine {
       if (targetIdx > cursor) {
         // Se esta etapa voltar a rodar, ainda deve atender os pareceres do sub-workflow dela.
         const { id } = workflow.stages[cursor]!;
+        reviewFeedback.delete(id);
         setReviews(reviews.filter(review => review.path.length > 1 || review.path[0]!.stage !== id));
         return {};
       }
@@ -1564,7 +1576,6 @@ export class WorkflowEngine {
       // Inclui os lotes aninhados nos sub-workflows chamados pela etapa.
       const clearStageCheckpoints = (stageId: string) => {
         const own = batchKey(stageId);
-        batchFeedback.delete(stageId);
         for (const key of [...shared.forEachCheckpoints.keys()]) {
           if (key === own || key.startsWith(own + "/")) clearCheckpoint(key);
         }
@@ -2363,7 +2374,7 @@ export class WorkflowEngine {
         });
         // Com um parecer interno pendente, a retomada também precisa da orientação que esta etapa já devia atender.
         const keepBatchFeedback = () => {
-          const pending = batchFeedback.get(stage.id);
+          const pending = reviewFeedback.get(stage.id);
           return childReview && pending && !reviews.some(({ path }) => path.length === 1 && path[0]!.stage === stage.id)
             ? returnTo(cursor, pending, true) : {};
         };
@@ -4799,7 +4810,7 @@ export class WorkflowEngine {
               }
               const targetId = stage.on_reject ?? stage.id;
               const targetIdx = stageIndexById.get(targetId) ?? cursor;
-              const reviewFeedback = decision.feedback?.trim() || "O desenvolvedor solicitou ajustes.";
+              const gateFeedback = decision.feedback?.trim() || "O desenvolvedor solicitou ajustes.";
               if (targetIdx !== cursor) {
                 await discardDrafts();
                 if (!decision.revertChanges) await commitStageCheckpoint();
@@ -4814,12 +4825,13 @@ export class WorkflowEngine {
                 lastStageError = stageResult.error = limit;
               }
               stageResults.push(stageResult);
+              dropOwnReview(stage.id);
               this.emit({
                 type: "stage.completed",
                 timestamp: new Date().toISOString(),
                 ...stageScope,
                 result: stageResult,
-                ...returnTo(targetIdx, reviewFeedback, Boolean(limit)),
+                ...returnTo(targetIdx, gateFeedback, Boolean(limit)),
               });
               // Mesmo sem nova tentativa: a retomada refaz os itens de um lote rejeitado em vez de reaproveitá-los.
               if (targetIdx <= cursor) invalidateFrom(targetIdx);
@@ -4836,7 +4848,7 @@ export class WorkflowEngine {
                 }
               }
               if (limit) break;
-              setReviewFeedback(targetId, reviewFeedback);
+              setReviewFeedback(targetId, gateFeedback);
               cursor = targetIdx;
               continue;
             }
@@ -4917,7 +4929,7 @@ export class WorkflowEngine {
             await discardDrafts();
             await commitStageCheckpoint();
           }
-          const retryFeedback = [batchFeedback.get(stage.id),
+          const retryFeedback = [reviewFeedback.get(stage.id),
             `A tentativa anterior (${attempt}) falhou:\n${effectiveError ?? runtimeResponse.output}`,
           ].filter(Boolean).join("\n\n");
           stageStatuses[stage.id] = "failed";
@@ -4953,8 +4965,11 @@ export class WorkflowEngine {
             continue;
           }
           if (failTargetIdx !== undefined) {
+            const pending = reviewFeedback.get(stage.id);
             if (failTargetIdx <= cursor) invalidateFrom(failTargetIdx);
-            setReviewFeedback(stage.on_fail!, feedbackDeFalha);
+            setReviewFeedback(stage.on_fail!, failTargetIdx === cursor && pending ? `${pending}\n\n${feedbackDeFalha}` : feedbackDeFalha);
+            // Uma falha não atende o parecer desta etapa: ela o recebe de novo ao voltar a rodar.
+            if (failTargetIdx < cursor && pending) setReviewFeedback(stage.id, pending);
             cursor = failTargetIdx;
             continue;
           } else if (!budgetExhausted && !missingInputs.length && attempt < stage.max_attempts) {
