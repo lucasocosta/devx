@@ -14,8 +14,8 @@ beforeEach(async () => {
   home = await mkdtemp(path.join(os.tmpdir(), "devx-cli-saida-home-"));
 });
 afterEach(async () => {
-  await rm(project, { recursive: true, force: true });
-  await rm(home, { recursive: true, force: true });
+  await rm(project, { recursive: true, force: true, maxRetries: 3 });
+  await rm(home, { recursive: true, force: true, maxRetries: 3 });
 });
 
 const env = () => ({ ...process.env, HOME: home, USERPROFILE: home, DEVX_HOME: "", CI: "" });
@@ -53,6 +53,10 @@ gate = "none"
     expect(child.stdout).not.toMatch(controls);
     expect(child.stderr).not.toMatch(controls);
     expect(child.status).toBe(1);
+
+    const list = spawnSync(process.execPath, cli("list"), { encoding: "utf8", env: env(), timeout: 20_000 });
+    expect(list.stdout).toContain("hostil: Fluxo ação 🚀 [");
+    expect(list.stdout).not.toMatch(controls);
   }, 30_000);
 
   it("filtra os pedidos e devolve ao agente a opção original", () => {

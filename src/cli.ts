@@ -1512,7 +1512,7 @@ export async function runCli(argv: string[]): Promise<number> {
     if (parsed.json) {
       console.log(JSON.stringify(report, null, 2));
     } else {
-      console.log(formatDoctorReportCli(report));
+      print(formatDoctorReportCli(report));
     }
     return report.ok ? 0 : 1;
   }
@@ -1807,29 +1807,29 @@ export async function runCli(argv: string[]): Promise<number> {
       harness.mcpRegistry.discover(),
     ]);
 
-    console.log("Workflows (TOML):");
+    print("Workflows (TOML):");
     for (const entry of harness.workflowRegistry.listEntries()) {
       const wf = entry.workflow;
       const routeLabel = wf.routing && wf.routing.complexities.length > 0
         ? `complexidades: ${wf.routing.complexities.map((c) => complexityLabels[c]).join(", ")}`
         : "manual";
       const sourceLabel = entry.sourceKind === "installed" ? ` · instalado v${wf.version}` : "";
-      console.log(
+      print(
         `  - ${wf.id}: ${wf.name} [${routeLabel}${sourceLabel}] (${wf.stages.length} ${wf.stages.length === 1 ? "etapa" : "etapas"})`,
       );
     }
-    console.log("\nAgentes base (sob demanda, nenhum arquivo lido):");
-    console.log(`  ${harness.agentRegistry.listAvailableIds().join(", ")}`);
-    console.log("\nSkills base (sob demanda, nenhum conteúdo lido):");
-    console.log(`  ${harness.skillRegistry.listAvailableIds().join(", ")}`);
-    for (const error of harness.toolRegistry.getDiscoveryErrors()) console.warn(error);
+    print("\nAgentes base (sob demanda, nenhum arquivo lido):");
+    print(`  ${harness.agentRegistry.listAvailableIds().join(", ")}`);
+    print("\nSkills base (sob demanda, nenhum conteúdo lido):");
+    print(`  ${harness.skillRegistry.listAvailableIds().join(", ")}`);
+    for (const error of harness.toolRegistry.getDiscoveryErrors()) printWarning(error);
     const toolIds = harness.toolRegistry.listAvailableIds();
-    console.log("\nTools base (sob demanda, nenhum arquivo lido):");
-    console.log(`  ${toolIds.length > 0 ? toolIds.join(", ") : "(nenhuma)"}`);
-    for (const error of harness.mcpRegistry.getDiscoveryErrors()) console.warn(error);
+    print("\nTools base (sob demanda, nenhum arquivo lido):");
+    print(`  ${toolIds.length > 0 ? toolIds.join(", ") : "(nenhuma)"}`);
+    for (const error of harness.mcpRegistry.getDiscoveryErrors()) printWarning(error);
     const mcpIds = harness.mcpRegistry.listAvailableIds();
-    console.log("\nServidores MCP (config.toml):");
-    console.log(`  ${mcpIds.length > 0 ? mcpIds.join(", ") : "(nenhum)"}`);
+    print("\nServidores MCP (config.toml):");
+    print(`  ${mcpIds.length > 0 ? mcpIds.join(", ") : "(nenhum)"}`);
     return 0;
   }
 
@@ -1846,7 +1846,7 @@ export async function runCli(argv: string[]): Promise<number> {
       ...harness.toolRegistry.getDiscoveryErrors(),
       ...harness.mcpRegistry.getDiscoveryErrors(),
     ];
-    for (const error of discoveryErrors) console.error(error);
+    for (const error of discoveryErrors) printError(error);
     let hasErrors = discoveryErrors.length > 0;
     for (const wf of harness.workflowRegistry.list()) {
       const check = await harness.workflowRegistry.validateReferences(
@@ -1861,10 +1861,10 @@ export async function runCli(argv: string[]): Promise<number> {
         },
       );
       if (check.valid) {
-        console.log(`✓ ${wf.id} (${wf.stages.length} ${wf.stages.length === 1 ? "etapa" : "etapas"}) — válido`);
+        print(`✓ ${wf.id} (${wf.stages.length} ${wf.stages.length === 1 ? "etapa" : "etapas"}) — válido`);
       } else {
         hasErrors = true;
-        console.error(`✗ ${wf.id} — inválido:\n  - ${check.errors.join("\n  - ")}`);
+        printError(`✗ ${wf.id} — inválido:\n  - ${check.errors.join("\n  - ")}`);
       }
     }
     return hasErrors ? 1 : 0;
