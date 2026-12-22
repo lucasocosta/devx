@@ -1346,9 +1346,15 @@ export class WorkflowEngine {
     const stageAttempts = new Map<string, number>();
     const correctingFormat = new Set<string>();
     const feedbackByStage = new Map<string, string>();
+    // Parecer que manda refazer uma etapa de sub-workflow. Se um item falhar no caminho, os itens
+    // restantes do lote (próprio ou aninhado) ainda precisam dele nas tentativas seguintes.
     const batchFeedback = new Map<string, string>();
+    const setReviewFeedback = (stageId: string, feedback: string) => {
+      feedbackByStage.set(stageId, feedback);
+      if (workflow.stages[stageIndexById.get(stageId) ?? -1]?.kind === "workflow") batchFeedback.set(stageId, feedback);
+    };
     if (isRoot && options.fromStage && options.initialFeedback) {
-      feedbackByStage.set(options.fromStage, options.initialFeedback);
+      setReviewFeedback(options.fromStage, options.initialFeedback);
     }
     let terminalFailure = false;
     const skipSatisfiedStages = isRoot ? (options.skipSatisfiedStages ?? true) : false;
@@ -1686,7 +1692,7 @@ export class WorkflowEngine {
             } else {
               optionalAction = "run";
               if (decision.feedback?.trim()) {
-                feedbackByStage.set(stage.id, [feedbackByStage.get(stage.id), decision.feedback.trim()].filter(Boolean).join("\n\n"));
+                setReviewFeedback(stage.id, [feedbackByStage.get(stage.id), decision.feedback.trim()].filter(Boolean).join("\n\n"));
               }
             }
           }
@@ -4645,8 +4651,8 @@ export class WorkflowEngine {
                 }
               }
               if (limit) break;
-              feedbackByStage.set(targetId, reviewFeedback);
               if (targetIdx <= cursor) invalidateFrom(targetIdx);
+              setReviewFeedback(targetId, reviewFeedback);
               cursor = targetIdx;
               continue;
             }
@@ -4755,16 +4761,14 @@ export class WorkflowEngine {
             continue;
           }
           if (failTargetIdx !== undefined) {
-            feedbackByStage.set(stage.on_fail!, feedbackDeFalha);
             if (failTargetIdx <= cursor) invalidateFrom(failTargetIdx);
+            setReviewFeedback(stage.on_fail!, feedbackDeFalha);
             cursor = failTargetIdx;
             continue;
           } else if (!budgetExhausted && !missingInputs.length && attempt < stage.max_attempts) {
             const retryFeedback = `A tentativa anterior (${attempt}) falhou:\n${effectiveError ?? runtimeResponse.output}`;
-            // Se o lote parar antes de ser refeito por inteiro, os itens restantes ainda precisam do parecer.
-            const pending = stage.for_each && !batchRejected ? batchFeedback.get(stage.id) : undefined;
-            if (batchRejected) batchFeedback.set(stage.id, retryFeedback);
-            feedbackByStage.set(stage.id, [pending, retryFeedback].filter(Boolean).join("\n\n"));
+            if (batchRejected) setReviewFeedback(stage.id, retryFeedback);
+            else feedbackByStage.set(stage.id, [batchFeedback.get(stage.id), retryFeedback].filter(Boolean).join("\n\n"));
             continue;
           }
 
@@ -4908,7 +4912,6 @@ export class WorkflowEngine {
             await commitStageCheckpoint();
             saveCleanSession();
             stageStatuses[stage.id] = "completed";
-            feedbackByStage.set(resolvedVerdictTarget, feedback);
             const invalidated: string[] = [];
             if (targetIdx <= cursor) {
               invalidateFrom(targetIdx);
@@ -4925,6 +4928,7 @@ export class WorkflowEngine {
             } else {
               for (const candidate of workflow.stages.slice(cursor + 1, targetIdx)) stageStatuses[candidate.id] = "skipped";
             }
+            setReviewFeedback(resolvedVerdictTarget, feedback);
             stageResults.push(stageResult);
             this.emit({
               type: "stage.completed",

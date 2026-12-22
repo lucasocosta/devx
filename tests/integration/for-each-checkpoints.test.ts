@@ -9,6 +9,7 @@ import {
   WorkflowStore,
   buildResumePlan,
   createHarness,
+  type MockAgentRuntimeOptions,
   type StageRunRequest,
   type WorkflowRunState,
 } from "../../src/index.js";
@@ -88,7 +89,7 @@ async function setup(flows: Record<string, string>, fazer?: (id: string, n: numb
   const executados: string[] = [];
   const prompts: string[] = [];
   const vezes = new Map<string, number>();
-  const runtime = new MockAgentRuntime({ scripts: { fazer: req => {
+  const agentes: NonNullable<MockAgentRuntimeOptions["scripts"]> = { fazer: req => {
     const id = /Item=(\S+)/.exec(req.prompt)![1]!;
     const n = (vezes.get(id) ?? 0) + 1;
     vezes.set(id, n);
@@ -96,7 +97,8 @@ async function setup(flows: Record<string, string>, fazer?: (id: string, n: numb
     prompts.push(req.prompt);
     const output = fazer ? fazer(id, n, req) : `Feito ${id}`;
     return output === undefined ? { status: "failed", output: "", error: `quebrou ${id}` } : { output };
-  } } });
+  } };
+  const runtime = new MockAgentRuntime({ scripts: agentes });
   const sessionStore = new SessionStore({ homeDir });
   const { engine } = createHarness({ workingDirectory: cwd, homeDir, runtime, sessionStore,
     scriptExecutor: new MockScriptExecutor(scripts) });
@@ -106,7 +108,7 @@ async function setup(flows: Record<string, string>, fazer?: (id: string, n: numb
   const resume = async (state: WorkflowRunState, opts: Partial<Parameters<typeof engine.run>[0]> = {}) =>
     engine.run({ ...await buildResumePlan((await sessionStore.get(state.runId))!, { homeDir }), autoApprove: true, ...opts });
   const limpar = () => { executados.length = 0; prompts.length = 0; };
-  return { engine, sessionStore, executados, prompts, run, resume, limpar };
+  return { engine, sessionStore, scripts: agentes, executados, prompts, run, resume, limpar };
 }
 const progresso = (state: WorkflowRunState) =>
   state.stageResults.filter(r => r.stageId === "lote").map(r => r.forEachProgress?.reused);
@@ -309,4 +311,45 @@ it("reaproveita os itens mesmo quando o histórico oculta segredos nas saídas, 
   expect(terceira.status).toBe("completed");
   expect(t.executados).toEqual(["T3"]);
   expect(progresso(terceira)).toEqual([2]);
+});
+
+const revisao = (extra: string) => `[[stages]]
+id = "revisar"
+title = "Revisar"
+agent = "reviewer"
+max_attempts = 3
+prompt_template = "Revise"
+${extra}
+`;
+it.each([
+  ["a revisão no próprio gate", lote(3, `gate = "approval"\n${SAIDA}`), "ok"],
+  ["a rejeição de outra etapa", lote(3) + revisao('gate = "approval"\non_reject = "lote"'), "ok"],
+  ["o veredito de outra etapa", lote(3) + revisao('[stages.on]\nrefazer = "lote"\nok = "next"'), "PARECER\nVERDICT: refazer"],
+  ["o on_fail de outra etapa", lote(3) + revisao('on_fail = "lote"'), undefined],
+])("mantém %s para os itens restantes se um item falhar ao refazer o lote", async (_, etapas, resposta) => {
+  const t = await setup({ item: ITEM, principal: fluxo("principal", etapas) },
+    (id, n) => id === "item-2" && n === 2 ? undefined : `Feito ${id}`);
+  let revisoes = 0;
+  t.scripts.revisar = () => ++revisoes > 1 ? { output: "VERDICT: ok" }
+    : resposta === undefined ? { status: "failed", output: "", error: "PARECER" } : { output: resposta };
+  let gates = 0;
+  const state = await t.run(undefined, { autoApprove: false,
+    approvalHandler: () => ++gates === 1 ? { action: "revise", feedback: "PARECER" } : { action: "approve" } });
+  expect(state.status).toBe("completed");
+  expect(t.executados.slice(3)).toEqual(["item-1", "item-2", "item-2", "item-3"]);
+  expect(t.prompts.slice(0, 3).some(p => p.includes("PARECER"))).toBe(false);
+  expect(t.prompts.slice(3).map(p => p.includes("PARECER"))).toEqual([true, true, true, true]);
+});
+
+it("mantém o parecer do pai para os itens restantes de um lote aninhado", async () => {
+  let hooks = 0;
+  const t = await setup({
+    item: ITEM,
+    meio: fluxo("meio", lote(1)),
+    principal: fluxo("principal", pai("entrega", 3, HOOK), `meio = "../pkg-meio"`),
+  }, (id, n) => id === "item-2" && n === 2 ? undefined : `Feito ${id}`,
+  { valida: () => ++hooks === 1 ? { exitCode: 1, stderr: "corrija RUIM" } : { exitCode: 0 } });
+  expect((await t.run()).status).toBe("completed");
+  expect(t.executados.slice(3)).toEqual(["item-1", "item-2", "item-2", "item-3"]);
+  expect(t.prompts.slice(3).every(p => p.includes("corrija RUIM"))).toBe(true);
 });
