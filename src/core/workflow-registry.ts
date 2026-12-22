@@ -63,43 +63,74 @@ export interface ScopedWorkflowRegistries {
   toolRegistry?: ToolRegistry;
 }
 
+// Palavras e frases inteiras, no singular ou plural. O "*" final marca um radical: "refator*" vale para
+// refatorar e refatoração. Já "auth*" casaria com "author", e "format*" com "formato".
 const COMPLEX_KEYWORDS = [
   "architecture",
-  "arquitetura",
-  "migrate",
-  "migrar",
+  "arquitetura*",
+  "migrate*",
+  "migrar*",
   "migration",
   "migração",
-  "refactor",
-  "refatorar",
+  "refactor*",
+  "refator*",
   "distributed",
   "kubernetes",
   "security",
   "segurança",
   "auth",
+  "auth0",
+  "authn",
+  "authz",
+  "oauth*",
+  "authenticat*",
+  "authoriz*",
+  "authoris*",
+  "unauth*",
   "autenticação",
-  "multi-tenant",
+  "multi-tenant*",
   "microservices",
-  "sandbox",
-  "database schema",
-  "redesign",
+  "sandbox*",
+  "database schema*",
+  "redesign*",
 ];
 
 const SIMPLE_KEYWORDS = [
   "typo",
   "fix typo",
-  "rename",
-  "renomear",
-  "hotfix",
+  "rename*",
+  "renomear*",
+  "hotfix*",
   "quick fix",
   "small fix",
   "corrigir texto",
   "bump version",
   "update readme",
   "log message",
-  "lint",
+  "lint*",
+  "eslint",
   "format",
+  "formatt*",
+  "formata*",
+  "reformat*",
 ];
+
+// A partir deste tamanho, a palavra-chave de um workflow também vale como radical ("implement" em "implementing").
+const STEM_MIN_LENGTH = 5;
+
+/** Compara sem diferenciar maiúsculas nem a forma de composição dos acentos. */
+function containsKeyword(text: string, keyword: string, stem: boolean): boolean {
+  const words = keyword.normalize("NFC").trim().split(/\s+/);
+  const phrase = words.map((word) => word.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&")).join("\\s+");
+  const start = /^[\p{L}\p{N}]/u.test(words[0]!) ? "(?<![\\p{L}\\p{M}\\p{N}])" : "";
+  const end = /[\p{L}\p{M}\p{N}]$/u.test(words.at(-1)!) && !stem ? "(?:e?s)?(?![\\p{L}\\p{M}\\p{N}])" : "";
+  return Boolean(phrase) && new RegExp(start + phrase + end, "iu").test(text.normalize("NFC"));
+}
+
+function findKeyword(text: string, keywords: readonly string[]): string | undefined {
+  return keywords.map((item) => item.replace(/\*$/, ""))
+    .find((item, index) => containsKeyword(text, item, keywords[index]!.endsWith("*")));
+}
 
 export function classifyTaskComplexity(task: string): {
   complexity: TaskComplexity;
@@ -107,13 +138,12 @@ export function classifyTaskComplexity(task: string): {
 } {
   const normalized = task.toLowerCase();
 
-  for (const keyword of COMPLEX_KEYWORDS) {
-    if (normalized.includes(keyword)) {
-      return {
-        complexity: "complex",
-        reason: `Palavra-chave de alta complexidade "${keyword}"`,
-      };
-    }
+  const complexKeyword = findKeyword(task, COMPLEX_KEYWORDS);
+  if (complexKeyword) {
+    return {
+      complexity: "complex",
+      reason: `Palavra-chave de alta complexidade "${complexKeyword}"`,
+    };
   }
 
   const wordCount = normalized.split(/\s+/).filter(Boolean).length;
@@ -124,13 +154,12 @@ export function classifyTaskComplexity(task: string): {
     };
   }
 
-  for (const keyword of SIMPLE_KEYWORDS) {
-    if (normalized.includes(keyword)) {
-      return {
-        complexity: "simple",
-        reason: `Palavra-chave de baixa complexidade "${keyword}"`,
-      };
-    }
+  const simpleKeyword = findKeyword(task, SIMPLE_KEYWORDS);
+  if (simpleKeyword) {
+    return {
+      complexity: "simple",
+      reason: `Palavra-chave de baixa complexidade "${simpleKeyword}"`,
+    };
   }
 
   if (wordCount <= 8 && /\b(fix|corrigir|ajustar|trocar)\b/.test(normalized)) {
@@ -151,8 +180,8 @@ export function scoreRoute(
   complexity: TaskComplexity,
   routing: { complexities: TaskComplexity[]; keywords?: string[]; priority?: number },
 ) {
-  const normalized = task.toLowerCase();
-  const matchedKeywords = routing.keywords?.filter((word) => normalized.includes(word.toLowerCase())) ?? [];
+  const matchedKeywords = routing.keywords?.filter((keyword) =>
+    containsKeyword(task, keyword, keyword.trim().split(/\s+/).at(-1)!.length >= STEM_MIN_LENGTH)) ?? [];
   const score = (routing.priority ?? 0) + (routing.complexities.includes(complexity) ? 100 : 0)
     + matchedKeywords.length * 25;
   return { score, matchedKeywords };

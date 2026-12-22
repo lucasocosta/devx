@@ -24,7 +24,7 @@ default_reasoning_effort = "medium"        # opcional: low | medium | high | xhi
 
 [routing]                                  # opcional: omitir torna o workflow somente manual / sub-workflow
 complexities = ["standard"]                # simple | standard | complex
-keywords = ["api", "endpoint"]             # palavras-chave que aumentam o score no roteamento adaptativo
+keywords = ["api", "endpoint"]             # palavras ou frases que aumentam o score no roteamento adaptativo
 priority = 10                              # pontos somados à pontuação da rota
 
 [dependencies]                             # opcional: sub-workflows usados por etapas kind = "workflow"
@@ -50,6 +50,8 @@ Analise a tarefa e produza o plano em PT-BR:
 {{task}}
 """
 ```
+
+As palavras-chave de `[routing]` casam com palavras ou frases inteiras da tarefa, sem diferenciar maiúsculas: `api` vale para `api` e `apis`, mas não para `rapid`. Se a última palavra tiver cinco letras ou mais, ela também vale como radical: `implement` casa com `implementing`.
 
 ---
 
