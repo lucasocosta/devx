@@ -139,3 +139,61 @@ it("lista sem divulgar segredos e remove somente a credencial MCP selecionada", 
     vi.doUnmock("@napi-rs/keyring");
   }
 });
+
+it.each(["leitura", "gravação"])("cancela o login mesmo com o cofre sem resposta na %s", async (phase) => {
+  const controller = new AbortController();
+  const stuck = <T>() => {
+    setTimeout(() => controller.abort(), 5);
+    return new Promise<T>(() => {});
+  };
+  // Servidor sem autenticação na leitura. Na gravação, a renovação já foi aceita.
+  const server = createServer(async (req, res) => {
+    let data = "";
+    for await (const chunk of req) data += chunk;
+    const json = (body: unknown) => {
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify(body));
+    };
+    if (req.url === "/token") return json({ access_token: "novo", token_type: "Bearer" });
+    if (req.url === "/.well-known/oauth-authorization-server")
+      return json({
+        issuer: base,
+        authorization_endpoint: base + "/login",
+        token_endpoint: base + "/token",
+        response_types_supported: ["code"],
+        code_challenge_methods_supported: ["S256"],
+      });
+    if (req.url !== "/mcp") return res.writeHead(404).end();
+    if (req.headers.authorization !== "Bearer novo") return res.writeHead(401).end();
+    if (req.method !== "POST") return res.writeHead(405).end();
+    const rpc = JSON.parse(data);
+    if (rpc.method === "notifications/initialized") return res.writeHead(202).end();
+    json({
+      jsonrpc: "2.0",
+      id: rpc.id,
+      result: {
+        protocolVersion: rpc.params.protocolVersion,
+        capabilities: {},
+        serverInfo: { name: "test", version: "1" },
+      },
+    });
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const base = "http://127.0.0.1:" + (server.address() as { port: number }).port;
+  const grant = { client: { client_id: "c" }, tokens: { access_token: "velho", token_type: "Bearer", refresh_token: "r" } };
+  const setPassword = vi.fn(() => stuck<void>());
+  const store = {
+    getPassword: () => (phase === "leitura" ? stuck<string | null>() : Promise.resolve(JSON.stringify(grant))),
+    setPassword,
+    deleteCredential: async () => true,
+  };
+  try {
+    await expect(authorize("demo", new URL(base + "/mcp"), { store, signal: controller.signal })).rejects.toThrow(
+      "Login MCP cancelado.",
+    );
+    expect(setPassword).toHaveBeenCalledTimes(phase === "leitura" ? 0 : 1);
+  } finally {
+    server.close();
+    server.closeAllConnections();
+  }
+});
