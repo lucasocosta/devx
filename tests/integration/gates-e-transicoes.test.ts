@@ -767,3 +767,21 @@ it("abortar o sub-workflow antes de atender o parecer o leva à retomada", async
   expect((await engine.run({ ...plan, approvalHandler: answers() })).status).toBe("completed");
   expect(runtime.calls[0]?.prompt).toContain("PARECER");
 });
+
+it("os achados do veredito chegam à retomada mesmo se o destino também devolver o trabalho a si mesmo", async () => {
+  const { engine, runtime, scripts, sessionStore, workingDirectory } = await setup({
+    filho: stage("x", "max_attempts = 1") + stage("y", 'gate = "approval"\non_reject = "x"'),
+    p: `[dependencies]\nfilho = "../filho"\n[[stages]]\nid = "a"\ntitle = "a"\nkind = "workflow"\nworkflow = "filho"\nmax_attempts = 2\n` +
+      `[[stages.inputs]]\nkey = "achados"\nrequired = false\n` +
+      stage("c", '[[stages.outputs]]\nkey = "achados"\nmode = "capture"\n[stages.on]\nvolta = "a"\nok = "next"') });
+  let reviewed = false;
+  scripts.c = () => { reviewed = true; return { output: "ACHADO\nVERDICT: volta" }; };
+  const state = await engine.run({ workingDirectory, task: "t", workflowId: "p",
+    approvalHandler: () => reviewed ? { action: "revise", feedback: "PARECER" } : { action: "approve" } });
+  expect(state.status).toBe("failed");
+  expect(runtime.calls.map(call => call.stageId)).toEqual(["x", "y", "c", "x", "y"]);
+  const plan = await buildResumePlan((await sessionStore!.get(state.runId))!);
+  expect(plan.fromStage).toBe("a");
+  expect(plan.initialFeedback).toContain("PARECER");
+  expect(plan.initialArtifacts.achados?.content).toContain("ACHADO");
+});

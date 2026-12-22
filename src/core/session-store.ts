@@ -1628,7 +1628,9 @@ export class SessionRecorder {
             delete rec.artifacts[key];
             delete rec.artifactRecords[key];
           }
-          rec.pendingJump = { target, source: event.result.stageId, feedback: truncateText(feedback, MAX_STAGE_OUTPUT_CHARS)! };
+          // Se o destino devolve o trabalho a si mesmo antes de atender um veredito, os achados do veredito continuam valendo.
+          const findings = target === event.result.stageId && rec.pendingJump?.target === target ? jumpFindingsStage(rec) : undefined;
+          rec.pendingJump = { target, source: findings ?? event.result.stageId, feedback: truncateText(feedback, MAX_STAGE_OUTPUT_CHARS)! };
         } else if (!isChild && rec.pendingJump?.target === event.result.stageId && nextStatus !== "failed") {
           delete rec.pendingJump;
         }
