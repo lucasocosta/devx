@@ -1,9 +1,10 @@
 import { spawn, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { lstat, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { withFileLock } from "../../src/core/file-lock.js";
 
 // Executa uma ação de outro processo no instante em que a trava seria removida.
@@ -68,6 +69,59 @@ it.each([
   await utimes(lock, 1, 1);
   await operation;
   expect(await readdir(dir)).toEqual([]);
+});
+
+it("não confunde o PID gravado por outra máquina com um processo local", async () => {
+  await writeFile(lock, JSON.stringify({ pid: process.pid, host: "outra-maquina.invalid" }));
+  await utimes(lock, 1, 1);
+  expect(await elapsed(() => withFileLock(lock, "teste", async () => {}))).toBeLessThan(2_000);
+});
+
+it("renova a trava durante uma operação longa", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    await withFileLock(lock, "teste", async () => {
+      await utimes(lock, 1, 1);
+      vi.advanceTimersByTime(15_000);
+      await vi.waitFor(async () => expect(Date.now() - (await lstat(lock)).mtimeMs).toBeLessThan(10_000));
+    });
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+describe.skipIf(!existsSync("/proc/self/stat"))("no Linux", () => {
+  it("espera 60 s por uma trava de outro contêiner com o mesmo nome de máquina", async () => {
+    await writeFile(lock, JSON.stringify({ pid: deadPid, host: os.hostname(), ns: "pid:[1]" }));
+    let entered = false;
+    const operation = withFileLock(lock, "teste", async () => { entered = true; });
+    await new Promise((done) => setTimeout(done, 200));
+    expect(entered).toBe(false);
+    await utimes(lock, 1, 1);
+    await operation;
+  });
+
+  it("recupera na hora a trava cujo PID já pertence a outro processo", async () => {
+    let own = "";
+    await withFileLock(lock, "teste", async () => { own = await readFile(lock, "utf8"); });
+    const { start, ...rest } = JSON.parse(own);
+    expect(start).toMatch(/^\d+$/);
+    await writeFile(lock, JSON.stringify({ ...rest, start: String(Number(start) - 1) }));
+    expect(await elapsed(() => withFileLock(lock, "teste", async () => {}))).toBeLessThan(2_000);
+  });
+
+  it("recupera na hora a trava de um processo morto que o pai não recolheu", async () => {
+    const parent = spawn("sh", ["-c", "sleep 0.2 & echo $!; exec sleep 30"], { stdio: ["ignore", "pipe", "ignore"] });
+    try {
+      const pid = Number(await new Promise<string>((done) => parent.stdout.once("data", (data) => done(String(data)))));
+      await vi.waitFor(async () => expect(await readFile(`/proc/${pid}/stat`, "utf8")).toContain(") Z "));
+      await writeFile(lock, JSON.stringify({ pid, host: os.hostname() }));
+      expect(await elapsed(() => withFileLock(lock, "teste", async () => {}))).toBeLessThan(2_000);
+    } finally {
+      parent.kill("SIGKILL");
+    }
+  });
 });
 
 it("não remove a trava que outro processo assumiu depois da primeira leitura", async () => {

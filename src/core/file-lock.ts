@@ -1,10 +1,31 @@
 import { randomUUID } from "node:crypto";
-import { constants, lstat, mkdir, open, readFile, rm } from "node:fs/promises";
+import { readFileSync, readlinkSync } from "node:fs";
+import { constants, lstat, mkdir, open, readFile, rm, utimes } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
 const LOCK_WAIT_MS = 5_000;
 const LOCK_STALE_MS = 60_000;
+/** O dono renova a data da trava: quem não pode consultar o PID dele só a descarta sem renovação. */
+const LOCK_RENEW_MS = 15_000;
+
+interface LockOwner { pid?: number; host?: string; ns?: string; start?: string }
+
+/** Contêineres podem ter o mesmo nome de máquina, mas cada um numera os próprios processos. */
+const PID_NAMESPACE = (() => {
+  try { return readlinkSync("/proc/self/ns/pid"); } catch { return undefined; }
+})();
+
+/** Estado e instante de início do processo, só no Linux. */
+function processStat(pid: number): { state?: string; start?: string } {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    return { state: fields[0], start: fields[19] };
+  } catch {
+    return {};
+  }
+}
 
 export function isLiveProcess(pid: number | undefined): boolean {
   if (!pid || !Number.isSafeInteger(pid) || pid <= 0) return false;
@@ -14,6 +35,13 @@ export function isLiveProcess(pid: number | undefined): boolean {
   } catch (err) {
     return (err as NodeJS.ErrnoException).code !== "ESRCH";
   }
+}
+
+/** Falso também para um processo encerrado que o pai não recolheu ou cujo PID já é de outro. */
+function isLiveOwner({ pid, start }: LockOwner): boolean {
+  if (!isLiveProcess(pid)) return false;
+  const current = processStat(pid!);
+  return current.state !== "Z" && (!start || !current.start || start === current.start);
 }
 
 interface LockSnapshot { ino: number; mtimeMs: number; data: string }
@@ -50,12 +78,12 @@ async function inspect(lockPath: string): Promise<LockSnapshot | undefined> {
 }
 
 function isAbandoned({ data, mtimeMs }: LockSnapshot): boolean {
-  let owner: { pid?: number; host?: string } | undefined;
+  let owner: LockOwner | undefined;
   try { owner = JSON.parse(data); } catch { /* o dono pode estar no meio da escrita */ }
-  if (isLiveProcess(owner?.pid)) return false;
-  // Sem um PID que possa ser consultado nesta máquina, só o tempo indica o abandono.
-  const known = Number.isSafeInteger(owner?.pid) && owner!.pid! > 0 && (owner!.host ?? os.hostname()) === os.hostname();
-  return known || Date.now() - mtimeMs > LOCK_STALE_MS;
+  const known = Number.isSafeInteger(owner?.pid) && owner!.pid! > 0 &&
+    (owner!.host ?? os.hostname()) === os.hostname() && (owner!.ns ?? PID_NAMESPACE) === PID_NAMESPACE;
+  // Sem um PID que possa ser consultado daqui, só o tempo indica o abandono.
+  return known ? !isLiveOwner(owner!) : Date.now() - mtimeMs > LOCK_STALE_MS;
 }
 
 /**
@@ -84,7 +112,10 @@ async function reap(lockPath: string, owner: string, seen: LockSnapshot): Promis
 export async function withFileLock<T>(lockPath: string, label: string, operation: () => Promise<T>): Promise<T> {
   await mkdir(path.dirname(lockPath), { recursive: true, mode: 0o700 });
   const deadline = Date.now() + LOCK_WAIT_MS;
-  const owner = JSON.stringify({ pid: process.pid, host: os.hostname(), token: randomUUID(), createdAt: Date.now() });
+  const owner = JSON.stringify({
+    pid: process.pid, host: os.hostname(), ns: PID_NAMESPACE, start: processStat(process.pid).start,
+    token: randomUUID(), createdAt: Date.now(),
+  });
   while (true) {
     try {
       await claim(lockPath, owner);
@@ -109,9 +140,15 @@ export async function withFileLock<T>(lockPath: string, label: string, operation
     await new Promise((r) => setTimeout(r, 40));
   }
 
+  const renewal = setInterval(() => {
+    const now = new Date();
+    utimes(lockPath, now, now).catch(() => {});
+  }, LOCK_RENEW_MS);
+  renewal.unref();
   try {
     return await operation();
   } finally {
+    clearInterval(renewal);
     await release(lockPath, owner);
   }
 }
