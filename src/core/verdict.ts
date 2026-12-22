@@ -12,7 +12,8 @@ export type ReservedTransitionTarget = "next" | "gate" | "fail" | "complete";
 /**
  * Remove linhas dentro de blocos cercados (``` ou ~~~) e citações Markdown (>),
  * evitando que exemplos, trechos de código ou textos citados disparem falsos
- * positivos de STATUS ou veredito.
+ * positivos de STATUS ou veredito. Uma linha sem ">" que continua o parágrafo de uma citação é
+ * mantida: aqui ela só serve para descrever um erro.
  */
 export function stripNonDirectiveLines(text: string): string[] {
   return directiveLines(fenceReadings(text)[0]!.lines);
@@ -50,11 +51,11 @@ function unwrapSimpleMarkdown(line: string): string {
 
 /**
  * Extrai o último marcador legado `STATUS: PASS` ou `STATUS: FAIL` em linha própria,
- * ignorando blocos de código cercados e citações Markdown. Se as cercas admitem mais de uma
- * leitura, FAIL em qualquer uma prevalece.
+ * ignorando blocos de código cercados e citações Markdown. Se o texto admite mais de uma leitura
+ * (cercas ou continuação de uma citação), FAIL em qualquer uma prevalece.
  */
 export function extractLegacyStatus(text: string): "PASS" | "FAIL" | undefined {
-  const found = fenceReadings(text).map(({ lines }) => lastLegacyStatus(lines));
+  const found = fenceReadings(text).flatMap(({ unquoted, lines }) => [unquoted, lines].map(lastLegacyStatus));
   return found.includes("FAIL") ? "FAIL" : found[0];
 }
 
@@ -80,8 +81,11 @@ export interface ExtractedVerdict {
 /**
  * Extrai o último marcador `<FIELD>: <valor>` em linha própria fora de blocos de
  * código cercados e citações Markdown. Quando `allowedValues` é informado, resolve
- * a chave canônica de forma insensível a maiúsculas/minúsculas. Se as cercas admitem
+ * a chave canônica de forma insensível a maiúsculas/minúsculas. Se o texto admite
  * leituras com vereditos diferentes, nenhum é aceito.
+ *
+ * Uma linha logo abaixo de uma citação, sem ">", ainda faz parte dela em CommonMark, mas o autor
+ * pode tê-la escrito como veredito. Sozinha ela não vale, e também não pode contradizer o aceito.
  */
 export function extractStageVerdict(
   text: string,
@@ -104,11 +108,13 @@ export function extractStageVerdict(
   const [strict, ...others] = fenceReadings(text);
   // Um fechamento sem o recuo do item abriria outro bloco até o fim e esconderia o veredito.
   const closed = strict!.open ? others.find(({ open }) => !open) : undefined;
-  const lastRaw = lastMarker(strict!.lines) ?? (closed && lastMarker(closed.lines));
+  const lastRaw = lastMarker(strict!.unquoted) ?? (closed && lastMarker(closed.unquoted));
   if (!lastRaw) return undefined;
   // Outra leitura não conta se só ela deixa uma cerca aberta até o fim.
   const plausible = others.filter(({ open }) => strict!.open || !open);
-  if (plausible.some(({ lines }) => lastMarker(lines)?.toLowerCase() !== lastRaw.toLowerCase())) return undefined;
+  const differs = (marker?: string) => marker?.toLowerCase() !== lastRaw.toLowerCase();
+  if (plausible.some(({ unquoted, lines }) => differs(lastMarker(unquoted)) || differs(lastMarker(lines)))) return undefined;
+  if (differs(lastMarker(strict!.lines) ?? lastRaw)) return undefined;
   if (!allowedValues || allowedValues.length === 0) {
     return { raw: lastRaw, matched: lastRaw.toLowerCase() };
   }

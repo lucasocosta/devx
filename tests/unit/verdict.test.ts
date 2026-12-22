@@ -49,6 +49,7 @@ describe("P0.1: Parser seguro de STATUS e VERDICT", () => {
       "VERDICT: bad_plan",
       "```",
       "> VERDICT: fail",
+      "",
       "Achados analisados.",
       "**VERDICT: Patch**",
     ].join("\n");
@@ -483,4 +484,50 @@ it("não trata código inline de três crases como abertura de cerca", () => {
   }
   // Dentro de um bloco aberto, a linha inline é conteúdo e não o encerra.
   expect(extractLegacyStatus("```\n```npm test```\nSTATUS: FAIL\n```\nSTATUS: PASS")).toBe("PASS");
+});
+
+describe("linha sem \">\" que continua uma citação", () => {
+  const verdict = (text: string) => extractStageVerdict(text)?.matched;
+
+  it("não vale como veredito nem escolhe entre leituras diferentes", () => {
+    for (const quote of [
+      "> Exemplo de aprovação", ">Exemplo", "> > Exemplo", ">> Exemplo\n> ainda nela", "> - Exemplo", "> 2) Exemplo\n> texto", "- > Exemplo", "1. Lista\n   > Exemplo",
+      "> Exemplo\ncontinua", "> Exemplo\n\u00a0", "> ```\n> código\n> ```\n> Exemplo", "> - a\n>\n>   Exemplo", ">\tExemplo", "> `texto`", "> 1.5 texto", "> Exemplo\n===",
+    ]) {
+      for (const end of ["\n", "\r\n"]) {
+        const text = (...parts: string[]) => parts.join("\n").replaceAll("\n", end);
+        expect(verdict(text(quote, "VERDICT: go")), quote).toBeUndefined();
+        expect(verdict(text("VERDICT: block", "", quote, "VERDICT: go")), quote).toBeUndefined();
+        expect(verdict(text("VERDICT: go", "", quote, "**VERDICT: block**")), quote).toBeUndefined();
+        // As duas leituras concordam, ou o último marcador está fora da citação.
+        expect(verdict(text("VERDICT: go", "", quote, "VERDICT: Go")), quote).toBe("go");
+        expect(verdict(text(quote, "VERDICT: go", "", "VERDICT: block")), quote).toBe("block");
+        expect(verdict(text(quote, "", "VERDICT: go")), quote).toBe("go");
+
+        expect(extractLegacyStatus(text(quote, "STATUS: PASS")), quote).toBeUndefined();
+        expect(extractLegacyStatus(text(quote, "STATUS: FAIL")), quote).toBe("FAIL");
+        expect(extractLegacyStatus(text("STATUS: FAIL", "", quote, "STATUS: PASS")), quote).toBe("FAIL");
+        expect(extractLegacyStatus(text("STATUS: PASS", "", quote, "STATUS: FAIL")), quote).toBe("FAIL");
+        expect(extractLegacyStatus(text(quote, "STATUS: FAIL", "", "STATUS: PASS")), quote).toBe("PASS");
+      }
+    }
+  });
+
+  it("aceita o marcador quando a citação já terminou", () => {
+    for (const quote of [
+      "> Exemplo\n>", "> Exemplo\n> ", "> # Título", "> Título\n> ===", "> ***", "> ```\n> código", "> ```\n> código\n> ```", "> ~~~\n> a\n>\n> b", ">     código", "> -", ">",
+      "> Exemplo\n# Título", "> Exemplo\n***", "> Exemplo\n---", "> Exemplo\n```\ncódigo\n```", "- > Exemplo\n  >", "> > Exemplo\n> >", "> > Exemplo\n>",
+    ]) {
+      expect(verdict(`VERDICT: block\n\n${quote}\nVERDICT: go`), quote).toBe("go");
+      expect(extractLegacyStatus(`STATUS: FAIL\n\n${quote}\nSTATUS: PASS`), quote).toBe("PASS");
+    }
+    for (const marker of ["-", "*"]) expect(verdict(`> Exemplo\n${marker} VERDICT: go`), marker).toBe("go");
+    // O item encerra a citação, mesmo com outro número inicial, e o marcador continua o texto do item.
+    expect(verdict("> Exemplo\n2024) texto\nVERDICT: go")).toBe("go");
+  });
+
+  it("lê citações muito aninhadas sem estourar a pilha e na dúvida recusa", () => {
+    expect(verdict(`${">".repeat(100_000)} a\nVERDICT: go`)).toBeUndefined();
+    expect(verdict(`${"> - ".repeat(20_000)} a\nVERDICT: go`)).toBeUndefined();
+  });
 });

@@ -379,7 +379,7 @@ export function renderPromptTemplate(
   if (context.verdictHint && context.verdictHint.values.length > 0) {
     const fieldPrefix = `${context.verdictHint.field}:`;
     if (!template.toUpperCase().includes(fieldPrefix.toUpperCase())) {
-      rendered += `\n\n## Veredito Esperado\nEncerre sua resposta com uma linha isolada no formato \`${context.verdictHint.field}: <valor>\` usando um dos valores válidos: ${context.verdictHint.values.join(", ")}.`;
+      rendered += `\n\n## Veredito Esperado\nEncerre sua resposta com uma linha isolada, depois de uma linha em branco, no formato \`${context.verdictHint.field}: <valor>\` usando um dos valores válidos: ${context.verdictHint.values.join(", ")}.`;
     }
   }
 
@@ -4478,7 +4478,7 @@ export class WorkflowEngine {
           if (!extracted) {
             return {
               ok: false,
-              error: `Veredito ausente na etapa "${stage.id}". Inclua uma linha isolada "${stageVerdictField}: <valor>" usando: ${stageVerdictKeys.join(", ")}.`,
+              error: `Veredito ausente na etapa "${stage.id}". Inclua uma linha isolada "${stageVerdictField}: <valor>", depois de uma linha em branco, usando: ${stageVerdictKeys.join(", ")}.`,
             };
           }
           if (!extracted.matched) {
