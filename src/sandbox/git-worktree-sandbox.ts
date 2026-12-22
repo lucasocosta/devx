@@ -324,6 +324,28 @@ async function listNestedFiles(wt: SessionWorktreeState, name: string): Promise<
 
 const nestedBackupPath = (wt: SessionWorktreeState) => `${wt.worktreePath}.git-internos`;
 
+async function restoreNestedGit(wt: SessionWorktreeState, name: string): Promise<void> {
+  const backup = nestedBackupPath(wt);
+  await moveDirectory(path.join(backup, name, ".git"), path.join(wt.worktreePath, name, ".git")).catch((error: Error) => {
+    throw new Error(`O histórico de "${displayPath(name)}" não voltou à worktree e está em ${path.join(backup, name, ".git")}: ${sanitizeTerminalDiffText(error.message)}`);
+  });
+  for (let dir = path.join(backup, name); dir.startsWith(backup); dir = path.dirname(dir)) await rmdir(dir).catch(() => {});
+}
+
+/** Uma queda pode deixar os .git guardados com a worktree aberta. Sem devolvê-los, as verificações não os veriam. */
+async function recoverNestedRepositories(wt: SessionWorktreeState, name = ""): Promise<void> {
+  const entries = await readdir(path.join(nestedBackupPath(wt), name)).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return [] as string[];
+  });
+  if (!entries.includes(".git")) {
+    for (const entry of entries) await recoverNestedRepositories(wt, path.join(name, entry));
+    return;
+  }
+  const dir = path.join(wt.worktreePath, name);
+  if (await realpath(dir).catch(() => undefined) === dir && !await inspectPath(path.join(dir, ".git"))) await restoreNestedGit(wt, name);
+}
+
 /**
  * Guarda fora da worktree o .git de cada repositório interno, para que os arquivos passem a ser
  * comuns. Nada muda se algum arquivo ficasse de fora ou se um arquivo ignorado fosse incluído.
@@ -342,11 +364,8 @@ async function detachNestedRepositories(wt: SessionWorktreeState, tree: string):
   const moved: string[] = [];
   const restore = async () => {
     for (const name of [...moved].reverse()) {
-      await moveDirectory(path.join(backup, name, ".git"), path.join(wt.worktreePath, name, ".git")).catch((error: Error) => {
-        throw new Error(`O histórico de "${displayPath(name)}" não voltou à worktree e está em ${path.join(backup, name, ".git")}: ${sanitizeTerminalDiffText(error.message)}`);
-      });
+      await restoreNestedGit(wt, name);
       moved.pop();
-      for (let dir = path.join(backup, name); dir.startsWith(backup); dir = path.dirname(dir)) await rmdir(dir).catch(() => {});
     }
     // Uma reversão a um checkpoint criado nesse meio-tempo não pode apagar o .git devolvido.
     for (const checkpoint of wt.checkpoints.slice(checkpoints)) checkpoint.nestedGitDirs = [...new Set([...checkpoint.nestedGitDirs ?? [], ...names])];
@@ -1209,20 +1228,25 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     // Outra aplicação da mesma sessão pode estar removendo a pasta: antes da trava, só confira os caminhos.
     const parent = await this.managedParent(wt!);
     if (await realpath(parent).catch(() => parent) !== parent) throw new Error("Destino de worktree existente ou redirecionado.");
-    if (await this.findBranchWithoutFolder(context) === null) throw missingWorktree(wt!);
+    if (await this.findBranchWithoutFolder(context) === null) {
+      const error = missingWorktree(wt!);
+      // A queda pode ter ocorrido antes de o comando informar onde guardou o histórico.
+      if (await inspectPath(nestedBackupPath(wt!))) error.message += ` O histórico dos repositórios internos está em ${nestedBackupPath(wt!)}.`;
+      throw error;
+    }
     return withFileLock(path.join(parent, ".apply.lock"), "aplicação da worktree", async () => {
       if (!isOpen(wt!) || await this.findBranchWithoutFolder(context) === null) {
         return { applied: false, reason: "Outra operação simultânea já aplicou ou descartou a worktree desta sessão. Confira as alterações no repositório original." };
       }
       await this.recreateFromBranch(context);
       const result = await this.applyLocked(context, await this.assertSafeWorktree(context), options.includeNested);
-      // Uma queda pode ter deixado aqui o histórico guardado por uma tentativa anterior.
       const backup = nestedBackupPath(wt!);
       return result.applied && await inspectPath(backup) ? { ...result, nestedBackup: backup } : result;
     });
   }
 
   private async applyLocked(context: SandboxContext, wt: SessionWorktreeState, includeNested?: boolean): Promise<WorktreeApplyResult> {
+    await recoverNestedRepositories(wt);
     if (!await this.adoptFinalCheckpoint(wt, await this.getHeadCommit(context))) {
       return { applied: false, reason: "HEAD diverge do último checkpoint salvo." };
     }

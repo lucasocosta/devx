@@ -250,7 +250,37 @@ describe("worktree com repositórios Git internos", () => {
       }
     });
 
-    it("informa o histórico deixado por uma tentativa interrompida e não o sobrescreve", async () => {
+    it("retoma uma tentativa interrompida sem pular as verificações", async () => {
+      const { repo, sandbox, ctx, dir } = await setup({ ".gitignore": "dist/\n" });
+      const inner = await nestedApp(dir);
+      await write(inner, { ".git/info/exclude": "local.txt\n", "local.txt": "segredo\n" });
+      const status = await git(["status", "--porcelain"], inner);
+      // Uma queda deixa o .git guardado e os arquivos na worktree.
+      const saved = path.join(`${dir}.git-internos`, "novo-app", ".git");
+      const interrupt = async () => {
+        await mkdir(path.dirname(saved), { recursive: true });
+        await rename(path.join(inner, ".git"), saved);
+      };
+      await interrupt();
+      expect((await sandbox.applyToOriginal(ctx)).reason).toMatch(/aninhado.*novo-app/);
+      expect(await git(["status", "--porcelain"], inner)).toBe(status);
+      await interrupt();
+      expect((await sandbox.applyToOriginal(ctx, include)).reason).toMatch(/entrariam no projeto: novo-app\/local\.txt/);
+      await rm(path.join(inner, "local.txt"));
+      await write(inner, { "dist/app.js": "x" });
+      await interrupt();
+      expect((await sandbox.applyToOriginal(ctx, include)).reason).toMatch(/se perderiam: novo-app\/dist\/app\.js/);
+      expect(await git(["status", "--porcelain"], repo)).toBe("");
+      await rm(path.join(inner, "dist"), { recursive: true });
+      await interrupt();
+      expect(await sandbox.applyToOriginal(ctx, include)).toEqual({ applied: true, nestedBackup: `${dir}.git-internos` });
+      expect(await exists(path.join(saved, "HEAD"))).toBe(true);
+      // Queda depois da limpeza e antes de a sessão ser salva.
+      ctx.worktree!.status = "active";
+      await expect(sandbox.applyToOriginal(ctx)).rejects.toThrow(`histórico dos repositórios internos está em ${dir}.git-internos`);
+    });
+
+    it("não sobrescreve um histórico guardado quando há outro repositório no lugar", async () => {
       const { sandbox, ctx, dir } = await setup();
       const inner = await nestedApp(dir);
       const saved = path.join(`${dir}.git-internos`, "novo-app", ".git");
@@ -260,8 +290,6 @@ describe("worktree com repositórios Git internos", () => {
       const refused = await sandbox.applyToOriginal(ctx, include);
       expect(refused.reason).toContain(`Já existe um histórico guardado em ${saved}`);
       expect(await exists(path.join(inner, ".git", "HEAD"))).toBe(true);
-      await rm(path.join(inner, ".git"), { recursive: true, force: true, maxRetries: 5 });
-      expect(await sandbox.applyToOriginal(ctx)).toEqual({ applied: true, nestedBackup: `${dir}.git-internos` });
       expect(await exists(path.join(saved, "HEAD"))).toBe(true);
     });
 
