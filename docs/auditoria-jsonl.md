@@ -66,14 +66,14 @@ A conversão ocorre em lotes de 50 para não reter a trava do histórico. Com 1.
 
 | Verificação | v1.1.0 | Esta branch |
 | --- | --- | --- |
-| `npm test` | 489 de 489 | 1.153 de 1.153 |
+| `npm test` | 489 de 489 | 1.158 de 1.158 |
 | `typecheck`, `build`, `validate` e `doctor --mock` | não medido | todos com saída 0 |
 | Evals `superpowers`, `bmad`, `spec-kit` e `sessions`, com runtime simulado | não medido | 4 de 4 com saída 0 |
 | Matriz da CLI | 273 de 273 | 273 de 273 |
 
 A cobertura da suíte é de 88,9% das linhas, 81,3% dos desvios e 88,8% das funções. Em `src/core/jsonl.ts` é de 100% nos três, e em `src/core/session-store.ts`, de 97,6% das linhas.
 
-A matriz executa a CLI compilada como um processo separado, sem importar código do projeto, e confere o comportamento documentado. A coluna "Esta branch" se refere à versão final, já com a v1.2.0. Na v1.1.0, duas rodadas seguidas foram idênticas. Nove defeitos inseridos de propósito em cópias da CLI foram todos detectados. O script não faz parte deste repositório.
+A matriz executa a CLI compilada como um processo separado, sem importar código do projeto, e confere o comportamento documentado. A coluna "Esta branch" se refere à versão final, já com a v1.2.1. Na v1.1.0, duas rodadas seguidas foram idênticas. Nove defeitos inseridos de propósito em cópias da CLI foram todos detectados. O script não faz parte deste repositório.
 
 | Área | Casos | Área | Casos | Área | Casos |
 | --- | ---: | --- | ---: | --- | ---: |
@@ -196,6 +196,15 @@ Depois da incorporação da v1.2.0, uma última rodada tratou os limites e os de
 - O fim de um comando com tabulações podia ficar cortado no pedido de permissão.
 - No login MCP, um novo login podia ser recusado pela porta de retorno, duas execuções podiam invalidar a credencial uma da outra, e a espera do navegador escondia outros pedidos.
 - `vitest` 5 elimina os 3 avisos do `npm audit`, todos em dependências de desenvolvimento.
+
+A v1.2.1 da `main` divide credenciais grandes no cofre do Windows e foi incorporada por último. A divisão passou a rodar no processo auxiliar do cofre, e uma revisão independente dessa junção levou a quatro ajustes:
+
+- Um Ctrl+C no instante em que o processo auxiliar nasce não perde mais a gravação da credencial. Sob uma sequência contínua de sinais, 180 de 180 gravações foram concluídas, contra cerca de 40% antes.
+- Uma recusa do cofre nunca é tratada como falta de credencial.
+- Se o sistema não consegue criar o processo auxiliar, o devx continua sem o cofre.
+- Um logout interrompido no Windows não impede mais um novo login.
+
+Os cenários do Windows foram simulados, com uma biblioteca de cofre falsa que impõe o limite por entrada. A medição de cobertura, a conversão de 1.000 sessões e os fluxos aleatórios são da versão anterior a essa junção, que só alterou código do login MCP.
 
 ### Limites conhecidos
 
