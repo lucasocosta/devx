@@ -1242,6 +1242,19 @@ export class WorkflowEngine {
       : undefined;
 
     const groupSessionKey = (group: string) => `session-group:${JSON.stringify([frame.callPathPrefix ?? "", workflow.id, group])}`;
+    // Verificados antes do salto para que o parecer fique registrado e chegue à retomada.
+    const jumpLimit = (targetIdx: number): string | undefined => {
+      const target = workflow.stages[targetIdx]!;
+      if (shared.totalStepsExecuted >= shared.maxTotalSteps) {
+        return `Limite global de etapas (${shared.maxTotalSteps}) excedido durante o workflow "${workflow.id}".`;
+      }
+      return (stageAttempts.get(target.id) ?? 0) >= target.max_attempts
+        ? `Etapa "${target.id}" atingiu o limite de tentativas (${target.max_attempts}/${target.max_attempts}).`
+        : undefined;
+    };
+    const blockedJump = (targetIdx: number, feedback: string) => targetIdx <= cursor
+      ? { transition: { statuses: { ...stageStatuses }, invalidated: [], feedback, target: workflow.stages[targetIdx]!.id } }
+      : {};
     options.signal?.throwIfAborted();
     while (cursor < workflow.stages.length) {
       options.signal?.throwIfAborted();
@@ -4363,9 +4376,13 @@ export class WorkflowEngine {
                   reason: decision.feedback?.trim() || "Rejeitado com reversão da etapa",
                 });
               }
-              const limit = checkBudgetExceeded(shared);
+              const targetId = stage.on_reject ?? stage.id;
+              const targetIdx = stageIndexById.get(targetId) ?? cursor;
+              const reviewFeedback = decision.feedback?.trim() || "O desenvolvedor solicitou ajustes.";
+              const budgetLimit = checkBudgetExceeded(shared);
+              const limit = budgetLimit ?? jumpLimit(targetIdx);
               if (limit) {
-                terminalFailure = true;
+                terminalFailure ||= Boolean(budgetLimit);
                 frameStatus = "failed";
                 stageStatuses[stage.id] = "failed";
                 stageResult.status = "failed";
@@ -4377,8 +4394,9 @@ export class WorkflowEngine {
                 timestamp: new Date().toISOString(),
                 ...stageScope,
                 result: stageResult,
+                ...(limit ? blockedJump(targetIdx, reviewFeedback) : {}),
               });
-              if (limit) break;
+              if (budgetLimit) break;
               // A revisão humana mantém a conversa limpa para receber o feedback.
               if (!decision.revertChanges) saveCleanSession();
               else {
@@ -4390,12 +4408,8 @@ export class WorkflowEngine {
                   this.emit({ type: "session.reusable_updated", timestamp: new Date().toISOString(), ...stageScope, stageKey: key, entry: undefined });
                 }
               }
-              const targetId = stage.on_reject ?? stage.id;
-              const targetIdx = stageIndexById.get(targetId) ?? cursor;
-              feedbackByStage.set(
-                targetId,
-                decision.feedback?.trim() || "O desenvolvedor solicitou ajustes.",
-              );
+              if (limit) break;
+              feedbackByStage.set(targetId, reviewFeedback);
               if (targetIdx <= cursor) invalidateFrom(targetIdx);
               cursor = targetIdx;
               continue;
@@ -4458,6 +4472,17 @@ export class WorkflowEngine {
             };
             producedKeys.add(legacy.key);
           }
+          const budgetExhausted = shared.totalStepsExecuted >= shared.maxTotalSteps;
+          const failTargetIdx = !terminalFailure && !formatError && !budgetExhausted && stage.on_fail && attempt < stage.max_attempts
+            ? stageIndexById.get(stage.on_fail) : undefined;
+          // O SDK pode resumir a falha em uma mensagem genérica. Preserve o diagnóstico do agente.
+          const diagnostico = runtimeResponse.output.trim();
+          const feedbackDeFalha = `A etapa "${stage.id}" falhou na tentativa ${attempt}:\n${
+            effectiveError && extractLegacyStatus(diagnostico) === "FAIL" && !effectiveError.includes(diagnostico)
+              ? `${effectiveError}\n${diagnostico}`
+              : effectiveError ?? runtimeResponse.output}`;
+          const failJumpLimit = failTargetIdx === undefined ? undefined : jumpLimit(failTargetIdx);
+          if (failJumpLimit) effectiveError = stageResult.error = [effectiveError, failJumpLimit].filter(Boolean).join(" · ");
           stageStatuses[stage.id] = "failed";
           stageResults.push(stageResult);
           this.emit({
@@ -4465,12 +4490,11 @@ export class WorkflowEngine {
             timestamp: new Date().toISOString(),
             ...stageScope,
             result: stageResult,
+            ...(failJumpLimit ? blockedJump(failTargetIdx!, feedbackDeFalha) : {}),
           });
           lastStageOutput = runtimeResponse.output;
           lastStageError = effectiveError ?? runtimeResponse.output;
-
-          const budgetExhausted = shared.totalStepsExecuted >= shared.maxTotalSteps;
-          if (terminalFailure) {
+          if (terminalFailure || failJumpLimit) {
             frameStatus = "failed";
             break;
           }
@@ -4489,22 +4513,11 @@ export class WorkflowEngine {
             ].join("\n"));
             continue;
           }
-          if (!budgetExhausted && stage.on_fail && attempt < stage.max_attempts) {
-            const targetIdx = stageIndexById.get(stage.on_fail);
-            if (targetIdx !== undefined) {
-              // O SDK pode resumir a falha em uma mensagem genérica. Preserve o diagnóstico do agente.
-              const diagnostico = runtimeResponse.output.trim();
-              const feedbackDeFalha = effectiveError && extractLegacyStatus(diagnostico) === "FAIL" && !effectiveError.includes(diagnostico)
-                ? `${effectiveError}\n${diagnostico}`
-                : effectiveError ?? runtimeResponse.output;
-              feedbackByStage.set(
-                stage.on_fail,
-                `A etapa "${stage.id}" falhou na tentativa ${attempt}:\n${feedbackDeFalha}`,
-              );
-              if (targetIdx <= cursor) invalidateFrom(targetIdx);
-              cursor = targetIdx;
-              continue;
-            }
+          if (failTargetIdx !== undefined) {
+            feedbackByStage.set(stage.on_fail!, feedbackDeFalha);
+            if (failTargetIdx <= cursor) invalidateFrom(failTargetIdx);
+            cursor = failTargetIdx;
+            continue;
           } else if (!budgetExhausted && !missingInputs.length && attempt < stage.max_attempts) {
             feedbackByStage.set(
               stage.id,
