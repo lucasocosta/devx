@@ -625,10 +625,17 @@ export interface WorkflowRunState {
   finishedAt?: string;
 }
 
+/** Parecer ainda não atendido. O caminho vai da etapa do workflow externo até a que deve atendê-lo. */
+export interface PendingReview {
+  path: Array<{ stage: string; /** Item de for_each em que o sub-workflow da etapa rodava. */ item?: string }>;
+  feedback: string;
+}
+
 export type HarnessEvent =
   | {
       type: "workflow.started";
       pendingJump?: { target: string; feedback: string };
+      pendingReviews?: PendingReview[];
       userInputs?: UserInputRecord[];
       forEachCheckpoints?: Record<string, ForEachStageCheckpoint>;
       usageKeys?: string[];
@@ -856,6 +863,12 @@ export type HarnessEvent =
       checkpoint: ForEachStageCheckpoint;
       stageKey?: string;
     } & EventScopeMeta)
+  | {
+      /** Todos os pareceres internos de sub-workflows ainda não atendidos. */
+      type: "reviews.updated";
+      timestamp: string;
+      reviews: PendingReview[];
+    }
   | ({
       type: "session.reusable_updated";
       timestamp: string;

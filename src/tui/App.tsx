@@ -869,6 +869,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         initialUsageKeys?: string[];
         initialReusableSessions?: WorkflowRunOptions["initialReusableSessions"];
         initialFeedback?: string;
+        initialPendingReviews?: WorkflowRunOptions["initialPendingReviews"];
         initialArtifacts?: WorkflowRunOptions["initialArtifacts"];
         complexityOverride?: TaskComplexity;
         resumedFromRunId?: string;
@@ -939,6 +940,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           workingDirectory: extra?.workingDirectory ?? runOptions.workingDirectory,
           complexityOverride: extra?.complexityOverride ?? runOptions.complexityOverride,
           initialFeedback: extra?.initialFeedback ?? (firstRun ? runOptions.initialFeedback : undefined),
+          initialPendingReviews: extra?.initialPendingReviews ?? (firstRun ? runOptions.initialPendingReviews : undefined),
           initialUserInputs: extra?.initialUserInputs ?? (firstRun ? runOptions.initialUserInputs : undefined),
           initialForEachCheckpoints:
             extra?.initialForEachCheckpoints ?? (firstRun ? runOptions.initialForEachCheckpoints : undefined),
@@ -1382,6 +1384,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         initialForEachCheckpoints: plan.initialForEachCheckpoints,
         initialUsageKeys: plan.initialUsageKeys,
         initialReusableSessions: plan.initialReusableSessions,
+        initialPendingReviews: plan.initialPendingReviews,
         initialFeedback: [plan.initialFeedback, guidance].filter(Boolean).join("\n\n") || undefined,
         complexityOverride: plan.complexityOverride,
         resumedFromRunId: plan.resumedFromRunId,

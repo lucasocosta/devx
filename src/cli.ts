@@ -1572,7 +1572,7 @@ export async function runCli(argv: string[]): Promise<number> {
   let automaticResume = false;
   let resumeContext: Pick<
     Awaited<ReturnType<typeof buildResumePlan>>,
-    "initialUserInputs" | "initialFeedback" | "initialForEachCheckpoints" | "initialUsageKeys" | "initialReusableSessions"
+    "initialUserInputs" | "initialFeedback" | "initialPendingReviews" | "initialForEachCheckpoints" | "initialUsageKeys" | "initialReusableSessions"
   > = {};
   let effectiveInitialArtifacts: Record<string, InitialArtifactInput> | undefined = parsed.initialArtifacts;
   let resumedFromRunId: string | undefined;
@@ -1615,6 +1615,7 @@ export async function runCli(argv: string[]): Promise<number> {
       resumeContext = {
         initialUserInputs: plan.initialUserInputs,
         initialFeedback: plan.initialFeedback,
+        initialPendingReviews: plan.initialPendingReviews,
         initialForEachCheckpoints: plan.initialForEachCheckpoints,
         initialUsageKeys: plan.initialUsageKeys,
         initialReusableSessions: plan.initialReusableSessions,

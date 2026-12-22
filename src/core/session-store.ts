@@ -24,6 +24,7 @@ import type {
   GateKind,
   GateMode,
   OptionalStageDefault,
+  PendingReview,
   HarnessEvent,
   InterventionDelivery,
   ProducedArtifactRef,
@@ -200,6 +201,8 @@ export interface SessionRecord {
   stages: SessionStageSummary[];
   stageRuns: SessionStageRunRecord[];
   pendingJump?: { target: string; feedback: string; source?: string };
+  /** Pareceres internos de sub-workflows ainda não atendidos. */
+  pendingReviews?: PendingReview[];
   timeline: SessionTimelineItem[];
   artifacts: Record<string, string>;
   artifactRecords: Record<string, ArtifactRecord>;
@@ -338,6 +341,7 @@ const RECORD_STRUCTURE: KeepFields = {
   } },
   timeline: { "*": { stageKey: true } },
   pendingJump: { target: true, source: true },
+  pendingReviews: { "*": { path: { "*": { stage: true } } } },
   artifactRecords: { "*": { key: true, path: true, relativePath: true, stageId: true } },
   draftArtifacts: { "*": { key: true, relativePath: true, backupPath: true } },
   attachments: { "*": { relativePath: true } },
@@ -429,6 +433,9 @@ const recordSchema = sessionMetadata.extend({
     optional: z.boolean().optional(), optionalDefault: z.enum(["run", "skip"]).optional(),
   })),
   pendingJump: z.object({ target: z.string(), feedback: z.string(), source: z.string().optional() }).optional(),
+  pendingReviews: z.array(z.object({
+    path: z.array(z.object({ stage: z.string(), item: z.string().optional() })).min(2), feedback: z.string(),
+  })).optional(),
   stageRuns: z.array(z.object({
     key: z.string(), stageId: z.string(), stageTitle: z.string(), usage: usageSchema,
     tools: z.array(z.object({ toolName: z.string() })), toolCounts: z.object({ total: z.number(), error: z.number() }),
@@ -622,6 +629,7 @@ export interface ResumePlan {
   initialUsageKeys?: string[];
   initialReusableSessions?: Record<string, ReusableSessionEntry>;
   initialFeedback?: string;
+  initialPendingReviews?: PendingReview[];
   automaticResume: boolean;
   workingDirectory: string;
   task: string;
@@ -682,6 +690,14 @@ function parseTimestampMs(iso?: string): number {
 
 export function resolveSessionsDir(homeDir = os.homedir()): string {
   return path.join(path.resolve(homeDir), ".devx", "sessions");
+}
+
+/** Texto dos pareceres para quem recebe o primeiro passo do caminho. `itemId` identifica o item desse passo. */
+export function describeReviews(reviews: PendingReview[], itemId?: string): string {
+  return reviews.map(({ path, feedback }) => path.slice(path.length > 1 ? 1 : 0).reduceRight((text, step, idx) => {
+    const item = path.length > 1 ? path[idx]!.item : itemId;
+    return `Parecer pendente para a etapa "${step.stage}"${item ? ` do item "${item}"` : ""}:\n${text}`;
+  }, feedback)).join("\n\n");
 }
 
 /**
@@ -940,6 +956,13 @@ export async function buildResumePlan(
     }
   }
 
+  const reviews = (session.pendingReviews ?? []).filter(({ path: [step] }) =>
+    session.stages.findIndex(stage => stage.id === step!.stage) >= targetIdx);
+  const initialFeedback = [
+    session.pendingJump?.target === fromStage ? session.pendingJump.feedback : undefined,
+    describeReviews(reviews.filter(({ path: [step] }) => step!.stage === fromStage)),
+  ].filter(Boolean).join("\n\n");
+
   return {
     sourceRunId: session.runId,
     initialUsageKeys: session.usageKeys?.slice(),
@@ -948,7 +971,8 @@ export async function buildResumePlan(
     ...(session.reusableSessions && Object.keys(session.reusableSessions).length > 0
       ? { initialReusableSessions: structuredClone(session.reusableSessions) }
       : {}),
-    ...(session.pendingJump?.target === fromStage ? { initialFeedback: session.pendingJump.feedback } : {}),
+    ...(initialFeedback ? { initialFeedback } : {}),
+    ...(reviews.length ? { initialPendingReviews: structuredClone(reviews) } : {}),
     automaticResume: !options.fromStage,
     workingDirectory: cwd,
     task: session.task,
@@ -1121,6 +1145,7 @@ export class SessionRecorder {
         })),
         stageRuns: [],
         ...(event.pendingJump ? { pendingJump: event.pendingJump } : {}),
+        ...(event.pendingReviews?.length ? { pendingReviews: structuredClone(event.pendingReviews) } : {}),
         ...(event.userInputs?.length ? { userInputs: [...event.userInputs] } : {}),
         ...(event.forEachCheckpoints && Object.keys(event.forEachCheckpoints).length > 0
           ? { forEachCheckpoints: structuredClone(event.forEachCheckpoints) }
@@ -1583,6 +1608,15 @@ export class SessionRecorder {
           delete rec.forEachCheckpoints[key];
           if (!Object.keys(rec.forEachCheckpoints).length) delete rec.forEachCheckpoints;
         }
+        this.scheduleCheckpoint();
+        break;
+      }
+
+      case "reviews.updated": {
+        rec.pendingReviews = event.reviews.map(review => ({
+          path: structuredClone(review.path), feedback: truncateText(review.feedback, MAX_STAGE_OUTPUT_CHARS)!,
+        }));
+        if (!rec.pendingReviews.length) delete rec.pendingReviews;
         this.scheduleCheckpoint();
         break;
       }
