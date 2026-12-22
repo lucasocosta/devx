@@ -146,6 +146,16 @@ it("a retomada refaz o lote cujo hook reprovou todas as tentativas", async () =>
   expect(t.executados).toEqual(["item-1", "item-2"]);
 });
 
+it("a retomada refaz com o parecer o lote rejeitado na última tentativa", async () => {
+  const t = await setup({ item: ITEM, principal: fluxo("principal", lote(1, `gate = "approval"\n${SAIDA}`)) });
+  const state = await t.run('["a","b"]', { autoApprove: false, approvalHandler: () => ({ action: "revise", feedback: "PARECER" }) });
+  expect(state.status).toBe("failed");
+  t.limpar();
+  expect((await t.resume(state)).status).toBe("completed");
+  expect(t.executados).toEqual(["item-1", "item-2"]);
+  expect(t.prompts.every(prompt => prompt.includes("PARECER"))).toBe(true);
+});
+
 it("mantém o parecer do hook para os itens restantes se um item falhar ao refazer o lote", async () => {
   let hooks = 0;
   const t = await setup({ item: ITEM, principal: fluxo("principal", lote(3, SAIDA + HOOK)) },

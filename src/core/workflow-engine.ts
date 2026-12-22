@@ -4707,6 +4707,8 @@ export class WorkflowEngine {
                 result: stageResult,
                 ...returnTo(targetIdx, reviewFeedback, Boolean(limit)),
               });
+              // Mesmo sem nova tentativa: a retomada refaz os itens de um lote rejeitado em vez de reaproveitá-los.
+              if (targetIdx <= cursor) invalidateFrom(targetIdx);
               if (budgetLimit) break;
               // A revisão humana mantém a conversa limpa para receber o feedback.
               if (!decision.revertChanges) saveCleanSession();
@@ -4720,7 +4722,6 @@ export class WorkflowEngine {
                 }
               }
               if (limit) break;
-              if (targetIdx <= cursor) invalidateFrom(targetIdx);
               setReviewFeedback(targetId, reviewFeedback);
               cursor = targetIdx;
               continue;
