@@ -317,7 +317,7 @@ export interface SessionStoreOptions {
 export declare function isSimulatedRuntime(runtimeName: string): boolean;
 export declare function normalizeWorkingDirectory(dir: string): string;
 export declare function resolveSessionsDir(homeDir?: string): string;
-export declare function computeResumePoint(record: Pick<SessionRecord, "status" | "stages" | "artifactRecords" | "artifacts" | "worktree" | "pendingJump">): SessionResumePoint | undefined;
+export declare function computeResumePoint(record: Pick<SessionRecord, "status" | "stages" | "stageRuns" | "artifactRecords" | "artifacts" | "worktree" | "pendingJump">): SessionResumePoint | undefined;
 export declare function summarizeSessionRecord(record: SessionRecord): SessionSummary;
 export declare function buildResumePlan(session: SessionRecord, options?: {
     fromStage?: string;
@@ -404,7 +404,9 @@ export declare class SessionStore {
     inspectIndex(workingDirectory: string): Promise<number>;
     /** IDs dos registros que não podem ser lidos. Não altera arquivos. */
     listUnreadable(): Promise<string[]>;
-    /** Exige a trava de gravação: também converte registros legados. */
+    /** Restos de gravações interrompidas, que podem guardar uma sessão inteira. Só quem tem a trava grava. */
+    private removeTemporaryFilesUnsafe;
+    /** Exige a trava de gravação: também converte registros legados e remove arquivos temporários. */
     private readIndexUnsafe;
     private rebuildIndexFromDiskUnsafe;
     createRecorder(meta: {

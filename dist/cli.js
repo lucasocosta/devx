@@ -7,6 +7,7 @@ import { stdin as inputStream, stdout as outputStream } from "node:process";
 import { budgetUsage, createHarness, formatBudgetLimit, formatUsageDetails, getArrayEnumOptions, getFieldEnumOptions, redactSecrets, resolveRunAttachments, validateElicitationResponse, AgentIdSchema, ArtifactKeySchema, ModelIdSchema, PermissionPolicyModeSchema, ReasoningEffortSchema, SandboxModeSchema, loadDevxConfig, resolveInfiniteSessionsConfig, resolveSandboxConfig, saveUserDevxConfig, permissionCategoryLabel, permissionDecisionLabel, WorkflowStore, SessionStore, buildResumePlan, computeResumePoint, formatSessionListCli, formatSessionDetailCli, formatSessionStatsCli, runDoctor, formatDoctorReportCli, WorkflowIdSchema, FALLBACK_COPILOT_MODELS, RecordReplayRuntime, CopilotSdkRuntime, MockAgentRuntime, migrateCassette, GitWorktreeSandbox, sanitizeTerminalDiffText, SessionIdSchema, createExistingWorktreeContext, WorktreeFinalizeSchema, } from "./index.js";
 import { statusLabels, complexityLabels, triggerLabel } from "./core/labels.js";
 import { runHarnessTui } from "./tui/run-tui.js";
+import { isHangupIgnored } from "./core/hangup.js";
 const VALID_STATUS_FILTERS = new Set([
     "completed",
     "failed",
@@ -488,9 +489,12 @@ const printWarning = (text) => console.warn(sanitizeTerminalDiffText(text));
 const SAME_INTERRUPT_MS = 250;
 /** Leitor que fechou a saída, como em `devx ... | head`. No Windows, também chega como EOF. */
 const isClosedOutput = (error) => ["EPIPE", "EOF", "ERR_STREAM_DESTROYED"].includes(error.code ?? "");
+/** Terminal que deixou de existir. O SIGHUP pode chegar só depois da primeira escrita que falha. */
+const isClosedTerminal = (error, stream) => Boolean(stream.isTTY) && error.code === "EIO";
 /**
  * Interrupção da execução headless: a primeira aborta o motor, que grava a sessão;
- * um Ctrl+C ou SIGTERM seguinte encerra o processo na hora.
+ * um Ctrl+C ou SIGTERM seguinte encerra o processo na hora. Um SIGHUP seguinte não muda nada:
+ * o shell e o sistema podem enviar um cada ao fechar o terminal.
  */
 function watchInterruptions() {
     const controller = new AbortController();
@@ -509,14 +513,22 @@ function watchInterruptions() {
     };
     const interrupt = () => abort(130, "Ctrl+C");
     const terminate = () => abort(143, "SIGTERM");
+    const hangup = () => {
+        if (exitCode === undefined)
+            abort(129, "Terminal fechado");
+    };
     // Sem leitor, ninguém vê os pedidos nem o gasto: a execução para e pode ser retomada.
     const outputError = (error) => {
-        if (exitCode === undefined && isClosedOutput(error))
+        if (isClosedTerminal(error, outputStream))
+            hangup();
+        else if (exitCode === undefined && isClosedOutput(error))
             abort(141, "Saída fechada pelo leitor");
     };
     outputStream.on("error", outputError);
     process.on("SIGINT", interrupt);
     process.on("SIGTERM", terminate);
+    if (!isHangupIgnored())
+        process.on("SIGHUP", hangup);
     return {
         signal: controller.signal,
         interrupt,
@@ -524,6 +536,8 @@ function watchInterruptions() {
         dispose() {
             process.off("SIGINT", interrupt);
             process.off("SIGTERM", terminate);
+            if (exitCode !== 129)
+                process.off("SIGHUP", hangup);
             outputStream.off("error", outputError);
         },
     };
@@ -532,6 +546,10 @@ function watchInterruptions() {
 function exitOnNextSignal() {
     process.on("SIGINT", () => process.exit(130));
     process.on("SIGTERM", () => process.exit(143));
+    process.on("SIGHUP", () => {
+        if (process.exitCode !== 129)
+            process.exit(129);
+    });
 }
 /** `onInterrupt` recebe o Ctrl+C digitado em um pedido, quando o terminal não gera SIGINT. */
 export function createApprovalPrompt(onInterrupt) {
@@ -1323,6 +1341,16 @@ export async function runCli(argv) {
                 throw new Error("A worktree da sessão mudou. Consulte o histórico novamente.");
             }
             const wtCtx = createExistingWorktreeContext(latest.worktree);
+            if (action !== "diff" && ["active", "kept"].includes(latest.worktree.status)) {
+                // Uma retomada continua na mesma worktree: descartá-la pela sessão antiga apagaria o trabalho da nova.
+                const newer = (await sessionStore.list({ all: true })).find(item => item.runId !== latest.runId &&
+                    item.worktree?.worktreePath === latest.worktree.worktreePath && ["active", "kept"].includes(item.worktree.status) &&
+                    Date.parse(item.startedAt) > Date.parse(latest.startedAt));
+                if (newer) {
+                    printError(`A sessão "${newer.runId}" retomou esta worktree e tem as alterações mais recentes. Execute \`devx worktree ${action} ${newer.runId}\`.`);
+                    return 1;
+                }
+            }
             if (action === "diff") {
                 if (latest.worktree.status === "applied" || latest.worktree.status === "discarded") {
                     printError(`A worktree da sessão "${targetId}" já foi ${latest.worktree.status === "applied" ? "aplicada" : "descartada"} e não possui mais pasta no disco.`);
@@ -2004,10 +2032,12 @@ const isDirectExecution = Boolean(process.argv[1]) &&
 if (isDirectExecution) {
     for (const stream of [process.stdout, process.stderr]) {
         stream.on("error", (error) => {
-            if (!isClosedOutput(error))
+            if (!isClosedOutput(error) && !isClosedTerminal(error, stream))
                 throw error;
         });
     }
+    if (isHangupIgnored())
+        process.on("SIGHUP", () => { });
     runCli(process.argv.slice(2))
         .then((code) => {
         process.exitCode ??= code;

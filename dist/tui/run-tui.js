@@ -40,16 +40,22 @@ export async function renderTui(view, fullScreen, exitOnCtrlC = true) {
         process.exitCode = 143;
         instance?.unmount();
     };
+    const hangup = () => {
+        process.exitCode = 129;
+        instance?.unmount();
+    };
     try {
         instance = render(view(finish), { exitOnCtrlC });
         process.on("SIGINT", interrupt);
         process.on("SIGTERM", terminate);
+        process.on("SIGHUP", hangup);
         await instance.waitUntilExit();
     }
     finally {
         clearTimeout(timer);
         process.off("SIGINT", interrupt);
         process.off("SIGTERM", terminate);
+        process.off("SIGHUP", hangup);
         if (fullScreen) {
             writeMouseTracking(false);
         }

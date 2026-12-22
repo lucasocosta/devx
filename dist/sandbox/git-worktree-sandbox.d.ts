@@ -60,10 +60,12 @@ export declare class GitWorktreeSandbox implements CheckpointableSandbox {
     private recreateFromBranch;
     /** Commit da branch quando a pasta não existe, null sem a branch, ou undefined quando a pasta existe. */
     private findBranchWithoutFolder;
+    /** Pasta que contém a worktree, conferida pelos metadados da sessão mesmo se a worktree não existir. */
+    private managedParent;
     private removeWorktreeAndBranch;
     recordPendingChanges(context: SandboxContext): Promise<void>;
     validateExisting(context: SandboxContext): Promise<WorktreeValidationResult>;
 }
 /** Alterações que só existem na branch: com a pasta ausente, `apply` e `discard` a recriam a partir dela. */
-export declare function hasRecoverableBranch({ branch, originalRoot, baseCommit, headCommit }: SessionWorktreeState): Promise<boolean>;
+export declare function hasRecoverableBranch(wt: SessionWorktreeState): Promise<boolean>;
 export declare function createExistingWorktreeContext(worktree: SessionWorktreeState): SandboxContext;

@@ -1,7 +1,7 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
-import { sanitizePermissionText } from "./permission-text.js";
+import { looksLikeCredential, maskParts, sanitizePermissionText } from "./permission-text.js";
 export { sanitizePermissionText };
 export function hasConfiguredPermissionRules(policy) {
     return Boolean(policy.allowRead !== undefined ||
@@ -36,7 +36,7 @@ export function resolveSandboxConfig(config, overrideMode) {
         sandboxMcpServers: config?.sandbox_mcp_servers ?? true,
     };
 }
-const SECRET_NAME = /TOKEN|SECRET|PASSW(?:OR)?D|PASSPHRASE|PASSCODE|SENHA|MNEMONIC|SEED|CREDENTIAL|COOKIE|BEARER|OAUTH|AUTHORIZATION|JWT|WEBHOOK|SIGNATURE|(?:KEYS?|CHAVES?|CREDS?|AUTH|PASS|PAT|PIN|OTP|DSN|SALT|(?<!^|OLD)PWD)\d*(?:_|$)/i;
+const SECRET_NAME = /TOKEN|SECRET|PASSW(?:OR)?D|PASSPHRASE|PASSCODE|SENHA|SEGREDO|CREDENCIA|MNEMONIC|SEED|CREDENTIAL|COOKIE|BEARER|OAUTH|AUTHORIZATION|JWT|WEBHOOK|SIGNATURE|(?:KEYS?|CHAVES?|CREDS?|AUTH|PASS|PAT|PIN|OTP|DSN|SALT|(?<!^|OLD)PWD)\d*(?:_|$)/i;
 const COMMON_VALUE = /^(?:x86_64|x64|amd64|arm64|aarch64|win32|utf-?8|es\d{1,4}|v?\d{1,11}(?:\.\d{1,11})*(?:[a-z]{1,2})?)$/i;
 const COMMON_SEGMENT = /^(?!\p{L}{16})(?:\p{Lu}?\p{Ll}{1,15}|\p{Lu}{1,15}|\p{Lu}?\p{Ll}{2,}(?:\p{Lu}\p{Ll}{2,}){1,3}|v?\d{1,11})$/u;
 /**
@@ -290,26 +290,56 @@ export class PermissionSessionMemory {
         return Array.from(this.approvedKeys);
     }
 }
-const SECRET_ARG = /password|passwd|secret|api[_-]?key|authorization|access[_-]?token|^token$/i;
+const SECRET_ARG = new RegExp("passw(?:or)?d|passphrase|passcode|senha|secret|(?:^|[_-])segredo|credential|credencia|authorization|bearer|cookie|jwt|" +
+    "(?:api|access|private|signing|encryption)[_-]?key|(?:^|[_-])(?:auth|pass)$|[_-]pwd$|token$|^tokens$", "i");
 /** O valor pode chegar a um shell; nesse caso ele aparece mesmo em um campo de senha. */
 const ACTIVE_ARG = /\$[({]|[<>]\(|&&|[`;|\r\n]/;
+/** Outro argumento lê variáveis: um campo com nome de segredo, como em env, pode guardar o comando que ele executa. */
+const READS_VARIABLE = /\$\{?[!a-z_]|%\w+%|![a-z_]\w*!|\b(?:printenv|getenv|environ|process\.env)\b/i;
+/** Credenciais reconhecíveis em textos livres: formatos conhecidos e campos de um JSON embutido. */
+const KNOWN_TOKEN = /\b(?:github_pat_|gh[pousr]_|sk-|AKIA|ASIA)[\w-]{16,}/g;
+const JSON_FIELD = /("([\w-]{1,64})"\s*:\s*")([^"\\\s]+)(?=")/g;
+function maskKnownCredentials(text) {
+    // Se algo no texto pode ser executado, um trecho com forma de credencial também pode fazer parte.
+    if (ACTIVE_ARG.test(text) || /\$/.test(text))
+        return text;
+    return text
+        .replace(JSON_FIELD, (field, start, key, value) => SECRET_ARG.test(key) && looksLikeCredential(value) ? `${start}[oculto]` : field)
+        .replace(KNOWN_TOKEN, token => /^A[KS]IA[A-Z\d]{16}$/.test(token) || (/\d/.test(token) && /[A-Z]/.test(token)) ? "[oculto]" : token);
+}
 /** Mostra os argumentos por inteiro: é por eles que se sabe o que a chamada fará. */
 function describeArgs(label, args, redact) {
     if (args === undefined || args === null)
         return [];
-    const visit = (value, secret) => {
-        if (typeof value === "string") {
-            return secret && value && !ACTIVE_ARG.test(value) ? "[oculto]" : sanitizePermissionText(value, redact);
-        }
-        if (typeof value === "number")
-            return secret ? "[oculto]" : value;
-        if (Array.isArray(value))
-            return value.map(item => visit(item, secret));
-        if (typeof value !== "object" || value === null)
-            return value;
-        return Object.fromEntries(Object.entries(value).map(([key, item]) => [sanitizePermissionText(key, redact), visit(item, secret || SECRET_ARG.test(key))]));
+    const isSecretEntry = (entry, key) => {
+        // Variáveis e cabeçalhos também vêm como { name: "GITHUB_TOKEN", value: "..." }.
+        const { name, key: label } = entry;
+        return SECRET_ARG.test(key) ||
+            (key === "value" && [name, label].some(item => typeof item === "string" && SECRET_ARG.test(item)));
     };
-    const shown = JSON.stringify(visit(args, false));
+    const reads = (value) => typeof value === "string" ? READS_VARIABLE.test(value)
+        : typeof value === "object" && value !== null &&
+            Object.entries(value).some(([key, item]) => !isSecretEntry(value, key) && reads(item));
+    const readsVariable = reads(args);
+    // Texto, e não um objeto: duas chaves que só diferem em espaços ficariam iguais e uma esconderia a outra.
+    const render = (value, secret) => {
+        if (typeof value === "string") {
+            if (secret && value && !ACTIVE_ARG.test(value)) {
+                const masked = readsVariable ? maskParts(value) : "[oculto]";
+                if (masked !== value)
+                    return JSON.stringify(masked);
+            }
+            return JSON.stringify(sanitizePermissionText(maskKnownCredentials(value), redact));
+        }
+        if (typeof value === "number" && secret)
+            return '"[oculto]"';
+        if (Array.isArray(value))
+            return `[${value.map(item => render(item, secret)).join()}]`;
+        if (typeof value !== "object" || value === null)
+            return JSON.stringify(value) ?? "null";
+        return `{${Object.entries(value).filter(([, item]) => item !== undefined).map(([key, item]) => `${JSON.stringify(sanitizePermissionText(key, redact))}:${render(item, secret || isSecretEntry(value, key))}`).join()}}`;
+    };
+    const shown = render(args, false);
     return shown === "{}" ? [] : [`${label}: ${shown}`];
 }
 export function describeSdkPermissionRequest(request, invocation, workingDirectory, redact) {

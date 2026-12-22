@@ -23,6 +23,8 @@ const MAX_ARTIFACT_CONTENT_CHARS = 262_144;
 const MAX_SUMMARY_TASK_CHARS = 400;
 /** Conversões por posse da trava. Outros processos esperam no máximo 5 s para gravar. */
 const MIGRATION_BATCH = 50;
+/** Nome que atomicWrite dá ao arquivo antes de publicá-lo. */
+const TEMPORARY_FILE = /^(?:\.index-dirty|[a-zA-Z0-9_-]{3,80}\.jsonl?)\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/;
 export const SessionIdSchema = z
     .string()
     .regex(/^[a-zA-Z0-9_-]{3,80}$/, "ID de sessão inválido.")
@@ -323,6 +325,17 @@ function parseTimestampMs(iso) {
 export function resolveSessionsDir(homeDir = os.homedir()) {
     return path.join(path.resolve(homeDir), ".devx", "sessions");
 }
+/**
+ * Etapa cujos artefatos o destino do salto pendente também recebe: a que publicou os achados do veredito ou o
+ * próprio destino. Quem devolveu o trabalho por rejeição ou falha só tem versões antigas, que fariam o motor
+ * pular a etapa na retomada, junto com a aprovação dela.
+ */
+function jumpFindingsStage(record) {
+    const { source, target } = record.pendingJump ?? {};
+    if (!source || source === target)
+        return source;
+    return record.stageRuns.findLast(run => !run.parentStageKey && run.stageId === source)?.verdict ? source : undefined;
+}
 export function computeResumePoint(record) {
     if (record.status === "completed" || (record.worktree && record.worktree.status !== "active"))
         return undefined;
@@ -338,8 +351,9 @@ export function computeResumePoint(record) {
     const resumeIdx = jumpIdx >= 0 && jumpIdx <= targetIdx ? jumpIdx : targetIdx;
     const target = record.stages[resumeIdx];
     const priorStageIds = new Set(record.stages.slice(0, resumeIdx).map((s) => s.id));
-    if (jump?.target === target.id && jump.source)
-        priorStageIds.add(jump.source);
+    const findings = jumpFindingsStage(record);
+    if (jump?.target === target.id && findings)
+        priorStageIds.add(findings);
     const availableArtifacts = [];
     for (const [key, artifact] of Object.entries(record.artifactRecords ?? {})) {
         const hasContent = Boolean(artifact.content?.trim()) || Boolean(artifact.path) || Boolean(artifact.relativePath);
@@ -465,9 +479,9 @@ export async function buildResumePlan(session, options = {}) {
     if (blocked)
         throw new Error(`A retomada não pode pular a aprovação obrigatória de "${blocked.id}".`);
     const priorStageIds = new Set(session.stages.slice(0, targetIdx).map((s) => s.id));
-    if (session.pendingJump?.target === fromStage && session.pendingJump.source) {
-        priorStageIds.add(session.pendingJump.source);
-    }
+    const findings = jumpFindingsStage(session);
+    if (session.pendingJump?.target === fromStage && findings)
+        priorStageIds.add(findings);
     const initialArtifacts = Object.create(null);
     const loadedArtifacts = [];
     const records = session.artifactRecords ?? {};
@@ -1247,13 +1261,8 @@ export class SessionRecorder {
             }
             case "worktree.reverted": {
                 if (rec.worktree) {
+                    // Os artefatos só são registrados depois da aprovação, e a reversão descarta apenas trabalho não aprovado.
                     rec.worktree.headCommit = event.targetCommit;
-                    for (const [key, record] of Object.entries(rec.artifactRecords)) {
-                        if (record.stageId !== event.stageId || record.source === "preloaded")
-                            continue;
-                        delete rec.artifactRecords[key];
-                        delete rec.artifacts[key];
-                    }
                 }
                 this.pushTimelineEvent("decision", "reversão", `${event.stageId} revertida para ${event.targetCommit.slice(0, 8)}${event.reason ? ` (${event.reason})` : ""}`, event.timestamp);
                 this.scheduleCheckpoint();
@@ -1629,8 +1638,17 @@ export class SessionStore {
         const { unreadable } = await this.cachedIndex() ?? await this.rebuildIndexFromDiskUnsafe();
         return unreadable.map((item) => item.runId).sort();
     }
-    /** Exige a trava de gravação: também converte registros legados. */
+    /** Restos de gravações interrompidas, que podem guardar uma sessão inteira. Só quem tem a trava grava. */
+    async removeTemporaryFilesUnsafe() {
+        for (const entry of await readdir(this.sessionsDir, { withFileTypes: true })) {
+            if (!entry.isFile() || !TEMPORARY_FILE.test(entry.name))
+                continue;
+            await rm(path.join(this.sessionsDir, entry.name), { force: true }).catch(() => { });
+        }
+    }
+    /** Exige a trava de gravação: também converte registros legados e remove arquivos temporários. */
     async readIndexUnsafe() {
+        await this.removeTemporaryFilesUnsafe();
         const cached = await this.cachedIndex();
         if (cached)
             return cached;

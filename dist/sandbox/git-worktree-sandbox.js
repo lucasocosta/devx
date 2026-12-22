@@ -79,6 +79,10 @@ const FINAL_CHECKPOINT = { stageId: "final", stageName: "Alterações finais", a
 function checkpointMessage(meta) {
     return `devx checkpoint: ${meta.stageId} (tentativa ${meta.attempt})`;
 }
+async function isFinalCheckpoint({ originalRoot, headCommit }, tip) {
+    const log = await runGit(["log", "-1", "--no-show-signature", "--format=%P%n%ae%n%s", tip], originalRoot).then(result => result.stdout.trim(), () => "");
+    return log === `${headCommit}\ndevx@local\n${checkpointMessage(FINAL_CHECKPOINT)}`;
+}
 function parseEntries(stdout) {
     return stdout.split("\0").filter(Boolean).map(line => {
         const tab = line.indexOf("\t");
@@ -244,59 +248,115 @@ async function moveDirectory(from, to) {
         }
     }
 }
+// Um pai que é link ou arquivo não leva ao caminho dentro do repositório: o destino conta como ausente.
+async function inspectTarget(root, name) {
+    let current = root;
+    for (const part of name.split("/").slice(0, -1)) {
+        current = path.join(current, part);
+        if (!(await inspectPath(current))?.isDirectory())
+            return undefined;
+    }
+    return inspectPath(path.join(root, name));
+}
+// O patch só pode trocar uma pasta por um arquivo se excluir tudo o que há nela.
+async function isEmptiedByPatch(root, name, deleted) {
+    const entries = await readdir(path.join(root, name), { withFileTypes: true });
+    for (const entry of entries) {
+        const child = `${name}/${entry.name}`;
+        if (!(entry.isDirectory() ? await isEmptiedByPatch(root, child, deleted) : deleted.has(child)))
+            return false;
+    }
+    return entries.length > 0;
+}
 // Falhas de escrita podem ocorrer mesmo após --check. Guarde apenas os destinos do patch.
 async function protectPatchTargets(wt, operation) {
-    const names = await runGit([...diffArgs, "--no-renames", "--name-only", "-z", wt.baseCommit, wt.headCommit, "--"], wt.worktreePath);
+    const root = wt.originalRoot;
+    const status = (await runGit([...diffArgs, "--no-renames", "--name-status", "-z", wt.baseCommit, wt.headCommit, "--"], wt.worktreePath)).stdout.split("\0");
+    const deleted = new Set();
+    const names = [];
+    for (let i = 0; i + 1 < status.length; i += 2) {
+        names.push(status[i + 1]);
+        if (status[i] === "D")
+            deleted.add(status[i + 1]);
+    }
+    names.sort(); // "a" vem antes de "a/b".
     const dir = await mkdtemp(path.join(os.tmpdir(), "devx-apply-"));
+    const undo = [];
     const restore = [];
+    const oldDirs = new Map();
     const newDirs = new Set();
     try {
-        for (const name of names.stdout.split("\0").filter(Boolean)) {
-            const file = path.resolve(wt.originalRoot, name);
-            if (!isPathStrictlyInside(wt.originalRoot, file) || name.includes("\ufffd") || name.split("/").some(part => part.toLowerCase() === ".git")) {
+        for (const name of names) {
+            const file = path.resolve(root, name);
+            if (!isPathStrictlyInside(root, file) || name.includes("\ufffd") || name.split("/").some(part => part.toLowerCase() === ".git")) {
                 throw new Error("Caminho do patch inválido.");
             }
-            let parent = wt.originalRoot;
+            let parent = root;
+            let missing = false;
             for (const part of name.split("/").slice(0, -1)) {
                 parent = path.join(parent, part);
-                const info = await inspectPath(parent);
-                if (!info)
-                    newDirs.add(parent);
-                else if (!info.isDirectory())
-                    throw new Error("Diretório do patch redirecionado ou inválido.");
-            }
-            const info = await inspectPath(file);
-            const backup = path.join(dir, String(restore.length));
-            if (info?.isFile())
-                await copyFile(file, backup);
-            else if (info && !info.isSymbolicLink())
-                throw new Error("Destino do patch incompatível.");
-            const link = info?.isSymbolicLink() ? await readlink(file) : undefined;
-            restore.push(async () => {
-                const current = await inspectPath(file);
-                if (current && info && current.ino === info.ino && current.ctimeMs === info.ctimeMs)
-                    return;
-                if (current)
-                    await unlink(file);
-                if (info) {
-                    await mkdir(path.dirname(file), { recursive: true });
-                    if (link !== undefined)
-                        await symlink(link, file);
-                    else {
-                        await copyFile(backup, file);
-                        await chmod(file, info.mode);
-                    }
+                const info = missing ? undefined : await inspectPath(parent);
+                if (info?.isDirectory()) {
+                    oldDirs.set(parent, info.mode);
+                    continue;
                 }
+                // O patch exclui o arquivo ou link e cria uma pasta no lugar.
+                if (info && !deleted.has(path.relative(root, parent).split(path.sep).join("/"))) {
+                    throw new Error("Diretório do patch redirecionado ou inválido.");
+                }
+                missing = true;
+                newDirs.add(parent);
+            }
+            const info = missing ? undefined : await inspectPath(file);
+            if (info?.isDirectory()) {
+                if (deleted.has(name) || !await isEmptiedByPatch(root, name, deleted)) {
+                    throw new Error(`Destino do patch incompatível: a pasta "${displayPath(name)}" tem conteúdo que a worktree não exclui, como arquivos ignorados pelo Git. Mova-o e tente novamente.`);
+                }
+                oldDirs.set(file, info.mode);
+            }
+            else if (info && !info.isFile() && !info.isSymbolicLink()) {
+                throw new Error("Destino do patch incompatível.");
+            }
+            const original = info?.isDirectory() ? undefined : info;
+            const backup = path.join(dir, String(undo.length));
+            if (original?.isFile())
+                await copyFile(file, backup);
+            const link = original?.isSymbolicLink() ? await readlink(file) : undefined;
+            undo.push(async () => {
+                const current = await inspectTarget(root, name);
+                if (current && original && current.ino === original.ino && current.ctimeMs === original.ctimeMs)
+                    return;
+                if (current && !current.isDirectory())
+                    await unlink(file);
+                if (original)
+                    restore.push(async () => {
+                        if (link !== undefined)
+                            return symlink(link, file);
+                        await copyFile(backup, file);
+                        await chmod(file, original.mode);
+                    });
             });
         }
         try {
             return await operation();
         }
         catch (error) {
-            for (const undo of restore.reverse())
-                await undo();
+            // Tire tudo o que o patch criou antes de restaurar: um arquivo pode estar no lugar de uma pasta, e vice-versa.
+            for (const remove of undo)
+                await remove();
             for (const folder of [...newDirs].reverse())
                 await rmdir(folder).catch(() => { });
+            const missingDirs = [];
+            for (const folder of oldDirs.keys()) {
+                if (await inspectPath(folder))
+                    continue;
+                await mkdir(folder, { mode: 0o700 });
+                missingDirs.push(folder);
+            }
+            for (const recreate of restore)
+                await recreate();
+            for (const folder of missingDirs.reverse())
+                await chmod(folder, oldDirs.get(folder));
             throw error;
         }
     }
@@ -475,6 +535,14 @@ export async function checkGitWorktreeReadiness(workingDirectory) {
         isClean: true,
         dirtyCount: 0,
     };
+}
+/** A sessão ainda tem uma worktree a aplicar, manter ou descartar. */
+function isOpen(wt) {
+    return wt.enabled && ["active", "kept"].includes(wt.status);
+}
+function missingWorktree(wt) {
+    return new Error(`A pasta e a branch "${wt.branch}" da worktree não existem mais. ` +
+        "Confira se as alterações já estão no repositório original e encerre a sessão com `devx worktree discard`.");
 }
 export class GitWorktreeSandbox {
     kind = "git-worktree";
@@ -765,8 +833,7 @@ export class GitWorktreeSandbox {
     async adoptFinalCheckpoint(wt, tip) {
         if (tip === wt.headCommit)
             return true;
-        const log = await runGit(["log", "-1", "--no-show-signature", "--format=%P%n%ae%n%s", tip], wt.originalRoot).then(result => result.stdout.trim(), () => "");
-        if (log !== `${wt.headCommit}\ndevx@local\n${checkpointMessage(FINAL_CHECKPOINT)}`)
+        if (!await isFinalCheckpoint(wt, tip))
             return false;
         wt.headCommit = tip;
         return true;
@@ -941,9 +1008,22 @@ export class GitWorktreeSandbox {
         wt.headCommit = commit;
     }
     async applyToOriginal(context) {
-        await this.recreateFromBranch(context);
-        const wt = await this.assertSafeWorktree(context);
-        return withFileLock(path.join(path.dirname(wt.worktreePath), ".apply.lock"), "aplicação da worktree", () => this.applyLocked(context, wt));
+        const wt = context.worktree;
+        if (!wt || !isOpen(wt))
+            await this.assertSafeWorktree(context);
+        // Outra aplicação da mesma sessão pode estar removendo a pasta: antes da trava, só confira os caminhos.
+        const parent = await this.managedParent(wt);
+        if (await realpath(parent).catch(() => parent) !== parent)
+            throw new Error("Destino de worktree existente ou redirecionado.");
+        if (await this.findBranchWithoutFolder(context) === null)
+            throw missingWorktree(wt);
+        return withFileLock(path.join(parent, ".apply.lock"), "aplicação da worktree", async () => {
+            if (!isOpen(wt) || await this.findBranchWithoutFolder(context) === null) {
+                return { applied: false, reason: "Outra operação simultânea já aplicou ou descartou a worktree desta sessão. Confira as alterações no repositório original." };
+            }
+            await this.recreateFromBranch(context);
+            return this.applyLocked(context, await this.assertSafeWorktree(context));
+        });
     }
     async applyLocked(context, wt) {
         if (!await this.adoptFinalCheckpoint(wt, await this.getHeadCommit(context))) {
@@ -1047,10 +1127,8 @@ export class GitWorktreeSandbox {
         if (tip === undefined)
             return;
         const wt = context.worktree;
-        if (tip === null) {
-            throw new Error(`A pasta e a branch "${wt.branch}" da worktree não existem mais. ` +
-                "Confira se as alterações já estão no repositório original e encerre a sessão com `devx worktree discard`.");
-        }
+        if (tip === null)
+            throw missingWorktree(wt);
         if (!await this.adoptFinalCheckpoint(wt, tip)) {
             throw new Error(`A pasta da worktree não existe mais e a branch "${wt.branch}" diverge do último checkpoint salvo. ` +
                 "Integre a branch manualmente ou, para descartá-la, apague-a com o Git e repita `devx worktree discard`.");
@@ -1064,16 +1142,23 @@ export class GitWorktreeSandbox {
     /** Commit da branch quando a pasta não existe, null sem a branch, ou undefined quando a pasta existe. */
     async findBranchWithoutFolder(context) {
         const wt = context.worktree;
-        if (!wt?.enabled || !["active", "kept"].includes(wt.status) || !wt.worktreePath || await inspectPath(wt.worktreePath))
+        if (!wt || !isOpen(wt) || !wt.worktreePath || await inspectPath(wt.worktreePath))
             return undefined;
         checkOid(wt.headCommit);
+        await this.managedParent(wt);
+        const refs = await runGit(["for-each-ref", "--format=%(objectname)", "refs/heads/" + wt.branch], wt.originalRoot);
+        return refs.stdout.trim() || null;
+    }
+    /** Pasta que contém a worktree, conferida pelos metadados da sessão mesmo se a worktree não existir. */
+    async managedParent(wt) {
+        if (!wt.originalRoot)
+            throw new Error("Metadados de worktree inválidos.");
         const [realRoot, realOriginal] = await Promise.all([this.resolveCanonicalWorktreesRoot(false), realpath(wt.originalRoot)]);
         const parent = path.join(realRoot, createHash("sha256").update(realOriginal).digest("hex").slice(0, 12));
         if (realOriginal !== wt.originalRoot || !/^devx\/[a-z0-9_-]+$/i.test(wt.branch) || wt.worktreePath !== path.join(parent, wt.branch.slice(5))) {
             throw new Error("Operação bloqueada: caminho ou branch fora da worktree gerenciada.");
         }
-        const refs = await runGit(["for-each-ref", "--format=%(objectname)", "refs/heads/" + wt.branch], realOriginal);
-        return refs.stdout.trim() || null;
+        return parent;
     }
     async removeWorktreeAndBranch(wt, options) {
         await this.assertSafeWorktree(createExistingWorktreeContext(wt));
@@ -1195,11 +1280,12 @@ export class GitWorktreeSandbox {
     }
 }
 /** Alterações que só existem na branch: com a pasta ausente, `apply` e `discard` a recriam a partir dela. */
-export async function hasRecoverableBranch({ branch, originalRoot, baseCommit, headCommit }) {
-    if (headCommit === baseCommit)
+export async function hasRecoverableBranch(wt) {
+    const tip = await runGit(["rev-parse", "--verify", "--quiet", "refs/heads/" + wt.branch], wt.originalRoot)
+        .then(({ stdout }) => stdout.trim(), () => "");
+    if (!tip)
         return false;
-    return runGit(["rev-parse", "--verify", "--quiet", "refs/heads/" + branch], originalRoot)
-        .then(({ stdout }) => stdout.trim() === headCommit, () => false);
+    return tip === wt.headCommit ? tip !== wt.baseCommit : isFinalCheckpoint(wt, tip);
 }
 export function createExistingWorktreeContext(worktree) {
     return {

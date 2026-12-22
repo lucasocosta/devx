@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { assertRegularFileUnderRoot } from "./artifacts.js";
+import { isLiveProcess } from "./file-lock.js";
 const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 256 * 1024;
 const KILL_GRACE_MS = 500;
@@ -146,22 +147,31 @@ function boundedOutput(limit) {
         },
     };
 }
+/**
+ * Sinaliza o grupo do script. Enquanto restar um processo no grupo, o sistema não reutiliza o PID do líder:
+ * se o líder terminou e o PID existe, ele já é de um processo alheio. Lança se o grupo não existir.
+ */
+function killGroup(child, signal) {
+    const exited = child.exitCode !== null || child.signalCode !== null;
+    if (child.pid && !(exited && isLiveProcess(child.pid)))
+        process.kill(-child.pid, signal);
+}
 // Uma saída forçada (process.exit) não espera o prazo do SIGTERM: o que ainda roda é encerrado aqui.
 const runningGroups = new Set();
 function killRunningGroups() {
-    for (const pid of runningGroups) {
+    for (const child of runningGroups) {
         try {
-            process.kill(-pid, "SIGKILL");
+            killGroup(child, "SIGKILL");
         }
         catch { /* group already gone */ }
     }
 }
-function trackGroup(pid) {
+function trackGroup(child) {
     if (!runningGroups.size)
         process.on("exit", killRunningGroups);
-    runningGroups.add(pid);
+    runningGroups.add(child);
     return () => {
-        runningGroups.delete(pid);
+        runningGroups.delete(child);
         if (!runningGroups.size)
             process.off("exit", killRunningGroups);
     };
@@ -226,14 +236,12 @@ export class LocalScriptExecutor {
                 });
                 return;
             }
-            const untrackGroup = useProcessGroup && child.pid ? trackGroup(child.pid) : undefined;
+            const untrackGroup = useProcessGroup && child.pid ? trackGroup(child) : undefined;
             const terminateChild = () => {
                 // The leader can exit while descendants still own its output pipes.
-                const killGroup = (signal) => {
-                    if (!child.pid)
-                        return;
+                const terminateGroup = (signal) => {
                     try {
-                        process.kill(-child.pid, signal);
+                        killGroup(child, signal);
                     }
                     catch {
                         if (child.exitCode === null && child.signalCode === null)
@@ -241,7 +249,7 @@ export class LocalScriptExecutor {
                     }
                 };
                 if (useProcessGroup) {
-                    killGroup("SIGTERM");
+                    terminateGroup("SIGTERM");
                 }
                 else if (child.pid && child.exitCode === null && child.signalCode === null) {
                     const taskkill = path.join(process.env.SystemRoot ?? "C:/Windows", "System32", "taskkill.exe");
@@ -252,7 +260,7 @@ export class LocalScriptExecutor {
                 }
                 killTimer = setTimeout(() => {
                     if (useProcessGroup)
-                        killGroup("SIGKILL");
+                        terminateGroup("SIGKILL");
                     else if (child.exitCode === null && child.signalCode === null)
                         child.kill();
                     // A detached descendant may still hold a duplicated pipe.
@@ -284,9 +292,9 @@ export class LocalScriptExecutor {
                 if (killTimer) {
                     clearTimeout(killTimer);
                     // close can arrive before grace expires when descendants ignore stdio.
-                    if (useProcessGroup && child.pid) {
+                    if (useProcessGroup) {
                         try {
-                            process.kill(-child.pid, "SIGKILL");
+                            killGroup(child, "SIGKILL");
                         }
                         catch { /* group already gone */ }
                     }
