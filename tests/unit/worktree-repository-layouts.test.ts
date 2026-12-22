@@ -73,6 +73,73 @@ afterEach(async () => {
   while (tempDirs.length > 0) await rm(tempDirs.pop()!, { recursive: true, force: true, maxRetries: 5 });
 });
 
+describe("limpeza interrompida da worktree", () => {
+  it("detecta a trava de packed-refs antes de remover a pasta e permite repetir", async () => {
+    const { repo, sandbox, ctx, dir, wt } = await setup();
+    await write(dir, { "app.txt": "alterado\n" });
+    const lock = path.join(repo, ".git", "packed-refs.lock");
+    await writeFile(lock, "");
+    const result = await sandbox.applyToOriginal(ctx);
+    expect(result).toMatchObject({ applied: false });
+    expect(result.reason).toMatch(/bloqueada.*packed-refs\.lock/);
+    await expect(sandbox.discard(ctx)).rejects.toThrow(/packed-refs\.lock/);
+    expect(await read(dir, "app.txt")).toBe("alterado\n");
+    expect(await read(repo, "app.txt")).toBe("base\n");
+    expect(await sandbox.validateExisting(ctx)).toMatchObject({ ok: true });
+    await rm(lock);
+    expect(await sandbox.applyToOriginal(ctx)).toEqual({ applied: true });
+    expect(await read(repo, "app.txt")).toBe("alterado\n");
+    expect(await git(["branch", "--list", wt.branch], repo)).toBe("");
+    expect(await readdir(path.dirname(dir))).toEqual([]);
+
+    // Sem alterações a aplicar, a trava também não pode derrubar a execução.
+    const empty = await setup();
+    await writeFile(path.join(empty.repo, ".git", "packed-refs.lock"), "");
+    expect(await empty.sandbox.applyToOriginal(empty.ctx)).toMatchObject({ applied: false });
+    expect(await empty.sandbox.validateExisting(empty.ctx)).toMatchObject({ ok: true });
+  });
+
+  it("devolve a pasta quando a branch não pode ser apagada", async () => {
+    const { repo, sandbox, ctx, dir, wt } = await setup();
+    await write(dir, { "app.txt": "alterado\n", "node.log": "log" });
+    await git(["pack-refs", "--all"], repo);
+    // O Git não consegue regravar packed-refs, embora nenhuma trava exista.
+    const obstacle = path.join(repo, ".git", "packed-refs.new");
+    await write(obstacle, { arquivo: "x" });
+    expect(await sandbox.applyToOriginal(ctx)).toMatchObject({ applied: false });
+    expect(await git(["status", "--porcelain"], repo)).toBe("");
+    expect(await sandbox.validateExisting(ctx)).toMatchObject({ ok: true });
+    await rm(obstacle, { recursive: true });
+    expect(await sandbox.applyToOriginal(ctx)).toEqual({ applied: true });
+    expect(await git(["branch", "--list", wt.branch], repo)).toBe("");
+  });
+
+  it("aplica, mantém ou descarta a partir da branch quando a pasta já não existe", async () => {
+    const { repo, sandbox, ctx, dir, wt } = await setup();
+    await write(dir, { "app.txt": "alterado\n" });
+    await sandbox.keepBranch(ctx, { removeWorktreeDir: true });
+    expect(await exists(dir)).toBe(false);
+    expect(wt.status).toBe("kept");
+    const stale = structuredClone(ctx);
+    stale.worktree!.headCommit = wt.baseCommit;
+    await expect(sandbox.applyToOriginal(stale)).rejects.toThrow(/diverge/);
+    await sandbox.keepBranch(ctx);
+    expect(await read(dir, "app.txt")).toBe("alterado\n");
+    // Pasta apagada com o vínculo ainda registrado no Git.
+    await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+    expect(await sandbox.applyToOriginal(ctx)).toEqual({ applied: true });
+    expect(await read(repo, "app.txt")).toBe("alterado\n");
+
+    const other = await setup();
+    await write(other.dir, { "app.txt": "alterado\n" });
+    await other.sandbox.keepBranch(other.ctx, { removeWorktreeDir: true });
+    await other.sandbox.discard(other.ctx);
+    expect(await git(["branch", "--list", other.wt.branch], other.repo)).toBe("");
+    other.wt.status = "kept";
+    await expect(other.sandbox.discard(other.ctx)).rejects.toThrow(/não existem mais/);
+  });
+});
+
 describe("nomes de arquivo no diff da worktree", () => {
   it("preserva acentos, renomeações e binários em caminhos, estatísticas e conflitos", async () => {
     const { repo, sandbox, ctx, dir } = await setup({ "ação antiga.md": "um\ndois\ntrês\nquatro\n", "remoção.txt": "x\n" });
