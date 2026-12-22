@@ -61,3 +61,28 @@ it("mantém utilizável a sessão de um projeto cuja pasta parece uma chave de A
   expect(await readFile(path.join(repo, "novo.txt"), "utf8")).toBe("ok\n");
   await expect(access(worktreePath)).rejects.toThrow();
 });
+
+it("não exclui sessões cuja worktree ainda existe e indica como resolvê-las", async () => {
+  const repo = await repository("projeto");
+  const pending = await runInWorktree(repo);
+  const removed = await runInWorktree(repo);
+  await rm(removed.worktreePath, { recursive: true });
+  const discarded = await runInWorktree(repo, "--worktree-finalize", "discard");
+
+  await expect(cli("history", "delete", pending.runId)).rejects.toThrow(
+    new RegExp(`devx worktree apply ${pending.runId}.*devx worktree discard ${pending.runId}`));
+  await access(pending.worktreePath);
+
+  const json = JSON.parse((await cli("history", "prune", "--cwd", repo, "--json")).text);
+  expect({ ...json, removed: json.removed.sort() }).toEqual({
+    removed: [removed.runId, discarded.runId].sort(), keptWorktrees: [pending.runId],
+    remaining: (await new SessionStore().list({ all: true })).length,
+  });
+  expect((await cli("history", "prune", "--cwd", repo)).text).toMatch(
+    new RegExp(`0 sessões removidas[^]*1 sessão mantida[^]*${pending.runId}[^]*devx worktree discard`));
+
+  expect(await cli("worktree", "discard", pending.runId, "--yes")).toMatchObject({ code: 0 });
+  expect(await cli("history", "delete", pending.runId)).toMatchObject({ code: 0 });
+  // Sem nada retido, a mensagem continua a mesma.
+  expect((await cli("history", "prune", "--cwd", repo)).text).not.toContain("worktree");
+});

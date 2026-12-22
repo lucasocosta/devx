@@ -1228,11 +1228,20 @@ export async function runCli(argv: string[]): Promise<number> {
         olderThanDays: parsed.olderThanDays,
       });
       if (parsed.json) {
-        console.log(JSON.stringify({ removed: res.removed.map((r) => r.runId), remaining: res.remaining }, null, 2));
+        console.log(JSON.stringify({
+          removed: res.removed.map((r) => r.runId),
+          keptWorktrees: res.keptWorktrees.map((r) => r.runId),
+          remaining: res.remaining,
+        }, null, 2));
       } else {
         console.log(
           `✓ ${res.removed.length} ${res.removed.length === 1 ? "sessão removida" : "sessões removidas"} (${scopeLabel}). Restam ${res.remaining} no histórico.`,
         );
+        if (res.keptWorktrees.length) {
+          console.log(
+            `${res.keptWorktrees.length} ${res.keptWorktrees.length === 1 ? "sessão mantida" : "sessões mantidas"} por ainda ter worktree: ${res.keptWorktrees.map((r) => r.runId).join(", ")}. Execute \`devx worktree apply <runId>\` ou \`devx worktree discard <runId>\`.`,
+          );
+        }
       }
       return 0;
     }

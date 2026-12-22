@@ -328,6 +328,18 @@ const RECORD_STRUCTURE: KeepFields = {
   resumePoint: { fromStage: true, availableArtifacts: { "*": true }, worktree: WORKTREE_STRUCTURE },
 };
 
+/** A sessão é o único caminho dos comandos `devx worktree` até as alterações ainda não aplicadas. */
+async function hasPendingWorktree({ worktree }: Partial<SessionSummary>): Promise<boolean> {
+  if (!worktree || !["active", "kept"].includes(worktree.status)) return false;
+  try {
+    await lstat(worktree.worktreePath);
+    return true;
+  } catch (error) {
+    // Outra falha não prova que a pasta foi removida.
+    return !["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
+  }
+}
+
 /** Resultado da conversão do histórico JSON (até a v1.1.0) para JSON Lines. */
 export interface SessionMigrationReport {
   dryRun: boolean;
@@ -2302,7 +2314,8 @@ export class SessionStore {
     if (!runIdOrPrefix.trim()) throw new Error("Informe um ID de sessão.");
     return this.enqueue(async () => {
       const { sessions, unreadable } = await this.readIndexUnsafe();
-      const current = [...sessions, ...unreadable.map(({ runId }) => ({ runId }))];
+      const current: Array<Pick<SessionSummary, "runId"> & Partial<SessionSummary>> =
+        [...sessions, ...unreadable.map(({ runId }) => ({ runId }))];
       const lower = runIdOrPrefix.trim().toLowerCase();
       const exact = current.find((s) => s.runId === runIdOrPrefix.trim());
       let target = exact;
@@ -2325,6 +2338,12 @@ export class SessionStore {
       if (!target) {
         throw new Error(`Sessão "${runIdOrPrefix}" não encontrada no histórico.`);
       }
+      if (await hasPendingWorktree(target)) {
+        throw new Error(
+          `A sessão "${target.runId}" ainda tem uma worktree em ${target.worktree!.worktreePath}. ` +
+          `Antes de excluir, execute \`devx worktree apply ${target.runId}\` ou \`devx worktree discard ${target.runId}\`.`,
+        );
+      }
 
       await this.removeSessionFiles(target.runId);
       const others = (item: { runId: string }) => item.runId !== target.runId;
@@ -2335,6 +2354,8 @@ export class SessionStore {
 
   async prune(options: PruneSessionsOptions = {}): Promise<{
     removed: SessionSummary[];
+    /** Sessões que seriam removidas, mas ainda têm worktree. */
+    keptWorktrees: SessionSummary[];
     remaining: number;
   }> {
     return this.enqueue(async () => {
@@ -2367,8 +2388,13 @@ export class SessionStore {
 
       const removed: SessionSummary[] = [];
       const kept: SessionSummary[] = [];
+      const keptWorktrees: SessionSummary[] = [];
       for (const item of current) {
-        if (toRemoveIds.has(item.runId)) {
+        const selected = toRemoveIds.has(item.runId);
+        if (selected && await hasPendingWorktree(item)) {
+          keptWorktrees.push(item);
+          kept.push(item);
+        } else if (selected) {
           await this.removeSessionFiles(item.runId);
           removed.push(item);
         } else {
@@ -2378,7 +2404,7 @@ export class SessionStore {
 
       await this.writeIndex({ sessions: kept, unreadable });
 
-      return { removed, remaining: kept.length };
+      return { removed, keptWorktrees, remaining: kept.length };
     });
   }
 }

@@ -262,4 +262,5 @@ track_file_changes = false     # ativa --track-changes por padrão fora de --wor
   - `devx worktree diff <runId> [--json]`: exibe o diff acumulado de uma worktree preservada.
   - `devx worktree apply <runId>`: valida árvore limpa e faz um checkpoint das alterações pendentes e verifica o patch binário com `git apply --check`. Em conflito, preserva a worktree e os arquivos originais. Em caso de sucesso, deixa as alterações sem commit no projeto e remove a worktree e a branch.
   - `devx worktree discard <runId> [--yes]`: remove a worktree e a branch isolada mediante confirmação explícita. Sem terminal interativo, exige `--yes` ou `-y`. Copie antes os arquivos ignorados que deseja guardar, pois a remoção da worktree também exclui esses arquivos.
+  - `devx history delete` recusa, e `devx history prune` mantém e informa, sessões cuja worktree ainda existe. Aplique ou descarte a worktree antes de excluir a sessão.
 - **Diagnóstico (`devx doctor --worktree`):** verifica a instalação do `git`, validade do repositório, existência de `HEAD` e se a árvore está limpa para executar com `--worktree`.
