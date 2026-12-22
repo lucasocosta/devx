@@ -1,4 +1,4 @@
-import { withFileLock } from "../core/file-lock.js";
+import { assertLockHeld, LockLostError, withFileLock } from "../core/file-lock.js";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink } from "node:fs/promises";
@@ -212,21 +212,132 @@ async function findInnerRepositories(wt, tree) {
     };
 }
 // Um patch não transporta repositórios internos. Informe o motivo antes de remover a única cópia.
-async function describeInnerRepositories(wt, tree) {
+async function describeInnerRepositories(wt, tree, includeNested = false) {
     const { gitlinks, gitDirs, submodules } = await findInnerRepositories(wt, tree);
-    const nested = [...gitlinks, ...gitDirs];
-    const list = (names) => names.slice(0, 10).map(displayPath).join(", ") + (names.length > 10 ? ` e mais ${names.length - 10}` : "");
+    const nested = includeNested ? [] : [...gitlinks, ...gitDirs];
     const reasons = [];
     if (nested.length) {
-        reasons.push(`Repositório Git aninhado na worktree: ${list(nested)}. ` +
+        reasons.push(`Repositório Git aninhado na worktree: ${listPaths(nested)}. ` +
             "O devx não aplica repositórios internos nem os remove, para não perder o conteúdo. " +
-            "Remova a pasta .git interna para incluir os arquivos ou mova o repositório para fora da worktree.");
+            "Remova a pasta .git interna para incluir os arquivos ou mova o repositório para fora da worktree. " +
+            "Para aplicar os arquivos como comuns e guardar o histórico interno, execute `devx worktree apply <runId> --include-nested`.");
     }
     if (submodules.length) {
-        reasons.push(`Submódulo alterado na worktree: ${list(submodules)}. ` +
+        reasons.push(`Submódulo alterado na worktree: ${listPaths(submodules)}. ` +
             "O devx não aplica mudanças em submódulos. Volte ao commit original dentro do submódulo, sem alterações pendentes, ou integre a branch manualmente.");
     }
     return reasons.length ? reasons.join(" ") : undefined;
+}
+const listPaths = (names) => names.slice(0, 10).map(displayPath).join(", ") + (names.length > 10 ? ` e mais ${names.length - 10}` : "");
+const splitNames = (stdout) => stdout.split("\0").filter(Boolean);
+/** Arquivos que o próprio repositório interno versiona ou não ignora. */
+async function listNestedFiles(wt, name) {
+    const dir = path.join(wt.worktreePath, name);
+    const git = path.join(dir, ".git");
+    if (await realpath(dir) !== dir || !(await lstat(git)).isDirectory()) {
+        throw new Error(`O .git de "${displayPath(name)}" aponta para outro lugar. Integre esse repositório manualmente.`);
+    }
+    const listFiles = async (...args) => splitNames((await runGit([`--git-dir=${git}`, `--work-tree=${dir}`, "ls-files", "-z", ...args], dir)).stdout);
+    const [staged, others, deleted] = await Promise.all([
+        listFiles("--stage"), listFiles("--others", "--exclude-standard"), listFiles("--deleted"),
+    ]);
+    const inner = [...staged.filter(entry => entry.startsWith(GITLINK)).map(entry => entry.slice(entry.indexOf("\t") + 1)), ...others.filter(entry => entry.endsWith("/"))];
+    if (inner.length) {
+        throw new Error(`O repositório "${displayPath(name)}" contém outros repositórios: ${listPaths(inner)}. Integre-os manualmente.`);
+    }
+    const missing = new Set(deleted);
+    return [...new Set([...staged.map(entry => entry.slice(entry.indexOf("\t") + 1)), ...others])]
+        .filter(file => !missing.has(file)).map(file => `${name}/${file}`);
+}
+const nestedBackupPath = (wt) => `${wt.worktreePath}.git-internos`;
+/** Histórico de repositórios internos guardado por --include-nested, inclusive o de uma aplicação interrompida. */
+export async function findNestedBackup(wt) {
+    const backup = nestedBackupPath(wt);
+    return await inspectPath(backup) ? backup : undefined;
+}
+async function restoreNestedGit(wt, name) {
+    const backup = nestedBackupPath(wt);
+    try {
+        // Quem assumiu a trava pode ter guardado este mesmo .git para remover a worktree em seguida.
+        await assertLockHeld();
+        await moveDirectory(path.join(backup, name, ".git"), path.join(wt.worktreePath, name, ".git"));
+    }
+    catch (error) {
+        throw new Error(`O histórico de "${displayPath(name)}" não voltou à worktree e está em ${path.join(backup, name, ".git")}: ${sanitizeTerminalDiffText(error.message)}`);
+    }
+    for (let dir = path.join(backup, name); dir.startsWith(backup); dir = path.dirname(dir))
+        await rmdir(dir).catch(() => { });
+}
+/** Uma queda pode deixar os .git guardados com a worktree aberta. Sem devolvê-los, as verificações não os veriam. */
+async function recoverNestedRepositories(wt, name = "") {
+    const entries = await readdir(path.join(nestedBackupPath(wt), name)).catch((error) => {
+        if (error.code !== "ENOENT")
+            throw error;
+        return [];
+    });
+    if (!entries.includes(".git")) {
+        for (const entry of entries)
+            await recoverNestedRepositories(wt, path.join(name, entry));
+        return;
+    }
+    const dir = path.join(wt.worktreePath, name);
+    if (await realpath(dir).catch(() => undefined) === dir && !await inspectPath(path.join(dir, ".git")))
+        await restoreNestedGit(wt, name);
+}
+/**
+ * Guarda fora da worktree o .git de cada repositório interno, para que os arquivos passem a ser
+ * comuns. Nada muda se algum arquivo ficasse de fora ou se um arquivo ignorado fosse incluído.
+ */
+async function detachNestedRepositories(wt, tree) {
+    const { gitlinks, gitDirs } = await findInnerRepositories(wt, tree);
+    const names = [...gitlinks, ...gitDirs];
+    const outer = names.find(name => names.some(other => other.startsWith(name + "/")));
+    if (outer)
+        throw new Error(`O repositório "${displayPath(outer)}" contém outros repositórios. Integre-os manualmente.`);
+    const expected = new Set((await Promise.all(names.map(name => listNestedFiles(wt, name)))).flat());
+    const listTree = async (id) => splitNames((await runGit(["ls-tree", "-r", "-z", "--name-only", id], wt.worktreePath)).stdout);
+    const before = new Set(await listTree(tree));
+    const backup = nestedBackupPath(wt);
+    const checkpoints = wt.checkpoints.length;
+    const moved = [];
+    const restore = async () => {
+        // Uma reversão a um checkpoint criado nesse meio-tempo não pode apagar o .git, devolvido agora ou na próxima aplicação.
+        for (const checkpoint of wt.checkpoints.slice(checkpoints))
+            checkpoint.nestedGitDirs = [...new Set([...checkpoint.nestedGitDirs ?? [], ...names])];
+        for (const name of [...moved].reverse()) {
+            await restoreNestedGit(wt, name);
+            moved.pop();
+        }
+    };
+    try {
+        for (const name of names) {
+            const target = path.join(backup, name, ".git");
+            if (await inspectPath(target))
+                throw new Error(`Já existe um histórico guardado em ${target}. Mova-o para outro lugar e tente novamente.`);
+            await assertLockHeld();
+            await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+            await moveDirectory(path.join(wt.worktreePath, name, ".git"), target);
+            moved.push(name);
+        }
+        const result = await snapshot(wt);
+        const after = await listTree(result);
+        const present = new Set(after);
+        const lost = [...expected].filter(file => !present.has(file));
+        if (lost.length) {
+            throw new Error(`O projeto ignora arquivos do repositório interno, que se perderiam: ${listPaths(lost)}. ` +
+                "Ajuste o .gitignore da worktree ou mova esses arquivos.");
+        }
+        const exposed = after.filter(file => !before.has(file) && !expected.has(file) && names.some(name => file.startsWith(name + "/")));
+        if (exposed.length) {
+            throw new Error(`Arquivos ignorados só pelo repositório interno entrariam no projeto: ${listPaths(exposed)}. ` +
+                "Inclua-os em um .gitignore ou mova esses arquivos.");
+        }
+        return { tree: result, restore };
+    }
+    catch (error) {
+        await restore();
+        throw error;
+    }
 }
 async function inspectPath(file) {
     return lstat(file).catch((error) => {
@@ -341,6 +452,8 @@ async function protectPatchTargets(wt, operation) {
             return await operation();
         }
         catch (error) {
+            // O novo dono da trava pode já ter gravado o mesmo patch e removido a worktree.
+            await assertLockHeld();
             // Tire tudo o que o patch criou antes de restaurar: um arquivo pode estar no lugar de uma pasta, e vice-versa.
             for (const remove of undo)
                 await remove();
@@ -886,6 +999,7 @@ export class GitWorktreeSandbox {
         const insertions = files.reduce((acc, f) => acc + f.insertions, 0);
         const deletions = files.reduce((acc, f) => acc + f.deletions, 0);
         const commitMsg = checkpointMessage(meta);
+        await assertLockHeld();
         await runGit([
             "-c",
             "user.name=devx",
@@ -989,10 +1103,13 @@ export class GitWorktreeSandbox {
             if (staged[i].split(" ")[1] === GITLINK && !gitlinks.has(staged[i + 1]))
                 created.push({ path: staged[i + 1] });
         }
+        await assertLockHeld();
         await editGitlinks(wt, [...created, ...[...gitlinks].map(([name, oid]) => ({ path: name, oid }))]);
         // Limpe antes de restaurar .gitignore, preservando arquivos ignorados durante a etapa.
+        await assertLockHeld();
         await runGit(["clean", "-ffd", "--", "."], wt.worktreePath);
         await this.assertSafeWorktree(context);
+        await assertLockHeld();
         await runGit(["reset", "--hard", commit, "--"], wt.worktreePath);
         const checkpoint = wt.checkpoints.findLast(cp => cp.afterCommit === commit);
         // Sessões antigas não registram nestedGitDirs; nelas, preserve o .git encontrado.
@@ -1007,7 +1124,8 @@ export class GitWorktreeSandbox {
         delete wt.pendingTree;
         wt.headCommit = commit;
     }
-    async applyToOriginal(context) {
+    /** Com `includeNested`, os arquivos de repositórios internos são aplicados como comuns, e cada .git é guardado fora da worktree. */
+    async applyToOriginal(context, options = {}) {
         const wt = context.worktree;
         if (!wt || !isOpen(wt))
             await this.assertSafeWorktree(context);
@@ -1015,17 +1133,26 @@ export class GitWorktreeSandbox {
         const parent = await this.managedParent(wt);
         if (await realpath(parent).catch(() => parent) !== parent)
             throw new Error("Destino de worktree existente ou redirecionado.");
-        if (await this.findBranchWithoutFolder(context) === null)
-            throw missingWorktree(wt);
+        if (await this.findBranchWithoutFolder(context) === null) {
+            const error = missingWorktree(wt);
+            // A queda pode ter ocorrido antes de o comando informar onde guardou o histórico.
+            const backup = await findNestedBackup(wt);
+            if (backup)
+                error.message += ` O histórico dos repositórios internos está em ${backup}.`;
+            throw error;
+        }
         return withFileLock(path.join(parent, ".apply.lock"), "aplicação da worktree", async () => {
             if (!isOpen(wt) || await this.findBranchWithoutFolder(context) === null) {
                 return { applied: false, reason: "Outra operação simultânea já aplicou ou descartou a worktree desta sessão. Confira as alterações no repositório original." };
             }
             await this.recreateFromBranch(context);
-            return this.applyLocked(context, await this.assertSafeWorktree(context));
+            const result = await this.applyLocked(context, await this.assertSafeWorktree(context), options.includeNested);
+            const nestedBackup = result.applied ? await findNestedBackup(wt) : undefined;
+            return nestedBackup ? { ...result, nestedBackup } : result;
         });
     }
-    async applyLocked(context, wt) {
+    async applyLocked(context, wt, includeNested) {
+        await recoverNestedRepositories(wt);
         if (!await this.adoptFinalCheckpoint(wt, await this.getHeadCommit(context))) {
             return { applied: false, reason: "HEAD diverge do último checkpoint salvo." };
         }
@@ -1039,9 +1166,32 @@ export class GitWorktreeSandbox {
             };
         }
         const tree = await snapshot(wt);
-        const blocked = await describeInnerRepositories(wt, tree);
+        const blocked = await describeInnerRepositories(wt, tree, includeNested);
         if (blocked)
             return { applied: false, reason: blocked };
+        if (!includeNested)
+            return this.applyTree(context, wt, tree);
+        let nested;
+        try {
+            nested = await detachNestedRepositories(wt, tree);
+        }
+        catch (error) {
+            return { applied: false, reason: error instanceof Error ? error.message : String(error) };
+        }
+        let result;
+        try {
+            result = await this.applyTree(context, wt, nested.tree);
+        }
+        catch (error) {
+            await nested.restore();
+            throw error;
+        }
+        if (result.applied)
+            return result;
+        // O motivo informa se o patch já foi gravado: não o troque pela falha ao devolver o .git.
+        return nested.restore().then(() => result, (error) => ({ ...result, reason: `${result.reason} ${error.message}` }));
+    }
+    async applyTree(context, wt, tree) {
         // Commit any remaining uncommitted changes in the worktree so baseCommit..HEAD is complete.
         if (tree !== await treeOf(wt.worktreePath)) {
             await this.createCheckpoint(context, FINAL_CHECKPOINT);
@@ -1076,20 +1226,32 @@ export class GitWorktreeSandbox {
             };
         }
         let conflicts;
+        let lost;
         try {
             await protectPatchTargets(wt, async () => {
+                await assertLockHeld();
                 const result = await applyPatch(wt.originalRoot, patch, false);
                 if (result.code !== 0) {
                     conflicts = parseApplyConflicts(result.stderr);
                     throw new Error("O Git não conseguiu gravar o patch.");
                 }
-                await this.removeWorktreeAndBranch(wt, { deleteBranch: true });
+                try {
+                    await this.removeWorktreeAndBranch(wt, { deleteBranch: true });
+                }
+                catch (error) {
+                    // Desfazer o patch agora poderia apagar o que o novo dono da trava fez no repositório.
+                    if (!(error instanceof LockLostError))
+                        throw error;
+                    lost = error;
+                }
             });
         }
         catch (error) {
             const detail = error instanceof Error ? sanitizeTerminalDiffText(error.message) : "erro desconhecido";
             return { applied: false, reason: `Falha ao aplicar alterações no repositório original: ${detail}`, conflicts };
         }
+        if (lost)
+            return { applied: false, reason: `As alterações foram gravadas no repositório original, mas a worktree foi mantida: ${lost.message}` };
         wt.status = "applied";
         return { applied: true };
     }
@@ -1137,6 +1299,7 @@ export class GitWorktreeSandbox {
         await mkdir(parent, { recursive: true, mode: 0o700 });
         if (await realpath(parent) !== parent)
             throw new Error("Destino de worktree existente ou redirecionado.");
+        await assertLockHeld();
         await runGit(["worktree", "add", "--force", "--", wt.worktreePath, wt.branch], wt.originalRoot);
     }
     /** Commit da branch quando a pasta não existe, null sem a branch, ou undefined quando a pasta existe. */
@@ -1175,6 +1338,7 @@ export class GitWorktreeSandbox {
         }
         // Tire a pasta do caminho antes de apagar: até a última etapa, uma falha devolve tudo ao lugar.
         const trash = path.join(parent, `.remover-${randomUUID().slice(0, 8)}`);
+        await assertLockHeld();
         await moveDirectory(wt.worktreePath, trash);
         try {
             const tip = options.deleteBranch ? (await runGit([gitDir, "rev-parse", "--verify", ref], parent)).stdout.trim() : undefined;
@@ -1278,6 +1442,13 @@ export class GitWorktreeSandbox {
         }
         return { ok: true, currentHead };
     }
+}
+/** Sem a pasta e sem a branch, não resta nada a aplicar ou descartar. */
+export async function isWorktreeGone(wt) {
+    if (await inspectPath(wt.worktreePath))
+        return false;
+    return runGit(["for-each-ref", "--format=%(objectname)", "refs/heads/" + wt.branch], wt.originalRoot)
+        .then(({ stdout }) => !stdout.trim(), () => false);
 }
 /** Alterações que só existem na branch: com a pasta ausente, `apply` e `discard` a recriam a partir dela. */
 export async function hasRecoverableBranch(wt) {

@@ -23,6 +23,8 @@ export declare class SecretFilter {
     private readonly values;
     /** Valores curtos sem nome de segredo: só como palavra inteira. */
     private readonly words;
+    /** `secretEnv` são as variáveis que a configuração global declara como segredo, com qualquer valor. */
+    constructor(secretEnv?: string[]);
     add(value?: string): void;
     collect(servers: unknown, env?: string[]): void;
     get active(): boolean;

@@ -1,6 +1,6 @@
 import { constants, lstat, mkdir, open, unlink } from "node:fs/promises";
 import path from "node:path";
-import { linesOutsideFences } from "./markdown.js";
+import { fenceReadings } from "./markdown.js";
 /**
  * Generates a safe, readable kebab-case slug from a natural-language task.
  */
@@ -202,7 +202,7 @@ export function findMissingRequiredSections(content, requiredSections) {
     const normalize = (line) => line.trim().normalize("NFD").replace(/\p{M}/gu, "")
         .toLowerCase().replace(/\s+/g, " ").replace(/^(#{1,6} )\d+[.)] +/, "$1").replace(/ +#+$/, "");
     const headings = new Set();
-    for (const line of linesOutsideFences(content)) {
+    for (const line of fenceReadings(content).flatMap(({ lines, unclosed }) => unclosed ? [] : lines)) {
         if (!/^( {4}|\t)/.test(line))
             headings.add(normalize(line));
     }

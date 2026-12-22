@@ -8,7 +8,8 @@ export type ReservedTransitionTarget = "next" | "gate" | "fail" | "complete";
 export declare function stripNonDirectiveLines(text: string): string[];
 /**
  * Extrai o último marcador legado `STATUS: PASS` ou `STATUS: FAIL` em linha própria,
- * ignorando blocos de código cercados e citações Markdown.
+ * ignorando blocos de código cercados e citações Markdown. Se as cercas admitem mais de uma
+ * leitura, FAIL em qualquer uma prevalece.
  */
 export declare function extractLegacyStatus(text: string): "PASS" | "FAIL" | undefined;
 export interface ExtractedVerdict {
@@ -18,7 +19,8 @@ export interface ExtractedVerdict {
 /**
  * Extrai o último marcador `<FIELD>: <valor>` em linha própria fora de blocos de
  * código cercados e citações Markdown. Quando `allowedValues` é informado, resolve
- * a chave canônica de forma insensível a maiúsculas/minúsculas.
+ * a chave canônica de forma insensível a maiúsculas/minúsculas. Se as cercas admitem
+ * leituras com vereditos diferentes, nenhum é aceito.
  */
 export declare function extractStageVerdict(text: string, field?: string, allowedValues?: readonly string[]): ExtractedVerdict | undefined;
 /**

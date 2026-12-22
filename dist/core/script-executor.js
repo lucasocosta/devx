@@ -352,6 +352,10 @@ export class MockScriptExecutor {
     constructor(handlers = {}) {
         this.handlers = handlers;
     }
+    /** Indica se quem criou o executor definiu respostas. Sem elas, todo script simulado termina com sucesso. */
+    get hasHandlers() {
+        return Object.keys(this.handlers).length > 0;
+    }
     async execute(request) {
         this.calls.push(request);
         const handler = (request.label ? this.handlers[request.label] : undefined) ??

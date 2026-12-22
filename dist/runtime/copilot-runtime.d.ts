@@ -48,6 +48,7 @@ export interface CopilotScriptToolContext {
     agentId: string;
     exposure: ToolExposure;
     scriptExecutor: ScriptExecutor;
+    secretEnv?: string[];
     authorize?: (invocation: ToolInvocation, args: unknown) => Promise<boolean>;
     signal?: AbortSignal;
 }

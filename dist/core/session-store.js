@@ -9,7 +9,7 @@ import { z } from "zod";
 import { readArtifactFileIfExists } from "./artifacts.js";
 import { decodeJsonl, encodeJsonl, sameJsonDocument } from "./jsonl.js";
 import { normalizeContextPath } from "./workspace-text.js";
-import { withFileLock } from "./file-lock.js";
+import { assertLockHeld, LockLostError, withFileLock } from "./file-lock.js";
 import { decisionLabels, optionalDecisionLabels, statusLabels } from "./labels.js";
 import { createExistingWorktreeContext, GitWorktreeSandbox, hasRecoverableBranch, } from "../sandbox/git-worktree-sandbox.js";
 import { accumulateUsage, createEmptyUsageMetrics, mergeUsageMetrics } from "./usage.js";
@@ -80,6 +80,7 @@ const RECORD_STRUCTURE = {
         } },
     timeline: { "*": { stageKey: true } },
     pendingJump: { target: true, source: true },
+    pendingReviews: { "*": { path: { "*": { stage: true } } } },
     artifactRecords: { "*": { key: true, path: true, relativePath: true, stageId: true } },
     draftArtifacts: { "*": { key: true, relativePath: true, backupPath: true } },
     attachments: { "*": { relativePath: true } },
@@ -157,6 +158,9 @@ const recordSchema = sessionMetadata.extend({
         optional: z.boolean().optional(), optionalDefault: z.enum(["run", "skip"]).optional(),
     })),
     pendingJump: z.object({ target: z.string(), feedback: z.string(), source: z.string().optional() }).optional(),
+    pendingReviews: z.array(z.object({
+        path: z.array(z.object({ stage: z.string(), item: z.string().optional() })).min(1), feedback: z.string(),
+    })).optional(),
     stageRuns: z.array(z.object({
         key: z.string(), stageId: z.string(), stageTitle: z.string(), usage: usageSchema,
         tools: z.array(z.object({ toolName: z.string() })), toolCounts: z.object({ total: z.number(), error: z.number() }),
@@ -324,6 +328,13 @@ function parseTimestampMs(iso) {
 }
 export function resolveSessionsDir(homeDir = os.homedir()) {
     return path.join(path.resolve(homeDir), ".devx", "sessions");
+}
+/** Texto dos pareceres para quem recebe o primeiro passo do caminho. `itemId` identifica o item desse passo. */
+export function describeReviews(reviews, itemId) {
+    return reviews.map(({ path, feedback }) => path.slice(path.length > 1 ? 1 : 0).reduceRight((text, step, idx) => {
+        const item = path.length > 1 ? path[idx].item : itemId;
+        return `Parecer pendente para a etapa "${step.stage}"${item ? ` do item "${item}"` : ""}:\n${text}`;
+    }, feedback)).join("\n\n");
 }
 /**
  * Etapa cujos artefatos o destino do salto pendente também recebe: a que publicou os achados do veredito ou o
@@ -540,6 +551,11 @@ export async function buildResumePlan(session, options = {}) {
             }
         }
     }
+    const reviews = (session.pendingReviews ?? []).filter(({ path: [step] }) => session.stages.findIndex(stage => stage.id === step.stage) >= targetIdx);
+    const initialFeedback = [
+        session.pendingJump?.target === fromStage ? session.pendingJump.feedback : undefined,
+        describeReviews(reviews.filter(({ path: [step] }) => step.stage === fromStage)),
+    ].filter(Boolean).join("\n\n");
     return {
         sourceRunId: session.runId,
         initialUsageKeys: session.usageKeys?.slice(),
@@ -548,7 +564,8 @@ export async function buildResumePlan(session, options = {}) {
         ...(session.reusableSessions && Object.keys(session.reusableSessions).length > 0
             ? { initialReusableSessions: structuredClone(session.reusableSessions) }
             : {}),
-        ...(session.pendingJump?.target === fromStage ? { initialFeedback: session.pendingJump.feedback } : {}),
+        ...(initialFeedback ? { initialFeedback } : {}),
+        ...(reviews.length ? { initialPendingReviews: structuredClone(reviews) } : {}),
         automaticResume: !options.fromStage,
         workingDirectory: cwd,
         task: session.task,
@@ -607,14 +624,24 @@ export class SessionRecorder {
             this.pendingFlush = this.writeCheckpoints();
     }
     async writeCheckpoints() {
+        // Eventos emitidos em sequência descrevem uma só mudança e vão na mesma gravação.
+        await Promise.resolve();
         // Coalesce events received during disk I/O instead of retaining one full copy per event.
+        let retried = false;
         while (this.dirty) {
             this.dirty = false;
             try {
                 await this.store.save(this.buildSnapshot());
                 this.checkpointFailed = false;
+                retried = false;
             }
             catch (error) {
+                // Só esta execução grava esta sessão: com a trava de volta, a gravação recomeça sobre o índice atual.
+                if (error instanceof LockLostError && !retried) {
+                    retried = true;
+                    this.dirty = true;
+                    continue;
+                }
                 this.checkpointFailed = true;
                 if (!this.warned)
                     console.warn("Não foi possível salvar o histórico da sessão.", error);
@@ -668,6 +695,7 @@ export class SessionRecorder {
                 this.stageGates.set(st.id, st.gate);
                 this.stageTitles.set(st.id, st.title);
             }
+            const fromIdx = event.stages.findIndex((s) => s.id === event.fromStage);
             this.record = {
                 version: SESSION_RECORD_VERSION,
                 runId: event.runId,
@@ -688,7 +716,7 @@ export class SessionRecorder {
                 ...(event.budget ? { budget: event.budget } : {}),
                 modelsUsed: [],
                 usageByModel: Object.create(null),
-                stages: event.stages.map((s) => ({
+                stages: event.stages.map((s, idx) => ({
                     id: s.id,
                     title: s.title,
                     agent: s.agent,
@@ -696,10 +724,12 @@ export class SessionRecorder {
                     gateAllowSkip: s.gateAllowSkip,
                     kind: s.kind,
                     ...(s.optional ? { optional: true, optionalDefault: s.optionalDefault } : {}),
-                    status: "pending",
+                    // Interrompida antes da primeira etapa, a sessão ainda deve continuar deste ponto, com o parecer dele.
+                    status: idx < fromIdx ? "skipped" : "pending",
                 })),
                 stageRuns: [],
                 ...(event.pendingJump ? { pendingJump: event.pendingJump } : {}),
+                ...(event.pendingReviews?.length ? { pendingReviews: structuredClone(event.pendingReviews) } : {}),
                 ...(event.userInputs?.length ? { userInputs: [...event.userInputs] } : {}),
                 ...(event.forEachCheckpoints && Object.keys(event.forEachCheckpoints).length > 0
                     ? { forEachCheckpoints: structuredClone(event.forEachCheckpoints) }
@@ -1134,6 +1164,15 @@ export class SessionRecorder {
                 this.scheduleCheckpoint();
                 break;
             }
+            case "reviews.updated": {
+                rec.pendingReviews = event.reviews.map(review => ({
+                    path: structuredClone(review.path), feedback: truncateText(review.feedback, MAX_STAGE_OUTPUT_CHARS),
+                }));
+                if (!rec.pendingReviews.length)
+                    delete rec.pendingReviews;
+                this.scheduleCheckpoint();
+                break;
+            }
             case "session.reusable_updated": {
                 if (event.entry) {
                     rec.reusableSessions ??= {};
@@ -1391,14 +1430,16 @@ export class SessionStore {
     sessionsDir;
     homeDir;
     indexPath;
+    lockPath;
     writeQueue = Promise.resolve();
     constructor(options = {}) {
         this.homeDir = options.homeDir;
         this.sessionsDir = path.resolve(options.sessionsDir ?? resolveSessionsDir(options.homeDir));
         this.indexPath = path.join(this.sessionsDir, "index.jsonl");
+        this.lockPath = path.join(this.sessionsDir, ".sessions.lock");
     }
     enqueue(fn) {
-        const next = this.writeQueue.catch(() => { }).then(() => withFileLock(path.join(this.sessionsDir, ".sessions.lock"), "histórico", fn));
+        const next = this.writeQueue.catch(() => { }).then(() => withFileLock(this.lockPath, "histórico", fn));
         this.writeQueue = next.catch(() => { });
         return next;
     }
@@ -1411,17 +1452,26 @@ export class SessionStore {
         const tmpPath = `${targetPath}.${randomUUID()}.tmp`;
         try {
             await writeFile(tmpPath, content, { flag: "wx", mode: 0o600, flush });
-            await rename(tmpPath, targetPath);
+            // Quem assume a trava apaga os temporários antes de ler: se ela se perder depois desta consulta, a renomeação falha.
+            await assertLockHeld(this.lockPath);
+            await rename(tmpPath, targetPath).catch(async (error) => {
+                await assertLockHeld(this.lockPath);
+                throw error;
+            });
         }
         finally {
             await rm(tmpPath, { force: true }).catch(() => { });
         }
     }
+    async removeProtected(file) {
+        await assertLockHeld(this.lockPath);
+        await rm(file, { force: true });
+    }
     async writeIndex({ sessions, unreadable }) {
         const index = redactSecretsInPayload({ version: SESSION_RECORD_VERSION, sessions, ...(unreadable.length ? { unreadable } : {}) }, { sessions: { "*": SUMMARY_STRUCTURE }, unreadable: { "*": { runId: true } } });
         await this.atomicWrite(this.indexPath, encodeJsonl(index, INDEX_JSONL));
-        await rm(path.join(this.sessionsDir, ".index-dirty"), { force: true });
-        await rm(path.join(this.sessionsDir, "index.json"), { force: true });
+        await this.removeProtected(path.join(this.sessionsDir, ".index-dirty"));
+        await this.removeProtected(path.join(this.sessionsDir, "index.json"));
     }
     async readHistoryFile(file) {
         const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -1562,7 +1612,10 @@ export class SessionStore {
             return { dryRun: false, migrated: [], failed: [] };
         const migrated = [];
         while (true) {
-            const batch = await this.enqueue(() => this.migrateLegacyUnsafe());
+            const batch = await this.enqueue(async () => {
+                await this.removeTemporaryFilesUnsafe();
+                return this.migrateLegacyUnsafe();
+            });
             migrated.push(...batch.migrated);
             if (batch.migrated.length < MIGRATION_BATCH) {
                 await this.enqueue(async () => this.writeIndex(await this.readIndexUnsafe()));
@@ -1594,11 +1647,13 @@ export class SessionStore {
                     if (!sameJsonDocument(written, source.record)) {
                         throw new Error("A cópia gravada diverge do original.");
                     }
-                    await rm(legacyFile);
+                    await this.removeProtected(legacyFile);
                 }
                 report.migrated.push(id);
             }
             catch (error) {
+                if (error instanceof LockLostError)
+                    throw error;
                 // SyntaxError inclui um trecho do arquivo, que pode ser sensível.
                 const reason = error instanceof SyntaxError ? "JSON inválido." : error instanceof Error ? error.message : String(error);
                 report.failed.push({ file: path.basename(legacyFile), reason });
@@ -1610,8 +1665,8 @@ export class SessionStore {
         return hasPendingWorktree(session, async () => (await this.readRecord(session.runId))?.record.worktree);
     }
     async removeSessionFiles(runId) {
-        await rm(this.sessionFilePath(runId, "json"), { force: true });
-        await rm(this.sessionFilePath(runId), { force: true });
+        await this.removeProtected(this.sessionFilePath(runId, "json"));
+        await this.removeProtected(this.sessionFilePath(runId));
     }
     /** Read-only preflight. Unlike list(), never silently repair a damaged index. */
     async inspectIndex(workingDirectory) {
@@ -1645,6 +1700,7 @@ export class SessionStore {
         for (const entry of await readdir(this.sessionsDir, { withFileTypes: true })) {
             if (!entry.isFile() || !TEMPORARY_FILE.test(entry.name))
                 continue;
+            await assertLockHeld(this.lockPath);
             await rm(path.join(this.sessionsDir, entry.name), { force: true }).catch(() => { });
         }
     }
@@ -1697,7 +1753,7 @@ export class SessionStore {
                 await this.atomicWrite(path.join(this.sessionsDir, ".index-dirty"), record.runId);
             }
             await this.atomicWrite(this.sessionFilePath(record.runId), encodeJsonl(record, SESSION_JSONL));
-            await rm(this.sessionFilePath(record.runId, "json"), { force: true });
+            await this.removeProtected(this.sessionFilePath(record.runId, "json"));
             const filtered = sessions.filter((item) => item.runId !== summary.runId);
             filtered.unshift(summary);
             filtered.sort((a, b) => parseTimestampMs(b.startedAt) - parseTimestampMs(a.startedAt));

@@ -20,7 +20,7 @@ import { GitWorktreeSandbox, stripDiffForStorage } from "../sandbox/git-worktree
 import { LocalSandbox } from "../sandbox/local-sandbox.js";
 import { loadDevxConfig } from "./config.js";
 import { discoverProjectContext } from "./project-context.js";
-import { normalizeWorkingDirectory } from "./session-store.js";
+import { describeReviews, normalizeWorkingDirectory } from "./session-store.js";
 const DEFER_VALIDATION = "Não consigo validar agora";
 const REJECT_VALIDATION = "Não, encontrei um problema";
 // Check freshness without deleting pre-existing workspace files or rejected drafts.
@@ -312,6 +312,28 @@ export class WorkflowEngine {
         }
         return undefined;
     }
+    /**
+     * Uma versão antiga que veio de outra retomada não dispensa a etapa que será refeita nem a aprovação dela.
+     * Só os achados de uma etapa com veredito também servem às etapas anteriores a ela.
+     */
+    async isStaleArtifact(previous, workflow, fromStage, key) {
+        if (!fromStage || previous?.workflowId !== workflow.id)
+            return false;
+        const producer = await this.artifactProducer(previous, key);
+        const stageIdx = workflow.stages.findIndex(stage => stage.id === producer);
+        return stageIdx > workflow.stages.findIndex(stage => stage.id === fromStage) && !workflow.stages[stageIdx].on;
+    }
+    /** Artefatos do plano de retomada que a execução vai de fato carregar. */
+    async usableResumeArtifacts(previous, plan, workflowId = previous.workflowId) {
+        await this.workflowRegistry.ensureDiscovered();
+        const workflow = this.workflowRegistry.getEntry(workflowId)?.workflow;
+        const usable = [];
+        for (const artifact of plan.loadedArtifacts) {
+            if (!workflow || !await this.isStaleArtifact(previous, workflow, plan.fromStage, artifact.key))
+                usable.push(artifact);
+        }
+        return usable;
+    }
     /** Soma a cadeia de retomadas: sessões sem teto não guardam o consumo das anteriores. */
     async accumulatedUsage(session) {
         let usage;
@@ -377,7 +399,12 @@ export class WorkflowEngine {
     async executeSelection(options, selection, workflowEntry, enrichedTask, runId, startedAt) {
         const workflow = selection.workflow;
         // Validate references lazily (uses discovered IDs only, without reading full files).
-        const refCheck = await this.workflowRegistry.validateReferences(workflow, this.agentRegistry, this.skillRegistry, this.toolRegistry, { mcpRegistry: this.mcpRegistry, entry: workflowEntry });
+        const refCheck = await this.workflowRegistry.validateReferences(workflow, this.agentRegistry, this.skillRegistry, this.toolRegistry, {
+            mcpRegistry: this.mcpRegistry, entry: workflowEntry,
+            // Simulado, um script ausente passaria por concluído. Na execução real, a própria etapa falha.
+            ...(this.runtime.scriptMode === "mock" && this.scriptExecutor instanceof MockScriptExecutor && !this.scriptExecutor.hasHandlers
+                ? { scriptsFrom: normalizeWorkingDirectory(options.workingDirectory) } : {}),
+        });
         if (!refCheck.valid) {
             throw new Error(`Workflow "${workflow.id}" com referências inválidas:\n  - ${refCheck.errors.join("\n  - ")}`);
         }
@@ -446,6 +473,11 @@ export class WorkflowEngine {
                 throw new Error(`Conflito: --from-stage "${id}" não pode ser combinado com --skip-optional "${id}".`);
             }
         }
+        const initialReviews = (options.initialPendingReviews ?? []).filter(({ path: [step] }) => (stageIndexById.get(step.stage) ?? -1) >= (stageIndexById.get(options.fromStage ?? "") ?? 0));
+        // O plano de retomada também descreve esses pareceres em initialFeedback. Aqui eles seguem à parte, até serem atendidos.
+        const describedReviews = describeReviews(initialReviews.filter(({ path: [step] }) => step.stage === options.fromStage));
+        const initialFeedback = describedReviews
+            ? options.initialFeedback?.replace(describedReviews, () => "").trim() : options.initialFeedback;
         const previous = options.resumedFromRunId ? await this.sessionStore?.get(options.resumedFromRunId) : undefined;
         const initialUsageKeys = options.initialUsageKeys ?? previous?.usageKeys;
         let startCursor = 0;
@@ -599,7 +631,7 @@ export class WorkflowEngine {
             sandboxCtx,
             permissionPolicy,
             permissionMemory: new PermissionSessionMemory(),
-            secrets: new SecretFilter(),
+            secrets: new SecretFilter(options.permissions?.secret_env),
             sandboxConfig,
             interactivePermissions,
             enforceLocalTrust,
@@ -654,14 +686,8 @@ export class WorkflowEngine {
                 for (const [key, spec] of Object.entries(options.initialArtifacts)) {
                     ArtifactKeySchema.parse(key);
                     const normalized = typeof spec === "string" ? { path: spec } : spec;
-                    if (typeof spec !== "string" && options.fromStage && previous?.workflowId === workflow.id) {
-                        // Uma versão antiga que veio de outra retomada não dispensa a etapa que será refeita nem a aprovação dela.
-                        // Só os achados de uma etapa com veredito também servem às etapas anteriores a ela.
-                        const producer = await this.artifactProducer(previous, key);
-                        const stageIdx = workflow.stages.findIndex(stage => stage.id === producer);
-                        if (stageIdx > workflow.stages.findIndex(stage => stage.id === options.fromStage) && !workflow.stages[stageIdx].on)
-                            continue;
-                    }
+                    if (typeof spec !== "string" && await this.isStaleArtifact(previous, workflow, options.fromStage, key))
+                        continue;
                     let content;
                     let resolvedPath;
                     let relativePath;
@@ -754,11 +780,13 @@ export class WorkflowEngine {
                 timestamp: startedAt,
                 runId,
                 ...(options.resumedFromRunId ? { resumedFromRunId: options.resumedFromRunId } : {}),
+                ...(options.fromStage ? { fromStage: options.fromStage } : {}),
                 usageKeys: initialUsageKeys,
                 userInputs: state.userInputs?.slice(),
                 ...(state.forEachCheckpoints ? { forEachCheckpoints: structuredClone(state.forEachCheckpoints) } : {}),
                 ...(state.reusableSessions ? { reusableSessions: structuredClone(state.reusableSessions) } : {}),
-                ...(options.initialFeedback && options.fromStage ? { pendingJump: { target: options.fromStage, feedback: options.initialFeedback } } : {}),
+                ...(initialFeedback && options.fromStage ? { pendingJump: { target: options.fromStage, feedback: initialFeedback } } : {}),
+                ...(initialReviews.length ? { pendingReviews: structuredClone(initialReviews) } : {}),
                 workingDirectory: originalWorkingDirectory,
                 runtimeName: this.runtime.name,
                 sandboxKind: sandbox.kind,
@@ -788,6 +816,17 @@ export class WorkflowEngine {
                     ...(s.optional ? { optional: true, optionalDefault: s.optional_default ?? "skip" } : {}),
                 })),
             });
+            for (const item of preloadedEvents) {
+                this.emit({
+                    type: "artifact.saved",
+                    timestamp: new Date().toISOString(),
+                    key: item.key,
+                    path: item.path,
+                    relativePath: item.relativePath,
+                    source: "preloaded",
+                    content: state.artifacts[item.key],
+                });
+            }
             // Trabalho deixado por outra etapa na sessão anterior não pertence à etapa que vai começar.
             if (checkpointSandbox && sandboxCtx.worktree && previous?.worktree?.pendingTree) {
                 const owner = previous.stageRuns.findLast(run => !run.parentStageKey);
@@ -803,17 +842,6 @@ export class WorkflowEngine {
                             type: "worktree.checkpoint", timestamp: checkpoint.createdAt, checkpoint, headCommit: checkpoint.afterCommit,
                         });
                 }
-            }
-            for (const item of preloadedEvents) {
-                this.emit({
-                    type: "artifact.saved",
-                    timestamp: new Date().toISOString(),
-                    key: item.key,
-                    path: item.path,
-                    relativePath: item.relativePath,
-                    source: "preloaded",
-                    content: state.artifacts[item.key],
-                });
             }
             const publishedFiles = new PublishedFiles(sandboxCtx.workingDirectory, async (drafts) => {
                 this.activeRecorder?.setDraftArtifacts(drafts.map(({ file, key, backupFile }) => ({
@@ -847,7 +875,10 @@ export class WorkflowEngine {
                 if (record.path)
                     publishedFiles.publish(record.path, record.content);
             }
+            // Uma queda na primeira etapa não pode deixar a sessão sem os artefatos recebidos.
+            await this.activeRecorder?.flush();
             preparing = false;
+            let savedReviews = initialReviews;
             const rootResult = await this.executeWorkflowFrame(shared, {
                 workflow,
                 workflowEntry,
@@ -861,6 +892,15 @@ export class WorkflowEngine {
                 preloadedCount: preloadedEvents.length,
                 skipInternalGates: false,
                 publishedFiles,
+                initialFeedback,
+                reviews: initialReviews,
+                onReviews: reviews => {
+                    if (JSON.stringify(reviews) === JSON.stringify(savedReviews))
+                        return;
+                    savedReviews = reviews;
+                    shared.reviewsChanged = true;
+                    this.emit({ type: "reviews.updated", timestamp: new Date().toISOString(), reviews: structuredClone(reviews) });
+                },
             });
             state.status = rootResult.status;
             if (state.status !== "completed") {
@@ -1073,16 +1113,15 @@ export class WorkflowEngine {
         const stageAttempts = new Map();
         const correctingFormat = new Set();
         const feedbackByStage = new Map();
-        // Parecer que manda refazer uma etapa de sub-workflow. Se um item falhar no caminho, os itens
-        // restantes do lote (próprio ou aninhado) ainda precisam dele nas tentativas seguintes.
-        const batchFeedback = new Map();
+        // Parecer que manda refazer uma etapa. Se ela falhar antes de concluir, as tentativas seguintes ainda precisam
+        // dele, assim como os itens restantes de um lote (próprio ou aninhado).
+        const reviewFeedback = new Map();
         const setReviewFeedback = (stageId, feedback) => {
             feedbackByStage.set(stageId, feedback);
-            if (workflow.stages[stageIndexById.get(stageId) ?? -1]?.kind === "workflow")
-                batchFeedback.set(stageId, feedback);
+            reviewFeedback.set(stageId, feedback);
         };
-        if (isRoot && options.fromStage && options.initialFeedback) {
-            setReviewFeedback(options.fromStage, options.initialFeedback);
+        if (options.fromStage && frame.initialFeedback) {
+            setReviewFeedback(options.fromStage, frame.initialFeedback);
         }
         let terminalFailure = false;
         const skipSatisfiedStages = isRoot ? (options.skipSatisfiedStages ?? true) : false;
@@ -1135,19 +1174,53 @@ export class WorkflowEngine {
                 ? `Etapa "${target.id}" atingiu o limite de tentativas (${target.max_attempts}/${target.max_attempts}).`
                 : undefined;
         };
-        // Parecer que ainda não foi atendido. Vai para a retomada e, em um sub-workflow que falha, para a etapa pai.
-        let pendingReview;
-        const settleReview = (stageId) => {
-            if (pendingReview?.target === stageId)
-                pendingReview = undefined;
+        // Pareceres ainda não atendidos: os desta execução, os recebidos da etapa pai e os dos sub-workflows
+        // das etapas daqui. Cada mudança chega à raiz e à sessão na hora, para que uma queda não os perca.
+        const inherited = new Set(frame.reviews);
+        let reviews = [...inherited];
+        // O workflow pode ter mudado desde a sessão anterior. Sem a etapa que devia atendê-los, valem para todas daqui.
+        const frameFeedback = [
+            frame.feedback, describeReviews(reviews.filter(({ path: [step] }) => !stageIndexById.has(step.stage)), frame.itemId),
+        ].filter(Boolean).join("\n\n") || undefined;
+        // Na raiz, a sessão já registra o último retorno em pendingJump.
+        let jump;
+        if (options.fromStage && frame.initialFeedback) {
+            jump = { path: [{ stage: options.fromStage }], feedback: frame.initialFeedback };
+            reviews.push(jump);
+        }
+        const setReviews = (next) => {
+            reviews = next;
+            frame.onReviews(isRoot ? next.filter(review => review !== jump) : next);
         };
+        // Chamada junto do evento que conclui a etapa: se o processo cair antes dele, ela será refeita com o parecer.
+        const settleReview = (stageId) => {
+            reviewFeedback.delete(stageId);
+            if (reviews.some(review => review.path[0].stage === stageId)) {
+                setReviews(reviews.filter(review => review.path[0].stage !== stageId));
+            }
+        };
+        const requireReview = (target, feedback) => {
+            jump = { path: [{ stage: target }], feedback };
+            shared.reviewsChanged = true;
+            setReviews([...reviews.filter(review => review.path.length > 1 || review.path[0].stage !== target), jump]);
+        };
+        // A etapa cumpriu os retornos feitos aqui. Se voltar a rodar, ainda deve atender os da etapa pai e os do sub-workflow dela.
+        const dropOwnReview = (stageId) => {
+            reviewFeedback.delete(stageId);
+            reviews = reviews.filter(review => review.path.length > 1 || inherited.has(review) || review.path[0].stage !== stageId);
+        };
+        const isInnerReview = ({ path: [step, ...rest] }, stageId, itemId) => rest.length > 0 && step.stage === stageId &&
+            (itemId === undefined || step.item === undefined || persistedText(step.item) === persistedText(itemId));
         const returnTo = (targetIdx, feedback, blocked) => {
             if (targetIdx > cursor) {
-                settleReview(workflow.stages[cursor].id);
+                // Se esta etapa voltar a rodar, ainda deve atender os pareceres do sub-workflow dela.
+                const { id } = workflow.stages[cursor];
+                reviewFeedback.delete(id);
+                setReviews(reviews.filter(review => review.path.length > 1 || review.path[0].stage !== id));
                 return {};
             }
             const target = workflow.stages[targetIdx].id;
-            pendingReview = { target, feedback };
+            requireReview(target, feedback);
             if (!blocked)
                 for (const candidate of workflow.stages.slice(targetIdx))
                     stageStatuses[candidate.id] = "pending";
@@ -1155,6 +1228,10 @@ export class WorkflowEngine {
         };
         options.signal?.throwIfAborted();
         while (cursor < workflow.stages.length) {
+            if (shared.reviewsChanged) {
+                shared.reviewsChanged = false;
+                await this.activeRecorder?.flush();
+            }
             options.signal?.throwIfAborted();
             const stage = workflow.stages[cursor];
             const checkpointKey = frame.callPathPrefix ? `${frame.callPathPrefix}/${stage.id}` : stage.id;
@@ -1177,7 +1254,6 @@ export class WorkflowEngine {
             // Inclui os lotes aninhados nos sub-workflows chamados pela etapa.
             const clearStageCheckpoints = (stageId) => {
                 const own = batchKey(stageId);
-                batchFeedback.delete(stageId);
                 for (const key of [...shared.forEachCheckpoints.keys()]) {
                     if (key === own || key.startsWith(own + "/"))
                         clearCheckpoint(key);
@@ -1240,6 +1316,7 @@ export class WorkflowEngine {
                     !options.includeOptionalStages?.includes(stage.id) &&
                     !autoSkippedStages.has(stage.id) &&
                     !feedbackByStage.has(stage.id) &&
+                    !reviews.some(review => isInnerReview(review, stage.id)) &&
                     (stageAttempts.get(stage.id) ?? 0) === 0) {
                     const expectedKeys = stage.outputs.length > 0
                         ? stage.outputs.filter((o) => o.required).map((o) => o.key)
@@ -1563,7 +1640,13 @@ export class WorkflowEngine {
                 };
                 const interventionsSnapshot = stage.kind === "workflow" || stage.kind === "parallel" ? [] : this.pendingInterventions.splice(0);
                 let interventionsSent = false;
-                const feedback = [frame.feedback, feedbackByStage.get(stage.id)].filter(Boolean).join("\n\n") || undefined;
+                const ownFeedback = [
+                    frameFeedback, feedbackByStage.get(stage.id),
+                    describeReviews(reviews.filter(review => inherited.has(review) && review.path.length === 1 && review.path[0].stage === stage.id), frame.itemId),
+                ].filter(Boolean).join("\n\n") || undefined;
+                // No sub-workflow, o parecer interno vai só para a etapa que deve atendê-lo.
+                const feedback = [ownFeedback, describeReviews(reviews.filter(review => isInnerReview(review, stage.id)))]
+                    .filter(Boolean).join("\n\n") || undefined;
                 feedbackByStage.delete(stage.id);
                 const artifactPathCtx = {
                     artifactsDir: frameArtifactsDir,
@@ -1883,11 +1966,25 @@ export class WorkflowEngine {
                     }
                 };
                 let childFrameResult;
-                // Parecer que o sub-workflow não chegou a atender: vale para a próxima tentativa desta etapa.
+                // Pareceres que o sub-workflow não chegou a atender nesta tentativa.
                 let childReview;
-                const noteChildReview = (review, itemId) => {
-                    if (review)
-                        childReview = `Parecer pendente para a etapa "${review.target}"${itemId ? ` do item "${itemId}"` : ""}:\n${review.feedback}`;
+                const childReviews = (itemId) => ({
+                    itemId: itemId ?? frame.itemId,
+                    reviews: reviews.filter(review => isInnerReview(review, stage.id, itemId))
+                        .map(review => ({ ...review, path: review.path.slice(1) })),
+                    onReviews: (next) => setReviews([
+                        ...reviews.filter(review => !isInnerReview(review, stage.id, itemId)),
+                        ...next.map(review => ({ ...review, path: [{ stage: stage.id, ...(itemId ? { item: itemId } : {}) }, ...review.path] })),
+                    ]),
+                });
+                // Com um parecer interno pendente, a retomada também precisa da orientação que esta etapa já devia atender.
+                const keepBatchFeedback = () => {
+                    const pending = reviewFeedback.get(stage.id);
+                    return childReview && pending && !reviews.some(({ path }) => path.length === 1 && path[0].stage === stage.id)
+                        ? returnTo(cursor, pending, true) : {};
+                };
+                const noteChildReview = (itemId) => {
+                    childReview = describeReviews(reviews.filter(review => isInnerReview(review, stage.id, itemId)));
                 };
                 let childAborted = false;
                 let scriptTruncated = false;
@@ -2132,7 +2229,8 @@ export class WorkflowEngine {
                                         artifacts: itemArtifacts,
                                         artifactRecords: itemArtifactRecords,
                                         preloadedCount: 0,
-                                        feedback,
+                                        feedback: ownFeedback,
+                                        ...childReviews(item.id),
                                         skipInternalGates: skipInternalGates || stage.gates === "skip",
                                         callPathPrefix: `${parentKey}/item[${item.id}]/${childEntry.workflow.id}`,
                                         titlePrefix: `${displayTitle} [${idx + 1}/${orderedItems.length} ${item.id}]`,
@@ -2143,7 +2241,7 @@ export class WorkflowEngine {
                                     });
                                     if (itemResult.terminalFailure)
                                         terminalFailure = true;
-                                    noteChildReview(itemResult.pendingReview, item.id);
+                                    noteChildReview(item.id);
                                     if (itemResult.status === "aborted") {
                                         childAborted = true;
                                         failedItemId = item.id;
@@ -2290,7 +2388,8 @@ export class WorkflowEngine {
                                 artifacts: childArtifacts,
                                 artifactRecords: childArtifactRecords,
                                 preloadedCount: 0,
-                                feedback,
+                                feedback: ownFeedback,
+                                ...childReviews(),
                                 skipInternalGates: skipInternalGates || stage.gates === "skip",
                                 callPathPrefix: `${parentKey}/${childEntry.workflow.id}`,
                                 titlePrefix: displayTitle,
@@ -2304,7 +2403,7 @@ export class WorkflowEngine {
                             shared.activeStack.pop();
                         }
                         terminalFailure = childFrameResult.terminalFailure;
-                        noteChildReview(childFrameResult.pendingReview);
+                        noteChildReview();
                         if (childFrameResult.status === "aborted") {
                             childAborted = true;
                             runtimeResponse = {
@@ -3585,7 +3684,7 @@ export class WorkflowEngine {
                         timestamp: new Date().toISOString(),
                         ...stageScope,
                         result: abortedResult,
-                        ...(childReview ? returnTo(cursor, [batchFeedback.get(stage.id), childReview].filter(Boolean).join("\n\n"), true) : {}),
+                        ...keepBatchFeedback(),
                     });
                     frameStatus = "aborted";
                     lastStageOutput = runtimeResponse.output;
@@ -4116,9 +4215,9 @@ export class WorkflowEngine {
                             else {
                                 if (stage.kind === "workflow")
                                     clearStageCheckpoints(stage.id);
-                                settleReview(stage.id);
                                 await discardDrafts();
                                 await commitStageCheckpoint();
+                                settleReview(stage.id);
                                 stageStatuses[stage.id] = "skipped";
                                 const skippedResult = {
                                     ...stageResult,
@@ -4172,7 +4271,7 @@ export class WorkflowEngine {
                             }
                             const targetId = stage.on_reject ?? stage.id;
                             const targetIdx = stageIndexById.get(targetId) ?? cursor;
-                            const reviewFeedback = decision.feedback?.trim() || "O desenvolvedor solicitou ajustes.";
+                            const gateFeedback = decision.feedback?.trim() || "O desenvolvedor solicitou ajustes.";
                             if (targetIdx !== cursor) {
                                 await discardDrafts();
                                 if (!decision.revertChanges)
@@ -4188,12 +4287,13 @@ export class WorkflowEngine {
                                 lastStageError = stageResult.error = limit;
                             }
                             stageResults.push(stageResult);
+                            dropOwnReview(stage.id);
                             this.emit({
                                 type: "stage.completed",
                                 timestamp: new Date().toISOString(),
                                 ...stageScope,
                                 result: stageResult,
-                                ...returnTo(targetIdx, reviewFeedback, Boolean(limit)),
+                                ...returnTo(targetIdx, gateFeedback, Boolean(limit)),
                             });
                             // Mesmo sem nova tentativa: a retomada refaz os itens de um lote rejeitado em vez de reaproveitá-los.
                             if (targetIdx <= cursor)
@@ -4216,7 +4316,7 @@ export class WorkflowEngine {
                             }
                             if (limit)
                                 break;
-                            setReviewFeedback(targetId, reviewFeedback);
+                            setReviewFeedback(targetId, gateFeedback);
                             cursor = targetIdx;
                             continue;
                         }
@@ -4286,7 +4386,7 @@ export class WorkflowEngine {
                     const diagnostico = runtimeResponse.output.trim();
                     const feedbackDeFalha = `A etapa "${stage.id}" falhou na tentativa ${attempt}:\n${effectiveError && extractLegacyStatus(diagnostico) === "FAIL" && !effectiveError.includes(diagnostico)
                         ? `${effectiveError}\n${diagnostico}`
-                        : effectiveError ?? runtimeResponse.output}${childReview ? `\n\n${childReview}` : ""}`;
+                        : effectiveError ?? runtimeResponse.output}${childReview && failTargetIdx !== cursor ? `\n\n${childReview}` : ""}`;
                     const failJumpLimit = failTargetIdx === undefined ? undefined : jumpLimit(failTargetIdx, cursor);
                     if (failJumpLimit)
                         effectiveError = stageResult.error = [effectiveError, failJumpLimit].filter(Boolean).join(" · ");
@@ -4295,8 +4395,8 @@ export class WorkflowEngine {
                         await discardDrafts();
                         await commitStageCheckpoint();
                     }
-                    const retryFeedback = [batchFeedback.get(stage.id),
-                        `A tentativa anterior (${attempt}) falhou:\n${effectiveError ?? runtimeResponse.output}`, childReview,
+                    const retryFeedback = [reviewFeedback.get(stage.id),
+                        `A tentativa anterior (${attempt}) falhou:\n${effectiveError ?? runtimeResponse.output}`,
                     ].filter(Boolean).join("\n\n");
                     stageStatuses[stage.id] = "failed";
                     stageResults.push(stageResult);
@@ -4307,8 +4407,7 @@ export class WorkflowEngine {
                         result: stageResult,
                         // Repetir a própria etapa não substitui o parecer que ela já deve atender.
                         ...(failTargetIdx !== undefined && (failJumpLimit || failTargetIdx !== cursor)
-                            ? returnTo(failTargetIdx, feedbackDeFalha, Boolean(failJumpLimit))
-                            : childReview ? returnTo(cursor, retryFeedback, true) : {}),
+                            ? returnTo(failTargetIdx, feedbackDeFalha, Boolean(failJumpLimit)) : keepBatchFeedback()),
                     });
                     lastStageOutput = runtimeResponse.output;
                     lastStageError = effectiveError ?? runtimeResponse.output;
@@ -4332,9 +4431,13 @@ export class WorkflowEngine {
                         continue;
                     }
                     if (failTargetIdx !== undefined) {
+                        const pending = reviewFeedback.get(stage.id);
                         if (failTargetIdx <= cursor)
                             invalidateFrom(failTargetIdx);
-                        setReviewFeedback(stage.on_fail, feedbackDeFalha);
+                        setReviewFeedback(stage.on_fail, failTargetIdx === cursor && pending ? `${pending}\n\n${feedbackDeFalha}` : feedbackDeFalha);
+                        // Uma falha não atende o parecer desta etapa: ela o recebe de novo ao voltar a rodar.
+                        if (failTargetIdx < cursor && pending)
+                            setReviewFeedback(stage.id, pending);
                         cursor = failTargetIdx;
                         continue;
                     }
@@ -4356,7 +4459,6 @@ export class WorkflowEngine {
                 }
                 // Publish approved/completed artifacts into frame state (promoting staged workflow exports on approval)
                 await publishedFiles.approve();
-                settleReview(stage.id);
                 for (const key of keysToClearOnPublish) {
                     delete artifacts[key];
                     delete artifactRecords[key];
@@ -4411,6 +4513,7 @@ export class WorkflowEngine {
                 if (resolvedVerdict && resolvedVerdictTarget) {
                     if (resolvedVerdictTarget === "fail") {
                         const failMsg = `A etapa "${stage.id}" encerrou com veredito "${resolvedVerdict}" (${stageVerdictField}: ${resolvedVerdict} -> fail).`;
+                        settleReview(stage.id);
                         stageStatuses[stage.id] = "failed";
                         stageResult.status = "failed";
                         stageResult.error = failMsg;
@@ -4428,6 +4531,7 @@ export class WorkflowEngine {
                     if (resolvedVerdictTarget === "complete") {
                         await commitStageCheckpoint();
                         saveCleanSession();
+                        settleReview(stage.id);
                         stageStatuses[stage.id] = "completed";
                         stageResults.push(stageResult);
                         this.emit({
@@ -4462,8 +4566,9 @@ export class WorkflowEngine {
                             reason ??= `Destino de veredito desconhecido "${resolvedVerdictTarget}".`;
                             if (targetIdx !== undefined && targetIdx !== cursor)
                                 await commitStageCheckpoint();
+                            settleReview(stage.id);
                             if (targetIdx !== undefined && targetIdx <= cursor)
-                                pendingReview = { target: resolvedVerdictTarget, feedback };
+                                requireReview(resolvedVerdictTarget, feedback);
                             const limitMsg = `${reason} Veredito "${resolvedVerdict}" de "${stage.id}" para "${resolvedVerdictTarget}".`;
                             stageStatuses[stage.id] = "failed";
                             stageResult.status = "failed";
@@ -4484,10 +4589,11 @@ export class WorkflowEngine {
                         }
                         await commitStageCheckpoint();
                         saveCleanSession();
+                        settleReview(stage.id);
                         stageStatuses[stage.id] = "completed";
                         const invalidated = [];
                         if (targetIdx <= cursor) {
-                            pendingReview = { target: resolvedVerdictTarget, feedback };
+                            requireReview(resolvedVerdictTarget, feedback);
                             invalidateFrom(targetIdx);
                             for (const candidate of workflow.stages.slice(targetIdx))
                                 stageStatuses[candidate.id] = "pending";
@@ -4522,6 +4628,7 @@ export class WorkflowEngine {
                 // Stage passed & approved (or no gate / verdict "next" or "gate")
                 await commitStageCheckpoint();
                 saveCleanSession();
+                settleReview(stage.id);
                 stageStatuses[stage.id] = "completed";
                 stageResults.push(stageResult);
                 this.emit({
@@ -4539,12 +4646,13 @@ export class WorkflowEngine {
         if (frameStatus === "running") {
             frameStatus = "completed";
         }
+        if (frameStatus === "completed" && reviews.length)
+            setReviews([]);
         return {
             status: frameStatus,
             terminalFailure,
             output: lastStageOutput,
             error: lastStageError,
-            ...(frameStatus === "completed" ? {} : { pendingReview }),
             producedKeys,
             artifacts,
             artifactRecords,

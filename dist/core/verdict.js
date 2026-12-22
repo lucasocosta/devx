@@ -1,4 +1,4 @@
-import { linesOutsideFences } from "./markdown.js";
+import { fenceReadings } from "./markdown.js";
 export const RESERVED_TRANSITION_TARGETS = new Set([
     "next",
     "gate",
@@ -11,8 +11,11 @@ export const RESERVED_TRANSITION_TARGETS = new Set([
  * positivos de STATUS ou veredito.
  */
 export function stripNonDirectiveLines(text) {
+    return directiveLines(fenceReadings(text)[0].lines);
+}
+function directiveLines(lines) {
     const result = [];
-    for (const line of linesOutsideFences(text)) {
+    for (const line of lines) {
         if (/^\s*>/.test(line))
             continue;
         const trimmed = line.trim();
@@ -37,11 +40,16 @@ function unwrapSimpleMarkdown(line) {
 }
 /**
  * Extrai o último marcador legado `STATUS: PASS` ou `STATUS: FAIL` em linha própria,
- * ignorando blocos de código cercados e citações Markdown.
+ * ignorando blocos de código cercados e citações Markdown. Se as cercas admitem mais de uma
+ * leitura, FAIL em qualquer uma prevalece.
  */
 export function extractLegacyStatus(text) {
+    const found = fenceReadings(text).map(({ lines }) => lastLegacyStatus(lines));
+    return found.includes("FAIL") ? "FAIL" : found[0];
+}
+function lastLegacyStatus(lines) {
     let found;
-    for (const line of stripNonDirectiveLines(text)) {
+    for (const line of directiveLines(lines)) {
         const clean = unwrapSimpleMarkdown(line);
         const match = clean.match(/^(?:\*\*|__)?STATUS(?:\*\*|__)?\s*:\s*(?:\*\*|__)?(PASS|FAIL)(?:\*\*|__)?(?:\s*(?:[-–—:(].*)?)?$/i);
         if (match) {
@@ -53,20 +61,30 @@ export function extractLegacyStatus(text) {
 /**
  * Extrai o último marcador `<FIELD>: <valor>` em linha própria fora de blocos de
  * código cercados e citações Markdown. Quando `allowedValues` é informado, resolve
- * a chave canônica de forma insensível a maiúsculas/minúsculas.
+ * a chave canônica de forma insensível a maiúsculas/minúsculas. Se as cercas admitem
+ * leituras com vereditos diferentes, nenhum é aceito.
  */
 export function extractStageVerdict(text, field = "VERDICT", allowedValues) {
     const escapedField = escapeRegExp(field.trim());
     const pattern = new RegExp(`^(?:\\*\\*|__)?${escapedField}(?:\\*\\*|__)?\\s*:\\s*(?:(\\*\\*|__))?([a-zA-Z0-9][a-zA-Z0-9_-]*?)\\1$`, "i");
-    let lastRaw;
-    for (const line of stripNonDirectiveLines(text)) {
-        const clean = unwrapSimpleMarkdown(line);
-        const match = clean.match(pattern);
-        if (match) {
-            lastRaw = match[2];
+    const lastMarker = (lines) => {
+        let raw;
+        for (const line of directiveLines(lines)) {
+            const match = unwrapSimpleMarkdown(line).match(pattern);
+            if (match)
+                raw = match[2];
         }
-    }
+        return raw;
+    };
+    const [strict, ...others] = fenceReadings(text);
+    // Um fechamento sem o recuo do item abriria outro bloco até o fim e esconderia o veredito.
+    const closed = strict.open ? others.find(({ open }) => !open) : undefined;
+    const lastRaw = lastMarker(strict.lines) ?? (closed && lastMarker(closed.lines));
     if (!lastRaw)
+        return undefined;
+    // Outra leitura não conta se só ela deixa uma cerca aberta até o fim.
+    const plausible = others.filter(({ open }) => strict.open || !open);
+    if (plausible.some(({ lines }) => lastMarker(lines)?.toLowerCase() !== lastRaw.toLowerCase()))
         return undefined;
     if (!allowedValues || allowedValues.length === 0) {
         return { raw: lastRaw, matched: lastRaw.toLowerCase() };

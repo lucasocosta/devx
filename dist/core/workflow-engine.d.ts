@@ -3,14 +3,14 @@ import type { ReasoningEffort, StageArtifactInput, StageArtifactOutput } from ".
 import type { McpRegistry } from "./mcp-registry.js";
 import type { SkillRegistry } from "./skill-registry.js";
 import type { ToolRegistry } from "./tool-registry.js";
-import type { ArtifactRecord, ElicitationHandler, ForEachStageCheckpoint, HarnessEventListener, RunAttachment, HumanApprovalHandler, InfiniteSessionsConfig, InterventionDelivery, PermissionPolicyConfig, PermissionPromptHandler, ReusableSessionEntry, RuntimeSandboxConfig, ShellAuthHandler, TaskComplexity, UserInputHandler, UserInputRecord, WorkflowRunState, WorktreeFinalizeAction, WorktreeFinalizeHandler } from "./types.js";
+import type { ArtifactRecord, ElicitationHandler, ForEachStageCheckpoint, HarnessEventListener, RunAttachment, HumanApprovalHandler, InfiniteSessionsConfig, InterventionDelivery, PermissionPolicyConfig, PermissionPromptHandler, PendingReview, ReusableSessionEntry, RuntimeSandboxConfig, ShellAuthHandler, TaskComplexity, UserInputHandler, UserInputRecord, WorkflowRunState, WorktreeFinalizeAction, WorktreeFinalizeHandler } from "./types.js";
 import { type WorkflowRegistry } from "./workflow-registry.js";
 import type { AgentRuntime } from "../runtime/agent-runtime.js";
 import { type ScriptExecutor } from "./script-executor.js";
 import { type ExecutionSandbox } from "../sandbox/sandbox.js";
 import type { IntegrationProvider } from "../integrations/provider.js";
 import { type ProjectContextConfig } from "./config.js";
-import { type SessionStore } from "./session-store.js";
+import { type ResumePlan, type SessionRecord, type SessionStore } from "./session-store.js";
 export interface WorkflowEngineDependencies {
     homeDir?: string;
     workflowRegistry: WorkflowRegistry;
@@ -95,6 +95,8 @@ export interface WorkflowRunOptions {
     initialUsageKeys?: string[];
     initialReusableSessions?: Record<string, ReusableSessionEntry>;
     initialFeedback?: string;
+    /** Pareceres internos de sub-workflows que a sessão anterior não chegou a atender. */
+    initialPendingReviews?: PendingReview[];
     /**
      * Set false to skip persisting this run to the session history store.
      */
@@ -171,6 +173,13 @@ export declare class WorkflowEngine {
     private resumeChain;
     /** Etapa que produziu, em alguma sessão da cadeia, o artefato que a retomada carregou. Vazio se o usuário o forneceu. */
     private artifactProducer;
+    /**
+     * Uma versão antiga que veio de outra retomada não dispensa a etapa que será refeita nem a aprovação dela.
+     * Só os achados de uma etapa com veredito também servem às etapas anteriores a ela.
+     */
+    private isStaleArtifact;
+    /** Artefatos do plano de retomada que a execução vai de fato carregar. */
+    usableResumeArtifacts(previous: SessionRecord, plan: Pick<ResumePlan, "fromStage" | "loadedArtifacts">, workflowId?: string): Promise<ResumePlan["loadedArtifacts"]>;
     /** Soma a cadeia de retomadas: sessões sem teto não guardam o consumo das anteriores. */
     private accumulatedUsage;
     private runWorkflow;

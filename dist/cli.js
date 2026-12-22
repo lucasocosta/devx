@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { stdin as inputStream, stdout as outputStream } from "node:process";
-import { budgetUsage, createHarness, formatBudgetLimit, formatUsageDetails, getArrayEnumOptions, getFieldEnumOptions, redactSecrets, resolveRunAttachments, validateElicitationResponse, AgentIdSchema, ArtifactKeySchema, ModelIdSchema, PermissionPolicyModeSchema, ReasoningEffortSchema, SandboxModeSchema, loadDevxConfig, resolveInfiniteSessionsConfig, resolveSandboxConfig, saveUserDevxConfig, permissionCategoryLabel, permissionDecisionLabel, WorkflowStore, SessionStore, buildResumePlan, computeResumePoint, formatSessionListCli, formatSessionDetailCli, formatSessionStatsCli, runDoctor, formatDoctorReportCli, WorkflowIdSchema, FALLBACK_COPILOT_MODELS, RecordReplayRuntime, CopilotSdkRuntime, MockAgentRuntime, migrateCassette, GitWorktreeSandbox, sanitizeTerminalDiffText, SessionIdSchema, createExistingWorktreeContext, WorktreeFinalizeSchema, } from "./index.js";
+import { budgetUsage, createHarness, formatBudgetLimit, formatUsageDetails, getArrayEnumOptions, getFieldEnumOptions, redactSecrets, resolveRunAttachments, validateElicitationResponse, AgentIdSchema, ArtifactKeySchema, ModelIdSchema, PermissionPolicyModeSchema, ReasoningEffortSchema, SandboxModeSchema, loadDevxConfig, resolveInfiniteSessionsConfig, resolveSandboxConfig, saveUserDevxConfig, permissionCategoryLabel, permissionDecisionLabel, WorkflowStore, SessionStore, buildResumePlan, computeResumePoint, formatSessionListCli, formatSessionDetailCli, formatSessionStatsCli, runDoctor, formatDoctorReportCli, WorkflowIdSchema, FALLBACK_COPILOT_MODELS, RecordReplayRuntime, CopilotSdkRuntime, MockAgentRuntime, migrateCassette, GitWorktreeSandbox, isWorktreeGone, findNestedBackup, sanitizeTerminalDiffText, SessionIdSchema, createExistingWorktreeContext, WorktreeFinalizeSchema, } from "./index.js";
 import { statusLabels, complexityLabels, triggerLabel } from "./core/labels.js";
 import { runHarnessTui } from "./tui/run-tui.js";
 import { isHangupIgnored } from "./core/hangup.js";
@@ -219,6 +219,9 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
         else if (token === "--worktree") {
             result.worktree = true;
         }
+        else if (token === "--include-nested") {
+            result.includeNested = true;
+        }
         else if (token === "--worktree-finalize") {
             const value = valueFor();
             const parsedFinalize = WorktreeFinalizeSchema.safeParse(value);
@@ -325,6 +328,8 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
         }
         else if (action === "diff")
             allowed.add("--json");
+        else if (action === "apply")
+            allowed.add("--include-nested");
         else if (action === "discard") {
             allowed.add("--yes");
             allowed.add("-y");
@@ -438,7 +443,7 @@ Uso:
   devx resume <runId> [opções]         Retoma a etapa pendente ou reexecuta com --from-stage
   devx worktree list [--all] [--json]  Lista worktrees isoladas gerenciadas pelo devx
   devx worktree diff <runId> [--json]  Exibe o diff acumulado da worktree de uma sessão
-  devx worktree apply <runId>          Aplica alterações da worktree no repositório original
+  devx worktree apply <runId> [--include-nested]  Aplica alterações da worktree no repositório original
   devx worktree discard <runId> [--yes] Descarta worktree e branch isolada de uma sessão
   devx list [--cwd <dir>]              Lista workflows, agentes, skills, ferramentas e servidores MCP
   devx validate [--cwd <dir>]          Valida workflows TOML e referências cruzadas
@@ -468,6 +473,8 @@ Opções:
       --sandbox <modo>                 Sandbox nativo experimental do SDK: off | auto | required (padrão: off)
       --worktree                       Isola em worktree Git com checkpoints (execute na raiz limpa do repositório)
       --worktree-finalize <ação>       Ação final em --headless/-y: keep | apply | discard (padrão: keep)
+      --include-nested                 Em \`devx worktree apply\`, inclui os arquivos de repositórios Git internos
+                                       e guarda o .git de cada um fora do projeto
       --track-changes                  Rastreia alterações via API experimental do SDK (fora de --worktree)
       --no-project-context             Desativa o contexto automático em run, tui e resume
       --check-network                  No \`devx doctor\`, testa conectividade HTTP dos MCPs remotos
@@ -1329,7 +1336,7 @@ export async function runCli(argv) {
         }
         const targetId = sub[1]?.trim();
         if (sub.length !== 2 || !SessionIdSchema.safeParse(targetId).success || !targetId || !["diff", "apply", "discard"].includes(action)) {
-            printError("Uso: devx worktree <list [--all] [--json] | diff <runId> | apply <runId> | discard <runId> [-y]>");
+            printError("Uso: devx worktree <list [--all] [--json] | diff <runId> | apply <runId> [--include-nested] | discard <runId> [-y]>");
             return 1;
         }
         const session = await sessionStore.get(targetId);
@@ -1349,14 +1356,34 @@ export async function runCli(argv) {
                 throw new Error("A worktree da sessão mudou. Consulte o histórico novamente.");
             }
             const wtCtx = createExistingWorktreeContext(latest.worktree);
-            if (action !== "diff" && ["active", "kept"].includes(latest.worktree.status)) {
-                // Uma retomada continua na mesma worktree: descartá-la pela sessão antiga apagaria o trabalho da nova.
-                const newer = (await sessionStore.list({ all: true })).find(item => item.runId !== latest.runId &&
-                    item.worktree?.worktreePath === latest.worktree.worktreePath && ["active", "kept"].includes(item.worktree.status) &&
-                    Date.parse(item.startedAt) > Date.parse(latest.startedAt));
-                if (newer) {
-                    printError(`A sessão "${newer.runId}" retomou esta worktree e tem as alterações mais recentes. Execute \`devx worktree ${action} ${newer.runId}\`.`);
-                    return 1;
+            if (["active", "kept"].includes(latest.worktree.status)) {
+                // As retomadas continuam na mesma worktree, e só a sessão que a encerra registra isso.
+                const others = (await sessionStore.list({ all: true })).filter(item => item.runId !== latest.runId &&
+                    item.worktree?.worktreePath === latest.worktree.worktreePath);
+                if (await isWorktreeGone(latest.worktree)) {
+                    const closedBy = others.find(item => item.worktree.status === "applied") ??
+                        others.find(item => item.worktree.status === "discarded");
+                    if (closedBy) {
+                        const status = closedBy.worktree.status;
+                        const message = `A worktree da sessão "${targetId}" já foi ${status === "applied" ? "aplicada" : "descartada"} pela sessão "${closedBy.runId}".`;
+                        if (action === "diff" || (action === "apply" && status === "discarded")) {
+                            printError(message);
+                            return 1;
+                        }
+                        latest.worktree.status = status;
+                        await sessionStore.save(latest);
+                        print(action === "discard" && status === "applied" ? `${message} Não há o que descartar.` : message);
+                        return 0;
+                    }
+                }
+                else if (action !== "diff") {
+                    // Descartar pela sessão antiga apagaria o trabalho da mais recente.
+                    const newer = others.find(item => ["active", "kept"].includes(item.worktree.status) &&
+                        Date.parse(item.startedAt) > Date.parse(latest.startedAt));
+                    if (newer) {
+                        printError(`A sessão "${newer.runId}" retomou esta worktree e tem as alterações mais recentes. Execute \`devx worktree ${action} ${newer.runId}\`.`);
+                        return 1;
+                    }
                 }
             }
             if (action === "diff") {
@@ -1386,7 +1413,7 @@ export async function runCli(argv) {
                     printError(`A worktree da sessão "${targetId}" já foi descartada.`);
                     return 1;
                 }
-                const res = await wtSandbox.applyToOriginal(wtCtx);
+                const res = await wtSandbox.applyToOriginal(wtCtx, { includeNested: parsed.includeNested });
                 if (!res.applied) {
                     if (wtCtx.worktree.headCommit !== latest.worktree.headCommit) {
                         latest.worktree = wtCtx.worktree;
@@ -1401,6 +1428,10 @@ export async function runCli(argv) {
                 latest.worktree = wtCtx.worktree;
                 await sessionStore.save(latest);
                 print(`✓ Alterações da worktree "${latest.worktree.branch}" aplicadas em ${latest.worktree.originalRoot}.`);
+                if (res.nestedBackup) {
+                    print(`O histórico dos repositórios internos está em ${res.nestedBackup}. ` +
+                        "Para voltar a usá-lo, mova cada pasta .git para o mesmo caminho no projeto.");
+                }
                 return 0;
             }
             if (action === "discard") {
@@ -1418,8 +1449,20 @@ export async function runCli(argv) {
                         return 1;
                     }
                     const rl = createInterface({ input: inputStream, output: outputStream });
+                    let interrupted = false;
+                    rl.on("SIGINT", () => {
+                        interrupted = true;
+                        rl.close();
+                    });
+                    // Ctrl+D e Ctrl+C fecham a leitura sem resposta.
+                    const closed = new Promise((resolve) => rl.once("close", () => resolve("")));
                     try {
-                        const answer = (await rl.question(`Descartar worktree e branch "${sanitizeTerminalDiffText(latest.worktree.branch)}"? [s/N]: `)).trim().toLowerCase();
+                        const question = rl.question(`Descartar worktree e branch "${sanitizeTerminalDiffText(latest.worktree.branch)}"? [s/N]: `);
+                        const answer = (await Promise.race([question.catch(() => ""), closed])).trim().toLowerCase();
+                        if (interrupted) {
+                            print("\nDescarte cancelado.");
+                            return 130;
+                        }
                         if (answer !== "s" && answer !== "sim" && answer !== "y" && answer !== "yes") {
                             print("Descarte cancelado.");
                             return 0;
@@ -1433,6 +1476,9 @@ export async function runCli(argv) {
                 latest.worktree = wtCtx.worktree;
                 await sessionStore.save(latest);
                 print(`✓ Worktree e branch "${latest.worktree.branch}" descartadas.`);
+                const backup = await findNestedBackup(latest.worktree);
+                if (backup)
+                    print(`Uma aplicação interrompida deixou o histórico de repositórios internos em ${backup}. Apague a pasta se não precisar dele.`);
                 return 0;
             }
             return 1;
@@ -1486,7 +1532,7 @@ export async function runCli(argv) {
     let effectiveInitialArtifacts = parsed.initialArtifacts;
     let resumedFromRunId;
     let resumedWorktree;
-    let resumeBanner;
+    let describeResume;
     if (parsed.command === "resume") {
         const targetId = parsed.resumeTarget?.trim();
         if (!targetId || (parsed.subArgs && parsed.subArgs.length > 1)) {
@@ -1521,6 +1567,7 @@ export async function runCli(argv) {
             resumeContext = {
                 initialUserInputs: plan.initialUserInputs,
                 initialFeedback: plan.initialFeedback,
+                initialPendingReviews: plan.initialPendingReviews,
                 initialForEachCheckpoints: plan.initialForEachCheckpoints,
                 initialUsageKeys: plan.initialUsageKeys,
                 initialReusableSessions: plan.initialReusableSessions,
@@ -1532,11 +1579,14 @@ export async function runCli(argv) {
         };
         resumedFromRunId = plan.resumedFromRunId;
         resumedWorktree = plan.worktree;
-        const artNote = plan.loadedArtifacts.length > 0
-            ? ` | artefatos=${plan.loadedArtifacts.map((a) => `${a.key}(${a.source === "disk" ? "disco" : "histórico"})`).join(", ")}`
-            : "";
-        const wtNote = resumedWorktree ? ` | worktree=${resumedWorktree.branch}` : "";
-        resumeBanner = `[retomada] sessão ${plan.sourceRunId} → etapa "${plan.fromStage}"${artNote}${wtNote}`;
+        describeResume = async (engine) => {
+            const artifacts = await engine.usableResumeArtifacts(session, plan, effectiveWorkflowId);
+            const artNote = artifacts.length > 0
+                ? ` | artefatos=${artifacts.map((a) => `${a.key}(${a.source === "disk" ? "disco" : "histórico"})`).join(", ")}`
+                : "";
+            const wtNote = plan.worktree ? ` | worktree=${plan.worktree.branch}` : "";
+            return `[retomada] sessão ${plan.sourceRunId} → etapa "${plan.fromStage}"${artNote}${wtNote}`;
+        };
     }
     const loadedConfig = await loadDevxConfig(effectiveCwd);
     const devxConfig = loadedConfig.config;
@@ -1867,8 +1917,8 @@ export async function runCli(argv) {
         inCI;
     const useHeadless = parsed.headless || inCI || !process.stdout.isTTY || !process.stdin.isTTY;
     if (useHeadless) {
-        if (resumeBanner) {
-            print(resumeBanner);
+        if (describeResume) {
+            print(await describeResume(harness.engine));
         }
         const interruption = watchInterruptions();
         let startedRunId;
@@ -2056,6 +2106,14 @@ if (isDirectExecution) {
             }
         });
     }
+    // Também falha ao sair do modo de leitura tecla a tecla, antes que qualquer escrita falhe.
+    if (inputStream.isTTY) {
+        inputStream.on("error", (error) => {
+            if (!isClosedTerminal(error, inputStream))
+                throw error;
+            process.emit("SIGHUP", "SIGHUP");
+        });
+    }
     if (isHangupIgnored())
         process.on("SIGHUP", () => { });
     runCli(process.argv.slice(2))
@@ -2064,7 +2122,7 @@ if (isDirectExecution) {
     })
         .catch((err) => {
         printError(err instanceof Error ? err.message : String(err));
-        process.exitCode = 1;
+        process.exitCode ??= 1;
     });
 }
 //# sourceMappingURL=cli.js.map

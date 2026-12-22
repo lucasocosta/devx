@@ -293,7 +293,7 @@ export class RecordReplayRuntime {
                         return answer;
                     }
                     : undefined;
-                const secrets = new SecretFilter();
+                const secrets = new SecretFilter(request.permissionPolicy?.secret_env);
                 for (const item of request.attachments ?? [])
                     if (item.kind === "blob")
                         secrets.add(item.data);

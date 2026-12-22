@@ -1,9 +1,9 @@
 import type { McpRegistry } from "../core/mcp-registry.js";
 export type LoginPrompt = (server: string, origin: string, signal: AbortSignal) => Promise<boolean>;
 type Store = {
-    getPassword(): Promise<string | null>;
-    setPassword(value: string): Promise<void>;
-    deleteCredential(): Promise<boolean>;
+    getPassword(signal?: AbortSignal): Promise<string | null>;
+    setPassword(value: string, signal?: AbortSignal): Promise<void>;
+    deleteCredential(signal?: AbortSignal): Promise<boolean>;
 };
 type Options = {
     signal?: AbortSignal;

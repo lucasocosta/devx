@@ -128,6 +128,8 @@ export declare class WorkflowRegistry {
      */
     validateReferences(workflow: WorkflowDefinition, agentRegistry: AgentRegistry, skillRegistry: SkillRegistry, toolRegistry?: ToolRegistry, options?: {
         validateToolDefinitions?: boolean;
+        /** Confere também os scripts das etapas e hooks. Os de workflows sem pasta própria ficam neste projeto. */
+        scriptsFrom?: string;
         mcpRegistry?: McpRegistry;
         validateMcpDefinitions?: boolean;
         entry?: ResolvedWorkflowEntry;
@@ -137,6 +139,7 @@ export declare class WorkflowRegistry {
         _depth?: number;
         _pathPrefix?: string;
         _inForEach?: boolean;
+        _projectOutputs?: string[];
     }): Promise<WorkflowReferenceValidationResult>;
     /**
      * Adaptively picks the best TOML workflow for a task, or resolves an explicit workflow ID.

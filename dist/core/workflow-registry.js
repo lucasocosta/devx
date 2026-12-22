@@ -544,15 +544,24 @@ export class WorkflowRegistry {
                     errors.push(`${prefix}O salto ${origin} da etapa "${stage.id}" para "${target}" não pode ignorar a aprovação obrigatória "${blocked.path}".`);
                 }
             }
-            if (options.validateToolDefinitions && entry?.scriptRoot) {
+            const scriptRoot = options.validateToolDefinitions || options.scriptsFrom ? entry?.scriptRoot ?? options.scriptsFrom : undefined;
+            // No projeto, o script pode ser a saída declarada de uma etapa anterior, inclusive das que chamam este workflow.
+            const priorOutputs = [...options._projectOutputs ?? [], ...workflow.stages.slice(0, index).flatMap(prior => prior.outputs.flatMap(output => output.path ? [path.normalize(output.path)] : []))];
+            if (scriptRoot) {
                 for (const item of [stage, ...stage.before, ...stage.after]) {
                     if (!item.script)
                         continue;
                     try {
-                        await resolveScriptInvocation({ script: item.script, workingDirectory: entry.scriptRoot });
+                        await resolveScriptInvocation({ script: item.script, workingDirectory: scriptRoot });
                     }
                     catch (err) {
-                        errors.push(`${prefix}Etapa "${stage.id}", script "${item.script}": ${err instanceof Error ? err.message : err}`);
+                        const missing = err?.code === "ENOENT";
+                        // Um hook after também pode conferir a saída da própria etapa.
+                        const ownOutput = stage.after.some(hook => hook === item) &&
+                            stage.outputs.some(output => output.path && path.normalize(output.path) === path.normalize(item.script));
+                        if (missing && !entry?.scriptRoot && (ownOutput || priorOutputs.includes(path.normalize(item.script))))
+                            continue;
+                        errors.push(`${prefix}Etapa "${stage.id}", script "${item.script}": ${missing ? `arquivo não encontrado em "${path.resolve(scriptRoot, item.script)}".` : err instanceof Error ? err.message : err}`);
                     }
                 }
             }
@@ -671,6 +680,7 @@ export class WorkflowRegistry {
                         _depth: depth + 1,
                         _pathPrefix: `${prefix}${stage.id} › ${childEntry.workflow.id}`,
                         _inForEach: nextInForEach,
+                        _projectOutputs: priorOutputs,
                     });
                     errors.push(...childCheck.errors);
                 }

@@ -20,10 +20,10 @@ export const ShellAuthPrompt = ({ request, modalInput, paused = false, onResolve
     }, [request.id]);
     const { columns } = useTerminalSize();
     const width = Math.max(24, (columns || 80) - 8);
-    const promptLines = useMemo(() => wrapAnsi(sanitizeTerminalDiffText(request.prompt) || "Informe a credencial solicitada.", width, { hard: true, trim: false }).split("\n").slice(0, 3), [request.prompt, width]);
+    const promptLines = useMemo(() => wrapAnsi(sanitizeTerminalDiffText(request.prompt).replaceAll("\t", "    ") || "Informe a credencial solicitada.", width, { hard: true, trim: false }).split("\n").slice(0, 3), [request.prompt, width]);
     // Quem digita a credencial autoriza o comando inteiro; um corte precisa ficar visível.
     const commandLines = useMemo(() => {
-        const all = wrapAnsi(`Comando: ${sanitizeTerminalDiffText(request.command || request.program)}`, width, { hard: true, trim: false }).split("\n");
+        const all = wrapAnsi(`Comando: ${sanitizeTerminalDiffText(request.command || request.program).replaceAll("\t", "    ")}`, width, { hard: true, trim: false }).split("\n");
         const hidden = all.length - MAX_COMMAND_LINES;
         return hidden > 0 ? [...all.slice(0, MAX_COMMAND_LINES), `… comando cortado: mais ${hidden} ${hidden === 1 ? "linha" : "linhas"}`] : all;
     }, [request.command, request.program, width]);

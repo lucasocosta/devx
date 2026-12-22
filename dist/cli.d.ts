@@ -36,6 +36,7 @@ export interface ParsedCliArgs {
     allowAll?: boolean;
     sandboxMode?: SandboxMode;
     worktree?: boolean;
+    includeNested?: boolean;
     worktreeFinalize?: WorktreeFinalizeAction;
     trackChanges?: boolean;
     noProjectContext?: boolean;

@@ -5,7 +5,7 @@ import path from "node:path";
 import { normalizeContextPath, readWorkspaceText } from "./workspace-text.js";
 import { z } from "zod";
 import { parseTomlString } from "./toml.js";
-import { BudgetConfigSchema, ModelIdSchema, AgentIdSchema, McpServerIdSchema, McpServerDefinitionSchema, ReasoningEffortSchema, } from "./schemas.js";
+import { BudgetConfigSchema, ModelIdSchema, AgentIdSchema, EnvVarNameSchema, McpServerIdSchema, McpServerDefinitionSchema, ReasoningEffortSchema, } from "./schemas.js";
 const McpServersRecordSchema = z
     .unknown()
     .refine((value) => !value ||
@@ -75,6 +75,7 @@ export const PermissionsConfigSchema = z.strictObject({
     allow_mcp: PermissionRuleListSchema.optional(),
     allow_scripts: PermissionRuleListSchema.optional(),
     trusted_workflows: PermissionRuleListSchema.optional(),
+    secret_env: z.array(EnvVarNameSchema).max(200).optional(),
     sandbox: SandboxModeSchema.optional(),
     sandbox_mcp_servers: z.boolean().optional(),
 });
@@ -364,6 +365,9 @@ export function serializeDevxConfigToml(config) {
         }
         if (config.permissions.trusted_workflows !== undefined) {
             lines.push(`trusted_workflows = ${formatTomlStringArray(config.permissions.trusted_workflows)}`);
+        }
+        if (config.permissions.secret_env !== undefined) {
+            lines.push(`secret_env = ${formatTomlStringArray(config.permissions.secret_env)}`);
         }
         if (config.permissions.sandbox !== undefined) {
             lines.push(`sandbox = "${config.permissions.sandbox}"`);

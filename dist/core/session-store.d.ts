@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { type JsonlLayout } from "./jsonl.js";
-import type { ArtifactRecord, ContextWindowUsage, ForEachStageCheckpoint, GateAction, GateKind, GateMode, OptionalStageDefault, HarnessEvent, InterventionDelivery, ProducedArtifactRef, ProjectContextSourceRef, ReusableSessionEntry, RunAttachmentMetadata, RunBudget, SessionReuseMode, SessionWorktreeState, StageExecutionKind, StageExecutionResult, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, PermissionDecisionRecord, UserInputRecord, WorkflowRunState, WorktreeStatus } from "./types.js";
+import type { ArtifactRecord, ContextWindowUsage, ForEachStageCheckpoint, GateAction, GateKind, GateMode, OptionalStageDefault, PendingReview, HarnessEvent, InterventionDelivery, ProducedArtifactRef, ProjectContextSourceRef, ReusableSessionEntry, RunAttachmentMetadata, RunBudget, SessionReuseMode, SessionWorktreeState, StageExecutionKind, StageExecutionResult, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, PermissionDecisionRecord, UserInputRecord, WorkflowRunState, WorktreeStatus } from "./types.js";
 export declare const SESSION_RECORD_VERSION = 1;
 export declare const SessionIdSchema: z.ZodString;
 export interface SessionStageSummary {
@@ -146,6 +146,8 @@ export interface SessionRecord {
         feedback: string;
         source?: string;
     };
+    /** Pareceres ainda não atendidos que não cabem em pendingJump: os internos de sub-workflows e os anteriores a ele. */
+    pendingReviews?: PendingReview[];
     timeline: SessionTimelineItem[];
     artifacts: Record<string, string>;
     artifactRecords: Record<string, ArtifactRecord>;
@@ -291,6 +293,7 @@ export interface ResumePlan {
     initialUsageKeys?: string[];
     initialReusableSessions?: Record<string, ReusableSessionEntry>;
     initialFeedback?: string;
+    initialPendingReviews?: PendingReview[];
     automaticResume: boolean;
     workingDirectory: string;
     task: string;
@@ -317,6 +320,8 @@ export interface SessionStoreOptions {
 export declare function isSimulatedRuntime(runtimeName: string): boolean;
 export declare function normalizeWorkingDirectory(dir: string): string;
 export declare function resolveSessionsDir(homeDir?: string): string;
+/** Texto dos pareceres para quem recebe o primeiro passo do caminho. `itemId` identifica o item desse passo. */
+export declare function describeReviews(reviews: PendingReview[], itemId?: string): string;
 export declare function computeResumePoint(record: Pick<SessionRecord, "status" | "stages" | "stageRuns" | "artifactRecords" | "artifacts" | "worktree" | "pendingJump">): SessionResumePoint | undefined;
 export declare function summarizeSessionRecord(record: SessionRecord): SessionSummary;
 export declare function buildResumePlan(session: SessionRecord, options?: {
@@ -367,11 +372,13 @@ export declare class SessionStore {
     readonly sessionsDir: string;
     readonly homeDir?: string;
     private readonly indexPath;
+    private readonly lockPath;
     private writeQueue;
     constructor(options?: SessionStoreOptions);
     private enqueue;
     private sessionFilePath;
     private atomicWrite;
+    private removeProtected;
     private writeIndex;
     private readHistoryFile;
     /**

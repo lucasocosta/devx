@@ -51,7 +51,7 @@ function summarizeMessageText(content) {
         return undefined;
     return cleaned.length > 130 ? `${cleaned.slice(0, 127)}...` : cleaned;
 }
-export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sandboxKind, availableWorkflows = [], availableAgentsCount = 0, availableSkillsCount = 0, availableModels, loadModels, onSaveDefaultModel, interactiveLoop = false, fullScreen = false, onComplete, onError, }) => {
+export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sandboxKind, availableWorkflows = [], availableAgentsCount = 0, availableSkillsCount = 0, availableModels, loadModels, onSaveDefaultModel, interactiveLoop = false, fullScreen = false, onComplete, onError, onInterrupt, }) => {
     const { exit } = useApp();
     const { stdout } = useStdout();
     const hasInitialTask = Boolean(runOptions.task?.trim());
@@ -136,9 +136,8 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const [pendingUserInput, setPendingUserInput] = useState(null);
     const [pendingElicitation, setPendingElicitation] = useState(null);
     const [pendingPermission, setPendingPermission] = useState(null);
-    const [login, setLogin] = useState(null);
-    const loginRef = useRef(login);
-    loginRef.current = login;
+    /** Logins ainda sem conclusão. Sem `confirm`, o navegador já foi aberto. */
+    const [logins, setLogins] = useState([]);
     const [pendingShellAuth, setPendingShellAuth] = useState(null);
     const [autopilotEnabled, setAutopilotEnabled] = useState(() => runOptions.permissions?.mode === "approve-all");
     const [autopilotNote, setAutopilotNote] = useState(null);
@@ -684,6 +683,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             workingDirectory: extra?.workingDirectory ?? runOptions.workingDirectory,
             complexityOverride: extra?.complexityOverride ?? runOptions.complexityOverride,
             initialFeedback: extra?.initialFeedback ?? (firstRun ? runOptions.initialFeedback : undefined),
+            initialPendingReviews: extra?.initialPendingReviews ?? (firstRun ? runOptions.initialPendingReviews : undefined),
             initialUserInputs: extra?.initialUserInputs ?? (firstRun ? runOptions.initialUserInputs : undefined),
             initialForEachCheckpoints: extra?.initialForEachCheckpoints ?? (firstRun ? runOptions.initialForEachCheckpoints : undefined),
             initialUsageKeys: extra?.initialUsageKeys ?? (firstRun ? runOptions.initialUsageKeys : undefined),
@@ -843,16 +843,16 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                     const asking = {
                         ...waiting,
                         confirm: () => {
-                            setLogin(waiting);
+                            setLogins((current) => current.map((item) => (item === asking ? waiting : item)));
                             resolve(true);
                         },
                     };
                     // O login de um ramo paralelo não fecha o pedido aberto por outro.
                     signal.addEventListener("abort", () => {
-                        setLogin((current) => (current === asking || current === waiting ? null : current));
+                        setLogins((current) => current.filter((item) => item !== asking && item !== waiting));
                         resolve(false);
                     }, { once: true });
-                    setLogin(asking);
+                    setLogins((current) => [...current, asking]);
                 });
             },
             shellAuthHandler: runOptions.autoApprove
@@ -1115,6 +1115,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             initialForEachCheckpoints: plan.initialForEachCheckpoints,
             initialUsageKeys: plan.initialUsageKeys,
             initialReusableSessions: plan.initialReusableSessions,
+            initialPendingReviews: plan.initialPendingReviews,
             initialFeedback: [plan.initialFeedback, guidance].filter(Boolean).join("\n\n") || undefined,
             complexityOverride: plan.complexityOverride,
             resumedFromRunId: plan.resumedFromRunId,
@@ -1124,15 +1125,24 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     }, [runOptions.workingDirectory, sessionStore]);
     const resumeHistoricalSessionRef = useRef(resumeHistoricalSession);
     resumeHistoricalSessionRef.current = resumeHistoricalSession;
-    const activePrompt = (login?.confirm && login) ?? pendingShellAuth ?? pendingPermission ?? pendingElicitation ?? pendingUserInput
+    const otherPrompt = pendingShellAuth ?? pendingPermission ?? pendingElicitation ?? pendingUserInput
         ?? pendingGate ?? pendingWorktreeFinalize;
-    const activePromptRef = useRef(activePrompt);
+    const askingLogin = logins.find((item) => item.confirm);
+    const activePromptRef = useRef(null);
+    // Quem chegou antes continua na tela: a tecla de um pedido não pode responder ao outro.
+    const activePrompt = askingLogin && (!otherPrompt || activePromptRef.current === askingLogin) ? askingLogin : otherPrompt;
     activePromptRef.current = activePrompt;
+    // A espera pelo navegador só ocupa a tela sem outro pedido aberto.
+    const waitingLogin = logins.findLast((item) => !item.confirm);
+    const login = !activePrompt ? waitingLogin : activePrompt === askingLogin ? askingLogin : undefined;
+    const loginRef = useRef(login);
+    loginRef.current = login;
     // O rascunho aberto quando um pedido chega fica com o teclado até Enter ou Esc.
     const [draftHold, setDraftHold] = useState(false);
     const draftHoldRef = useRef(draftHold);
     const lastTyping = useRef({ at: 0, onlyEnter: false });
     const ignoredTyping = useRef({ until: 0, onlyEnter: false });
+    const lastPromptAt = useRef(0);
     // Fora da execução, Enter inicia a tarefa e já encerra a digitação.
     const noteTyping = useCallback(() => {
         if (modeRef.current === "running")
@@ -1147,6 +1157,11 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             ignoredTyping.current = { until: Date.now() + IGNORED_TYPING_MS, onlyEnter: lastTyping.current.onlyEnter };
         }
         setDraftHold(draftHoldRef.current);
+        // Um Esc repetido no pedido que acabou de sair não pode cancelar a execução na tela de espera.
+        if (activePrompt)
+            lastPromptAt.current = loginRef.current ? 0 : Infinity;
+        else if (lastPromptAt.current === Infinity)
+            lastPromptAt.current = Date.now();
     }, [activePrompt]);
     /** Edita a mensagem ao vivo. Retorna `true` quando Enter ou Esc encerra o rascunho. */
     const editLiveDraft = useCallback((input, key) => {
@@ -1185,7 +1200,12 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     }, [engine]);
     const handleGlobalInput = useCallback((input, key) => {
         const interrupt = key.ctrl && input === "c";
+        const notifyInterrupt = () => {
+            if (modeRef.current === "running")
+                onInterrupt?.();
+        };
         if (pendingElicitationRef.current && interrupt) {
+            notifyInterrupt();
             exit();
             return;
         }
@@ -1209,14 +1229,19 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         }
         if (loginRef.current) {
             if (interrupt) {
+                notifyInterrupt();
                 exit();
             }
             else if (key.escape) {
+                if (!loginRef.current.confirm && Date.now() - lastPromptAt.current < IGNORED_TYPING_MS)
+                    return;
                 cancelledAtLogin.current = runController.current;
                 runController.current?.abort();
             }
-            else if (key.return) {
-                loginRef.current.confirm?.();
+            else if (key.return && loginRef.current.confirm) {
+                // O pedido seguinte abre logo depois e não pode receber um Enter repetido.
+                lastTyping.current = { at: Date.now(), onlyEnter: true };
+                loginRef.current.confirm();
             }
             return;
         }
@@ -1230,11 +1255,13 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             setAutopilotStateRef.current(!autopilotEnabledRef.current);
             return;
         }
+        if (interrupt)
+            notifyInterrupt();
         if (pendingPermissionRef.current || pendingElicitationRef.current) {
             modalInput.current?.(input, key);
             return;
         }
-        if (key.ctrl && input === "c") {
+        if (interrupt) {
             exit();
             return;
         }
@@ -1620,6 +1647,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         ensureRowVisible,
         exit,
         interactiveLoop,
+        onInterrupt,
         openAgentModalForStageKey,
         sessionStore,
         toggleStageExpanded,
@@ -1631,7 +1659,11 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         // O Esc sozinho chega ao tratador com atraso; o momento da digitação é este.
         if (key.escape && !activePromptRef.current)
             noteTyping();
-        mouseInput.handle(input, key);
+        // Vários Ctrl+C lidos de uma vez, comuns com a máquina ocupada, chegam ao Ink como texto.
+        if (/^\x03+$/.test(input))
+            mouseInput.handle("c", { ...key, ctrl: true });
+        else
+            mouseInput.handle(input, key);
     }, [mouseInput, noteTyping]);
     useInput(handleRawInput);
     // Ink 5 discards End in useInput, so read just that key before normalization.
@@ -2391,7 +2423,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         };
     const promptNotice = (text) => draftHold
         ? _jsx(HeldDraft, { value: composerInput })
-        : _jsx(Text, { dimColor: true, wrap: "truncate-end", children: text });
+        : _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: [!login && waitingLogin ? `Login MCP · ${waitingLogin.server} no navegador · ` : "", text] });
     if (login) {
         return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsxs(Text, { bold: true, children: ["Autentica\u00E7\u00E3o MCP \u00B7 ", login.server] }), _jsx(Text, { children: login.origin }), promptNotice(`${login.confirm ? "[Enter] Abrir navegador" : "Conclua o login no navegador…"} · [Esc] Cancelar execução`)] }));
     }

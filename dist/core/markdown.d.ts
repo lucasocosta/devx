@@ -1,6 +1,16 @@
+export interface FenceReading {
+    /** Linhas fora de blocos cercados. */
+    lines: string[];
+    /** Uma cerca ficou aberta até o fim do texto. */
+    open: boolean;
+    /** `lines` inclui o conteúdo de cercas sem fechamento. */
+    unclosed?: boolean;
+}
 /**
- * Linhas fora de blocos cercados, pelas regras de CommonMark. A info string de uma cerca de
- * crases não contém crases: uma linha como "```npm test```" é código inline e não abre bloco.
- * A cerca aberta na linha de um item de lista ("- ```bash") termina, no máximo, com o item.
+ * Leituras possíveis das cercas do texto; a primeira é a de CommonMark. As outras cobrem erros
+ * comuns em listas, para que um marcador de falha não suma sem aviso:
+ * - Um item termina com a cerca aberta e outra cerca aparece depois. Ela abre um bloco novo, mas
+ *   o autor pode ter escrito o conteúdo ou o fechamento do bloco anterior sem recuo.
+ * - Nenhum marcador encerra a cerca, e o texto depois dela pode não ser código.
  */
-export declare function linesOutsideFences(text: string): string[];
+export declare function fenceReadings(text: string): FenceReading[];
