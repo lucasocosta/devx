@@ -10,6 +10,7 @@ import {
   type GateDecision,
   type CreateHarnessOptions,
   type MockAgentRuntimeOptions,
+  type SessionRecord,
 } from "../../src/index.js";
 
 const tempDirs: string[] = [];
@@ -77,4 +78,121 @@ it("leva à retomada o parecer de uma etapa que rejeita a si mesma ou esgota o l
     const plan = await buildResumePlan((await sessionStore!.get(state.runId))!);
     expect(plan).toMatchObject({ fromStage: "review", initialFeedback: "REFAZER" });
   }
+});
+
+// `aprovar` só contém a aprovação obrigatória no neto, dentro de um for_each.
+const nested = {
+  neto: stage("decidir", 'gate = "approval"\ngate_allow_skip = false\nmax_attempts = 1'),
+  filho: `[dependencies]\nneto = "../neto"\n` + stage("preparar") +
+    `[[stages]]\nid = "lote"\ntitle = "lote"\nkind = "workflow"\nworkflow = "neto"\nfor_each = "itens"\nmax_attempts = 1\n`,
+};
+const approvalStage = (extra = "") =>
+  `[[stages]]\nid = "aprovar"\ntitle = "aprovar"\nkind = "workflow"\nworkflow = "filho"\ngates = "skip"\nmax_attempts = 1\n${extra}\n` +
+  `[[stages.inputs]]\nkey = "itens"\n`;
+const parentHead = `[dependencies]\nfilho = "../filho"\n`;
+const itens = { itens: { content: '["a","b"]' } };
+
+it("--from-stage e a retomada exigem a aprovação obrigatória de sub-workflows em qualquer nível", async () => {
+  const { engine, scripts, runtime, sessionStore, workingDirectory } = await setup({
+    ...nested, p: parentHead + approvalStage() + stage("deploy", "max_attempts = 1"),
+  });
+  const base = { workingDirectory, task: "t", workflowId: "p", initialArtifacts: itens };
+  await expect(engine.run({ ...base, fromStage: "deploy", autoApprove: true }))
+    .rejects.toThrow('"aprovar › lote › decidir"');
+
+  // Sem decisão registrada, nem a sessão nem o motor deixam começar depois.
+  const pending = await engine.run({ ...base, autoApprove: true });
+  expect(pending.stageStatuses.aprovar).toBe("failed");
+  const saved = (await sessionStore!.get(pending.runId))!;
+  await expect(buildResumePlan(saved, { fromStage: "deploy" })).rejects.toThrow(/aprovação obrigatória de "aprovar"/);
+  await expect(engine.run({ ...base, fromStage: "deploy", resumedFromRunId: pending.runId }))
+    .rejects.toThrow(/aprovação obrigatória/);
+  expect(runtime.calls.some(call => call.stageId === "deploy")).toBe(false);
+
+  // Depois de aprovado, a retomada continua, inclusive em cadeia.
+  scripts.deploy = () => ({ status: "failed", output: "", error: "rede" });
+  let state = await engine.run({ ...base, approvalHandler: answers() });
+  for (let i = 0; i < 2; i++) {
+    expect(state.stageStatuses).toMatchObject({ deploy: "failed" });
+    state = await engine.run({ ...await buildResumePlan((await sessionStore!.get(state.runId))!), autoApprove: true });
+  }
+  delete scripts.deploy;
+  const done = await engine.run({ ...await buildResumePlan((await sessionStore!.get(state.runId))!), autoApprove: true });
+  expect(done.status).toBe("completed");
+});
+
+it("retoma sessões anteriores à marcação do sub-workflow somente com a decisão registrada", async () => {
+  const { engine, scripts, sessionStore, workingDirectory } = await setup({
+    ...nested, p: parentHead + approvalStage() + stage("deploy", "max_attempts = 1"),
+  });
+  scripts.deploy = () => ({ status: "failed", output: "", error: "rede" });
+  const base = { workingDirectory, task: "t", workflowId: "p", initialArtifacts: itens };
+  const first = await engine.run({ ...base, approvalHandler: answers() });
+  const second = await engine.run({ ...await buildResumePlan((await sessionStore!.get(first.runId))!), autoApprove: true });
+  // A v1.1.0 gravava gateAllowSkip = true na etapa que contém o sub-workflow.
+  const legacy = async (runId: string, change: (record: SessionRecord) => void = () => {}) => {
+    const record = (await sessionStore!.get(runId))!;
+    record.stages[0]!.gateAllowSkip = true;
+    change(record);
+    await sessionStore!.save(record);
+  };
+  await legacy(first.runId);
+  await legacy(second.runId);
+  delete scripts.deploy;
+  const resume = async (runId: string) =>
+    engine.run({ ...await buildResumePlan((await sessionStore!.get(runId))!), autoApprove: true });
+  expect((await resume(first.runId)).status).toBe("completed");
+  expect((await resume(second.runId)).status).toBe("completed");
+
+  await legacy(first.runId, record => { record.decisions = []; });
+  await expect(resume(first.runId)).rejects.toThrow(/aprovação obrigatória/);
+  await expect(resume(second.runId)).rejects.toThrow(/aprovação obrigatória/);
+});
+
+it.each([
+  ["veredito", stage("tri", '[stages.on]\nrapido = "deploy"\nnormal = "next"') + approvalStage()],
+  ["on_fail", stage("tri", 'on_fail = "deploy"') + approvalStage()],
+  ["on_reject", stage("tri", 'gate = "approval"\non_reject = "deploy"') + approvalStage()],
+  ["on_fail da própria etapa", stage("tri") + approvalStage('on_fail = "deploy"').replace("max_attempts = 1", "max_attempts = 2")],
+])("recusa salto por %s sobre a aprovação de um sub-workflow", async (_kind, stages) => {
+  const { engine, runtime, workingDirectory } = await setup({ ...nested, p: parentHead + stages + stage("deploy") });
+  await expect(engine.run({ workingDirectory, task: "t", workflowId: "p", initialArtifacts: itens, approvalHandler: answers() }))
+    .rejects.toThrow('"aprovar › lote › decidir"');
+  expect(runtime.calls).toHaveLength(0);
+});
+
+it("o motor também recusa o salto quando a validação das referências não o detecta", async () => {
+  for (const [extra, approvalHandler] of [
+    ['[stages.on]\nrapido = "deploy"', undefined],
+    ['on_fail = "deploy"', undefined],
+    ['gate = "approval"\non_reject = "deploy"', answers({ action: "revise", feedback: "x" })],
+  ] as const) {
+    const { engine, runtime, scripts, workflowRegistry, workingDirectory } = await setup({
+      ...nested, p: parentHead + stage("tri", extra.replace("deploy", "tri")) + approvalStage() + stage("deploy"),
+    });
+    await workflowRegistry.discover();
+    const tri = workflowRegistry.get("p")!.stages[0]!;
+    if (tri.on) tri.on.rapido = "deploy";
+    if (tri.on_fail) tri.on_fail = "deploy";
+    if (tri.on_reject) tri.on_reject = "deploy";
+    workflowRegistry.validateReferences = async () => ({ valid: true, errors: [] });
+    scripts.tri = () => extra.startsWith("on_fail") ? { status: "failed", output: "", error: "x" } : { output: "VERDICT: rapido" };
+    const state = await engine.run({ workingDirectory, task: "t", workflowId: "p", initialArtifacts: itens, approvalHandler });
+    expect(state.status).toBe("failed");
+    expect(state.stopReason).toContain('"aprovar › lote › decidir"');
+    expect(runtime.calls.map(call => call.stageId)).toEqual(["tri"]);
+  }
+});
+
+it("permite o salto quando a aprovação do sub-workflow não vale para a complexidade ou já ficou para trás", async () => {
+  const conditional = { neto: stage("ok") + stage("decidir", 'gate = "approval"\ngate_allow_skip = false\nwhen_complexity = ["complex"]') };
+  const { engine, scripts, runtime, workingDirectory } = await setup({ ...conditional,
+    p: `[dependencies]\nneto = "../neto"\n` +
+      `[[stages]]\nid = "aprovar"\ntitle = "aprovar"\nkind = "workflow"\nworkflow = "neto"\n` +
+      stage("tri", '[stages.on]\nrapido = "deploy"') + stage("meio") + stage("deploy") });
+  scripts.tri = { output: "VERDICT: rapido" };
+  const base = { workingDirectory, task: "t", workflowId: "p", autoApprove: true };
+  expect((await engine.run({ ...base, fromStage: "tri", complexityOverride: "simple" })).status).toBe("completed");
+  expect(runtime.calls.map(call => call.stageId)).toEqual(["tri", "deploy"]);
+  await expect(engine.run({ ...base, fromStage: "tri", complexityOverride: "complex" })).rejects.toThrow(/obrigatória/);
 });

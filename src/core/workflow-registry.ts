@@ -1,6 +1,7 @@
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
 import {
+  ComplexitySchema,
   artifactProducers,
   missingProducerComplexity,
   READ_ONLY_BUILTIN_TOOLS,
@@ -38,6 +39,15 @@ export interface ResolvedWorkflowEntry {
 export interface WorkflowReferenceValidationResult {
   valid: boolean;
   errors: string[];
+}
+
+/** Aprovação obrigatória encontrada na árvore de sub-workflows. */
+export interface MandatoryApproval {
+  /** Caminho legível desde a etapa inspecionada, como "aprovar › decidir". */
+  path: string;
+  stageId: string;
+  /** Sub-workflow que declara a aprovação. Ausente quando ela é da própria etapa. */
+  workflowId?: string;
 }
 
 export interface AdaptiveSelectionResult {
@@ -514,6 +524,31 @@ export class WorkflowRegistry {
   }
 
   /**
+   * Lista as aprovações obrigatórias (gate_allow_skip = false) das etapas informadas e dos
+   * sub-workflows delas, em qualquer profundidade, que podem abrir em alguma das complexidades.
+   */
+  findMandatoryApprovals(
+    entry: ResolvedWorkflowEntry | undefined,
+    stages: readonly WorkflowDefinition["stages"][number][],
+    complexities: readonly TaskComplexity[],
+    ancestors: readonly string[] = [],
+  ): MandatoryApproval[] {
+    const found: MandatoryApproval[] = [];
+    for (const stage of stages) {
+      const active = complexities.filter(level => !stage.when_complexity?.length || stage.when_complexity.includes(level));
+      if (!active.length) continue;
+      if (!stage.gate_allow_skip) found.push({ path: stage.id, stageId: stage.id });
+      const child = stage.kind === "workflow" ? this.resolveChildWorkflowEntry(entry, stage.workflow!) : undefined;
+      const key = child && (child.nodeKey ?? child.filePath ?? child.workflow.id);
+      if (!child || !key || ancestors.includes(key) || ancestors.length >= MAX_WORKFLOW_DEPTH) continue;
+      for (const nested of this.findMandatoryApprovals(child, child.workflow.stages, active, [...ancestors, key])) {
+        found.push({ workflowId: child.workflow.id, ...nested, path: `${stage.id} › ${nested.path}` });
+      }
+    }
+    return found;
+  }
+
+  /**
    * Returns resource registries scoped to a workflow bundle.
    * When the workflow has no private resource directories, returns the shared base registries
    * directly so lazy caches and telemetry remain intact.
@@ -620,7 +655,20 @@ export class WorkflowRegistry {
       }
     }
 
-    for (const stage of workflow.stages) {
+    for (const [index, stage] of workflow.stages.entries()) {
+      // O schema só enxerga as etapas deste nível. Aqui os sub-workflows já podem ser resolvidos.
+      const levels = ComplexitySchema.options.filter(level => !stage.when_complexity?.length || stage.when_complexity.includes(level));
+      for (const [origin, target, first] of [
+        ["por on_fail", stage.on_fail, index],
+        ["por on_reject", stage.on_reject, index + 1],
+        ...Object.entries(stage.on ?? {}).map(([verdict, to]) => [`do veredito "${verdict}"`, to.trim(), index + 1] as const),
+      ] as const) {
+        const targetIdx = workflow.stages.findIndex(item => item.id === target);
+        const [blocked] = this.findMandatoryApprovals(entry, workflow.stages.slice(first, Math.max(first, targetIdx)), levels);
+        if (blocked) {
+          errors.push(`${prefix}O salto ${origin} da etapa "${stage.id}" para "${target}" não pode ignorar a aprovação obrigatória "${blocked.path}".`);
+        }
+      }
       if (options.validateToolDefinitions && entry?.scriptRoot) {
         for (const item of [stage, ...stage.before, ...stage.after]) {
           if (!item.script) continue;

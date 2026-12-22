@@ -102,7 +102,7 @@ import type {
   WorktreeFinalizeHandler,
   WorktreeFinalizeRequest,
 } from "./types.js";
-import { MAX_WORKFLOW_DEPTH, type ResolvedWorkflowEntry, type WorkflowRegistry } from "./workflow-registry.js";
+import { MAX_WORKFLOW_DEPTH, type MandatoryApproval, type ResolvedWorkflowEntry, type WorkflowRegistry } from "./workflow-registry.js";
 import type { AgentRuntime, RuntimeModelInfo } from "../runtime/agent-runtime.js";
 import { BlockedScriptExecutor, LocalScriptExecutor, MockScriptExecutor, type ScriptExecutor } from "./script-executor.js";
 import { isCheckpointableSandbox, type ExecutionSandbox, type SandboxContext } from "../sandbox/sandbox.js";
@@ -111,7 +111,7 @@ import { LocalSandbox } from "../sandbox/local-sandbox.js";
 import type { IntegrationProvider } from "../integrations/provider.js";
 import { loadDevxConfig, type ProjectContextConfig } from "./config.js";
 import { discoverProjectContext, type LoadedProjectContext } from "./project-context.js";
-import { normalizeWorkingDirectory, type SessionRecorder, type SessionStore } from "./session-store.js";
+import { normalizeWorkingDirectory, type SessionRecord, type SessionRecorder, type SessionStore } from "./session-store.js";
 
 const DEFER_VALIDATION = "Não consigo validar agora";
 const REJECT_VALIDATION = "Não, encontrei um problema";
@@ -554,6 +554,28 @@ export class WorkflowEngine {
     }
   }
 
+  /** Confere na sessão retomada se a aprovação obrigatória da etapa já foi decidida. */
+  private async wasApprovalSettled(session: SessionRecord, stageId: string, approval: MandatoryApproval): Promise<boolean> {
+    const visited = new Set<string>();
+    for (let current: SessionRecord | undefined = session; current && !visited.has(current.runId);) {
+      visited.add(current.runId);
+      const prior = current.stages.find(stage => stage.id === stageId);
+      if (!prior || (prior.status !== "completed" && prior.status !== "skipped")) return false;
+      if (prior.gateAllowSkip === false) return true;
+      if (!approval.workflowId) return false;
+      // Até a v1.1.0 a sessão não marcava a aprovação do sub-workflow. Exija a decisão registrada.
+      if (prior.status === "completed") {
+        return current.decisions.some(decision => decision.action === "approve" && decision.kind !== "optional_stage" &&
+          decision.stageId === approval.stageId && decision.callPath?.startsWith(`${stageId}#`) &&
+          decision.callPath.split("/").at(-2) === approval.workflowId);
+      }
+      const parent: SessionRecord | undefined = current.resumedFromRunId
+        ? await this.sessionStore?.get(current.resumedFromRunId) : undefined;
+      current = parent?.workflowId === session.workflowId && parent.complexity === session.complexity ? parent : undefined;
+    }
+    return false;
+  }
+
   private async executeSelection(
     options: WorkflowRunOptions,
     selection: Awaited<ReturnType<WorkflowRegistry["selectWorkflow"]>>,
@@ -657,14 +679,11 @@ export class WorkflowEngine {
           `Etapa inicial desconhecida "${options.fromStage}" no workflow "${workflow.id}". Etapas disponíveis: ${available}`,
         );
       }
-      const mandatory = workflow.stages.slice(0, targetIdx).filter(item => !item.gate_allow_skip &&
-        (!item.when_complexity?.length || item.when_complexity.includes(selection.complexity)));
-      if (mandatory.length) {
-        for (const item of mandatory) {
-          const prior = previous?.stages.find(s => s.id === item.id);
+      for (const item of workflow.stages.slice(0, targetIdx)) {
+        for (const approval of this.workflowRegistry.findMandatoryApprovals(workflowEntry, [item], [selection.complexity])) {
           if (previous?.workflowId !== workflow.id || previous.complexity !== selection.complexity ||
-              prior?.gateAllowSkip !== false || (prior.status !== "completed" && prior.status !== "skipped")) {
-            throw new Error(`--from-stage não pode pular a aprovação obrigatória "${item.id}".`);
+              !(await this.wasApprovalSettled(previous, item.id, approval))) {
+            throw new Error(`--from-stage não pode pular a aprovação obrigatória "${approval.path}".`);
           }
         }
       }
@@ -970,7 +989,9 @@ export class WorkflowEngine {
                   ? "parallel"
                   : (s.agent ?? "agent"),
           gate: s.gate,
-          gateAllowSkip: s.gate_allow_skip,
+          // Inclui as aprovações dos sub-workflows, para que a retomada também as reconheça.
+          gateAllowSkip: s.gate_allow_skip &&
+            !this.workflowRegistry.findMandatoryApprovals(workflowEntry, [s], [selection.complexity]).length,
           kind: s.kind,
           ...(s.optional ? { optional: true, optionalDefault: s.optional_default ?? "skip" } : {}),
         })),
@@ -1243,8 +1264,15 @@ export class WorkflowEngine {
 
     const groupSessionKey = (group: string) => `session-group:${JSON.stringify([frame.callPathPrefix ?? "", workflow.id, group])}`;
     // Verificados antes do salto para que o parecer fique registrado e chegue à retomada.
-    const jumpLimit = (targetIdx: number): string | undefined => {
+    const skippedApproval = (first: number, targetIdx: number): string | undefined => {
+      const [approval] = this.workflowRegistry.findMandatoryApprovals(
+        workflowEntry, workflow.stages.slice(first, Math.max(first, targetIdx)), [shared.complexity]);
+      return approval && `O salto para "${workflow.stages[targetIdx]!.id}" não pode ignorar a aprovação obrigatória "${approval.path}".`;
+    };
+    const jumpLimit = (targetIdx: number, first = cursor + 1): string | undefined => {
       const target = workflow.stages[targetIdx]!;
+      const approval = skippedApproval(first, targetIdx);
+      if (approval) return approval;
       if (shared.totalStepsExecuted >= shared.maxTotalSteps) {
         return `Limite global de etapas (${shared.maxTotalSteps}) excedido durante o workflow "${workflow.id}".`;
       }
@@ -4481,7 +4509,7 @@ export class WorkflowEngine {
             effectiveError && extractLegacyStatus(diagnostico) === "FAIL" && !effectiveError.includes(diagnostico)
               ? `${effectiveError}\n${diagnostico}`
               : effectiveError ?? runtimeResponse.output}`;
-          const failJumpLimit = failTargetIdx === undefined ? undefined : jumpLimit(failTargetIdx);
+          const failJumpLimit = failTargetIdx === undefined ? undefined : jumpLimit(failTargetIdx, cursor);
           if (failJumpLimit) effectiveError = stageResult.error = [effectiveError, failJumpLimit].filter(Boolean).join(" · ");
           stageStatuses[stage.id] = "failed";
           stageResults.push(stageResult);
@@ -4655,7 +4683,7 @@ export class WorkflowEngine {
             const limit = checkBudgetExceeded(shared);
             if (limit) terminalFailure = true;
             const attempts = stageAttempts.get(resolvedVerdictTarget) ?? 0;
-            let reason = limit;
+            let reason = limit ?? (targetIdx === undefined ? undefined : skippedApproval(cursor + 1, targetIdx));
             if (!reason && budgetExhausted) {
               reason = `Limite global de etapas (${shared.totalStepsExecuted}/${shared.maxTotalSteps}).`;
             } else if (!reason && target && attempts >= target.max_attempts) {
