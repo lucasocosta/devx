@@ -9,6 +9,7 @@ import { HarnessApp } from "../../src/tui/App.js";
 import { AgentModal } from "../../src/tui/components/AgentModal.js";
 import { Text } from "../../src/tui/components/Text.js";
 import { createStageRunRecord } from "../../src/tui/feed-model.js";
+import { waitFor } from "./wait.js";
 
 // OSC (título e área de transferência), CSI, C1, BEL e bidi: nada disso pode sair em um quadro.
 const HOSTILE = "\x1b]0;titulo\x07\x1b]52;c;QUJD\x1b\\\x1b[2J\x1b[H\x1b[5m\x9b\x07\u202e";
@@ -36,7 +37,7 @@ function watch(app: ReturnType<typeof render>) {
   app.stdout.emit("resize");
   return {
     app,
-    see: (text: string) => vi.waitFor(() => expect(app.lastFrame()).toContain(text), { timeout: 5000 }),
+    see: (text: string) => waitFor(() => expect(app.lastFrame()).toContain(text)),
     clean: () => expect(app.frames.filter((frame) => CONTROLS.test(frame))).toEqual([]),
   };
 }
@@ -96,7 +97,7 @@ describe("controles de terminal na TUI", () => {
     const { app, see, clean } = watch(render(
       <HarnessApp engine={engine} runtimeName="mock" sandboxKind="local" fullScreen
         runOptions={{ task: "t", workflowId: "w", workingDirectory: projectDir }} />));
-    await vi.waitFor(() => expect(handlers).toBeDefined());
+    await waitFor(() => expect(handlers).toBeDefined());
     const scope = { workflowId: "w", stageId: "s", stageTitle: evil("Etapa"), agentId: evil("dev"), attempt: 1 };
     const wait = () => new Promise((r) => setTimeout(r, 5));
 
@@ -106,7 +107,7 @@ describe("controles de terminal na TUI", () => {
     expect(app.lastFrame()).toContain("1. um");
     app.stdin.write("1");
     // A resposta devolvida ao agente é a opção original.
-    await vi.waitFor(() => expect(answered).toHaveBeenCalledWith({ answer: evil("um"), wasFreeform: false }));
+    await waitFor(() => expect(answered).toHaveBeenCalledWith({ answer: evil("um"), wasFreeform: false }));
 
     void handlers!.permissionHandler!({ ...scope, id: "p", category: "shell", source: "sdk", target: "x", summary: evil("npm test"),
       details: [evil("detalhe")], sessionRuleLabel: evil("regra") });
@@ -119,12 +120,12 @@ describe("controles de terminal na TUI", () => {
     app.stdin.write(" ");
     await see("< a >");
     app.stdin.write("\x1b");
-    await vi.waitFor(() => expect(app.lastFrame()).not.toContain("Preencha"));
+    await waitFor(() => expect(app.lastFrame()).not.toContain("Preencha"));
     void handlers!.shellAuthHandler!({ ...scope, id: "a", requestId: "a", program: evil("sudo"), prompt: evil("Senha:"),
       inputKind: "secret", command: evil("sudo ls"), cwd: "/" });
     await see("Comando: sudo ls");
     app.stdin.write("\x1b");
-    await vi.waitFor(() => expect(app.lastFrame()).not.toContain("Comando: sudo ls"));
+    await waitFor(() => expect(app.lastFrame()).not.toContain("Comando: sudo ls"));
     void handlers!.approvalHandler!({ ...scope, kind: "stage_output", summary: evil("resumo"), output: evil("texto\tcom tab"),
       loadedSkills: [evil("skill")], verdict: { field: evil("VERDICT"), value: evil("ok"), target: evil("next") } });
     await see("Veredito: VERDICT=ok → next");
@@ -141,7 +142,7 @@ describe("controles de terminal na TUI", () => {
       const frames: string[] = [];
       for (const [tab, toolId] of [["output", undefined], ["actions", "t"]] as const) {
         const app = render(<AgentModal stageRun={record} initialTab={tab} initialToolCallId={toolId} maxContentLines={40} onClose={() => {}} />);
-        await vi.waitFor(() => expect(app.lastFrame()).toContain(tab === "output" ? "abcdefghij" : "erro:"));
+        await waitFor(() => expect(app.lastFrame()).toContain(tab === "output" ? "abcdefghij" : "erro:"));
         frames.push(app.lastFrame()!);
         app.unmount();
       }
@@ -165,7 +166,7 @@ describe("controles de terminal na TUI", () => {
 });
 
 describe("componente Text", () => {
-  it("mantém tabulação, quebras, acentos, emoji e filhos aninhados", () => {
+  it("mantém quebras, acentos, emoji e filhos aninhados", () => {
     const app = render(
       <Text>a{evil("ção")}{["x", evil("y")]}<>{evil("frag")}</>{false}{1}<Text>{evil("👩‍💻")}</Text>{"\n"}z</Text>);
     unmount = () => app.unmount();

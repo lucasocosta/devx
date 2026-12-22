@@ -14,25 +14,12 @@ import {
   type WorkflowRunState,
 } from "../../src/index.js";
 import { HarnessApp } from "../../src/tui/App.js";
+import { waitForFrame } from "./wait.js";
 
 function checkViewport(frame: string, columns: number, rows: number) {
   const lines = frame.split("\n");
   expect(lines).toHaveLength(rows - 1);
   expect(lines.filter((line) => stringWidth(line) > columns)).toEqual([]);
-}
-
-async function waitForFrame(
-  getFrame: () => string | undefined,
-  predicate: (frame: string) => boolean,
-  timeoutMs = 4000,
-): Promise<string> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const frame = getFrame() ?? "";
-    if (predicate(frame)) return frame;
-    await new Promise((r) => setTimeout(r, 15));
-  }
-  throw new Error(`Tempo esgotado aguardando frame da TUI. Último frame:\n${getFrame() ?? "(vazio)"}`);
 }
 
 let tmpDir: string;

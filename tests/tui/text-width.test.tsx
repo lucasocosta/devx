@@ -5,6 +5,7 @@ import stringWidth from "string-width";
 import { afterEach, expect, it, vi } from "vitest";
 import { HeldDraft, InteractiveComposer } from "../../src/tui/components/InteractiveComposer.js";
 import { UserInputPrompt } from "../../src/tui/components/UserInputPrompt.js";
+import { waitFor, waitForKeyboard } from "./wait.js";
 
 let app: ReturnType<typeof render>;
 afterEach(() => app.unmount());
@@ -33,10 +34,10 @@ it.each(Object.entries(samples))("mantém a borda da resposta ao agente com %s e
   app = render(<UserInputPrompt onResolve={onResolve} request={{ workflowId: "w", stageId: "s", stageTitle: "Etapa",
     agentId: "dev", attempt: 1, id: "u1", question: "Qual?", allowFreeform: true } as never} />);
   const empty = new Set(boxed(app.lastFrame()!));
-  await vi.waitFor(() => expect(app.stdin.listenerCount("readable")).toBeGreaterThan(0));
+  await waitForKeyboard(app);
   app.stdin.write(value);
-  await vi.waitFor(() => expect(app.lastFrame()).toContain("❯ " + value.normalize("NFC").replace("\t", "    ")));
+  await waitFor(() => expect(app.lastFrame()).toContain("❯ " + value.normalize("NFC").replace("\t", "    ")));
   expect(new Set(boxed(app.lastFrame()!)), app.lastFrame()).toEqual(empty);
   app.stdin.write("\r");
-  await vi.waitFor(() => expect(onResolve).toHaveBeenCalledWith(expect.objectContaining({ answer: value })));
+  await waitFor(() => expect(onResolve).toHaveBeenCalledWith(expect.objectContaining({ answer: value })));
 });

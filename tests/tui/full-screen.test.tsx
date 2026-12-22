@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 import { DISABLE_MOUSE_TRACKING, ENABLE_MOUSE_TRACKING } from "../../src/tui/mouse.js";
 import { enterFullScreen } from "../../src/tui/run-tui.js";
+import { CHILD_LIMIT_MS } from "./wait.js";
 
 describe("tela alternativa do Ink", () => {
   it("ignora saídas redirecionadas e restaura uma única vez", () => {
@@ -42,7 +43,7 @@ describe("tela alternativa do Ink", () => {
         if (error.message !== "falha de montagem") throw error;
         process.stdout.write("falha capturada");
       }
-    `], { encoding: "utf8", timeout: 7000 });
+    `], { encoding: "utf8", timeout: CHILD_LIMIT_MS });
     expect(child.status, child.stderr).toBe(reason === "SIGINT" ? 130 : reason === "SIGTERM" ? 143 : reason === "SIGHUP" ? 129 : 0);
     expect(child.stdout).toContain("\x1b[?1049h");
     expect(child.stdout.split("\x1b[2J")).toHaveLength(2);

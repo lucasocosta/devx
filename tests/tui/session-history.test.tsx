@@ -16,25 +16,12 @@ import {
   type WorkflowRunState,
 } from "../../src/index.js";
 import { HarnessApp } from "../../src/tui/App.js";
+import { waitForFrame, waitForKeyboard } from "./wait.js";
 
 function checkViewport(frame: string, columns: number, rows: number) {
   const lines = frame.split("\n");
   expect(lines).toHaveLength(rows - 1);
   expect(lines.filter((line) => stringWidth(line) > columns)).toEqual([]);
-}
-
-async function waitForFrame(
-  getFrame: () => string | undefined,
-  predicate: (frame: string) => boolean,
-  timeoutMs = 3000,
-): Promise<string> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const frame = getFrame() ?? "";
-    if (predicate(frame)) return frame;
-    await new Promise((r) => setTimeout(r, 15));
-  }
-  throw new Error(`Timed out waiting for TUI frame. Last frame:\n${getFrame() ?? "(empty)"}`);
 }
 
 let tmpHome: string;
@@ -201,7 +188,7 @@ describe("TUI Session History modal, inspection, metrics, and resume", () => {
       expect(composeFrame).toContain("Histórico");
 
       // Open history modal with Ctrl+L
-      await new Promise((r) => setTimeout(r, 20));
+      await waitForKeyboard(app);
       app.stdin.write("\x0c");
       const listFrame = await waitForFrame(
         () => app.lastFrame(),
@@ -373,7 +360,7 @@ describe("TUI Session History modal, inspection, metrics, and resume", () => {
 
     try {
       await waitForFrame(() => app.lastFrame(), (f) => f.includes("[Ctrl+L]"));
-      await new Promise((r) => setTimeout(r, 20));
+      await waitForKeyboard(app);
       // Open history modal
       app.stdin.write("\x0c");
       await waitForFrame(
@@ -383,9 +370,9 @@ describe("TUI Session History modal, inspection, metrics, and resume", () => {
 
       if (key === "worktree") {
         app.stdin.write("r");
-        await waitForFrame(() => app.lastFrame(), f => f.includes("APROVAÇÃO"), 6500);
+        await waitForFrame(() => app.lastFrame(), f => f.includes("APROVAÇÃO"));
         app.stdin.write("a");
-        await waitForFrame(() => app.lastFrame(), f => f.includes("FINALIZAR WORKTREE"), 6500);
+        await waitForFrame(() => app.lastFrame(), f => f.includes("FINALIZAR WORKTREE"));
         await writeFile(path.join(projectDir, "local.txt"), "alteração local");
         app.stdin.write("a");
         await waitForFrame(() => app.lastFrame(), f => f.includes("Conflitos: local.txt"));
@@ -467,7 +454,7 @@ describe("TUI Session History modal, inspection, metrics, and resume", () => {
 
     try {
       await waitForFrame(() => app.lastFrame(), (f) => f.includes("[Ctrl+L]"));
-      await new Promise((r) => setTimeout(r, 20));
+      await waitForKeyboard(app);
       app.stdin.write("\x0c");
       const frame = await waitForFrame(
         () => app.lastFrame(),

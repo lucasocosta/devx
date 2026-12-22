@@ -7,20 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { MockAgentRuntime, createHarness, type HarnessEvent } from "../../src/index.js";
 import { HarnessApp } from "../../src/tui/App.js";
 import { appendTimelineItem, buildFeedRows, createStageRunRecord, type FeedTimelineItem } from "../../src/tui/feed-model.js";
-
-async function waitForFrame(
-  getFrame: () => string | undefined,
-  predicate: (frame: string) => boolean,
-  timeoutMs = 5000,
-): Promise<string> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const frame = getFrame() ?? "";
-    if (predicate(frame)) return frame;
-    await new Promise((r) => setTimeout(r, 15));
-  }
-  throw new Error(`Tempo esgotado aguardando a TUI. Último frame:\n${getFrame() ?? "(vazio)"}`);
-}
+import { waitForFrame } from "./wait.js";
 
 let projectDir: string;
 let homeDir: string;

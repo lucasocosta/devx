@@ -4,6 +4,7 @@ import { render } from "ink-testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WorkflowEngine, WorkflowRunOptions } from "../../src/index.js";
 import { HarnessApp } from "../../src/tui/App.js";
+import { waitFor } from "./wait.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // O relógio da TUI é controlado: o tempo só passa com `wait`, sem depender da carga da máquina.
@@ -80,8 +81,8 @@ async function start() {
   cleanup = () => app.unmount();
   Object.defineProperties(app.stdout, { rows: { value: 24, configurable: true }, columns: { value: 80, configurable: true } });
   app.stdout.emit("resize");
-  await vi.waitFor(() => expect(handlers).toBeDefined());
-  await vi.waitFor(() => expect(app.lastFrame()).toContain("Comunicação"));
+  await waitFor(() => expect(handlers).toBeDefined());
+  await waitFor(() => expect(app.lastFrame()).toContain("Comunicação"));
   const type = async (...chunks: string[]) => {
     for (const chunk of chunks) {
       app.stdin.write(chunk);
@@ -133,7 +134,7 @@ describe("digitação de orientações não decide pedidos", () => {
 
     wait(QUIET_MS);
     await press(prompts[name]!.key);
-    await vi.waitFor(() => expect(decided).toHaveBeenCalledWith(prompts[name]!.expected));
+    await waitFor(() => expect(decided).toHaveBeenCalledWith(prompts[name]!.expected));
   });
 
   it.each([72, 50, 40])("mantém o rascunho à vista em %i colunas", async (columns) => {
@@ -152,11 +153,11 @@ describe("digitação de orientações não decide pedidos", () => {
     await type("aprove");
     const decided = await open("permissão");
     await type("\x1b");
-    await vi.waitFor(() => expect(app.lastFrame()).not.toContain("Esc descarta"));
+    await waitFor(() => expect(app.lastFrame()).not.toContain("Esc descarta"));
     expect(decided).not.toHaveBeenCalled();
     wait(QUIET_MS);
     await type("a");
-    await vi.waitFor(() => expect(decided).toHaveBeenCalledWith({ action: "approve_once" }));
+    await waitFor(() => expect(decided).toHaveBeenCalledWith({ action: "approve_once" }));
     expect(intervene).not.toHaveBeenCalled();
   });
 
@@ -172,7 +173,7 @@ describe("digitação de orientações não decide pedidos", () => {
     expect(app.lastFrame()).toContain("••••••••");
     expect(app.lastFrame()).not.toContain("Segredo1");
     await type("\r");
-    await vi.waitFor(() => expect(decided).toHaveBeenCalledWith({ action: "accept", value: "Segredo1" }));
+    await waitFor(() => expect(decided).toHaveBeenCalledWith({ action: "accept", value: "Segredo1" }));
     expect(intervene.mock.calls).toEqual([["nota"]]);
   });
 
@@ -195,14 +196,14 @@ describe("digitação de orientações não decide pedidos", () => {
     expect(decided).not.toHaveBeenCalled();
     wait(QUIET_MS);
     await type("a");
-    await vi.waitFor(() => expect(decided).toHaveBeenCalledWith({ action: "approve_once" }));
+    await waitFor(() => expect(decided).toHaveBeenCalledWith({ action: "approve_once" }));
   });
 
   it("responde na hora quando não há rascunho nem digitação recente", async () => {
     const { type, open } = await start();
     const decided = await open("gate de aprovação");
     await type("a");
-    await vi.waitFor(() => expect(decided).toHaveBeenCalledWith({ action: "approve" }));
+    await waitFor(() => expect(decided).toHaveBeenCalledWith({ action: "approve" }));
   });
 
   it.each(["gate de aprovação", "permissão", "finalização da worktree", "pergunta com opções", "confirmação de shell"])(
@@ -213,7 +214,7 @@ describe("digitação de orientações não decide pedidos", () => {
       expect(decided).not.toHaveBeenCalled();
       wait(151);
       await type(prompts[name]!.key);
-      await vi.waitFor(() => expect(decided).toHaveBeenCalledWith(prompts[name]!.expected));
+      await waitFor(() => expect(decided).toHaveBeenCalledWith(prompts[name]!.expected));
     });
 
   it.each([false, true])("cliques sobre os botões não decidem o pedido (rascunho aberto: %s)", async (draft) => {
@@ -238,7 +239,7 @@ describe("digitação de orientações não decide pedidos", () => {
     const first = await open("permissão");
     // Ctrl+Y continua disponível: aprova pelo piloto sem tocar no rascunho.
     await type("\x19");
-    await vi.waitFor(() => expect(first).toHaveBeenCalledWith({ action: "approve_autopilot" }));
+    await waitFor(() => expect(first).toHaveBeenCalledWith({ action: "approve_autopilot" }));
     expect(app.lastFrame()).toContain("nota▌");
     const second = await open("pergunta com opções");
     await type("1");
@@ -252,17 +253,17 @@ it("o fim do login de um ramo não fecha o pedido de login de outro", async () =
   const first = new AbortController();
   const answers = vi.fn();
   void handlers.mcpLoginHandler("jira", "https://jira.example.org", first.signal).then(answers);
-  await vi.waitFor(() => expect(app.lastFrame()).toContain("https://jira.example.org"));
+  await waitFor(() => expect(app.lastFrame()).toContain("https://jira.example.org"));
   await press("\r");
-  await vi.waitFor(() => expect(answers).toHaveBeenCalledWith(true));
+  await waitFor(() => expect(answers).toHaveBeenCalledWith(true));
   void handlers.mcpLoginHandler("wiki", "https://wiki.example.org", new AbortController().signal).then(answers);
-  await vi.waitFor(() => expect(app.lastFrame()).toContain("https://wiki.example.org"));
+  await waitFor(() => expect(app.lastFrame()).toContain("https://wiki.example.org"));
   first.abort();
   await sleep(20);
   expect(app.lastFrame()).toContain("https://wiki.example.org");
   wait(QUIET_MS);
   await press("\r");
-  await vi.waitFor(() => expect(answers).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(answers).toHaveBeenCalledTimes(2));
   expect(answers).toHaveBeenLastCalledWith(true);
 });
 
@@ -347,7 +348,7 @@ describe("Ctrl+C com pedido aberto", () => {
     if (draft) await type("nota");
     const decided = await open("gate de aprovação");
     await type("\x03");
-    await vi.waitFor(() => expect(handlers.signal!.aborted).toBe(true));
+    await waitFor(() => expect(handlers.signal!.aborted).toBe(true));
     expect(decided).toHaveBeenCalledWith({ action: "abort" });
   });
 
@@ -357,10 +358,10 @@ describe("Ctrl+C com pedido aberto", () => {
     const decided = vi.fn();
     void handlers.elicitationHandler({ ...scope, id: "f1", requestId: "f1", message: "Preencha",
       requestedSchema: { type: "object", properties: { nome: { type: "string" } } } } as never).then(decided);
-    await vi.waitFor(() => expect(app.lastFrame()).toContain("FORMULÁRIO DO AGENTE"));
+    await waitFor(() => expect(app.lastFrame()).toContain("FORMULÁRIO DO AGENTE"));
     await type("\x03");
     // Sem ouvinte de teclado, o Ink foi desmontado e o processo pode terminar.
-    await vi.waitFor(() => expect(app.stdin.listenerCount("readable")).toBe(0));
+    await waitFor(() => expect(app.stdin.listenerCount("readable")).toBe(0));
     expect(handlers.signal!.aborted).toBe(true);
     expect(decided).toHaveBeenCalledWith({ action: "cancel" });
   });
@@ -368,9 +369,9 @@ describe("Ctrl+C com pedido aberto", () => {
   it("encerra a TUI durante o login MCP, como nas outras telas", async () => {
     const { app, type, handlers } = await start();
     void handlers.mcpLoginHandler("jira", "https://jira.example.org", new AbortController().signal);
-    await vi.waitFor(() => expect(app.lastFrame()).toContain("https://jira.example.org"));
+    await waitFor(() => expect(app.lastFrame()).toContain("https://jira.example.org"));
     await type("\x03");
-    await vi.waitFor(() => expect(app.stdin.listenerCount("readable")).toBe(0));
+    await waitFor(() => expect(app.stdin.listenerCount("readable")).toBe(0));
     expect(handlers.signal!.aborted).toBe(true);
   });
 
@@ -379,6 +380,6 @@ describe("Ctrl+C com pedido aberto", () => {
     await type("nota");
     const decided = await open("permissão");
     await type("\x03");
-    await vi.waitFor(() => expect(decided).toHaveBeenCalledWith({ action: "abort" }));
+    await waitFor(() => expect(decided).toHaveBeenCalledWith({ action: "abort" }));
   });
 });

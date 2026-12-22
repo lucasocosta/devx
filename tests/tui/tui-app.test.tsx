@@ -9,25 +9,12 @@ import { render } from "ink-testing-library";
 import { describe, expect, it, vi } from "vitest";
 import { MockAgentRuntime, createHarness, type WorkflowRunState } from "../../src/index.js";
 import { HarnessApp } from "../../src/tui/App.js";
+import { waitFor, waitForFrame, waitForKeyboard } from "./wait.js";
 
 function checkViewport(frame: string, columns: number, rows: number) {
   const lines = frame.split("\n");
   expect(lines).toHaveLength(rows - 1);
   expect(lines.filter((line) => stringWidth(line) > columns)).toEqual([]);
-}
-
-async function waitForFrame(
-  getFrame: () => string | undefined,
-  predicate: (frame: string) => boolean,
-  timeoutMs = 3000,
-): Promise<string> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const frame = getFrame() ?? "";
-    if (predicate(frame)) return frame;
-    await new Promise((r) => setTimeout(r, 15));
-  }
-  throw new Error(`Timed out waiting for TUI frame. Last frame:\n${getFrame() ?? "(empty)"}`);
 }
 
 describe("Ink + React TUI interactive harness tests", () => {
@@ -202,8 +189,7 @@ describe("Ink + React TUI interactive harness tests", () => {
       );
       expect(composeFrame).toContain("0 carregados em memória");
 
-      // Wait one tick for Ink's mount useEffect(useInput) to attach to stdin.
-      await new Promise((r) => setTimeout(r, 25));
+      await waitForKeyboard(app);
 
       // Type task directly inside TUI and verify live adaptive route + stage chain preview
       app.stdin.write("Fix typo in README");
@@ -285,7 +271,7 @@ describe("Ink + React TUI interactive harness tests", () => {
         (f) => f.includes("Comunicação / Ajustes ao vivo"),
       );
 
-      await new Promise((r) => setTimeout(r, 25));
+      await waitForKeyboard(app);
 
       // Type adjustment directly in bottom composer (no [i] toggle needed) and submit with Enter
       app.stdin.write("Use semicolon delimiter");
@@ -376,7 +362,7 @@ describe("Ink + React TUI interactive harness tests", () => {
         (f) => f.includes("[Ctrl+P] escolher modelo"),
       );
 
-      await new Promise((r) => setTimeout(r, 25));
+      await waitForKeyboard(app);
 
       // Open model picker via Ctrl+P (\x10)
       app.stdin.write("\x10");
@@ -385,11 +371,11 @@ describe("Ink + React TUI interactive harness tests", () => {
         (f) => f.includes("Selecionar Modelo") && f.includes("claude-sonnet-4.5"),
       );
 
-      await new Promise((r) => setTimeout(r, 25));
+      await waitForKeyboard(app);
 
       // Move down from "auto" to first model ("claude-sonnet-4.5") and press Enter
       app.stdin.write("\x1b[B");
-      await new Promise((r) => setTimeout(r, 20));
+      await waitForKeyboard(app);
       app.stdin.write("\r");
 
       const updatedCompose = await waitForFrame(
@@ -399,7 +385,7 @@ describe("Ink + React TUI interactive harness tests", () => {
       expect(updatedCompose).toContain("claude-sonnet-4.5");
       expect(savedModels).toEqual(["claude-sonnet-4.5"]);
 
-      await new Promise((r) => setTimeout(r, 25));
+      await waitForKeyboard(app);
 
       // Launch a quick task and confirm every stage ran with the selected model
       app.stdin.write("Fix typo in README");
@@ -475,7 +461,7 @@ it("ignora Ctrl+A na aprovação, adapta a altura e libera o runtime ao desmonta
   } finally {
     app.unmount();
   }
-  await vi.waitFor(() => expect(runtime.stop).toHaveBeenCalledOnce());
+  await waitFor(() => expect(runtime.stop).toHaveBeenCalledOnce());
   expect(runtime.calls).toHaveLength(1);
 });
 
@@ -560,7 +546,7 @@ it("seleciona effort sem auto duplicado e avança com Enter em duas aprovações
     onSaveDefaultModel={save} />);
   const wait = (text: string) => waitForFrame(app.lastFrame, (f) => f.includes(text));
   try {
-    await vi.waitFor(() => expect(app.stdin.listenerCount("readable")).toBeGreaterThan(0));
+    await waitForKeyboard(app);
     await wait("escolher modelo");
     Object.defineProperties(app.stdout, { rows: { value: 24 }, columns: { value: 80 } });
     app.stdout.emit("resize");
@@ -623,7 +609,7 @@ it("ignora effort sem suporte e permite recomeçar depois de uma falha", async (
     availableModels={[{ id: "simples", name: "Simples", supportsReasoningEffort: false }]} />);
   const wait = (text: string) => waitForFrame(app.lastFrame, (f) => f.includes(text));
   try {
-    await vi.waitFor(() => expect(app.stdin.listenerCount("readable")).toBeGreaterThan(0));
+    await waitForKeyboard(app);
     await wait("escolher modelo");
     app.stdin.write("\x10");
     await wait("Selecionar Modelo");
@@ -672,7 +658,7 @@ it("renderiza em fullScreen ocupando a viewport e exibe AI credits gastos na ses
     />,
   );
   try {
-    await vi.waitFor(() => expect(app.stdout.listenerCount("resize")).toBeGreaterThan(0));
+    await waitFor(() => expect(app.stdout.listenerCount("resize")).toBeGreaterThan(0));
     Object.defineProperties(app.stdout, { rows: { value: 36, configurable: true }, columns: { value: 110, configurable: true } });
     app.stdout.emit("resize");
 
@@ -826,7 +812,7 @@ it("agrupa chamadas de tools por agente (accordion inline) e abre a modal do age
   const wait = (pred: (f: string) => boolean) => waitForFrame(app.lastFrame, pred);
 
   try {
-    await vi.waitFor(() => expect(app.stdout.listenerCount("resize")).toBeGreaterThan(0));
+    await waitFor(() => expect(app.stdout.listenerCount("resize")).toBeGreaterThan(0));
     Object.defineProperties(app.stdout, {
       rows: { value: 30, configurable: true },
       columns: { value: 110, configurable: true },
@@ -1024,7 +1010,7 @@ it("mostra artefatos a 80x24 e só usa os parâmetros de retomada na primeira ex
     } }} />);
   const wait = (text: string) => waitForFrame(app.lastFrame, (frame) => frame.includes(text));
   try {
-    await vi.waitFor(() => expect(app.stdout.listenerCount("resize")).toBeGreaterThan(0));
+    await waitFor(() => expect(app.stdout.listenerCount("resize")).toBeGreaterThan(0));
     Object.defineProperties(app.stdout, { rows: { value: 24 }, columns: { value: 80 } });
     app.stdout.emit("resize");
     const compose = await waitForFrame(app.lastFrame, (frame) => frame.includes("Iniciar em: review") && frame.split("\n").length === 23);
@@ -1080,7 +1066,7 @@ command = ["node", "check.mjs"]
       runOptions={{ workingDirectory, task: "teste", workflowId: "local", initialArtifacts: { seed: { content: "SEED_APPROVED" } }, autoApprove: true }} />);
     const wait = (text: string) => waitForFrame(app.lastFrame, f => f.includes(text) && f.split("\n").length === 23);
     try {
-      await vi.waitFor(() => expect(app.stdout.listenerCount("resize")).toBeGreaterThan(0));
+      await waitFor(() => expect(app.stdout.listenerCount("resize")).toBeGreaterThan(0));
       Object.defineProperties(app.stdout, { rows: { value: 24 }, columns: { value: 80 } });
       app.stdout.emit("resize");
       const frame = await wait("[script]");
@@ -1113,7 +1099,7 @@ it("quebra a lista de tools customizadas na modal de agente a 80x24", async () =
   });
   const app = render(<AgentModal stageRun={record} maxContentLines={16} onClose={() => {}} />);
   try {
-    await vi.waitFor(() => expect(app.stdout.listenerCount("resize")).toBeGreaterThan(0));
+    await waitFor(() => expect(app.stdout.listenerCount("resize")).toBeGreaterThan(0));
     Object.defineProperties(app.stdout, { rows: { value: 24 }, columns: { value: 80 } });
     app.stdout.emit("resize");
     const frame = await waitForFrame(app.lastFrame, f => f.includes("Tools customizadas") && f.includes("outra") && stringWidth(f.split("\n")[1]!) === 80);
@@ -1161,7 +1147,7 @@ it("mantém a ordem fixa dos workflows e move apenas o destaque com Tab e Shift+
     );
     expect(workflowLine(initial)).toContain("Workflow:  auto  architecture feature quick-fix sdd verify-and-test workflow-author");
 
-    await new Promise((r) => setTimeout(r, 25));
+    await waitForKeyboard(app);
 
     // Tab move o destaque para o segundo item sem reordenar a lista
     app.stdin.write("\t");
@@ -1247,7 +1233,7 @@ prompt_template = "Fim"
       app.stdin.write(`\x1b[<0;${column};${row + 1}M`);
     };
     try {
-      await vi.waitFor(() => expect(app.stdout.listenerCount("resize")).toBeGreaterThan(0));
+      await waitFor(() => expect(app.stdout.listenerCount("resize")).toBeGreaterThan(0));
       Object.defineProperties(app.stdout, { rows: { value: 24 }, columns: { value: 80 } });
       app.stdout.emit("resize");
       const gate = await wait("APROVAÇÃO · Validar › Testar");
@@ -1417,7 +1403,7 @@ it("exibe todas as etapas de workflows longos em múltiplas linhas e permite rol
     );
     checkViewport(compactTop, 80, 24);
 
-    await new Promise((r) => setTimeout(r, 25));
+    await waitForKeyboard(app);
     // Uma linha visível por página, sem saltar etapas intermediárias.
     for (const stage of longStages.slice(1)) {
       app.stdin.write("\x1b[6~");

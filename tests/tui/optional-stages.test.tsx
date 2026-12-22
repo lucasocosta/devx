@@ -12,25 +12,12 @@ import {
   type WorkflowRunState,
 } from "../../src/index.js";
 import { HarnessApp } from "../../src/tui/App.js";
+import { waitForFrame, waitForKeyboard } from "./wait.js";
 
 function checkViewport(frame: string, columns: number, rows: number) {
   const lines = frame.split("\n");
   expect(lines).toHaveLength(rows - 1);
   expect(lines.filter((line) => stringWidth(line) > columns)).toEqual([]);
-}
-
-async function waitForFrame(
-  getFrame: () => string | undefined,
-  predicate: (frame: string) => boolean,
-  timeoutMs = 3000,
-): Promise<string> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const frame = getFrame() ?? "";
-    if (predicate(frame)) return frame;
-    await new Promise((r) => setTimeout(r, 15));
-  }
-  throw new Error(`Timed out waiting for TUI frame. Last frame:\n${getFrame() ?? "(empty)"}`);
 }
 
 let tmpDir: string;
@@ -149,7 +136,7 @@ describe("TUI optional stages pre-gate", () => {
       checkViewport(compose, 80, 24);
 
       // Start task
-      await new Promise((r) => setTimeout(r, 20));
+      await waitForKeyboard(app);
       app.stdin.write("criar API");
       app.stdin.write("\r");
 

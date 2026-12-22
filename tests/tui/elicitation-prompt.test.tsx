@@ -4,6 +4,7 @@ import { render } from "ink-testing-library";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ElicitationPrompt } from "../../src/tui/components/ElicitationPrompt.js";
 import type { ElicitationSchema } from "../../src/index.js";
+import { waitFor } from "./wait.js";
 
 let unmount: (() => void) | undefined;
 afterEach(() => {
@@ -23,7 +24,7 @@ async function open(properties: ElicitationSchema["properties"], required: strin
     message: "Preencha", requestedSchema: { type: "object", properties, required },
   } as never} />);
   unmount = () => app.unmount();
-  await vi.waitFor(() => expect(app.stdin.listenerCount("readable")).toBe(1));
+  await waitFor(() => expect(app.stdin.listenerCount("readable")).toBe(1));
   const type = async (...keys: string[]) => {
     for (const key of keys) {
       app.stdin.write(key);
