@@ -69,7 +69,7 @@ Desde a **`v0.4.0`**, o `devx` separa claramente o **catálogo global da máquin
 | **Built-ins do `devx`** | `<pacote>/workflows/<id>/`, `agents/`, `skills/`, `tools/` | 6 workflows padrão (`quick-fix`, `feature`, `architecture`, `sdd`, `verify-and-test`, `workflow-author`) e agentes/skills base |
 | **Store global** | `~/.devx/store/<id>@<hash>/` + `~/.devx/workflows.lock.toml` | Workflows auto-contidos instalados via `devx workflow add` e suas dependências versionadas |
 | **Config global** | `~/.devx/config.toml` | Modelo/effort, permissões, MCP, orçamento, contexto e finalização da worktree |
-| **Histórico global** | `~/.devx/sessions/` | Histórico de sessões (`index.json` + `<runId>.json`) com passos, artefatos e métricas de gastos |
+| **Histórico global** | `~/.devx/sessions/` | Histórico de sessões (`index.jsonl` + `<runId>.jsonl`) com passos, artefatos e métricas de gastos |
 | **Config do projeto** | `<cwd>/.devx/config.toml` | MCP, orçamento e contexto do repositório. Modelo, esforço e `[permissions]` locais são ignorados |
 | **Artefatos do projeto** | `<cwd>/.devx/specs/<slug>/` | Artefatos gerados durante a execução (ex.: `spec.md`, `plan.md`, `tasks.md`) |
 
@@ -126,15 +126,15 @@ A TUI roda em tela cheia (*alternate screen buffer*) e restaura o terminal autom
 | `devx run "<tarefa>"` | Executa diretamente na TUI (ou em texto se sem TTY) |
 | `devx run "<tarefa>" --headless -y` | Execução não interativa para CI e automações |
 | `devx run "<tarefa>" --mock` | Executa sem chamar LLM (usa `MockAgentRuntime` e `MockScriptExecutor`) |
-| `devx run "<tarefa>" --record <arquivo.json>` | Grava eventos do Copilot SDK em cassette |
-| `devx run "<tarefa>" --replay <arquivo.json>` | Reproduz offline (scripts locais ficam bloqueados por segurança) |
+| `devx run "<tarefa>" --record <arquivo.jsonl>` | Grava eventos do Copilot SDK em cassette JSON Lines |
+| `devx run "<tarefa>" --replay <arquivo.jsonl>` | Reproduz offline (scripts locais ficam bloqueados por segurança) |
 | `devx workflow add <origem>` | Instala workflow auto-contido globalmente em `~/.devx/store/` (Git ou pasta local) |
 | `devx workflow list`, `devx workflow update [id]`, `devx workflow remove <id>` | Gerencia workflows instalados e dependências no lockfile global |
 | `devx list` | Lista workflows built-in e instalados, agentes/skills base e servidores MCP |
 | `devx validate` | Valida workflows, referências e definições de ferramentas e MCP usadas pelos agentes principais e etapas |
 | `devx doctor [-w <id>] [--check-network] [--mock] [--json]` | Diagnóstico preflight de ambiente, config, contexto do projeto, variáveis MCP, scripts e autenticação Copilot |
 | `devx models` | Lista modelos disponíveis e configuração ativa de modelo/effort |
-| `devx history [list \| show \| stats \| delete \| prune]` | Consulta histórico de sessões e métricas de gastos (`~/.devx/sessions/`, filtrado pelo projeto ou `--all`) |
+| `devx history [list \| show \| stats \| delete \| prune \| migrate]` | Consulta histórico de sessões e métricas de gastos (`~/.devx/sessions/`, filtrado pelo projeto ou `--all`) |
 | `devx resume <runId>` | Retoma a primeira etapa pendente ou reexecuta a etapa indicada por `--from-stage` |
 
 
@@ -148,7 +148,22 @@ O `doctor` percorre as dependências instaladas, valida agentes e subagentes e v
 
 ### Persistência e retomada de sessões
 
-O `SessionRecorder` começa em `workflow.started`. Erros de configuração anteriores a esse evento não geram sessões. Cada execução grava um arquivo JSON local com modo `0600` em sistemas POSIX. No Windows, o controle de acesso depende das permissões do diretório. A fila agrupa eventos enquanto há uma gravação em andamento. Uma trava de arquivo serializa alterações entre processos e cada arquivo é publicado por renomeação atômica. Os registros individuais permitem reconstruir o índice, inclusive após interrupção entre duas gravações. O motor aguarda a gravação final antes de notificar os assinantes de `workflow.completed`. Uma falha de gravação gera um aviso sem interromper o workflow. A API aceita `sessionStore: null` no harness ou `recordHistory: false` em uma execução.
+O `SessionRecorder` começa em `workflow.started`. Erros de configuração anteriores a esse evento não geram sessões. Cada execução grava um arquivo JSON Lines local com modo `0600` em sistemas POSIX. No Windows, o controle de acesso depende das permissões do diretório. A fila agrupa eventos enquanto há uma gravação em andamento. Uma trava de arquivo serializa alterações entre processos e cada arquivo é publicado por renomeação atômica. Os registros individuais permitem reconstruir o índice, inclusive após interrupção entre duas gravações. O motor aguarda a gravação final antes de notificar os assinantes de `workflow.completed`. Uma falha de gravação gera um aviso sem interromper o workflow. A API aceita `sessionStore: null` no harness ou `recordHistory: false` em uma execução.
+
+#### Formato JSON Lines
+
+Sessões, índice e cassettes usam o mesmo envelope, definido em `src/core/jsonl.ts`:
+
+```jsonl
+{"type":"session","format":1,"data":{"version":1,"runId":"run-1a2b","stages":[],"artifacts":{}}}
+{"type":"stages","data":{"id":"plan","title":"Planejar","status":"completed"}}
+{"type":"artifacts","key":"plan","data":"# Plano"}
+{"type":"end","lines":3}
+```
+
+A primeira linha traz os metadados e indica quais listas e mapas existem. Cada item ocupa uma linha, na ordem original: etapas, passos, eventos, artefatos e decisões nas sessões, resumos no índice e etapas gravadas nos cassettes. A última linha registra quantas a antecedem, e a leitura recusa arquivos truncados. O arquivo é regravado por inteiro a cada checkpoint, pois o estado das etapas muda durante a execução. Assim, `grep '"type":"decisions"'` ou `jq -c 'select(.type == "stageRuns") | .data'` funcionam sem carregar o documento todo.
+
+Registros JSON da v1.1.0 ou anterior são convertidos sob a trava do histórico, em lotes de 50, ou de uma vez com `devx history migrate`. A cópia é sincronizada com o disco, relida e comparada com o original antes da remoção dele. Se os dois formatos coexistirem, vale o arquivo mais recente.
 
 As métricas somam o uso registrado por sessão e por modelo. O par `sourceSessionId` e `usageId` identifica chamadas repetidas. A taxa de sucesso considera apenas sessões concluídas, abortadas ou com falha. Gravações reais com `--record` entram nos totais. Simulações com `--mock` e reproduções com `--replay` exigem `history stats --include-simulated`.
 
@@ -173,6 +188,6 @@ Com `--worktree`, `GitWorktreeSandbox` cria uma branch e uma worktree em `~/.dev
 
 ## 9. Persistência e estabilidade
 
-`SessionStore` mantém índice, etapas, métricas, decisões, entradas e ponto de retomada em `~/.devx/sessions/`. Antes de persistir, o devx mascara formatos claros de tokens GitHub, chaves de API, Bearer tokens, chaves privadas e senhas em URLs com `[REDACTED]`; a mesma proteção vale para cassettes. Essa redação é básica e conservadora: não altera hashes Git nem IDs comuns e não promete detectar todo segredo arbitrário. A sanitização não reescreve registros individuais antigos nem remove dados do repositório Git. A retomada e o replay usam os valores mascarados do JSON. Quando várias opções de um formulário contêm credenciais, o cassette pode usar máscaras numeradas para distingui-las.
+`SessionStore` mantém índice, etapas, métricas, decisões, entradas e ponto de retomada em `~/.devx/sessions/`. Antes de persistir, o devx mascara formatos claros de tokens GitHub, chaves de API, Bearer tokens, chaves privadas e senhas em URLs com `[REDACTED]`; a mesma proteção vale para cassettes. Essa redação é básica e conservadora: não altera hashes Git nem IDs comuns e não promete detectar todo segredo arbitrário. A sanitização não reescreve registros antigos nem remove dados do repositório Git, e a conversão para JSON Lines preserva todos os valores. A retomada e o replay usam os valores mascarados. Quando várias opções de um formulário contêm credenciais, o cassette pode usar máscaras numeradas para distingui-las.
 
 O [contrato da v1.0.0](../CHANGELOG.md) estabiliza a CLI e os formatos documentados. `--sandbox`, `--track-changes` e `rewind` são experimentais por dependerem do Copilot SDK/CLI. O histórico de conversas externo e a disponibilidade dos modelos continuam sujeitos ao serviço.

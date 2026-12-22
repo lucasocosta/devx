@@ -314,7 +314,7 @@ prompt_template = "Passo 2: {{task}}"
     expect(st2.status).toBe("failed");
     expect(rt2.calls).toHaveLength(1);
     expect(st2.stageResults).toHaveLength(1);
-    const cassettePath = path.join(workDir, "budget.json");
+    const cassettePath = path.join(workDir, "budget.jsonl");
     for (const mode of ["record", "replay"] as const) {
       const runtime = new RecordReplayRuntime({ mode, cassettePath, innerRuntime: mode === "record" ? rt1 : undefined });
       const { engine } = createHarness({ homeDir, workingDirectory: workDir, workflowStore: store, sessionStore: null, runtime });

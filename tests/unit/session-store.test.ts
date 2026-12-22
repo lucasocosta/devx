@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   MockAgentRuntime,
+  SESSION_JSONL,
   SessionStore,
   buildResumePlan,
   computeResumePoint,
@@ -11,9 +12,14 @@ import {
   isSimulatedRuntime,
   createEmptyUsageMetrics,
   createHarness,
+  decodeJsonl,
+  encodeJsonl,
   mergeUsageMetrics,
   type SessionRecord,
 } from "../../src/index.js";
+
+const INDEX_LAYOUT = { kind: "index", fields: ["sessions"] };
+const readIndex = (raw: string) => (decodeJsonl(raw, INDEX_LAYOUT) as { sessions: unknown[] }).sessions;
 
 let tmpHome: string;
 let projectA: string;
@@ -259,8 +265,8 @@ describe("SessionStore, metrics aggregation, and resume plans", () => {
     expect(withSim.totalSessions).toBe(3);
     expect(withSim.excludedSimulatedCount).toBe(0);
 
-    // Corrupt index.json and verify self-healing rebuild
-    await writeFile(path.join(store.sessionsDir, "index.json"), "{ invalid json", "utf8");
+    // Corrupt index.jsonl and verify self-healing rebuild
+    await writeFile(path.join(store.sessionsDir, "index.jsonl"), "{ invalid json", "utf8");
     const recovered = await store.list({ all: true });
     expect(recovered).toHaveLength(4);
 
@@ -404,23 +410,23 @@ describe("SessionStore, metrics aggregation, and resume plans", () => {
 
 it("serializa instâncias, repara o índice e rejeita IDs inseguros, vazios ou ambíguos", async () => {
   const store = new SessionStore({ homeDir: tmpHome });
-  const index = path.join(store.sessionsDir, "index.json");
+  const index = path.join(store.sessionsDir, "index.jsonl");
   await Promise.all(["run-abc1", "run-abc2", "run-abc3"].map((runId) =>
     new SessionStore({ homeDir: tmpHome }).save(makeSyntheticSession({ runId })),
   ));
-  expect(JSON.parse(await readFile(index, "utf8")).sessions).toHaveLength(3);
+  expect(readIndex(await readFile(index, "utf8"))).toHaveLength(3);
   for (const runId of ["index", "INDEX", "../fora", "a/b"]) {
     await expect(store.save(makeSyntheticSession({ runId }))).rejects.toThrow();
   }
   await expect(store.delete("abc")).rejects.toThrow(/ambíguo/);
   await expect(store.get("abc")).rejects.toThrow(/ambíguo/);
   expect(await store.get("inexistente")).toBeUndefined();
-  await writeFile(index, JSON.stringify({ version: 1, sessions: [null] }));
+  await writeFile(index, encodeJsonl({ version: 1, sessions: [null] }, INDEX_LAYOUT));
   if (process.platform !== "win32") {
-    await symlink(path.join(store.sessionsDir, "run-abc1.json"), path.join(store.sessionsDir, "run-link.json"));
+    await symlink(path.join(store.sessionsDir, "run-abc1.jsonl"), path.join(store.sessionsDir, "run-link.jsonl"));
   }
   expect(await store.list()).toHaveLength(3);
-  expect(JSON.parse(await readFile(index, "utf8")).sessions).toHaveLength(3);
+  expect(readIndex(await readFile(index, "utf8"))).toHaveLength(3);
   if (process.platform !== "win32") expect(await store.get("run-link")).toBeUndefined();
   await store.prune({ keep: 1 });
   await expect(store.delete(" ")).rejects.toThrow(/ID/);
@@ -526,7 +532,7 @@ it("recupera a atualização interrompida e neutraliza controles do terminal na 
   record.task = "Teste\x1b[2J";
   record.error = "\x1b]52;c;dados\x07";
   await writeFile(path.join(store.sessionsDir, ".index-dirty"), record.runId);
-  await writeFile(path.join(store.sessionsDir, record.runId + ".json"), JSON.stringify(record));
+  await writeFile(path.join(store.sessionsDir, record.runId + ".jsonl"), encodeJsonl(record, SESSION_JSONL));
   expect((await store.list())[0]?.status).toBe("completed");
   expect(formatSessionDetailCli(record)).not.toMatch(/[\x1b\x07]/);
   expect((await store.get(record.runId))?.task).toBe(record.task);
@@ -573,8 +579,8 @@ it("redige respostas humanas, formulários, erros e orientações no registro e 
     timeline: [{ kind: "event", id: "evento-1", entryKind: "error", label: "Erro", detail: secret }],
   });
   await store.save(original);
-  const raw = await readFile(path.join(store.sessionsDir, `${original.runId}.json`), "utf8");
-  const index = await readFile(path.join(store.sessionsDir, "index.json"), "utf8");
+  const raw = await readFile(path.join(store.sessionsDir, `${original.runId}.jsonl`), "utf8");
+  const index = await readFile(path.join(store.sessionsDir, "index.jsonl"), "utf8");
   expect(raw + index).not.toContain(secret);
   const saved = await store.get(original.runId);
   expect(saved?.userInputs?.[0]?.answer).toBe("[REDACTED]");
@@ -584,8 +590,8 @@ it("redige respostas humanas, formulários, erros e orientações no registro e 
   expect(saved?.error).toBe("[REDACTED]");
   expect(original.error).toBe(secret);
   // Simula um registro anterior à redação e a reconstrução do índice.
-  await writeFile(path.join(store.sessionsDir, `${original.runId}.json`), JSON.stringify(original));
-  await rm(path.join(store.sessionsDir, "index.json"));
+  await writeFile(path.join(store.sessionsDir, `${original.runId}.jsonl`), encodeJsonl(original, SESSION_JSONL));
+  await rm(path.join(store.sessionsDir, "index.jsonl"));
   expect((await store.list())[0]?.task).toBe("Configure [REDACTED]");
-  expect(await readFile(path.join(store.sessionsDir, "index.json"), "utf8")).not.toContain(secret);
+  expect(await readFile(path.join(store.sessionsDir, "index.jsonl"), "utf8")).not.toContain(secret);
 });

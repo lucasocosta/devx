@@ -4,6 +4,7 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { toAttachmentMetadata } from "../core/attachments.js";
 import { getArrayEnumOptions, getFieldEnumOptions, formatElicitationAnswerSummary, normalizeElicitationSchema, validateElicitationResponse } from "../core/elicitation.js";
+import { decodeJsonl, encodeJsonl, isJsonl, sameJsonDocument } from "../core/jsonl.js";
 import { SecretFilter } from "../core/permissions.js";
 // Mantém a identidade relativa das origens de uso sem persistir handles do SDK.
 function sanitizeInteraction(item, previousId) {
@@ -94,10 +95,58 @@ function redactInteraction(item) {
     }
     return safe;
 }
+/** Uma linha por etapa gravada, com seus eventos e a resposta. */
+const CASSETTE_JSONL = { kind: "cassette", fields: ["interactions"] };
+export function serializeCassette(cassette) {
+    return encodeJsonl(cassette, CASSETTE_JSONL);
+}
+/** Aceita JSON Lines e o documento JSON único gravado até a v1.1.0. */
+export function parseCassette(raw) {
+    return (isJsonl(raw, CASSETTE_JSONL) ? decodeJsonl(raw, CASSETTE_JSONL) : JSON.parse(raw));
+}
+function assertCassetteVersion(cassette, file) {
+    if (cassette?.version !== 1 && cassette?.version !== 2 && cassette?.version !== 3) {
+        throw new Error(`Versão de cassette não suportada (${String(cassette?.version)}) em ${file}.`);
+    }
+}
+/**
+ * Converte um cassette JSON em um novo arquivo `.jsonl` ao lado do original, que é preservado.
+ * O conteúdo não muda. A cópia é relida e comparada com o original antes de retornar.
+ */
+export async function migrateCassette(file, options = {}) {
+    const source = path.resolve(file);
+    const raw = await readFile(source, "utf8");
+    if (isJsonl(raw, CASSETTE_JSONL))
+        throw new Error(`${source} já está em JSON Lines.`);
+    let cassette;
+    try {
+        cassette = JSON.parse(raw);
+    }
+    catch {
+        throw new Error(`${source} não contém um JSON válido.`);
+    }
+    assertCassetteVersion(cassette, source);
+    if (!Array.isArray(cassette.interactions))
+        throw new Error(`Cassette sem interações em ${source}.`);
+    const content = serializeCassette(cassette);
+    if (!sameJsonDocument(parseCassette(content), cassette))
+        throw new Error(`Conversão divergente em ${source}.`);
+    const target = `${source.replace(/\.json$/i, "")}.jsonl`;
+    if (options.dryRun)
+        return { source, target };
+    await writeFile(target, content, { flag: "wx", mode: 0o600, flush: true }).catch((error) => {
+        throw error.code === "EEXIST" ? new Error(`${target} já existe e não foi alterado.`) : error;
+    });
+    if (!sameJsonDocument(parseCassette(await readFile(target, "utf8")), cassette)) {
+        await rm(target, { force: true });
+        throw new Error(`A cópia gravada diverge de ${source}.`);
+    }
+    return { source, target };
+}
 /**
  * Record & Replay cassette runtime:
  * - In "record" mode, delegates to a real runtime (e.g., CopilotSdkRuntime) and saves
- *   all streaming events + responses into a JSON cassette file.
+ *   all streaming events + responses into a JSON Lines cassette file.
  * - In "replay" mode, replays recorded stages offline in milliseconds with zero network/LLM cost.
  */
 export class RecordReplayRuntime {
@@ -133,10 +182,8 @@ export class RecordReplayRuntime {
             return;
         }
         const raw = await readFile(this.cassettePath, "utf8");
-        const cassette = JSON.parse(raw);
-        if (cassette.version !== 1 && cassette.version !== 2 && cassette.version !== 3) {
-            throw new Error(`Versão de cassette não suportada (${String(cassette.version)}) em ${this.cassettePath}.`);
-        }
+        const cassette = parseCassette(raw);
+        assertCassetteVersion(cassette, this.cassettePath);
         this.replayVersion = cassette.version;
         this.replayMap.clear();
         for (const item of cassette.interactions) {
@@ -355,7 +402,7 @@ export class RecordReplayRuntime {
             };
             const temporary = `${this.cassettePath}.${randomUUID()}.tmp`;
             try {
-                await writeFile(temporary, JSON.stringify(cassette, null, 2), { flag: "wx", mode: 0o600 });
+                await writeFile(temporary, serializeCassette(cassette), { flag: "wx", mode: 0o600 });
                 await rename(temporary, this.cassettePath);
             }
             finally {

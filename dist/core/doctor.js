@@ -719,13 +719,18 @@ export async function runDoctor(deps) {
     // 9. Session History store
     if (deps.sessionStore) {
         try {
-            const sessions = await deps.sessionStore.inspectIndex(cwd);
+            const legacy = await deps.sessionStore.migrateLegacy({ dryRun: true });
+            if (legacy.failed.length)
+                throw new Error("Registros legados inválidos.");
+            const sessions = legacy.migrated.length ? 0 : await deps.sessionStore.inspectIndex(cwd);
             checks.push({
                 category: "sessions",
                 id: "sessions.store",
                 label: "Histórico de sessões",
                 status: "ok",
-                message: `${sessions} sessão(ões) registrada(s) para este projeto em ${deps.sessionStore.sessionsDir}`,
+                message: legacy.migrated.length
+                    ? `${legacy.migrated.length} sessão(ões) em JSON serão convertidas para JSON Lines no próximo uso do histórico ou com \`devx history migrate\` em ${deps.sessionStore.sessionsDir}`
+                    : `${sessions} sessão(ões) registrada(s) para este projeto em ${deps.sessionStore.sessionsDir}`,
             });
         }
         catch {

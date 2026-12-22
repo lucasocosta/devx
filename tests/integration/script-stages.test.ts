@@ -407,7 +407,7 @@ mode = "capture"
 it("keeps scripts mocked when recording and blocked during replay", async () => {
   const { cleanup, ...options } = await scriptFixture("max_attempts = 1");
   try {
-    const cassette = path.join(options.workingDirectory, "cassette.json");
+    const cassette = path.join(options.workingDirectory, "cassette.jsonl");
     const recRuntime = new RecordReplayRuntime({
       mode: "record",
       cassettePath: cassette,

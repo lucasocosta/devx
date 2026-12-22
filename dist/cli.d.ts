@@ -42,6 +42,7 @@ export interface ParsedCliArgs {
     checkNetwork?: boolean;
     recordPath?: string;
     replayPath?: string;
+    dryRun?: boolean;
 }
 export declare function parseCliArgs(argv: string[], defaultCwd?: string): ParsedCliArgs;
 export declare function createApprovalPrompt(): {

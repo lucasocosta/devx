@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { stdin as inputStream, stdout as outputStream } from "node:process";
-import { budgetUsage, createHarness, formatBudgetLimit, formatUsageDetails, getArrayEnumOptions, getFieldEnumOptions, resolveRunAttachments, validateElicitationResponse, AgentIdSchema, ArtifactKeySchema, ModelIdSchema, PermissionPolicyModeSchema, ReasoningEffortSchema, SandboxModeSchema, loadDevxConfig, resolveInfiniteSessionsConfig, resolveSandboxConfig, saveUserDevxConfig, permissionCategoryLabel, permissionDecisionLabel, WorkflowStore, SessionStore, buildResumePlan, formatSessionListCli, formatSessionDetailCli, formatSessionStatsCli, runDoctor, formatDoctorReportCli, WorkflowIdSchema, FALLBACK_COPILOT_MODELS, RecordReplayRuntime, CopilotSdkRuntime, MockAgentRuntime, GitWorktreeSandbox, sanitizeTerminalDiffText, SessionIdSchema, createExistingWorktreeContext, WorktreeFinalizeSchema, } from "./index.js";
+import { budgetUsage, createHarness, formatBudgetLimit, formatUsageDetails, getArrayEnumOptions, getFieldEnumOptions, resolveRunAttachments, validateElicitationResponse, AgentIdSchema, ArtifactKeySchema, ModelIdSchema, PermissionPolicyModeSchema, ReasoningEffortSchema, SandboxModeSchema, loadDevxConfig, resolveInfiniteSessionsConfig, resolveSandboxConfig, saveUserDevxConfig, permissionCategoryLabel, permissionDecisionLabel, WorkflowStore, SessionStore, buildResumePlan, formatSessionListCli, formatSessionDetailCli, formatSessionStatsCli, runDoctor, formatDoctorReportCli, WorkflowIdSchema, FALLBACK_COPILOT_MODELS, RecordReplayRuntime, CopilotSdkRuntime, MockAgentRuntime, migrateCassette, GitWorktreeSandbox, sanitizeTerminalDiffText, SessionIdSchema, createExistingWorktreeContext, WorktreeFinalizeSchema, } from "./index.js";
 import { statusLabels, complexityLabels, triggerLabel } from "./core/labels.js";
 import { runHarnessTui } from "./tui/run-tui.js";
 const VALID_STATUS_FILTERS = new Set([
@@ -235,6 +235,9 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
         else if (token === "--check-network") {
             result.checkNetwork = true;
         }
+        else if (token === "--dry-run") {
+            result.dryRun = true;
+        }
         else if (token === "--record") {
             result.recordPath = valueFor();
         }
@@ -286,6 +289,8 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
         }
         else {
             allowed.delete("--cwd");
+            if (action === "migrate")
+                allowed.add("--dry-run");
         }
     }
     else if (command === "workflow") {
@@ -411,6 +416,7 @@ Uso:
   devx history stats [opções]          Exibe métricas consolidadas de gastos, modelos e sucesso
   devx history delete <runId>          Remove uma sessão específica do histórico
   devx history prune [opções]          Sem --keep ou --older-than, apaga todo o escopo
+  devx history migrate [cassette.json...] [--dry-run] [--json]  Converte sessões (ou cassettes) de JSON para JSON Lines
   devx resume <runId> [opções]         Retoma a etapa pendente ou reexecuta com --from-stage
   devx worktree list [--all] [--json]  Lista worktrees isoladas gerenciadas pelo devx
   devx worktree diff <runId> [--json]  Exibe o diff acumulado da worktree de uma sessão
@@ -455,8 +461,9 @@ Opções:
       --include-simulated              Inclui execuções simuladas nas métricas de gastos
       --keep <n> / --older-than <dias> Critérios de limpeza em \`devx history prune\`
       --json                           Saída estruturada em JSON (histórico e doctor)
-      --record <cassette.json>         Grava eventos do Copilot SDK para replay offline
-      --replay <cassette.json>         Reproduz uma gravação local
+      --dry-run                        Em \`devx history migrate\`, verifica a conversão sem gravar
+      --record <cassette.jsonl>        Grava eventos do Copilot SDK em JSON Lines para replay offline
+      --replay <cassette.jsonl>        Reproduz uma gravação local (também aceita o formato .json antigo)
   -h, --help                           Exibe esta ajuda
 
 Na TUI, Ctrl+P abre o seletor de modelo e esforço. Enter salva o padrão global.
@@ -1144,7 +1151,40 @@ export async function runCli(argv) {
             }
             return 0;
         }
-        console.error("Uso: devx history <list | show <runId> | stats | delete <runId> | prune | resume <runId>>");
+        if (action === "migrate") {
+            const files = sub.slice(1);
+            const report = files.length ? undefined : await sessionStore.migrateLegacy({ dryRun: parsed.dryRun });
+            const migrated = report?.migrated ?? [];
+            const failed = report?.failed ?? [];
+            for (const file of files) {
+                try {
+                    migrated.push((await migrateCassette(path.resolve(parsed.cwd, file), { dryRun: parsed.dryRun })).target);
+                }
+                catch (error) {
+                    failed.push({ file, reason: error instanceof Error ? error.message : String(error) });
+                }
+            }
+            if (parsed.json) {
+                console.log(JSON.stringify({ dryRun: Boolean(parsed.dryRun), migrated, failed }, null, 2));
+            }
+            else {
+                const noun = files.length ? "cassette(s)" : "sessão(ões)";
+                if (!files.length && !migrated.length && !failed.length)
+                    console.log("Nenhuma sessão em JSON para converter.");
+                else
+                    console.log(parsed.dryRun
+                        ? `Conversão verificada: ${migrated.length} ${noun}. Nenhum arquivo foi alterado.`
+                        : `✓ Conversão concluída: ${migrated.length} ${noun}. O conteúdo gravado foi conferido com o original.`);
+                if (files.length)
+                    for (const target of migrated)
+                        console.log(`  ${sanitizeTerminalDiffText(target)}`);
+                for (const item of failed) {
+                    console.error(`✗ ${sanitizeTerminalDiffText(item.file)}: ${sanitizeTerminalDiffText(item.reason)} Arquivo mantido.`);
+                }
+            }
+            return failed.length ? 1 : 0;
+        }
+        console.error("Uso: devx history <list | show <runId> | stats | delete <runId> | prune | migrate | resume <runId>>");
         return 1;
     }
     if (parsed.command === "worktree") {
@@ -1411,6 +1451,9 @@ export async function runCli(argv) {
         });
     }
     else if (parsed.recordPath) {
+        if (/\.json$/i.test(parsed.recordPath)) {
+            console.error("Aviso: --record grava JSON Lines. Prefira a extensão .jsonl.");
+        }
         runtime = new RecordReplayRuntime({
             mode: "record",
             cassettePath: parsed.recordPath,

@@ -31,6 +31,7 @@ export * from "./core/mcp-registry.js";
 export * from "./core/agent-registry.js";
 export * from "./core/workflow-registry.js";
 export * from "./core/workflow-store.js";
+export * from "./core/jsonl.js";
 export * from "./core/session-store.js";
 export * from "./core/session-format.js";
 export * from "./core/workflow-engine.js";

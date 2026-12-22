@@ -3,6 +3,18 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [Não lançado]
+
+### Alterado
+
+- Sessões, índice do histórico e cassettes de `--record` usam JSON Lines (`.jsonl`), com um registro por linha e um marcador final que permite recusar arquivos truncados.
+- Sessões em JSON são convertidas em lotes no próximo uso do histórico. Cada original só é removido depois que a cópia é relida e comparada com ele. Registros inválidos são mantidos. Versões anteriores do devx não leem sessões convertidas.
+- `--replay` continua aceitando cassettes em JSON. A saída de `--json` não mudou.
+
+### Adicionado
+
+- `devx history migrate [cassette.json...] [--dry-run] [--json]` converte sessões ou cassettes. O `devx doctor` informa conversões pendentes.
+
 ## [1.1.0] - 2026-12-21
 
 - `session_group` permite retomar uma conversa entre etapas sequenciais do mesmo agente. O comportamento de `reuse_session` continua restrito à mesma etapa.

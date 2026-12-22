@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { type JsonlLayout } from "./jsonl.js";
 import type { ArtifactRecord, ContextWindowUsage, ForEachStageCheckpoint, GateAction, GateKind, GateMode, OptionalStageDefault, HarnessEvent, InterventionDelivery, ProducedArtifactRef, ProjectContextSourceRef, ReusableSessionEntry, RunAttachmentMetadata, RunBudget, SessionReuseMode, SessionWorktreeState, StageExecutionKind, StageExecutionResult, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, PermissionDecisionRecord, UserInputRecord, WorkflowRunState, WorktreeStatus } from "./types.js";
 export declare const SESSION_RECORD_VERSION = 1;
 export declare const SessionIdSchema: z.ZodString;
@@ -212,6 +213,19 @@ export interface SessionSummary {
     worktree?: SessionSummaryWorktree;
     error?: string;
 }
+/** Uma linha por etapa, passo, evento, artefato e decisão. O cabeçalho guarda os demais campos. */
+export declare const SESSION_JSONL: JsonlLayout;
+/** Resultado da conversão do histórico JSON (até a v1.1.0) para JSON Lines. */
+export interface SessionMigrationReport {
+    dryRun: boolean;
+    /** Sessões convertidas ou, com `dryRun`, prontas para converter. */
+    migrated: string[];
+    /** Arquivos mantidos como estavam. */
+    failed: Array<{
+        file: string;
+        reason: string;
+    }>;
+}
 export interface ListSessionsOptions {
     workingDirectory?: string;
     all?: boolean;
@@ -350,11 +364,32 @@ export declare class SessionStore {
     constructor(options?: SessionStoreOptions);
     private enqueue;
     private sessionFilePath;
-    private atomicWriteJson;
-    private readJsonFile;
+    private atomicWrite;
+    private writeIndex;
+    private readHistoryFile;
+    /**
+     * Arquivo que vale para a sessão. Os dois formatos só coexistem após uma interrupção entre
+     * a gravação e a remoção do legado, ou se uma versão antiga do devx gravou depois da conversão.
+     */
+    private locateSession;
+    /** Conteúdo validado. `undefined` indica registro ausente ou fora do contrato. */
+    private readRecord;
+    /** IDs presentes no disco, em qualquer formato. */
+    private sessionIdsOnDisk;
     private cachedIndex;
+    /**
+     * Converte `<runId>.json` em `<runId>.jsonl`. O original só é removido depois que a cópia
+     * gravada é relida e comparada com ele. Registros inválidos ou ilegíveis ficam intactos.
+     * Nenhum valor muda: a redação tem falsos positivos e o original não estaria mais disponível.
+     */
+    migrateLegacy(options?: {
+        dryRun?: boolean;
+    }): Promise<SessionMigrationReport>;
+    private migrateLegacyUnsafe;
+    private removeSessionFiles;
     /** Read-only preflight. Unlike list(), never silently repair a damaged index. */
     inspectIndex(workingDirectory: string): Promise<number>;
+    /** Exige a trava de gravação: também converte registros legados. */
     private readIndexUnsafe;
     private rebuildIndexFromDiskUnsafe;
     createRecorder(meta: {

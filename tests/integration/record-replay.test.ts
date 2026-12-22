@@ -5,6 +5,8 @@ import { describe, expect, it } from "vitest";
 import {
   MockAgentRuntime,
   RecordReplayRuntime,
+  parseCassette,
+  serializeCassette,
   createHarness,
   type HarnessEvent,
 } from "../../src/index.js";
@@ -14,7 +16,7 @@ const REPO_ROOT = process.cwd();
 describe("Record & Replay cassette testing harness", () => {
   it("records a workflow execution to disk and replays it offline identically in milliseconds", async () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), "devx-cassette-"));
-    const cassettePath = path.join(tmpDir, "quick-fix.cassette.json");
+    const cassettePath = path.join(tmpDir, "quick-fix.cassette.jsonl");
 
     try {
       // 1. Record pass (in real use, innerRuntime is CopilotSdkRuntime)
@@ -56,10 +58,10 @@ describe("Record & Replay cassette testing harness", () => {
       expect(recordedState.status).toBe("completed");
 
       // A duplicate in a historical cassette must not reach subscribers twice.
-      const cassette = JSON.parse(await readFile(cassettePath, "utf8"));
+      const cassette = parseCassette(await readFile(cassettePath, "utf8"));
       const events: HarnessEvent[] = cassette.interactions[0].events;
       events.push(events.find((event) => event.type === "usage.recorded")!);
-      await writeFile(cassettePath, JSON.stringify(cassette));
+      await writeFile(cassettePath, serializeCassette(cassette));
 
       // 2. Replay pass (100% offline, zero LLM calls, deterministic events)
       const replayer = new RecordReplayRuntime({
@@ -104,7 +106,7 @@ describe("Record & Replay cassette testing harness", () => {
 it("uma consulta de modelos não sobrescreve uma gravação preexistente", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "devx-cassette-"));
   try {
-    const cassettePath = path.join(dir, "original.json");
+    const cassettePath = path.join(dir, "original.jsonl");
     await writeFile(cassettePath, "original");
     const runtime = new RecordReplayRuntime({ mode: "record", cassettePath, innerRuntime: new MockAgentRuntime() });
     await runtime.listModels();

@@ -355,7 +355,7 @@ prompt_template = "Deploy {{task}}"
     const root = await makeTempDir("devx-shell-auth-rec-");
     const homeDir = path.join(root, "home");
     const projectDir = path.join(root, "proj");
-    const cassettePath = path.join(root, "cassette.json");
+    const cassettePath = path.join(root, "cassette.jsonl");
     await mkdir(path.join(projectDir, ".devx", "workflows"), { recursive: true });
 
     await writeFile(

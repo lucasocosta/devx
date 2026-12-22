@@ -298,7 +298,7 @@ it("relata índices corrompidos e erros do runtime sem sobrescrever dados nem ex
   const harness = createHarness({ workingDirectory: projectDir, homeDir: tmpHome, mock: true });
   const sessions = harness.sessionStore!.sessionsDir;
   await mkdir(sessions, { recursive: true });
-  const index = path.join(sessions, "index.json");
+  const index = path.join(sessions, "index.jsonl");
   await writeFile(index, "SEGREDO_INDEX");
   await writeFile(harness.workflowStore.lockFilePath, "SEGREDO_STORE");
   vi.spyOn(harness.runtime, "listModels").mockRejectedValue(new Error("SEGREDO_RUNTIME"));

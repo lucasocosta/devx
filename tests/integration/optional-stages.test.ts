@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseCliArgs } from "../../src/cli.js";
 import {
   MockAgentRuntime,
+  SESSION_JSONL,
+  encodeJsonl,
   MockScriptExecutor,
   WorkflowStore,
   buildResumePlan,
@@ -200,8 +202,8 @@ required = true
     const cliDetail = formatSessionDetailCli(saved!);
     expect(cliDetail).toContain("security [opcional]: pular");
     expect(cliDetail).toContain("docs [opcional]: executar");
-    const record = path.join(tmpHome, ".devx", "sessions", state.runId + ".json");
-    await writeFile(record, JSON.stringify({ ...saved, decisions: [{ ...saved!.decisions[0], kind: "invalid" }] }));
+    const record = path.join(tmpHome, ".devx", "sessions", state.runId + ".jsonl");
+    await writeFile(record, encodeJsonl({ ...saved, decisions: [{ ...saved!.decisions[0], kind: "invalid" }] }, SESSION_JSONL));
     expect(await store.get(state.runId)).toBeUndefined();
   });
 
