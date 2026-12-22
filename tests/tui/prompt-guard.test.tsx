@@ -242,6 +242,20 @@ describe("Ctrl+C com pedido aberto", () => {
     expect(decided).toHaveBeenCalledWith({ action: "abort" });
   });
 
+  it.each([false, true])("encerra a TUI durante um formulário, como nas outras telas (rascunho aberto: %s)", async (draft) => {
+    const { app, type, handlers } = await start();
+    if (draft) await type("nota");
+    const decided = vi.fn();
+    void handlers.elicitationHandler({ ...scope, id: "f1", requestId: "f1", message: "Preencha",
+      requestedSchema: { type: "object", properties: { nome: { type: "string" } } } } as never).then(decided);
+    await vi.waitFor(() => expect(app.lastFrame()).toContain("FORMULÁRIO DO AGENTE"));
+    await type("\x03");
+    // Sem ouvinte de teclado, o Ink foi desmontado e o processo pode terminar.
+    await vi.waitFor(() => expect(app.stdin.listenerCount("readable")).toBe(0));
+    expect(handlers.signal!.aborted).toBe(true);
+    expect(decided).toHaveBeenCalledWith({ action: "cancel" });
+  });
+
   it("aborta a permissão mesmo com rascunho", async () => {
     const { type, open } = await start();
     await type("nota");

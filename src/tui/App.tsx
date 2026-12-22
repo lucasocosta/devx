@@ -1429,7 +1429,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     (input: string, key: Key) => {
       const interrupt = key.ctrl && input === "c";
       if (pendingElicitationRef.current && interrupt) {
-        runController.current?.abort();
+        exit();
         return;
       }
       if (!activePromptRef.current) {

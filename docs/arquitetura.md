@@ -109,7 +109,7 @@ A TUI roda em tela cheia (*alternate screen buffer*) e restaura o terminal autom
 | `Ctrl+D` | Mostra ou oculta permissões individuais, uso, tokens e recursos carregados |
 | `Ctrl+T` | Pausa/reativa captura de cliques do mouse SGR (útil para selecionar texto nativamente no terminal) |
 | `Ctrl+N` | Após a execução interativa, volta para a tela inicial |
-| `Esc` / `Ctrl+C` | `Esc` fecha o painel aberto ou limpa a mensagem durante a execução. `Ctrl+C` encerra a TUI |
+| `Esc` / `Ctrl+C` | `Esc` fecha o painel aberto ou limpa a mensagem durante a execução. `Ctrl+C` encerra a TUI, inclusive em um formulário; em um pedido de permissão aborta a execução e em uma senha cancela só a autenticação |
 
 Quando um pedido (gate, permissão, pergunta, formulário, senha ou finalização da worktree) abre enquanto há uma mensagem em edição, o teclado continua na mensagem. Ela aparece no topo com o aviso `Enter envia · Esc descarta`, e os atalhos do pedido só valem depois de uma dessas teclas. Se o campo estiver vazio, mas houve digitação no último segundo, a TUI ignora as teclas até uma pausa de 0,4 s. Nos atalhos de uma tecla, texto colado não conta como resposta. `Ctrl+C` funciona em todos esses casos.
 
