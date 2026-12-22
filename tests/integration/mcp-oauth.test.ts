@@ -129,11 +129,7 @@ it("lista sem divulgar segredos e remove somente a credencial MCP selecionada", 
   });
   const log = vi.spyOn(console, "log").mockImplementation(() => {});
   const remove = vi.fn(async () => true);
-  vi.doMock("@napi-rs/keyring", () => ({
-    AsyncEntry: class {
-      deleteCredential = remove;
-    },
-  }));
+  vi.doMock("../../src/runtime/vault.js", () => ({ openVault: () => ({ deleteCredential: remove }) }));
   try {
     await mcpCommand(registry, ["list"]);
     expect(log.mock.calls.flat()).toContain("jira");
@@ -143,7 +139,7 @@ it("lista sem divulgar segredos e remove somente a credencial MCP selecionada", 
     expect(remove).toHaveBeenCalledTimes(1);
   } finally {
     log.mockRestore();
-    vi.doUnmock("@napi-rs/keyring");
+    vi.doUnmock("../../src/runtime/vault.js");
   }
 });
 

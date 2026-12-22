@@ -9,9 +9,9 @@ import { resolveMcpServerForSdk } from "../core/mcp-registry.js";
 export type LoginPrompt = (server: string, origin: string, signal: AbortSignal) => Promise<boolean>;
 type Grant = { client?: OAuthClientInformationMixed; tokens?: OAuthTokens };
 type Store = {
-  getPassword(): Promise<string | null>;
-  setPassword(value: string): Promise<void>;
-  deleteCredential(): Promise<boolean>;
+  getPassword(signal?: AbortSignal): Promise<string | null>;
+  setPassword(value: string, signal?: AbortSignal): Promise<void>;
+  deleteCredential(signal?: AbortSignal): Promise<boolean>;
 };
 type Options = {
   signal?: AbortSignal;
@@ -24,11 +24,11 @@ class LoginError extends Error {}
 const vaultError = () =>
   new LoginError("Cofre de credenciais do sistema indisponível. Verifique o acesso ao cofre.");
 async function vault(id: string, url: URL): Promise<Store> {
-  const { AsyncEntry } = await import("@napi-rs/keyring");
+  const { openVault } = await import("./vault.js");
   const key = createHash("sha256")
     .update(JSON.stringify([id, url.href]))
     .digest("hex");
-  return new AsyncEntry("devx-mcp", key);
+  return openVault("devx-mcp", key);
 }
 
 function safeUrl(url: URL, loopback: boolean) {
@@ -105,7 +105,7 @@ export async function authorize(id: string, url: URL, options: Options = {}): Pr
   let readable = false;
   try {
     if (store) {
-      grant = JSON.parse((await interruptible(store.getPassword())) ?? "{}");
+      grant = JSON.parse((await interruptible(store.getPassword(signal))) ?? "{}");
       readable = true;
     }
   } catch {
@@ -208,7 +208,7 @@ export async function authorize(id: string, url: URL, options: Options = {}): Pr
     const token = grant.tokens?.access_token;
     if (!token || (await probe(token))) throw new LoginError(`O MCP "${id}" não aceitou a autorização.`);
     signal.throwIfAborted();
-    await interruptible(store.setPassword(JSON.stringify(grant))).catch(() => {
+    await interruptible(store.setPassword(JSON.stringify(grant), signal)).catch(() => {
       throw vaultError();
     });
     return token;

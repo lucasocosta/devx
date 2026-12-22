@@ -152,7 +152,7 @@ A lista mostra os servidores configurados sem testar a conexão. O login inicia 
 
 - **TUI**. Quando a etapa precisar de login, pressione Enter para abrir o navegador. A etapa continua após a autorização, mesmo com o piloto automático ligado. Esc cancela a execução. O tempo limite do login é de três minutos.
 - **Execução sem interface**. Faça login antes no mesmo ambiente e usuário. O devx reutiliza a credencial e tenta renová-la se o servidor devolver 401 e houver token de renovação.
-- **Credenciais**. O devx usa o cofre do sistema por ID e URL efetiva. É preciso ter um cofre acessível. A sessão do VS Code é independente. Para apagar a credencial local, execute `devx mcp logout atlassian` antes de mudar a URL ou remover o servidor. Para revogar o acesso remoto, use as configurações do provedor.
+- **Credenciais**. O devx usa o cofre do sistema por ID e URL efetiva. É preciso ter um cofre acessível. O acesso ocorre em um processo auxiliar, com limite de 60 segundos para desbloquear o cofre, e pode ser cancelado. A sessão do VS Code é independente. Para apagar a credencial local, execute `devx mcp logout atlassian` antes de mudar a URL ou remover o servidor. Para revogar o acesso remoto, use as configurações do provedor.
 - **Compatibilidade**. O login requer MCP HTTP via HTTPS, OAuth com PKCE e registro dinâmico de clientes. HTTP sem TLS só é aceito para testes em loopback. Servidores com headers configurados, SSE e stdio seguem sua configuração manual.
 
 ---
