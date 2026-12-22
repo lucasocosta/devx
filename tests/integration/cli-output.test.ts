@@ -243,6 +243,35 @@ describe("interrupção de --headless", () => {
   }, 30_000);
 });
 
+it("Ctrl+C na finalização da worktree indica como aplicá-la, pois não há etapa a retomar", async () => {
+  const git = (...args: string[]) => expect(spawnSync("git", args, { cwd: project }).status).toBe(0);
+  git("init", "-q");
+  git("-c", "user.name=a", "-c", "user.email=a@b", "commit", "-q", "--allow-empty", "-m", "inicial");
+  await workflow("curto", `
+id = "curto"
+name = "Curto"
+description = "teste"
+
+[[stages]]
+id = "um"
+title = "Um"
+kind = "script"
+command = ["node", "-e", "require('fs').writeFileSync('novo.txt', 'x')"]
+`);
+  const { child, out, closed, see } = start(withTerminal(
+    ["run", "teste", "-w", "curto", "--headless", "--allow-all", "--worktree", "--cwd", project]));
+  await see("[k] Manter branch e worktree");
+  child.stdin.write("\x03");
+  expect(await closed).toBe(130);
+  const [session] = await sessions();
+  expect(session).toMatchObject({ status: "aborted" });
+  expect(out.stdout + out.stderr).not.toContain("devx resume");
+  expect(out.stderr).toContain(`devx worktree apply ${session!.runId}`);
+  const apply = spawnSync(process.execPath, cli("worktree", "apply", session!.runId), { encoding: "utf8", env: env(), timeout: 20_000 });
+  expect(apply.status, apply.stderr).toBe(0);
+  expect(await files()).toContain("novo.txt");
+}, 60_000);
+
 describe("saída fechada pelo leitor", () => {
   it.each([["stdout", false], ["stdout e stderr", true]] as const)(
     "interrompe a execução headless sem perder a sessão quando %s fecha", async (_name, closeStderr) => {

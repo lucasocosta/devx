@@ -30,6 +30,7 @@ import {
   WorkflowStore,
   SessionStore,
   buildResumePlan,
+  computeResumePoint,
   formatSessionListCli,
   formatSessionDetailCli,
   formatSessionStatsCli,
@@ -2108,7 +2109,14 @@ export async function runCli(argv: string[]): Promise<number> {
     const interrupted = interruption.exitCode();
     if (interrupted !== undefined && state?.status !== "completed") {
       // stderr: o Ctrl+C também encerra quem lê stdout, como em `devx run ... | tee`.
-      if (startedRunId) printError(`[retomada] devx resume ${startedRunId} · novas tentativas`);
+      if (startedRunId) {
+        const session = await harness.sessionStore?.get(startedRunId).catch(() => undefined);
+        // Interrompida na finalização, a sessão não tem etapa a retomar: só falta decidir a worktree.
+        const onlyWorktree = session?.worktree?.status === "active" && !computeResumePoint(session);
+        printError(onlyWorktree
+          ? `[worktree] etapas concluídas · devx worktree apply ${startedRunId} · devx worktree discard ${startedRunId}`
+          : `[retomada] devx resume ${startedRunId} · novas tentativas`);
+      }
       return interrupted;
     }
     return state?.status === "completed" ? 0 : 1;
