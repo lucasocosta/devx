@@ -460,8 +460,12 @@ prompt_template = "Edite o projeto"
     try {
       expect(await runCli(["worktree", "apply", state.runId])).toBe(1);
       expect(output.join("\n")).toMatch(/aninhado.*novo-app.*\.git interna/);
-      await rm(path.join(app, ".git"), { recursive: true, force: true, maxRetries: 5 });
-      expect(await runCli(["worktree", "apply", state.runId])).toBe(0);
+      expect(output.join("\n")).toContain("--include-nested");
+      expect(await runCli(["worktree", "apply", state.runId, "--include-nested"])).toBe(0);
+      const backup = `${state.worktree!.worktreePath}.git-internos`;
+      expect(output.join("\n")).toContain(`O histórico dos repositórios internos está em ${backup}`);
+      expect(await git(["--git-dir", path.join(backup, "novo-app", ".git"), "log", "--format=%s"], repo)).toBe("scaffold");
+      await expect(runCli(["worktree", "diff", state.runId, "--include-nested"])).rejects.toThrow(/--include-nested/);
     } finally {
       log.mockRestore();
       error.mockRestore();

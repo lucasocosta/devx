@@ -73,6 +73,8 @@ export interface WorktreeApplyResult {
   applied: boolean;
   reason?: string;
   conflicts?: string[];
+  /** Pasta com os `.git` dos repositórios internos cujos arquivos foram aplicados. */
+  nestedBackup?: string;
 }
 
 export interface WorktreeFinalizeRequest {

@@ -279,21 +279,104 @@ async function findInnerRepositories(wt: SessionWorktreeState, tree: string): Pr
 }
 
 // Um patch não transporta repositórios internos. Informe o motivo antes de remover a única cópia.
-async function describeInnerRepositories(wt: SessionWorktreeState, tree: string): Promise<string | undefined> {
+async function describeInnerRepositories(wt: SessionWorktreeState, tree: string, includeNested = false): Promise<string | undefined> {
   const { gitlinks, gitDirs, submodules } = await findInnerRepositories(wt, tree);
-  const nested = [...gitlinks, ...gitDirs];
-  const list = (names: string[]) => names.slice(0, 10).map(displayPath).join(", ") + (names.length > 10 ? ` e mais ${names.length - 10}` : "");
+  const nested = includeNested ? [] : [...gitlinks, ...gitDirs];
   const reasons: string[] = [];
   if (nested.length) {
-    reasons.push(`Repositório Git aninhado na worktree: ${list(nested)}. ` +
+    reasons.push(`Repositório Git aninhado na worktree: ${listPaths(nested)}. ` +
       "O devx não aplica repositórios internos nem os remove, para não perder o conteúdo. " +
-      "Remova a pasta .git interna para incluir os arquivos ou mova o repositório para fora da worktree.");
+      "Remova a pasta .git interna para incluir os arquivos ou mova o repositório para fora da worktree. " +
+      "Para aplicar os arquivos como comuns e guardar o histórico interno, execute `devx worktree apply <runId> --include-nested`.");
   }
   if (submodules.length) {
-    reasons.push(`Submódulo alterado na worktree: ${list(submodules)}. ` +
+    reasons.push(`Submódulo alterado na worktree: ${listPaths(submodules)}. ` +
       "O devx não aplica mudanças em submódulos. Volte ao commit original dentro do submódulo, sem alterações pendentes, ou integre a branch manualmente.");
   }
   return reasons.length ? reasons.join(" ") : undefined;
+}
+
+const listPaths = (names: string[]) =>
+  names.slice(0, 10).map(displayPath).join(", ") + (names.length > 10 ? ` e mais ${names.length - 10}` : "");
+
+const splitNames = (stdout: string) => stdout.split("\0").filter(Boolean);
+
+/** Arquivos que o próprio repositório interno versiona ou não ignora. */
+async function listNestedFiles(wt: SessionWorktreeState, name: string): Promise<string[]> {
+  const dir = path.join(wt.worktreePath, name);
+  const git = path.join(dir, ".git");
+  if (await realpath(dir) !== dir || !(await lstat(git)).isDirectory()) {
+    throw new Error(`O .git de "${displayPath(name)}" aponta para outro lugar. Integre esse repositório manualmente.`);
+  }
+  const listFiles = async (...args: string[]) =>
+    splitNames((await runGit([`--git-dir=${git}`, `--work-tree=${dir}`, "ls-files", "-z", ...args], dir)).stdout);
+  const [staged, others, deleted] = await Promise.all([
+    listFiles("--stage"), listFiles("--others", "--exclude-standard"), listFiles("--deleted"),
+  ]);
+  const inner = [...staged.filter(entry => entry.startsWith(GITLINK)).map(entry => entry.slice(entry.indexOf("\t") + 1)), ...others.filter(entry => entry.endsWith("/"))];
+  if (inner.length) {
+    throw new Error(`O repositório "${displayPath(name)}" contém outros repositórios: ${listPaths(inner)}. Integre-os manualmente.`);
+  }
+  const missing = new Set(deleted);
+  return [...new Set([...staged.map(entry => entry.slice(entry.indexOf("\t") + 1)), ...others])]
+    .filter(file => !missing.has(file)).map(file => `${name}/${file}`);
+}
+
+const nestedBackupPath = (wt: SessionWorktreeState) => `${wt.worktreePath}.git-internos`;
+
+/**
+ * Guarda fora da worktree o .git de cada repositório interno, para que os arquivos passem a ser
+ * comuns. Nada muda se algum arquivo ficasse de fora ou se um arquivo ignorado fosse incluído.
+ */
+async function detachNestedRepositories(wt: SessionWorktreeState, tree: string): Promise<{ tree: string; restore: () => Promise<void> }> {
+  const { gitlinks, gitDirs } = await findInnerRepositories(wt, tree);
+  const names = [...gitlinks, ...gitDirs];
+  const outer = names.find(name => names.some(other => other.startsWith(name + "/")));
+  if (outer) throw new Error(`O repositório "${displayPath(outer)}" contém outros repositórios. Integre-os manualmente.`);
+  const expected = new Set((await Promise.all(names.map(name => listNestedFiles(wt, name)))).flat());
+  const listTree = async (id: string) => splitNames((await runGit(["ls-tree", "-r", "-z", "--name-only", id], wt.worktreePath)).stdout);
+  const before = new Set(await listTree(tree));
+
+  const backup = nestedBackupPath(wt);
+  const checkpoints = wt.checkpoints.length;
+  const moved: string[] = [];
+  const restore = async () => {
+    for (const name of [...moved].reverse()) {
+      await moveDirectory(path.join(backup, name, ".git"), path.join(wt.worktreePath, name, ".git")).catch((error: Error) => {
+        throw new Error(`O histórico de "${displayPath(name)}" não voltou à worktree e está em ${path.join(backup, name, ".git")}: ${sanitizeTerminalDiffText(error.message)}`);
+      });
+      moved.pop();
+      for (let dir = path.join(backup, name); dir.startsWith(backup); dir = path.dirname(dir)) await rmdir(dir).catch(() => {});
+    }
+    // Uma reversão a um checkpoint criado nesse meio-tempo não pode apagar o .git devolvido.
+    for (const checkpoint of wt.checkpoints.slice(checkpoints)) checkpoint.nestedGitDirs = [...new Set([...checkpoint.nestedGitDirs ?? [], ...names])];
+  };
+  try {
+    for (const name of names) {
+      const target = path.join(backup, name, ".git");
+      if (await inspectPath(target)) throw new Error(`Já existe um histórico guardado em ${target}. Mova-o para outro lugar e tente novamente.`);
+      await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+      await moveDirectory(path.join(wt.worktreePath, name, ".git"), target);
+      moved.push(name);
+    }
+    const result = await snapshot(wt);
+    const after = await listTree(result);
+    const present = new Set(after);
+    const lost = [...expected].filter(file => !present.has(file));
+    if (lost.length) {
+      throw new Error(`O projeto ignora arquivos do repositório interno, que se perderiam: ${listPaths(lost)}. ` +
+        "Ajuste o .gitignore da worktree ou mova esses arquivos.");
+    }
+    const exposed = after.filter(file => !before.has(file) && !expected.has(file) && names.some(name => file.startsWith(name + "/")));
+    if (exposed.length) {
+      throw new Error(`Arquivos ignorados só pelo repositório interno entrariam no projeto: ${listPaths(exposed)}. ` +
+        "Inclua-os em um .gitignore ou mova esses arquivos.");
+    }
+    return { tree: result, restore };
+  } catch (error) {
+    await restore();
+    throw error;
+  }
 }
 
 async function inspectPath(file: string) {
@@ -1119,7 +1202,8 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     wt.headCommit = commit;
   }
 
-  async applyToOriginal(context: SandboxContext): Promise<WorktreeApplyResult> {
+  /** Com `includeNested`, os arquivos de repositórios internos são aplicados como comuns, e cada .git é guardado fora da worktree. */
+  async applyToOriginal(context: SandboxContext, options: { includeNested?: boolean } = {}): Promise<WorktreeApplyResult> {
     const wt = context.worktree;
     if (!wt || !isOpen(wt)) await this.assertSafeWorktree(context);
     // Outra aplicação da mesma sessão pode estar removendo a pasta: antes da trava, só confira os caminhos.
@@ -1131,11 +1215,14 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
         return { applied: false, reason: "Outra operação simultânea já aplicou ou descartou a worktree desta sessão. Confira as alterações no repositório original." };
       }
       await this.recreateFromBranch(context);
-      return this.applyLocked(context, await this.assertSafeWorktree(context));
+      const result = await this.applyLocked(context, await this.assertSafeWorktree(context), options.includeNested);
+      // Uma queda pode ter deixado aqui o histórico guardado por uma tentativa anterior.
+      const backup = nestedBackupPath(wt!);
+      return result.applied && await inspectPath(backup) ? { ...result, nestedBackup: backup } : result;
     });
   }
 
-  private async applyLocked(context: SandboxContext, wt: SessionWorktreeState): Promise<WorktreeApplyResult> {
+  private async applyLocked(context: SandboxContext, wt: SessionWorktreeState, includeNested?: boolean): Promise<WorktreeApplyResult> {
     if (!await this.adoptFinalCheckpoint(wt, await this.getHeadCommit(context))) {
       return { applied: false, reason: "HEAD diverge do último checkpoint salvo." };
     }
@@ -1151,9 +1238,27 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     }
 
     const tree = await snapshot(wt);
-    const blocked = await describeInnerRepositories(wt, tree);
+    const blocked = await describeInnerRepositories(wt, tree, includeNested);
     if (blocked) return { applied: false, reason: blocked };
+    if (!includeNested) return this.applyTree(context, wt, tree);
 
+    let nested: Awaited<ReturnType<typeof detachNestedRepositories>>;
+    try {
+      nested = await detachNestedRepositories(wt, tree);
+    } catch (error) {
+      return { applied: false, reason: error instanceof Error ? error.message : String(error) };
+    }
+    let applied = false;
+    try {
+      const result = await this.applyTree(context, wt, nested.tree);
+      applied = result.applied;
+      return result;
+    } finally {
+      if (!applied) await nested.restore();
+    }
+  }
+
+  private async applyTree(context: SandboxContext, wt: SessionWorktreeState, tree: string): Promise<WorktreeApplyResult> {
     // Commit any remaining uncommitted changes in the worktree so baseCommit..HEAD is complete.
     if (tree !== await treeOf(wt.worktreePath)) {
       await this.createCheckpoint(context, FINAL_CHECKPOINT);

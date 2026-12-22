@@ -151,6 +151,137 @@ describe("worktree com repositórios Git internos", () => {
     expect(await read(repo, "backend/api.ts")).toBe("api 2\n");
   });
 
+  describe("aplicação com includeNested", () => {
+    const include = { includeNested: true };
+    const nestedApp = async (dir: string, commits = true) => {
+      const inner = path.join(dir, "novo-app");
+      await initRepository(inner);
+      await write(inner, { "main.ts": "um\n", ".gitignore": "*.log\n" });
+      if (commits) await commitAll(inner);
+      await write(inner, { "main.ts": "dois\n", "src/ação.ts": "novo\n", "saida.log": "ignorado\n" });
+      return inner;
+    };
+
+    for (const commits of [true, false]) {
+      it(`aplica como arquivos comuns e guarda o histórico (${commits ? "com" : "sem"} commits)`, async () => {
+        const { repo, sandbox, ctx, dir, wt } = await setup({ "backend/api.ts": "api\n" });
+        const inner = await nestedApp(dir, commits);
+        const head = commits ? await git(["rev-parse", "HEAD"], inner) : undefined;
+        await initRepository(path.join(dir, "backend"));
+        await write(dir, { "backend/api.ts": "api 2\n" });
+        await checkpoint(sandbox, ctx);
+
+        const result = await sandbox.applyToOriginal(ctx, include);
+        expect(result.reason).toBeUndefined();
+        expect(result.applied).toBe(true);
+        expect(wt.status).toBe("applied");
+        expect(await git(["-c", "core.quotePath=false", "status", "--porcelain", "-uall"], repo)).toBe(
+          "M backend/api.ts\n?? novo-app/.gitignore\n?? novo-app/main.ts\n?? novo-app/src/ação.ts");
+        expect(await read(repo, "novo-app/main.ts")).toBe("dois\n");
+        expect(await exists(path.join(repo, "novo-app", ".git"))).toBe(false);
+        expect(await exists(dir)).toBe(false);
+        // Movido para o projeto, o .git guardado volta a funcionar, inclusive com o que não tinha commit.
+        await rename(path.join(result.nestedBackup!, "novo-app", ".git"), path.join(repo, "novo-app", ".git"));
+        expect(await git(["-c", "core.quotePath=false", "status", "--porcelain", "-uall"], path.join(repo, "novo-app")))
+          .toBe(commits ? "M main.ts\n?? src/ação.ts" : "?? .gitignore\n?? main.ts\n?? src/ação.ts");
+        if (head) expect(await git(["rev-parse", "HEAD"], path.join(repo, "novo-app"))).toBe(head);
+        expect(await exists(path.join(result.nestedBackup!, "backend", ".git", "HEAD"))).toBe(true);
+      });
+    }
+
+    it("em conflito, não sobrescreve nada, devolve o repositório interno e o preserva em uma reversão", async () => {
+      const { repo, sandbox, ctx, dir, wt } = await setup();
+      const inner = await nestedApp(dir);
+      const state = async () => [await git(["log", "--format=%H"], inner), await git(["status", "--porcelain"], inner)];
+      const before = await state();
+      await write(repo, { "novo-app/main.ts": "do projeto\n" });
+      await commitAll(repo);
+      const result = await sandbox.applyToOriginal(ctx, include);
+      expect(result).toMatchObject({ applied: false, conflicts: ["novo-app/main.ts"] });
+      expect(result.nestedBackup).toBeUndefined();
+      expect(await read(repo, "novo-app/main.ts")).toBe("do projeto\n");
+      expect(await state()).toEqual(before);
+      expect(await readdir(path.dirname(dir))).toEqual([path.basename(dir)]);
+      expect(wt.status).toBe("active");
+      // Sem a opção, a aplicação continua recusada.
+      expect((await sandbox.applyToOriginal(ctx)).reason).toMatch(/aninhado.*novo-app/);
+      await sandbox.restoreCheckpoint(ctx, wt.headCommit);
+      expect((await state())[0]).toBe(before[0]);
+
+      await git(["rm", "-q", "novo-app/main.ts"], repo);
+      await git(["commit", "-qm", "libera"], repo);
+      expect(await sandbox.applyToOriginal(ctx, include)).toMatchObject({ applied: true, nestedBackup: expect.any(String) });
+      expect(await read(repo, "novo-app/src/ação.ts")).toBe("novo\n");
+    });
+
+    it("recusa quando algum arquivo se perderia ou seria exposto", async () => {
+      const cases: Array<[RegExp, Record<string, string>, (inner: string, dir: string) => Promise<unknown>]> = [
+        // Versionado no repositório interno, mas ignorado pelo projeto.
+        [/se perderiam: novo-app\/dist\/app\.js/, { ".gitignore": "dist/\n" }, async inner => {
+          await write(inner, { "dist/app.js": "x" });
+          await commitAll(inner);
+        }],
+        // Ignorado só pelo .git/info/exclude do repositório interno.
+        [/entrariam no projeto: novo-app\/local\.txt/, {}, async inner => {
+          await write(inner, { ".git/info/exclude": "local.txt\n", "local.txt": "segredo" });
+        }],
+        [/contém outros repositórios: lib/, {}, async inner => {
+          await initRepository(path.join(inner, "lib"));
+          await write(inner, { "lib/x": "x" });
+          await commitAll(path.join(inner, "lib"));
+        }],
+        [/aponta para outro lugar/, {}, async (inner, dir) => {
+          await rename(path.join(inner, ".git"), path.join(dir, "..", "outro-git"));
+          await write(inner, { ".git": `gitdir: ${path.join(dir, "..", "outro-git")}\n` });
+        }],
+      ];
+      for (const [reason, files, change] of cases) {
+        const { repo, sandbox, ctx, dir, wt } = await setup(files);
+        const inner = await nestedApp(dir);
+        await change(inner, dir);
+        const log = await git(["log", "--format=%H"], inner);
+        const result = await sandbox.applyToOriginal(ctx, include);
+        expect(result.reason).toMatch(reason);
+        expect(result.applied).toBe(false);
+        expect(await git(["log", "--format=%H"], inner)).toBe(log);
+        expect(await git(["status", "--porcelain"], repo)).toBe("");
+        expect(wt.status).toBe("active");
+        expect((await readdir(path.dirname(dir))).filter(name => name.endsWith(".git-internos"))).toEqual([]);
+      }
+    });
+
+    it("informa o histórico deixado por uma tentativa interrompida e não o sobrescreve", async () => {
+      const { sandbox, ctx, dir } = await setup();
+      const inner = await nestedApp(dir);
+      const saved = path.join(`${dir}.git-internos`, "novo-app", ".git");
+      await mkdir(path.dirname(saved), { recursive: true });
+      await rename(path.join(inner, ".git"), saved);
+      await initRepository(inner);
+      const refused = await sandbox.applyToOriginal(ctx, include);
+      expect(refused.reason).toContain(`Já existe um histórico guardado em ${saved}`);
+      expect(await exists(path.join(inner, ".git", "HEAD"))).toBe(true);
+      await rm(path.join(inner, ".git"), { recursive: true, force: true, maxRetries: 5 });
+      expect(await sandbox.applyToOriginal(ctx)).toEqual({ applied: true, nestedBackup: `${dir}.git-internos` });
+      expect(await exists(path.join(saved, "HEAD"))).toBe(true);
+    });
+
+    it("não muda a aplicação sem repositórios internos nem libera submódulos alterados", async () => {
+      const plain = await setup();
+      await write(plain.dir, { "app.txt": "alterado\n" });
+      expect(await plain.sandbox.applyToOriginal(plain.ctx, include)).toEqual({ applied: true });
+
+      const { sandbox, ctx, dir } = await setup({}, async repo => {
+        await initRepository(path.join(repo, "lib"));
+        await write(repo, { "lib/a.ts": "a\n" });
+        await commitAll(path.join(repo, "lib"));
+        await git(["-c", "advice.addEmbeddedRepo=false", "add", "lib"], repo);
+        await git(["commit", "-m", "lib"], repo);
+      });
+      await write(dir, { "lib/solto.ts": "solto\n" });
+      expect((await sandbox.applyToOriginal(ctx, include)).reason).toMatch(/^Submódulo alterado.*lib/);
+    });
+  });
+
   it("mantém submódulos inalterados e bloqueia ponteiro, conteúdo ou remoção de submódulo", async () => {
     const source = path.join(await makeTempDir("devx-layout-lib-"), "lib");
     await initRepository(source);

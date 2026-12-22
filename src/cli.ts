@@ -114,6 +114,7 @@ export interface ParsedCliArgs {
   allowAll?: boolean;
   sandboxMode?: SandboxMode;
   worktree?: boolean;
+  includeNested?: boolean;
   worktreeFinalize?: WorktreeFinalizeAction;
   trackChanges?: boolean;
   noProjectContext?: boolean;
@@ -302,6 +303,8 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
       result.sandboxMode = parsedSandbox.data;
     } else if (token === "--worktree") {
       result.worktree = true;
+    } else if (token === "--include-nested") {
+      result.includeNested = true;
     } else if (token === "--worktree-finalize") {
       const value = valueFor();
       const parsedFinalize = WorktreeFinalizeSchema.safeParse(value);
@@ -384,6 +387,7 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
       allowed.add("--all");
       allowed.add("--json");
     } else if (action === "diff") allowed.add("--json");
+    else if (action === "apply") allowed.add("--include-nested");
     else if (action === "discard") {
       allowed.add("--yes");
       allowed.add("-y");
@@ -501,7 +505,7 @@ Uso:
   devx resume <runId> [opções]         Retoma a etapa pendente ou reexecuta com --from-stage
   devx worktree list [--all] [--json]  Lista worktrees isoladas gerenciadas pelo devx
   devx worktree diff <runId> [--json]  Exibe o diff acumulado da worktree de uma sessão
-  devx worktree apply <runId>          Aplica alterações da worktree no repositório original
+  devx worktree apply <runId> [--include-nested]  Aplica alterações da worktree no repositório original
   devx worktree discard <runId> [--yes] Descarta worktree e branch isolada de uma sessão
   devx list [--cwd <dir>]              Lista workflows, agentes, skills, ferramentas e servidores MCP
   devx validate [--cwd <dir>]          Valida workflows TOML e referências cruzadas
@@ -531,6 +535,8 @@ Opções:
       --sandbox <modo>                 Sandbox nativo experimental do SDK: off | auto | required (padrão: off)
       --worktree                       Isola em worktree Git com checkpoints (execute na raiz limpa do repositório)
       --worktree-finalize <ação>       Ação final em --headless/-y: keep | apply | discard (padrão: keep)
+      --include-nested                 Em \`devx worktree apply\`, inclui os arquivos de repositórios Git internos
+                                       e guarda o .git de cada um fora do projeto
       --track-changes                  Rastreia alterações via API experimental do SDK (fora de --worktree)
       --no-project-context             Desativa o contexto automático em run, tui e resume
       --check-network                  No \`devx doctor\`, testa conectividade HTTP dos MCPs remotos
@@ -1409,7 +1415,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
     const targetId = sub[1]?.trim();
     if (sub.length !== 2 || !SessionIdSchema.safeParse(targetId).success || !targetId || !["diff", "apply", "discard"].includes(action)) {
-      printError("Uso: devx worktree <list [--all] [--json] | diff <runId> | apply <runId> | discard <runId> [-y]>");
+      printError("Uso: devx worktree <list [--all] [--json] | diff <runId> | apply <runId> [--include-nested] | discard <runId> [-y]>");
       return 1;
     }
 
@@ -1490,7 +1496,7 @@ export async function runCli(argv: string[]): Promise<number> {
           printError(`A worktree da sessão "${targetId}" já foi descartada.`);
           return 1;
         }
-        const res = await wtSandbox.applyToOriginal(wtCtx);
+        const res = await wtSandbox.applyToOriginal(wtCtx, { includeNested: parsed.includeNested });
         if (!res.applied) {
           if (wtCtx.worktree!.headCommit !== latest.worktree.headCommit) {
             latest.worktree = wtCtx.worktree!;
@@ -1505,6 +1511,10 @@ export async function runCli(argv: string[]): Promise<number> {
         latest.worktree = wtCtx.worktree!;
         await sessionStore.save(latest);
         print(`✓ Alterações da worktree "${latest.worktree.branch}" aplicadas em ${latest.worktree.originalRoot}.`);
+        if (res.nestedBackup) {
+          print(`O histórico dos repositórios internos está em ${res.nestedBackup}. ` +
+            "Para voltar a usá-lo, mova cada pasta .git para o mesmo caminho no projeto.");
+        }
         return 0;
       }
 
