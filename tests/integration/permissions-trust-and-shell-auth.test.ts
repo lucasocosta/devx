@@ -351,6 +351,53 @@ prompt_template = "Deploy {{task}}"
     expect(state.stageResults).toHaveLength(1);
   });
 
+  it("abre um login MCP por vez e recusa o que ainda estava na fila quando a execução é abortada", async () => {
+    const root = await makeTempDir("devx-login-queue-");
+    const dir = path.join(root, ".devx", "workflows");
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, "logins.toml"), `
+id = "logins"
+name = "Logins"
+description = "Concurrent MCP logins"
+[[stages]]
+id = "deploy"
+title = "Deploy"
+agent = "developer"
+gate = "none"
+prompt_template = "Deploy {{task}}"
+`);
+    const opened: string[] = [];
+    const answers: boolean[][] = [];
+    const run = new AbortController();
+    const login = (request: Parameters<AgentRuntime["executeStage"]>[0], id: string) =>
+      request.onMcpLogin!(id, "https://auth.example.org", request.signal!);
+    const runtime: AgentRuntime = {
+      name: "fake-real",
+      async executeStage(request) {
+        answers.push(await Promise.all([login(request, "a"), login(request, "b")]));
+        answers.push(await Promise.all([login(request, "trava"), login(request, "fila")]));
+        return { status: "passed", output: "ok", invokedSkills: [] };
+      },
+    };
+    const { engine } = createHarness({ workingDirectory: root, homeDir: root, workflowDirs: [dir], runtime });
+    const running = engine.run({
+      workingDirectory: root, task: "test", workflowId: "logins", signal: run.signal,
+      mcpLoginHandler: async (id, _origin, signal) => {
+        opened.push(`+${id}`);
+        if (id === "trava") {
+          setTimeout(() => run.abort(), 5);
+          return new Promise((resolve) => signal.addEventListener("abort", () => resolve(false), { once: true }));
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        opened.push(`-${id}`);
+        return true;
+      },
+    });
+    await expect(running).rejects.toThrow(/abort/i);
+    expect(opened).toEqual(["+a", "-a", "+b", "-b", "+trava"]);
+    expect(answers).toEqual([[true, true], [false, false]]);
+  });
+
   it("onShellAuthenticationRequest cancela em -y e NUNCA grava senha em SessionRecord nem em cassette --record", async () => {
     const root = await makeTempDir("devx-shell-auth-rec-");
     const homeDir = path.join(root, "home");

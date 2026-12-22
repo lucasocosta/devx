@@ -13,7 +13,7 @@ const wait = (ms: number) => { now += ms; };
 const QUIET_MS = 401;
 
 type Handlers = Required<Pick<WorkflowRunOptions, "approvalHandler" | "permissionHandler" | "userInputHandler" |
-  "elicitationHandler" | "shellAuthHandler" | "worktreeFinalizeHandler">> & Pick<WorkflowRunOptions, "signal">;
+  "elicitationHandler" | "shellAuthHandler" | "worktreeFinalizeHandler" | "mcpLoginHandler">> & Pick<WorkflowRunOptions, "signal">;
 
 const scope = { workflowId: "w", stageId: "s", stageTitle: "Etapa", agentId: "dev", attempt: 1 };
 
@@ -46,6 +46,10 @@ const prompts: Record<string, { open: (h: Handlers) => Promise<unknown>; key: st
     open: (h) => h.shellAuthHandler({ ...scope, id: "a1", requestId: "a1", program: "sudo", prompt: "Senha:", inputKind: "secret",
       command: "sudo ls", cwd: "/" } as never),
     key: "x\r", expected: { action: "accept", value: "x" },
+  },
+  "login MCP": {
+    open: (h) => h.mcpLoginHandler("atlassian", "https://auth.example.org", new AbortController().signal),
+    key: "\r", expected: true,
   },
 };
 
@@ -243,6 +247,25 @@ describe("digitação de orientações não decide pedidos", () => {
   });
 });
 
+it("o fim do login de um ramo não fecha o pedido de login de outro", async () => {
+  const { app, press, handlers } = await start();
+  const first = new AbortController();
+  const answers = vi.fn();
+  void handlers.mcpLoginHandler("jira", "https://jira.example.org", first.signal).then(answers);
+  await vi.waitFor(() => expect(app.lastFrame()).toContain("https://jira.example.org"));
+  await press("\r");
+  await vi.waitFor(() => expect(answers).toHaveBeenCalledWith(true));
+  void handlers.mcpLoginHandler("wiki", "https://wiki.example.org", new AbortController().signal).then(answers);
+  await vi.waitFor(() => expect(app.lastFrame()).toContain("https://wiki.example.org"));
+  first.abort();
+  await sleep(20);
+  expect(app.lastFrame()).toContain("https://wiki.example.org");
+  wait(QUIET_MS);
+  await press("\r");
+  await vi.waitFor(() => expect(answers).toHaveBeenCalledTimes(2));
+  expect(answers).toHaveBeenLastCalledWith(true);
+});
+
 describe("Ctrl+C com pedido aberto", () => {
   it.each([false, true])("encerra a TUI e aborta a execução em um gate (rascunho aberto: %s)", async (draft) => {
     const { type, open, handlers } = await start();
@@ -265,6 +288,15 @@ describe("Ctrl+C com pedido aberto", () => {
     await vi.waitFor(() => expect(app.stdin.listenerCount("readable")).toBe(0));
     expect(handlers.signal!.aborted).toBe(true);
     expect(decided).toHaveBeenCalledWith({ action: "cancel" });
+  });
+
+  it("encerra a TUI durante o login MCP, como nas outras telas", async () => {
+    const { app, type, handlers } = await start();
+    void handlers.mcpLoginHandler("jira", "https://jira.example.org", new AbortController().signal);
+    await vi.waitFor(() => expect(app.lastFrame()).toContain("https://jira.example.org"));
+    await type("\x03");
+    await vi.waitFor(() => expect(app.stdin.listenerCount("readable")).toBe(0));
+    expect(handlers.signal!.aborted).toBe(true);
   });
 
   it("aborta a permissão mesmo com rascunho", async () => {

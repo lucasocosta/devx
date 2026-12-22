@@ -15,6 +15,12 @@ As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang
 
 - `devx history migrate [cassette.json...] [--dry-run] [--json]` converte sessões ou cassettes. O `devx doctor` informa conversões pendentes.
 
+## [1.2.0] - 2026-12-22
+
+- Os comandos `devx mcp list`, `devx mcp login <id>` e `devx mcp logout <id>` permitem listar servidores e gerenciar o login OAuth pelo navegador para MCP HTTP sem headers estáticos.
+- A TUI pede confirmação antes de abrir o navegador e continua a etapa após o login. Esc cancela a execução.
+- O devx guarda as credenciais por servidor e URL no cofre do sistema. Quando o servidor responde com 401, tenta renovar a credencial se houver token de renovação.
+
 ## [1.1.0] - 2026-12-21
 
 - `session_group` permite retomar uma conversa entre etapas sequenciais do mesmo agente. O comportamento de `reuse_session` continua restrito à mesma etapa.

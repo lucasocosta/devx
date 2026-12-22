@@ -77,7 +77,7 @@ import { runHarnessTui } from "./tui/run-tui.js";
 import { isHangupIgnored } from "./core/hangup.js";
 
 export interface ParsedCliArgs {
-  command: "tui" | "run" | "list" | "validate" | "doctor" | "models" | "workflow" | "history" | "resume" | "worktree" | "help";
+  command: "tui" | "run" | "list" | "validate" | "doctor" | "mcp" | "models" | "workflow" | "history" | "resume" | "worktree" | "help";
   subArgs?: string[];
   task?: string;
   resumeTarget?: string;
@@ -365,6 +365,10 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
   } else if (command === "workflow") {
     allowed.add("--force");
     allowed.add("-f");
+  } else if (command === "mcp") {
+    if (!(action === "list" ? positionals.length <= 2 : ["login","logout"].includes(action) && positionals.length === 3)) {
+      throw new Error("Uso: devx mcp list | login <id> | logout <id>");
+    }
   } else if (command === "models") {
     allowed.add("--mock");
   } else if (command === "doctor") {
@@ -407,8 +411,8 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
     return result;
   }
 
-  if (first === "models") {
-    result.command = "models";
+  if (first === "models" || first === "mcp") {
+    result.command = first;
     result.subArgs = positionals.slice(1);
     return result;
   }
@@ -472,6 +476,9 @@ Uso:
   devx [tui] [opções]                  Abre a TUI interativa (Ink + React)
   devx run "<tarefa>" [opções]         Executa uma tarefa na TUI (ou --headless)
   devx "<tarefa>" [opções]             Atalho para \`devx run "<tarefa>"\`
+  devx mcp list                        Lista servidores MCP configurados
+  devx mcp login <id>                  Autentica um MCP HTTP pelo navegador
+  devx mcp logout <id>                 Remove a credencial MCP local
   devx models [--mock]                 Lista modelos disponíveis na conta Copilot e config atual
   devx models set <modelo>             Salva o modelo padrão global em ~/.devx/config.toml
   devx models set <agente>=<modelo>    Define modelo global por agente (ex: planner=claude-opus-4.5)
@@ -1516,6 +1523,13 @@ export async function runCli(argv: string[]): Promise<number> {
       return 1;
     });
 
+  }
+
+  if (parsed.command === "mcp") {
+    const { mcpCommand } = await import("./runtime/mcp-oauth.js");
+    const { mcpRegistry } = createHarness({ workingDirectory: parsed.cwd, mock: true });
+    await mcpCommand(mcpRegistry, parsed.subArgs ?? []);
+    return 0;
   }
 
   // Handle preflight diagnostics BEFORE loading project config so broken config.toml is diagnosed cleanly.

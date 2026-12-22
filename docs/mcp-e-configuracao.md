@@ -131,6 +131,30 @@ timeout = 20000
 Authorization = "Bearer ${GITHUB_MCP_TOKEN}"
 ```
 
+### Login MCP pelo navegador
+
+Para usar o [Atlassian Rovo MCP](https://support.atlassian.com/atlassian-ai-gateway/docs/configure-oauth-2-1/), configure o servidor em `~/.devx/config.toml` ou em `.devx/config.toml` no projeto. No Windows, o arquivo global fica em `$HOME\.devx\config.toml` no PowerShell.
+
+```toml
+[mcp_servers.atlassian]
+type = "http"
+url = "https://mcp.atlassian.com/v2/mcp"
+```
+
+Se você usava token manual, remova a seção `[mcp_servers.atlassian.headers]` para usar OAuth. Mantenha `mcp_servers = ["atlassian"]` na etapa ou no agente que precisa dele.
+
+```sh
+devx mcp list
+devx mcp login atlassian
+```
+
+A lista mostra os servidores configurados sem testar a conexão. O login inicia uma sessão MCP de teste. Se o servidor exigir autenticação, confira o domínio e autorize no navegador do computador que executa o devx. O retorno usa uma porta temporária em `127.0.0.1`. O devx confirma a inicialização MCP após o login. As permissões para operações específicas continuam dependendo do servidor e da sua conta.
+
+- **TUI**. Quando a etapa precisar de login, pressione Enter para abrir o navegador. A etapa continua após a autorização, mesmo com o piloto automático ligado. Esc cancela a execução. O tempo limite do login é de três minutos.
+- **Execução sem interface**. Faça login antes no mesmo ambiente e usuário. O devx reutiliza a credencial e tenta renová-la se o servidor devolver 401 e houver token de renovação.
+- **Credenciais**. O devx usa o cofre do sistema por ID e URL efetiva. É preciso ter um cofre acessível. A sessão do VS Code é independente. Para apagar a credencial local, execute `devx mcp logout atlassian` antes de mudar a URL ou remover o servidor. Para revogar o acesso remoto, use as configurações do provedor.
+- **Compatibilidade**. O login requer MCP HTTP via HTTPS, OAuth com PKCE e registro dinâmico de clientes. HTTP sem TLS só é aceito para testes em loopback. Servidores com headers configurados, SSE e stdio seguem sua configuração manual.
+
 ---
 
 ## 3. Segurança de Segredos (`${VAR}`) e Override por Projeto

@@ -189,6 +189,7 @@ export interface WorkflowRunOptions {
   userInputHandler?: UserInputHandler;
   elicitationHandler?: ElicitationHandler;
   permissionHandler?: PermissionPromptHandler;
+  mcpLoginHandler?: import("../runtime/mcp-oauth.js").LoginPrompt;
   shellAuthHandler?: ShellAuthHandler;
   /** Anexos nativos (arquivo, diretório, seleção de linhas ou imagem) enviados às etapas agent. */
   attachments?: RunAttachment[];
@@ -842,12 +843,20 @@ export class WorkflowEngine {
         result.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
       });
     }
-    const { permissionHandler, userInputHandler, shellAuthHandler } = options;
+    const { permissionHandler, userInputHandler, shellAuthHandler, mcpLoginHandler } = options;
     options = {
       ...options,
       permissionHandler: permissionHandler && ((req, signal) => enqueue(signal, () => permissionHandler(req, signal))),
       userInputHandler: userInputHandler && ((req, signal) => enqueue(signal, () => userInputHandler(req, signal))),
       shellAuthHandler: shellAuthHandler && ((req, signal) => enqueue(signal, () => shellAuthHandler(req, signal))),
+      // A fila só ordena os pedidos: a resposta é a do handler, e o cancelamento equivale a recusar o login.
+      mcpLoginHandler: mcpLoginHandler && ((server, origin, signal) => new Promise<boolean>((resolve, reject) => {
+        enqueue(signal, () => {
+          const answer = mcpLoginHandler(server, origin, signal);
+          answer.then(resolve, reject);
+          return answer;
+        }).catch(() => resolve(false));
+      })),
     };
     const sandboxConfig = options.sandboxConfig ?? resolveSandboxConfig(options.permissions);
     const interactivePermissions = Boolean(options.permissionHandler && !options.autoApprove);
@@ -3936,6 +3945,7 @@ export class WorkflowEngine {
                 onUserInputRequest,
                 onElicitationRequest,
                 ...(!stage.isolated && options.attachments?.length ? { attachments: await verifyAttachments(options.attachments, options.workingDirectory) } : {}),
+                onMcpLogin: options.mcpLoginHandler,
                 onShellAuthenticationRequest,
                 permissionHandler: sdkPermissionHandler,
                 permissionPolicy: options.permissions,

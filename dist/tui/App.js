@@ -108,6 +108,8 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const modalInput = useRef(null);
     const modalMouse = useRef(null);
     const runController = useRef(null);
+    /** Execução cancelada no login MCP: a TUI continua aberta e mostra o resultado. */
+    const cancelledAtLogin = useRef(null);
     const saveVersion = useRef(0);
     const [errorMessage, setErrorMessage] = useState(null);
     const [liveUsage, setSessionUsage] = useState(() => createEmptyUsageMetrics());
@@ -134,6 +136,9 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const [pendingUserInput, setPendingUserInput] = useState(null);
     const [pendingElicitation, setPendingElicitation] = useState(null);
     const [pendingPermission, setPendingPermission] = useState(null);
+    const [login, setLogin] = useState(null);
+    const loginRef = useRef(login);
+    loginRef.current = login;
     const [pendingShellAuth, setPendingShellAuth] = useState(null);
     const [autopilotEnabled, setAutopilotEnabled] = useState(() => runOptions.permissions?.mode === "approve-all");
     const [autopilotNote, setAutopilotNote] = useState(null);
@@ -228,6 +233,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     }, [maxOffset]);
     useEffect(() => () => {
         saveVersion.current++;
+        cancelledAtLogin.current = null;
         runController.current?.abort();
         worktreeFinalizeResolverRef.current?.({ action: "keep" });
         worktreeFinalizeResolverRef.current = null;
@@ -829,6 +835,26 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                         }
                     });
                 },
+            mcpLoginHandler: async (server, origin, signal) => {
+                if (signal.aborted)
+                    return false;
+                return new Promise((resolve) => {
+                    const waiting = { server, origin };
+                    const asking = {
+                        ...waiting,
+                        confirm: () => {
+                            setLogin(waiting);
+                            resolve(true);
+                        },
+                    };
+                    // O login de um ramo paralelo não fecha o pedido aberto por outro.
+                    signal.addEventListener("abort", () => {
+                        setLogin((current) => (current === asking || current === waiting ? null : current));
+                        resolve(false);
+                    }, { once: true });
+                    setLogin(asking);
+                });
+            },
             shellAuthHandler: runOptions.autoApprove
                 ? undefined
                 : async (request, signal) => {
@@ -867,14 +893,14 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                 },
         })
             .then((finalState) => {
-            if (controller.signal.aborted)
+            if (controller.signal.aborted && cancelledAtLogin.current !== controller)
                 return;
             setNowMs(Date.now());
             setMode("finished");
             onComplete?.(finalState);
         })
             .catch((err) => {
-            if (controller.signal.aborted)
+            if (controller.signal.aborted && cancelledAtLogin.current !== controller)
                 return;
             setStreamingText("");
             setActiveAgent(undefined);
@@ -916,9 +942,11 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                 queued.resolve({ action: "cancel" });
             }
             setPendingShellAuth(null);
-            const error = err instanceof Error ? err : new Error(String(err));
+            const cancelled = controller.signal.aborted;
+            const error = cancelled ? new Error("Execução cancelada no login MCP.")
+                : err instanceof Error ? err : new Error(String(err));
             setErrorMessage(error.message);
-            setStatus("failed");
+            setStatus(cancelled ? "aborted" : "failed");
             setNowMs(Date.now());
             setMode("finished");
             onError?.(error);
@@ -1096,7 +1124,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     }, [runOptions.workingDirectory, sessionStore]);
     const resumeHistoricalSessionRef = useRef(resumeHistoricalSession);
     resumeHistoricalSessionRef.current = resumeHistoricalSession;
-    const activePrompt = pendingShellAuth ?? pendingPermission ?? pendingElicitation ?? pendingUserInput
+    const activePrompt = (login?.confirm && login) ?? pendingShellAuth ?? pendingPermission ?? pendingElicitation ?? pendingUserInput
         ?? pendingGate ?? pendingWorktreeFinalize;
     const activePromptRef = useRef(activePrompt);
     activePromptRef.current = activePrompt;
@@ -1178,6 +1206,19 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                 ignored.until = Date.now() + IGNORED_TYPING_MS;
                 return;
             }
+        }
+        if (loginRef.current) {
+            if (interrupt) {
+                exit();
+            }
+            else if (key.escape) {
+                cancelledAtLogin.current = runController.current;
+                runController.current?.abort();
+            }
+            else if (key.return) {
+                loginRef.current.confirm?.();
+            }
+            return;
         }
         // Segurança: ShellAuthPrompt captura todas as teclas para nunca vazar entrada no campo de senha.
         if (pendingShellAuthRef.current) {
@@ -2351,6 +2392,9 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const promptNotice = (text) => draftHold
         ? _jsx(HeldDraft, { value: composerInput })
         : _jsx(Text, { dimColor: true, wrap: "truncate-end", children: text });
+    if (login) {
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsxs(Text, { bold: true, children: ["Autentica\u00E7\u00E3o MCP \u00B7 ", login.server] }), _jsx(Text, { children: login.origin }), promptNotice(`${login.confirm ? "[Enter] Abrir navegador" : "Conclua o login no navegador…"} · [Esc] Cancelar execução`)] }));
+    }
     if (pendingShellAuth) {
         return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), promptNotice("Autenticação de shell solicitada pelo comando (resposta enviada apenas ao processo)"), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ShellAuthPrompt, { paused: draftHold, modalInput: modalInput, request: pendingShellAuth, onResolve: handleResolveShellAuth }, pendingShellAuth.id) })] }));
     }

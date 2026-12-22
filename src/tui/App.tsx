@@ -237,6 +237,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const modalInput: ModalInput = useRef(null);
   const modalMouse = useRef<ModalMouseHandler | null>(null);
   const runController = useRef<AbortController | null>(null);
+  /** Execução cancelada no login MCP: a TUI continua aberta e mostra o resultado. */
+  const cancelledAtLogin = useRef<AbortController | null>(null);
   const saveVersion = useRef(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [liveUsage, setSessionUsage] = useState<UsageMetrics>(() => createEmptyUsageMetrics());
@@ -267,6 +269,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [pendingUserInput, setPendingUserInput] = useState<UserInputRequest | null>(null);
   const [pendingElicitation, setPendingElicitation] = useState<ElicitationRequest | null>(null);
   const [pendingPermission, setPendingPermission] = useState<PermissionPromptRequest | null>(null);
+  const [login, setLogin] = useState<{server:string; origin:string; confirm?:()=>void} | null>(null);
+  const loginRef = useRef(login);
+  loginRef.current = login;
   const [pendingShellAuth, setPendingShellAuth] = useState<ShellAuthRequest | null>(null);
   const [autopilotEnabled, setAutopilotEnabled] = useState<boolean>(
     () => runOptions.permissions?.mode === "approve-all",
@@ -430,6 +435,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   useEffect(
     () => () => {
       saveVersion.current++;
+      cancelledAtLogin.current = null;
       runController.current?.abort();
       worktreeFinalizeResolverRef.current?.({ action: "keep" });
       worktreeFinalizeResolverRef.current = null;
@@ -1088,6 +1094,25 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
                   }
                 });
               },
+          mcpLoginHandler: async (server, origin, signal) => {
+            if (signal.aborted) return false;
+            return new Promise<boolean>((resolve) => {
+              const waiting = { server, origin };
+              const asking = {
+                ...waiting,
+                confirm: () => {
+                  setLogin(waiting);
+                  resolve(true);
+                },
+              };
+              // O login de um ramo paralelo não fecha o pedido aberto por outro.
+              signal.addEventListener("abort", () => {
+                setLogin((current) => (current === asking || current === waiting ? null : current));
+                resolve(false);
+              }, { once: true });
+              setLogin(asking);
+            });
+          },
           shellAuthHandler: runOptions.autoApprove
             ? undefined
             : async (request, signal) => {
@@ -1127,13 +1152,13 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
               },
         })
         .then((finalState) => {
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted && cancelledAtLogin.current !== controller) return;
           setNowMs(Date.now());
           setMode("finished");
           onComplete?.(finalState);
         })
         .catch((err: unknown) => {
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted && cancelledAtLogin.current !== controller) return;
           setStreamingText("");
           setActiveAgent(undefined);
           gateResolverRef.current = null;
@@ -1174,9 +1199,11 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             queued.resolve({ action: "cancel" });
           }
           setPendingShellAuth(null);
-          const error = err instanceof Error ? err : new Error(String(err));
+          const cancelled = controller.signal.aborted;
+          const error = cancelled ? new Error("Execução cancelada no login MCP.")
+            : err instanceof Error ? err : new Error(String(err));
           setErrorMessage(error.message);
-          setStatus("failed");
+          setStatus(cancelled ? "aborted" : "failed");
           setNowMs(Date.now());
           setMode("finished");
           onError?.(error);
@@ -1368,7 +1395,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const resumeHistoricalSessionRef = useRef(resumeHistoricalSession);
   resumeHistoricalSessionRef.current = resumeHistoricalSession;
 
-  const activePrompt = pendingShellAuth ?? pendingPermission ?? pendingElicitation ?? pendingUserInput
+  const activePrompt = (login?.confirm && login) ?? pendingShellAuth ?? pendingPermission ?? pendingElicitation ?? pendingUserInput
     ?? pendingGate ?? pendingWorktreeFinalize;
   const activePromptRef = useRef(activePrompt);
   activePromptRef.current = activePrompt;
@@ -1449,6 +1476,17 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           ignored.until = Date.now() + IGNORED_TYPING_MS;
           return;
         }
+      }
+      if (loginRef.current) {
+        if (interrupt) {
+          exit();
+        } else if (key.escape) {
+          cancelledAtLogin.current = runController.current;
+          runController.current?.abort();
+        } else if (key.return) {
+          loginRef.current.confirm?.();
+        }
+        return;
       }
       // Segurança: ShellAuthPrompt captura todas as teclas para nunca vazar entrada no campo de senha.
       if (pendingShellAuthRef.current) {
@@ -2705,6 +2743,16 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const promptNotice = (text: string) => draftHold
     ? <HeldDraft value={composerInput} />
     : <Text dimColor wrap="truncate-end">{text}</Text>;
+
+  if (login) {
+    return (
+      <Box flexDirection="column" {...rootBoxProps}>
+        <Text bold>Autenticação MCP · {login.server}</Text>
+        <Text>{login.origin}</Text>
+        {promptNotice(`${login.confirm ? "[Enter] Abrir navegador" : "Conclua o login no navegador…"} · [Esc] Cancelar execução`)}
+      </Box>
+    );
+  }
 
   if (pendingShellAuth) {
     return (

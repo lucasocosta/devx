@@ -34,7 +34,7 @@ Para instalar uma versão específica, atualizar ou remover:
 
 ```bash
 # Fixar uma versão específica:
-npm install -g https://github.com/lucasocosta/devx/releases/download/v1.1.0/devx.tgz
+npm install -g https://github.com/lucasocosta/devx/releases/download/v1.2.0/devx.tgz
 
 # Atualizar para a versão mais recente:
 npm install -g https://github.com/lucasocosta/devx/releases/latest/download/devx.tgz
@@ -141,6 +141,11 @@ devx run "Revisar testes" --no-project-context
 
 # Listar workflows (embutidos e instalados), agentes, skills, ferramentas e servidores MCP descobertos
 devx list
+
+# OAuth para MCP HTTP configurado sem headers
+devx mcp list
+devx mcp login atlassian
+devx mcp logout atlassian  # apaga a credencial local quando desejar sair
 
 # Executar tarefa diretamente na TUI com Copilot SDK 2.0 (ou override de modelo)
 devx run "Adicionar exportação CSV nos relatórios" --model claude-sonnet-4.5

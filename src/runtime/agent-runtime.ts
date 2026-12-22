@@ -141,6 +141,7 @@ export interface StageRunRequest {
    * Keys are tool IDs; values are trusted root directories resolved by ToolRegistry.
    */
   customToolScriptRoots?: Record<string, string>;
+  onMcpLogin?: import("./mcp-oauth.js").LoginPrompt;
   mcpServers?: Record<string, McpServerDefinition>;
   projectContext?: LoadedProjectContext;
   scriptExecutor?: ScriptExecutor;
