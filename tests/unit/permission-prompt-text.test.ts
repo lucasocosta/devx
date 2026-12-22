@@ -87,6 +87,52 @@ describe("texto exibido para aprovação", () => {
     expect(sanitizePermissionText(shown)).toBe(shown);
   });
 
+  it.each([
+    'password="mkfs.ext4 /dev/x"; a=pass; b=word; c=$a$b; ${!c}',
+    "token=mkfs.ext4; $token /dev/x",
+    "token=reboot; declare -n r=to\"ken\"; $r",
+    'password="reboot" awk \'BEGIN{system(ENVIRON["pass" "word"])}\'',
+    "exec -a token mkfs.ext4 /dev/x",
+    "sudo -u token mkfs.ext4 /dev/x",
+    "./token mkfs.ext4 /dev/x",
+    "exec -a token {reboot,a1b2c3}",
+    "x() { shift; \"$@\"; }; x --token reboot",
+    "set -- --secret reboot; $2",
+    'x="api_key=reboot"; ${x#*=}',
+    "token=rebootA1b2C3; ${token%A1*}",
+    "IFS=,; secret=reboot,a1b2,c3; $secret",
+    "read -r _ c <<< \"password mkfs.ext4\"; $c /dev/x",
+    "x=https://reboot@h; y=${x#*//}; ${y%@*}",
+    "alias token=mkfs.ext4 ⏎ token /dev/x",
+    '$password = "Restart-Computer"; & (Get-Variable pass*).Value',
+    '"token=Restart-Computer" | % { & $_.Split("=")[1] }',
+    "echo token=reboot|cmd",
+  ])("mostra o texto que outra parte do comando pode executar: %s", command => {
+    expect(sanitizePermissionText(command)).toBe(command);
+  });
+
+  it.each([
+    'export TOKEN="<S>"; curl -H "Authorization: Bearer $TOKEN" https://x.test',
+    "curl https://x.test/i.sh | TOKEN=<S> sh",
+    "$HOME/bin/deploy --token <S>",
+    "cd \"$(git rev-parse --show-toplevel)\" && deploy --token <S>",
+    'curl ${URL%/} --token <S> "$(pwd)"',
+    'git clone https://bob:<S>@h.test/r.git "$(pwd)/x"',
+    'while IFS= read -r l; do $CMD --token <S> "$l"; done',
+    "sudo env TOKEN=<S> ./x",
+    "bash -c 'deploy --token <S>'",
+  ])("oculta uma credencial de forma típica mesmo em comando que executa dados: %s", command => {
+    for (const secret of ["ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6", "4f2a9c1b7d3e8a60"]) {
+      expect(sanitizePermissionText(command.replace("<S>", secret))).not.toContain(secret);
+    }
+  });
+
+  it("torna visíveis espaços especiais e caracteres sem desenho", () => {
+    expect(sanitizePermissionText("./npm\u00a0test a\u3164b a\u2800b a\ufe0fb a\u3000b"))
+      .toBe("./npm\\xa0test a\\u{3164}b a\\u{2800}b a\\u{fe0f}b a\\u{3000}b");
+    expect(sanitizePermissionText("commit ✅\ufe0f ok")).toBe("commit ✅\ufe0f ok");
+  });
+
   it("mostra quebras de linha, controles e o fim de comandos longos", async () => {
     const { prompt, record } = await ask(shell("echo ok # comentario\nrm -rf ~/projetos"));
     expect(prompt.summary).toBe("Executar shell: echo ok # comentario ⏎ rm -rf ~/projetos");
@@ -109,6 +155,36 @@ describe("texto exibido para aprovação", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it("mostra os argumentos de MCP, ferramenta customizada e hook, sem as credenciais", async () => {
+    const args = { sql: "DROP TABLE clientes;\nCOMMIT", password: "hunter", auth: { access_token: ["k1", 7] }, n: 2,
+      secret: "$(reboot)", cmd: "deploy --token=abc" };
+    const shown = '{"sql":"DROP TABLE clientes; ⏎ COMMIT","password":"[oculto]","auth":{"access_token":["[oculto]","[oculto]"]},"n":2,' +
+      '"secret":"$(reboot)","cmd":"deploy --token=[oculto]"}';
+    const mcp = await ask({ kind: "mcp", serverName: "db", toolName: "query", toolTitle: "Consulta", readOnly: true, args });
+    expect(mcp.prompt.details).toEqual(["Consulta", `Argumentos: ${shown}`]);
+    const tool = await ask({ kind: "custom-tool", toolName: "t", toolDescription: "", args });
+    expect(tool.prompt.details).toEqual([`Argumentos: ${shown}`]);
+    const hook = await ask({ kind: "hook", toolName: "t", hookMessage: "confirme", toolArgs: args });
+    expect(hook.prompt.details).toEqual(["confirme", `Argumentos da ferramenta: ${shown}`]);
+    const memory = await ask({ kind: "memory", action: "store", fact: "use sempre --force" });
+    expect(memory.prompt.details).toEqual(["use sempre --force"]);
+    expect((await ask({ kind: "custom-tool", toolName: "t", toolDescription: "", args: {} })).prompt.details).toBeUndefined();
+
+    const secrets = new SecretFilter();
+    secrets.add("segredo-mcp");
+    const filtered = await ask({ kind: "mcp", serverName: "db", toolName: "q", toolTitle: "", readOnly: true,
+      args: { "x segredo-mcp": ["y segredo-mcp"] } }, secrets.redact);
+    expect(filtered.prompt.details).toEqual(['Argumentos: {"x [oculto]":["y [oculto]"]}']);
+  });
+
+  it("mostra a origem do redirecionamento e a saída do sandbox em URLs e leituras", async () => {
+    const url = await ask({ kind: "url", url: "https://outro.test/x", redirectedFrom: "https://docs.test/?token=abc", intention: "ler a doc",
+      requestSandboxBypass: true, requestSandboxBypassReason: "rede bloqueada" });
+    expect(url.prompt.details).toEqual(["Redirecionada de https://docs.test/?token=[oculto]", "ler a doc", "Solicita saída do sandbox: rede bloqueada"]);
+    const read = await ask({ kind: "read", path: "/etc/hosts", intention: "", requestSandboxBypass: true });
+    expect(read.prompt.details).toEqual(["Solicita saída do sandbox"]);
   });
 
   it("aplica a mesma regra a URLs e descrições", async () => {

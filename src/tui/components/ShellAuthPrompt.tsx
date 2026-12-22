@@ -14,6 +14,8 @@ export interface ShellAuthPromptProps {
   onResolve: (response: ShellAuthResponse) => void;
 }
 
+const MAX_COMMAND_LINES = 4;
+
 export const ShellAuthPrompt: React.FC<ShellAuthPromptProps> = ({
   request,
   modalInput,
@@ -39,10 +41,12 @@ export const ShellAuthPrompt: React.FC<ShellAuthPromptProps> = ({
     () => wrapAnsi(sanitizeTerminalDiffText(request.prompt) || "Informe a credencial solicitada.", width, { hard: true, trim: false }).split("\n").slice(0, 3),
     [request.prompt, width],
   );
-  const commandLine = useMemo(
-    () => wrapAnsi(sanitizeTerminalDiffText(request.command || request.program), width, { hard: true, trim: false }).split("\n")[0] ?? request.program,
-    [request.command, request.program, width],
-  );
+  // Quem digita a credencial autoriza o comando inteiro; um corte precisa ficar visível.
+  const commandLines = useMemo(() => {
+    const all = wrapAnsi(`Comando: ${sanitizeTerminalDiffText(request.command || request.program)}`, width, { hard: true, trim: false }).split("\n");
+    const hidden = all.length - MAX_COMMAND_LINES;
+    return hidden > 0 ? [...all.slice(0, MAX_COMMAND_LINES), `… comando cortado: mais ${hidden} ${hidden === 1 ? "linha" : "linhas"}`] : all;
+  }, [request.command, request.program, width]);
 
   const isPaste = usePasteGuard();
   const handleInput = useCallback(
@@ -122,7 +126,9 @@ export const ShellAuthPrompt: React.FC<ShellAuthPromptProps> = ({
         </Box>
 
         <Box flexDirection="column" marginTop={1}>
-          <Text dimColor wrap="truncate">Comando: {commandLine}</Text>
+          {commandLines.map((line, idx) => (
+            <Text key={`auth-command-${idx}`} dimColor wrap="truncate">{line || " "}</Text>
+          ))}
           {promptLines.map((line, idx) => (
             <Text key={`auth-line-${idx}`} color="white" bold={idx === 0} wrap="truncate">
               {line || " "}

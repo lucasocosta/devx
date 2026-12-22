@@ -18,14 +18,21 @@ const SEPARATOR = /\s*[=:]\s*|\s+/y;
 
 /** Construções que executam o conteúdo de um texto, e não só o programa visível. */
 const REINTERPRETS = new RegExp(
-  "\\$\\(|`|[<>]\\(|(?:^|[\\s;|&({\"'/\\\\])(?:eval|iex|invoke-expression|source|ssh|xargs|parallel|" +
+  `(?:^|[;|&({${NEWLINE}])\\s*\\.\\s|(?<!&)&\\s*\\(|\\|\\s*cmd\\b|` +
+  "\\$\\{!|(?:^|[\\s;|&({\"'/\\\\])(?:eval|iex|invoke-expression|source|alias|trap|ssh|xargs|parallel|" +
   "(?:ba|z|da|k|fi|c|tc)?sh|cmd(?=(?:\\.exe)?\\s+/)|pwsh|powershell)(?:\\.exe)?(?=$|[\\s;|&)\"'])", "i");
-const INTERPRETER = /(?:^|[\s;|&({"'/\\])(?:python[\d.]*|node|perl|ruby|php|bun|deno)(?:\.exe)?\s/i;
+const SUBSTITUTION = /\$\(|`|[<>]\(/;
+const INTERPRETER = /(?:^|[\s;|&({"'/\\])(?:python[\d.]*|node|perl|ruby|php|bun|deno|lua|rscript|osascript)(?:\.exe)?\s/i;
 const INLINE_CODE = /\s(?:-[a-z]*[cepr]\b|--eval\b|--print\b|eval\b)/i;
+const AWK_EXECUTES = /\b(?:system|getline|ENVIRON)\b/;
 /** Programas cujos argumentos incluem outro comando. */
 const LAUNCHES = new RegExp(
   "(?:^|[\\s;|&({\"'/\\\\])(?:env|exec|sudo|doas|su|nohup|time|nice|ionice|command|builtin|timeout|stdbuf|setsid|" +
   "watch|find|runuser|chroot|unshare|busybox|start|start-process)(?:\\.exe)?(?=$|\\s)", "i");
+/** Expansão no lugar do programa: o que será executado vem de um dado, que pode estar no próprio comando. */
+const COMMAND_EXPANSION = new RegExp(
+  `(?:(?:^|[;|&({${NEWLINE}])|(?<!\\S)(?:!|if|elif|then|else|while|until|do|time|coproc)(?=\\s))\\s*` +
+  `(?:\\w+\\+?=(?:"[^"]*"|'[^']*'|[^\\s"'])*\\s+)*["']*[$\`]`, "gi");
 const PLAIN_URL = new RegExp(`^[a-z][a-z0-9+.-]*://[^\\s;|<>$\`(){}\\\\${NEWLINE}]+$`, "i");
 
 /** Forma típica de credencial, que não se confunde com um programa, caminho ou palavra. */
@@ -37,6 +44,43 @@ function looksLikeCredential(value: string): boolean {
   if (/\.(?:[cm]?[jt]s|py|sh|rb|pl|ps1|bat|cmd|exe|com)$/i.test(value)) return false;
   return !/[/\\]/.test(value) ||
     (value.length >= 20 && !/^(?:[/\\]|[a-z]:)/i.test(value) && /[a-z]/.test(value) && /[A-Z]/.test(value));
+}
+
+/** Letras com um só grupo de dígitos também formam nomes de programa, como "mkfs.ext4" e "ip6tables". */
+function looksLikeProgram(value: string): boolean {
+  if (value.includes(MASK)) return false;
+  return /[(){}*?[\]]/.test(value) ||
+    value.length < 20 && /^[a-z_.+-]*\d*[a-z_.+-]*$/i.test(value.replace(/^x86_64/i, ""));
+}
+
+interface DataUse {
+  /** Um texto literal do comando pode ser executado por outra parte dele. */
+  runs: boolean;
+  /** Só um trecho do texto pode ser executado; nem a forma de credencial garante o contrário. */
+  slices: boolean;
+}
+
+function dataUse(text: string): DataUse {
+  const names = new Map<string, boolean>();
+  const expansions: string[] = [];
+  for (const match of text.matchAll(COMMAND_EXPANSION)) {
+    const end = match.index + match[0].length;
+    const expansion = text.slice(end - 1, end + 100);
+    // "$nome = valor" é atribuição no PowerShell, salvo se o nome também aparecer sem "$", como no bash.
+    const name = /^\$(?:\w+:)?([a-z_]\w*)\s*[+-]?=/i.exec(expansion)?.[1];
+    if (name && !names.has(name)) names.set(name, new RegExp(`(?<![$\\w:])${name}(?!\\w)`, "i").test(text));
+    if (!name || names.get(name)) expansions.push(expansion);
+  }
+  const launched = LAUNCHES.test(text) && text.split(/[;|&\u23ce]/).some(part => {
+    const launcher = LAUNCHES.exec(part);
+    return launcher && /\s["']*[$`]/.test(part.slice(launcher.index + launcher[0].length));
+  });
+  return {
+    runs: expansions.length > 0 || launched || REINTERPRETS.test(text) ||
+      (INTERPRETER.test(text) && INLINE_CODE.test(text)) || (/awk\b/.test(text) && AWK_EXECUTES.test(text)),
+    slices: expansions.some(value => /^\$\{\w+(?:\[[^\]]*\])?[^\w}]/.test(value)) ||
+      (expansions.length > 0 && /\bIFS=\S/.test(text)),
+  };
 }
 
 type QuoteState = "none" | "single" | "double" | "unknown";
@@ -73,7 +117,8 @@ function runAt(pattern: RegExp, text: string, index: number): string {
  * Oculta só o trecho literal da credencial. A partir da primeira construção que o shell
  * possa executar ou expandir, o texto fica visível. Na dúvida entre credencial e comando, mostra.
  */
-function maskAfterNames(text: string, names: RegExp, command: boolean): string {
+function maskAfterNames(text: string, names: RegExp, use?: DataUse): string {
+  const command = use !== undefined;
   const matches = [...text.matchAll(names)];
   if (!matches.length) return text;
   const keyOf = (name: string) => name.toLowerCase().replace(/[_-]/g, "");
@@ -83,7 +128,7 @@ function maskAfterNames(text: string, names: RegExp, command: boolean): string {
       seen.set(keyOf(name), (seen.get(keyOf(name)) ?? 0) + 1);
     }
   }
-  const reinterprets = command && (REINTERPRETS.test(text) || (INTERPRETER.test(text) && INLINE_CODE.test(text)));
+  const reinterprets = use && (use.runs || SUBSTITUTION.test(text));
   const launches = command && LAUNCHES.test(text);
   const stateAt = quoteTracker(text);
   const parts: string[] = [];
@@ -117,15 +162,19 @@ function maskAfterNames(text: string, names: RegExp, command: boolean): string {
       // Sem a aspa final, só a primeira palavra pertence com certeza ao valor.
       if (text[start + run.length] !== quote) run = runAt(command ? UNQUOTED_RUN : TEXT_RUN, text, start);
     } else {
-      run = runAt(!command || quoted ? TEXT_RUN : UNQUOTED_RUN, text, start);
+      run = runAt(!command || (quoted && !risky) ? TEXT_RUN : UNQUOTED_RUN, text, start);
     }
     if (!run) continue;
 
     if (command) {
-      const strong = looksLikeCredential(run);
       if (variable && !(quote && opens && /=/.test(separator))) continue;
       if (!quoted && !variable && /=\s+$/.test(separator)) continue;
       const attached = quoted || variable || !spaced;
+      // Em "./token mkfs.ext4", o nome é o próprio programa e o valor pode ser outro comando.
+      const invoked = !attached &&
+        (wordStart === 0 || /[;|&({\u23ce] ?$/.test(text.slice(Math.max(0, wordStart - 2), wordStart)));
+      const strong = !use.slices && looksLikeCredential(run) &&
+        !((risky || invoked || (launches && !attached)) && looksLikeProgram(run));
       if (!strong && (risky || !(attached || flag))) continue;
     }
     parts.push(text.slice(cursor, start), MASK);
@@ -134,10 +183,12 @@ function maskAfterNames(text: string, names: RegExp, command: boolean): string {
   return parts.length ? parts.join("") + text.slice(cursor) : text;
 }
 
-function maskUrlCredentials(text: string): string {
+function maskUrlCredentials(text: string, use?: DataUse): string {
   return text.replace(/(https?:\/\/)([^/\s?#]+)@/gi, (match, scheme: string, user: string) => {
     const run = runAt(UNQUOTED_RUN, user, 0);
     if (!run || user[run.length] === "\\") return match;
+    if (use?.runs && (use.slices ||
+        !run.split(":").some(part => looksLikeCredential(part) && !looksLikeProgram(part)))) return match;
     return `${scheme}${MASK}${user.slice(run.length)}@`;
   });
 }
@@ -159,12 +210,13 @@ export function sanitizePermissionText(
 ): string {
   let cleaned = (redact ? redact(text) : text)
     // Removê-los esconderia texto que o shell recebe, como o conteúdo de uma sequência de escape.
-    .replace(/(?![\t\r\n])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, showInvisible)
+    // Um espaço especial faz parte do nome do programa ou do arquivo, mas parece separar palavras.
+    .replace(/(?![ \t\r\n])(?!(?<=\p{Extended_Pictographic})\ufe0f)[\p{Cc}\p{Cf}\p{Z}\p{Default_Ignorable_Code_Point}\u2800]/gu, showInvisible)
     .trim()
     .replace(/\s+/g, space => /[\r\n]/.test(space) ? ` ${NEWLINE} ` : " ");
-  const command = kind === "command" && !PLAIN_URL.test(cleaned);
-  cleaned = maskUrlCredentials(cleaned);
-  cleaned = maskAfterNames(cleaned, BEARER, command);
-  cleaned = maskAfterNames(cleaned, CREDENTIAL_NAME, command);
+  const use = kind === "command" && !PLAIN_URL.test(cleaned) ? dataUse(cleaned) : undefined;
+  cleaned = maskUrlCredentials(cleaned, use);
+  cleaned = maskAfterNames(cleaned, BEARER, use);
+  cleaned = maskAfterNames(cleaned, CREDENTIAL_NAME, use);
   return redact ? redact(cleaned) : cleaned;
 }
