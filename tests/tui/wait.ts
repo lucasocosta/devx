@@ -1,4 +1,5 @@
 import { vi } from "vitest";
+import type { WorkflowEngine } from "../../src/index.js";
 
 /**
  * Limites compartilhados das esperas da TUI. O relógio só detecta travamentos, pois outros
@@ -49,4 +50,15 @@ export function waitForKeyboard(app: { stdin: { listenerCount: (event: "readable
   return waitFor(() => {
     if (!app.stdin.listenerCount("readable")) throw new Error("O teclado não foi ligado.");
   });
+}
+
+/**
+ * A tela mostra o resultado pouco antes de a execução liberar o workflow instalado. Chame a função
+ * devolvida depois de fechar a TUI: apagar a pasta nesse intervalo falha.
+ */
+export function trackRuns(engine: WorkflowEngine): () => Promise<void> {
+  const run = vi.spyOn(engine, "run");
+  return async () => {
+    await Promise.allSettled(run.mock.results.map(({ value }) => value));
+  };
 }

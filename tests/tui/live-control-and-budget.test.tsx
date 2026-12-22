@@ -11,7 +11,7 @@ import {
   createHarness,
 } from "../../src/index.js";
 import { HarnessApp } from "../../src/tui/App.js";
-import { waitForFrame } from "./wait.js";
+import { trackRuns, waitForFrame } from "./wait.js";
 
 const tempDirs: string[] = [];
 
@@ -193,6 +193,7 @@ prompt_template = "Execute {{task}}"
     },
   });
   const { engine } = createHarness({ workingDirectory: workDir, homeDir, workflowStore, sessionStore: null, runtime });
+  const finishRuns = trackRuns(engine);
   const app = render(
     <HarnessApp fullScreen engine={engine} runtimeName={runtime.name} sandboxKind="local"
       runOptions={{ task: "Teste", workflowId: "login", workingDirectory: workDir, autoApprove: true,
@@ -213,5 +214,6 @@ prompt_template = "Execute {{task}}"
   } finally {
     done.abort();
     app.unmount();
+    await finishRuns();
   }
 });
