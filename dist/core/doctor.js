@@ -191,6 +191,32 @@ async function collectWorkflowScope(deps, workflow, entry, acc, visited = new Se
         }
     }
 }
+/** Raízes a atualizar por pasta ausente e a reinstalar por conteúdo alterado. */
+function groupBrokenWorkflows(installed) {
+    const nodes = new Map(installed.map((item) => [item.nodeKey, item]));
+    const graph = (root) => {
+        const found = new Set([root]);
+        for (const item of found) {
+            for (const target of Object.values(item.deps)) {
+                const dep = nodes.get(target);
+                if (dep)
+                    found.add(dep);
+            }
+        }
+        return [...found];
+    };
+    const absent = [];
+    const altered = [];
+    for (const root of installed.filter((item) => item.isRoot)) {
+        if (root.builtinConflict)
+            continue;
+        if (graph(root).some((item) => item.altered))
+            altered.push(root);
+        else if (graph(root).some((item) => item.missing))
+            absent.push(root);
+    }
+    return { absent, altered };
+}
 export async function runDoctor(deps) {
     const cwd = path.resolve(deps.workingDirectory);
     const homeDir = deps.homeDir ?? path.dirname(deps.workflowStore.devxHomeDir);
@@ -312,15 +338,29 @@ export async function runDoctor(deps) {
     try {
         const installed = await deps.workflowStore.list();
         const broken = installed.filter((item) => item.missing);
-        if (broken.length > 0) {
+        const conflicts = installed.filter((item) => item.isRoot && item.builtinConflict);
+        if (broken.length + conflicts.length > 0) {
+            const { absent, altered } = groupBrokenWorkflows(installed);
+            const command = (text) => `\`devx workflow ${text}\``;
+            const hints = [
+                ...(conflicts.length ? [`O workflow embutido prevalece. Remova o instalado: ${conflicts.map((r) => command(`remove ${r.id}`)).join(", ")}.`] : []),
+                ...(absent.length ? [`Restaure as pastas ausentes: ${absent.map((r) => command(`update ${r.id}`)).join(", ")}.`] : []),
+                ...(altered.length ? [`Para substituir o conteúdo alterado, remova e depois reinstale de uma origem confiável: ${[
+                        ...altered.map((r) => command(`remove ${r.id}`)),
+                        ...altered.map((r) => command(`add "${r.source}${r.ref ? `#${r.ref}` : ""}"`)),
+                    ].join(", ")}.`] : []),
+            ];
             checks.push({
                 category: "workflows",
                 id: "workflows.store",
                 label: "Store global de workflows",
-                status: "error",
-                message: `${broken.length} workflow(s) instalado(s) ausente(s) ou com integridade inválida`,
-                details: broken.map((b) => b.id),
-                hint: "Execute `devx workflow update` ou reinstale com `devx workflow add <origem> --force`.",
+                status: broken.length ? "error" : "warn",
+                message: [
+                    ...(broken.length ? [`${broken.length} workflow(s) instalado(s) ausente(s) ou com integridade inválida`] : []),
+                    ...(conflicts.length ? [`${conflicts.length} workflow(s) instalado(s) fora do catálogo por usar o ID de um embutido`] : []),
+                ].join("; "),
+                details: [...new Set([...broken, ...conflicts].map((b) => b.id))],
+                hint: hints.join(" "),
             });
         }
         else {
@@ -720,10 +760,19 @@ export async function runDoctor(deps) {
     if (deps.sessionStore) {
         try {
             const legacy = await deps.sessionStore.migrateLegacy({ dryRun: true });
-            if (legacy.failed.length)
+            const unreadable = await deps.sessionStore.listUnreadable();
+            if (legacy.failed.length && !unreadable.length)
                 throw new Error("Registros legados inválidos.");
-            const sessions = legacy.migrated.length ? 0 : await deps.sessionStore.inspectIndex(cwd);
-            checks.push({
+            const sessions = legacy.migrated.length || unreadable.length ? 0 : await deps.sessionStore.inspectIndex(cwd);
+            checks.push(unreadable.length ? {
+                category: "sessions",
+                id: "sessions.store",
+                label: "Histórico de sessões",
+                status: "warn",
+                message: `${unreadable.length} registro(s) de sessão não podem ser lidos e ficam fora do histórico. Nenhum foi excluído.`,
+                details: unreadable,
+                hint: `Verifique os arquivos em ${deps.sessionStore.sessionsDir} ou exclua com \`devx history delete <id>\`.`,
+            } : {
                 category: "sessions",
                 id: "sessions.store",
                 label: "Histórico de sessões",

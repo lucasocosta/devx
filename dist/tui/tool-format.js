@@ -1,5 +1,6 @@
 import path from "node:path";
 import { formatCompactTokens, formatPtBrNumber } from "../core/usage.js";
+import { sanitizeTerminalDiffText } from "../sandbox/git-worktree-sandbox.js";
 const READ_TOOLS = new Set(["view", "read_file", "read", "cat", "open_file", "workspace_inspect"]);
 const SEARCH_TOOLS = new Set(["grep", "glob", "find", "find_by_name", "grep_search", "search", "ripgrep", "list_dir", "ls"]);
 const EDIT_TOOLS = new Set([
@@ -341,9 +342,9 @@ export function buildToolPreviewLines(tool, workingDirectory, maxLines = 4) {
         lines.push(`erro: ${tool.error.replace(/\s+/g, " ").trim()}`);
     }
     if (tool.detailedOutput) {
-        const bodyLines = tool.detailedOutput
+        const bodyLines = sanitizeTerminalDiffText(tool.detailedOutput)
             .split("\n")
-            .map((l) => l.replaceAll("\t", "  ").replaceAll("\r", ""))
+            .map((l) => l.replaceAll("\t", "  "))
             .filter((l) => l.trim().length > 0);
         const remaining = Math.max(1, maxLines - lines.length);
         lines.push(...bodyLines.slice(0, remaining));

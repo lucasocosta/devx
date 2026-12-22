@@ -1,7 +1,8 @@
 import { jsx as _jsx, jsxs as _jsxs, Fragment as _Fragment } from "react/jsx-runtime";
 import React from "react";
 import wrapAnsi from "wrap-ansi";
-import { Box, Text, useStdout } from "ink";
+import { Box, useStdout } from "ink";
+import { Text } from "./Text.js";
 import { budgetUsage, formatBudgetLimit, formatUsageDetails } from "../../core/usage.js";
 import { activeStageIndex, computeStagePipelineWindow, stageElapsedText, stagePipelineWidth } from "../feed-model.js";
 function stageBadge(status, spinnerFrame) {

@@ -1,6 +1,8 @@
 import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
+import { sanitizeTerminalDiffText } from "../../sandbox/git-worktree-sandbox.js";
 import wrapAnsi from "wrap-ansi";
 import { statusLabels } from "../../core/labels.js";
 import { formatAiCreditsBadge, formatCompactTokens, formatUsageDetails, } from "../../core/usage.js";
@@ -230,7 +232,7 @@ export const AgentModal = ({ stageRun, initialTab = "overview", initialToolCallI
             if (isExpanded) {
                 if (tool.argsSummary || tool.args) {
                     const rawArgs = tool.args ? JSON.stringify(tool.args) : tool.argsSummary ?? "";
-                    for (const [idx, wrapped] of wrapAnsi(`args: ${rawArgs}`, Math.max(16, innerWidth - 6), { hard: true })
+                    for (const [idx, wrapped] of wrapAnsi(`args: ${sanitizeTerminalDiffText(rawArgs)}`, Math.max(16, innerWidth - 6), { hard: true })
                         .split("\n")
                         .entries()) {
                         lines.push({
@@ -251,7 +253,7 @@ export const AgentModal = ({ stageRun, initialTab = "overview", initialToolCallI
                     });
                 }
                 if (tool.error) {
-                    for (const [idx, wrapped] of wrapAnsi(`erro: ${tool.error}`, Math.max(16, innerWidth - 6), { hard: true })
+                    for (const [idx, wrapped] of wrapAnsi(`erro: ${sanitizeTerminalDiffText(tool.error)}`, Math.max(16, innerWidth - 6), { hard: true })
                         .split("\n")
                         .entries()) {
                         lines.push({
@@ -263,7 +265,7 @@ export const AgentModal = ({ stageRun, initialTab = "overview", initialToolCallI
                 }
                 const body = tool.detailedOutput ?? tool.resultSummary;
                 if (body) {
-                    const wrappedBody = wrapAnsi(body.replaceAll("\t", "  ").replaceAll("\r", ""), Math.max(16, innerWidth - 6), { hard: true, trim: false }).split("\n");
+                    const wrappedBody = wrapAnsi(sanitizeTerminalDiffText(body).replaceAll("\t", "  "), Math.max(16, innerWidth - 6), { hard: true, trim: false }).split("\n");
                     wrappedBody.forEach((line, idx) => {
                         lines.push({
                             key: `t-${tool.toolCallId}-out-${idx}`,
@@ -290,7 +292,7 @@ export const AgentModal = ({ stageRun, initialTab = "overview", initialToolCallI
                 },
             ];
         }
-        return wrapAnsi(text.replaceAll("\t", "    ").replaceAll("\r", ""), innerWidth, {
+        return wrapAnsi(sanitizeTerminalDiffText(text).replaceAll("\t", "    "), innerWidth, {
             hard: true,
             trim: false,
         })

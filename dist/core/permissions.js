@@ -1,7 +1,8 @@
-import { lstatSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
-import { stripVTControlCharacters } from "node:util";
+import { sanitizePermissionText } from "./permission-text.js";
+export { sanitizePermissionText };
 export function hasConfiguredPermissionRules(policy) {
     return Boolean(policy.allowRead !== undefined ||
         policy.allowWrite.length > 0 ||
@@ -35,9 +36,37 @@ export function resolveSandboxConfig(config, overrideMode) {
         sandboxMcpServers: config?.sandbox_mcp_servers ?? true,
     };
 }
+const SECRET_NAME = /TOKEN|SECRET|PASSW(?:OR)?D|PASSPHRASE|PASSCODE|SENHA|MNEMONIC|SEED|CREDENTIAL|COOKIE|BEARER|OAUTH|AUTHORIZATION|JWT|WEBHOOK|SIGNATURE|(?:KEYS?|CHAVES?|CREDS?|AUTH|PASS|PAT|PIN|OTP|DSN|SALT|(?<!^|OLD)PWD)\d*(?:_|$)/i;
+const COMMON_VALUE = /^(?:x86_64|x64|amd64|arm64|aarch64|win32|utf-?8|es\d{1,4}|v?\d{1,11}(?:\.\d{1,11})*(?:[a-z]{1,2})?)$/i;
+const COMMON_SEGMENT = /^(?!\p{L}{16})(?:\p{Lu}?\p{Ll}{1,15}|\p{Lu}{1,15}|\p{Lu}?\p{Ll}{2,}(?:\p{Lu}\p{Ll}{2,}){1,3}|v?\d{1,11})$/u;
+/**
+ * Valores de `env` sem nome de segredo só são filtrados quando podem ser credenciais. Palavras,
+ * números de até 11 dígitos, versões, caminhos e URLs formados só por eles ficam visíveis.
+ */
+function mayBeSecret(value) {
+    if (COMMON_VALUE.test(value))
+        return false;
+    // Usuário e senha na URL, ou parâmetros, podem carregar credenciais formadas por palavras.
+    if (/:\/\/[^/\s?#]*@|:\/\/[^\s]*[?#]/.test(value))
+        return true;
+    const isPath = /^(?:[/~]|\.{1,2}[/\\]|[a-z]:[/\\])/i.test(value);
+    return value.split(/[\s\-_./\\:,@+~]+/).some(part => part !== "" && !COMMON_SEGMENT.test(part) && !COMMON_VALUE.test(part) &&
+        !(isPath && /^\p{L}{2,15}\d{1,3}$/u.test(part)));
+}
+/** Identificadores que ligam eventos a etapas, ferramentas e sessões. */
+const STRUCTURAL_KEYS = new Set([
+    "id", "parentId", "timestamp", "runId", "callPath", "rootStageId", "parentStageKey", "stageId",
+    "workflowId", "rootWorkflowId", "childWorkflowId", "agentId", "parentAgentId", "toolCallId",
+    "parentToolCallId", "toolName", "requestId", "usageId", "apiCallId", "sourceSessionId",
+    "sessionId", "sdkSessionId", "aiCreditsStatus",
+]);
+/** Fora destes objetos, uma chave "id" pode ser dado do usuário ou argumento de ferramenta. */
+const STRUCTURAL_CONTAINERS = new Set(["data", "accounting", "request", "record", "userInputs"]);
 /** Per-run values stay in memory only. Filter before truncating or normalizing. */
 export class SecretFilter {
     values = new Set();
+    /** Valores curtos sem nome de segredo: só como palavra inteira. */
+    words = new Map();
     add(value) {
         if (value)
             this.values.add(value);
@@ -46,33 +75,48 @@ export class SecretFilter {
         for (const match of JSON.stringify(servers ?? {}).matchAll(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g)) {
             this.add(process.env[match[1]]);
         }
-        for (const key of env)
-            this.add(process.env[key]);
+        for (const key of env) {
+            const value = process.env[key];
+            if (!value)
+                continue;
+            if (SECRET_NAME.test(key))
+                this.add(value);
+            else if (!mayBeSecret(value))
+                continue;
+            else if (value.length >= 8)
+                this.add(value);
+            else {
+                this.words.set(value, new RegExp(`(?<![\\p{L}\\p{N}_])${value.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&")}(?![\\p{L}\\p{N}_])`, "gu"));
+            }
+        }
     }
-    get active() { return this.values.size > 0; }
+    get active() { return this.values.size + this.words.size > 0; }
     redact = (text) => {
         for (const secret of [...this.values].sort((a, b) => b.length - a.length)) {
             text = text.replaceAll(secret, "[oculto]");
         }
+        for (const word of this.words.values())
+            text = text.replace(word, "[oculto]");
         return text;
     };
     payload(data) {
         if (!this.active)
             return data;
-        // Keep protocol discriminants intact, even for short credentials.
-        return JSON.parse(JSON.stringify(data, (key, value) => typeof value === "string" && !["type", "status", "kind", "sessionMode"].includes(key)
-            ? this.redact(value) : value));
+        const filter = (value, structural) => {
+            if (typeof value === "string")
+                return this.redact(value);
+            if (Array.isArray(value))
+                return value.map(item => filter(item, structural));
+            if (!value || typeof value !== "object")
+                return value;
+            return Object.fromEntries(Object.entries(value).map(([key, item]) => [key,
+                // Keep protocol discriminants intact, even for short credentials.
+                typeof item === "string" && (["type", "status", "kind", "sessionMode"].includes(key) ||
+                    (structural && STRUCTURAL_KEYS.has(key)))
+                    ? item : filter(item, structural && STRUCTURAL_CONTAINERS.has(key))]));
+        };
+        return filter(JSON.parse(JSON.stringify(data)), true);
     }
-}
-export function sanitizePermissionText(text, redact) {
-    const cleaned = stripVTControlCharacters(redact ? redact(text) : text)
-        .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/gu, "")
-        .replace(/(https?:\/\/)[^/\s@]+@/gi, "$1[oculto]@")
-        .replace(/(\bBearer\s+)\S+/gi, "$1[oculto]")
-        .replace(/(\b(?:access[_-]?token|token|password|passwd|secret|api[_-]?key)\s*(?:[=:]\s*|\s+))(?:"[^"]*"|'[^']*'|[^&\s]+)/gi, "$1[oculto]")
-        .replace(/\s+/g, " ")
-        .trim();
-    return redact ? redact(cleaned) : cleaned;
 }
 export function permissionCategoryLabel(category) {
     switch (category) {
@@ -116,6 +160,27 @@ export function permissionDecisionLabel(decision) {
             return "abortada pelo usuário";
     }
 }
+/** Raiz real do projeto. A raiz pode ser um link; os links abaixo dela continuam recusados. */
+function realRoot(workingDirectory) {
+    const root = path.resolve(workingDirectory);
+    try {
+        return realpathSync.native(root);
+    }
+    catch {
+        return root;
+    }
+}
+function relativeInside(root, target) {
+    const rel = path.relative(root, target);
+    return rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel) ? undefined : rel;
+}
+/** Caminho absoluto em que a raiz informada e a raiz real têm a mesma grafia. */
+function canonicalPath(candidate, workingDirectory) {
+    const root = path.resolve(workingDirectory);
+    const absolute = path.resolve(root, candidate);
+    const rel = relativeInside(root, absolute);
+    return rel === undefined ? absolute : path.join(realRoot(root), rel);
+}
 /**
  * Checks whether `candidatePath` resolves inside `workingDirectory` (or equals it).
  */
@@ -123,9 +188,9 @@ export function isPathWithinWorkspace(candidatePath, workingDirectory) {
     if (!candidatePath?.trim() || candidatePath.includes("\0") ||
         candidatePath.split(/[\\/]/).includes(".."))
         return false;
-    const root = path.resolve(workingDirectory);
-    const rel = path.relative(root, path.resolve(root, candidatePath));
-    if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel))
+    const root = realRoot(workingDirectory);
+    const rel = relativeInside(root, canonicalPath(candidatePath, workingDirectory));
+    if (rel === undefined)
         return false;
     // Reject even dangling symlinks and fail closed on inaccessible ancestors.
     let current = root;
@@ -148,11 +213,8 @@ function normalizeMatchPath(value, workingDirectory) {
     if (!trimmed)
         return "";
     if (path.isAbsolute(trimmed)) {
-        const rel = path.relative(path.resolve(workingDirectory), path.resolve(trimmed));
-        if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
-            return rel.split(path.sep).join("/") || ".";
-        }
-        return path.resolve(trimmed).split(path.sep).join("/");
+        const rel = relativeInside(realRoot(workingDirectory), canonicalPath(trimmed, workingDirectory));
+        return (rel === undefined ? path.resolve(trimmed) : rel || ".").split(path.sep).join("/");
     }
     return trimmed.replace(/^\.\//, "").split(path.sep).join("/");
 }
@@ -228,8 +290,30 @@ export class PermissionSessionMemory {
         return Array.from(this.approvedKeys);
     }
 }
+const SECRET_ARG = /password|passwd|secret|api[_-]?key|authorization|access[_-]?token|^token$/i;
+/** O valor pode chegar a um shell; nesse caso ele aparece mesmo em um campo de senha. */
+const ACTIVE_ARG = /\$[({]|[<>]\(|&&|[`;|\r\n]/;
+/** Mostra os argumentos por inteiro: é por eles que se sabe o que a chamada fará. */
+function describeArgs(label, args, redact) {
+    if (args === undefined || args === null)
+        return [];
+    const visit = (value, secret) => {
+        if (typeof value === "string") {
+            return secret && value && !ACTIVE_ARG.test(value) ? "[oculto]" : sanitizePermissionText(value, redact);
+        }
+        if (typeof value === "number")
+            return secret ? "[oculto]" : value;
+        if (Array.isArray(value))
+            return value.map(item => visit(item, secret));
+        if (typeof value !== "object" || value === null)
+            return value;
+        return Object.fromEntries(Object.entries(value).map(([key, item]) => [sanitizePermissionText(key, redact), visit(item, secret || SECRET_ARG.test(key))]));
+    };
+    const shown = JSON.stringify(visit(args, false));
+    return shown === "{}" ? [] : [`${label}: ${shown}`];
+}
 export function describeSdkPermissionRequest(request, invocation, workingDirectory, redact) {
-    const clean = (value) => sanitizePermissionText(value, redact);
+    const clean = (value) => sanitizePermissionText(value, redact, "text");
     const promptManaged = invocation.promptRequest && ["commands", "read", "write", "url", "workflow"].includes(invocation.promptRequest.kind) &&
         "managedApprovalRequired" in invocation.promptRequest
         ? invocation.promptRequest.managedApprovalRequired
@@ -238,6 +322,9 @@ export function describeSdkPermissionRequest(request, invocation, workingDirecto
         ("requestSandboxBypass" in request && request.requestSandboxBypass) ||
         ("requestSandboxPermissive" in request && request.requestSandboxPermissive) ||
         ("sandboxPathGrant" in request && request.sandboxPathGrant));
+    const sandboxExit = "requestSandboxBypass" in request && request.requestSandboxBypass
+        ? [`Solicita saída do sandbox${request.requestSandboxBypassReason ? `: ${clean(request.requestSandboxBypassReason)}` : ""}`]
+        : [];
     switch (request.kind) {
         case "read": {
             const target = clean(request.path || ".");
@@ -253,7 +340,7 @@ export function describeSdkPermissionRequest(request, invocation, workingDirecto
                 summary: `Ler "${target}"`,
                 sessionRuleKey: `sdk:read:${path.dirname(rel) || "."}`,
                 sessionRuleLabel: `leitura em "${clean(path.dirname(rel) || ".")}"`,
-                details: request.intention ? [clean(request.intention)] : undefined,
+                details: [...(request.intention ? [clean(request.intention)] : []), ...sandboxExit],
                 managedApprovalRequired,
                 requireOnce: !withinWorkspace,
                 withinWorkspaceRead: withinWorkspace,
@@ -261,31 +348,43 @@ export function describeSdkPermissionRequest(request, invocation, workingDirecto
         }
         case "write": {
             const target = clean(request.fileName || "(arquivo)");
-            const rel = normalizeMatchPath(request.fileName, workingDirectory);
-            const dir = path.dirname(rel) || ".";
+            const targetPaths = [request.fileName, ...(request.resolvedPath ? [request.resolvedPath] : [])];
+            const edits = (request.fileEdits ?? []).map(edit => [edit.before?.path, edit.after?.path].filter((file) => Boolean(file)));
+            // O mesmo arquivo pode vir relativo, pela raiz informada ou pela raiz real.
+            const files = new Map();
+            for (const file of [...targetPaths, ...edits.flat()]) {
+                const id = canonicalPath(file ?? "", workingDirectory);
+                files.set(id, [...(files.get(id) ?? []), file, normalizeMatchPath(file, workingDirectory)]);
+            }
+            const shown = new Set(targetPaths.map(file => canonicalPath(file ?? "", workingDirectory)));
+            const others = [...files].filter(([id]) => !shown.has(id)).map(([, names]) => clean(names[1] || names[0]));
+            const dirs = [...new Set([...files.values()].map(names => path.posix.dirname(names[1]) || "."))];
+            const [dir] = dirs;
             return {
                 category: "write",
                 source: "sdk",
                 target,
-                matchCandidates: [request.fileName, rel, ...(request.resolvedPath ? [request.resolvedPath] : [])],
+                matchCandidates: [request.fileName, normalizeMatchPath(request.fileName, workingDirectory),
+                    ...(request.resolvedPath ? [request.resolvedPath] : [])],
+                requiredCandidates: [...files.values()],
                 summary: `Escrever em "${target}"`,
                 noSession: request.canOfferSessionApproval === false,
                 sessionRuleKey: `sdk:write:${dir}`,
-                sessionRuleLabel: `escrita em "${clean(dir)}"`,
+                sessionRuleKeys: dirs.map(name => `sdk:write:${name}`),
+                sessionRuleLabel: `escrita em ${dirs.map(name => `"${clean(name)}"`).join(", ")}`,
                 details: [
+                    ...others.map(file => `Também altera "${file}"`),
                     ...(request.intention ? [clean(request.intention)] : []),
-                    ...(request.requestSandboxBypass
-                        ? [`Solicita saída do sandbox${request.requestSandboxBypassReason ? `: ${clean(request.requestSandboxBypassReason)}` : ""}`]
-                        : []),
+                    ...sandboxExit,
                 ].filter(Boolean),
                 managedApprovalRequired,
-                requireOnce: !isPathWithinWorkspace(request.fileName, workingDirectory) ||
-                    !isPathWithinWorkspace(request.resolvedPath ?? request.fileName, workingDirectory) ||
-                    Boolean(request.fileEdits?.length),
+                // Uma edição sem caminho não pode ser mostrada nem comparada com as regras.
+                requireOnce: edits.some(paths => paths.length === 0) ||
+                    [...targetPaths, ...edits.flat()].some(file => !isPathWithinWorkspace(file, workingDirectory)),
             };
         }
         case "shell": {
-            const cmd = clean(request.fullCommandText || "(comando)");
+            const cmd = sanitizePermissionText(request.fullCommandText || "(comando)", redact);
             const candidates = [request.fullCommandText];
             return {
                 category: "shell",
@@ -299,9 +398,7 @@ export function describeSdkPermissionRequest(request, invocation, workingDirecto
                 details: [
                     ...(request.intention ? [clean(request.intention)] : []),
                     ...(request.warning ? [`Aviso: ${clean(request.warning)}`] : []),
-                    ...(request.requestSandboxBypass
-                        ? [`Solicita saída do sandbox${request.requestSandboxBypassReason ? `: ${clean(request.requestSandboxBypassReason)}` : ""}`]
-                        : []),
+                    ...sandboxExit,
                 ].filter(Boolean),
                 managedApprovalRequired,
             };
@@ -323,7 +420,11 @@ export function describeSdkPermissionRequest(request, invocation, workingDirecto
                 summary: `Acessar URL: ${target}`,
                 sessionRuleKey: `sdk:url:${host}`,
                 sessionRuleLabel: `acesso à URL em "${clean(host)}"`,
-                details: request.intention ? [clean(request.intention)] : undefined,
+                details: [
+                    ...(request.redirectedFrom ? [`Redirecionada de ${clean(request.redirectedFrom)}`] : []),
+                    ...(request.intention ? [clean(request.intention)] : []),
+                    ...sandboxExit,
+                ],
                 managedApprovalRequired,
             };
         }
@@ -339,7 +440,7 @@ export function describeSdkPermissionRequest(request, invocation, workingDirecto
                 summary: `Executar ferramenta MCP "${target}"`,
                 sessionRuleKey: `sdk:mcp:${request.serverName}`,
                 sessionRuleLabel: `ferramentas do servidor MCP "${serverName}"`,
-                details: request.toolTitle ? [clean(request.toolTitle)] : undefined,
+                details: [...(request.toolTitle ? [clean(request.toolTitle)] : []), ...describeArgs("Argumentos", request.args, redact)],
                 managedApprovalRequired,
             };
         }
@@ -353,6 +454,7 @@ export function describeSdkPermissionRequest(request, invocation, workingDirecto
                 summary: `Executar ferramenta customizada "${toolName}"`,
                 sessionRuleKey: `sdk:custom-tool:${request.toolName}`,
                 sessionRuleLabel: `ferramenta customizada "${toolName}"`,
+                details: describeArgs("Argumentos", request.args, redact),
                 managedApprovalRequired,
             };
         }
@@ -366,6 +468,10 @@ export function describeSdkPermissionRequest(request, invocation, workingDirecto
                 summary: `Executar hook "${hookName}"`,
                 sessionRuleKey: `sdk:hook:${request.toolName}`,
                 sessionRuleLabel: `hook "${hookName}"`,
+                details: [
+                    ...(request.hookMessage ? [clean(request.hookMessage)] : []),
+                    ...describeArgs("Argumentos da ferramenta", request.toolArgs, redact),
+                ],
                 managedApprovalRequired,
             };
         }
@@ -379,6 +485,7 @@ export function describeSdkPermissionRequest(request, invocation, workingDirecto
                 summary: `Operação de memória do agente (${action})`,
                 sessionRuleKey: `sdk:memory:${action}`,
                 sessionRuleLabel: `operações de memória (${action})`,
+                details: request.fact ? [clean(request.fact)] : undefined,
                 managedApprovalRequired,
             };
         }
@@ -392,6 +499,7 @@ export function describeSdkPermissionRequest(request, invocation, workingDirecto
             return {
                 category: "other", source: "sdk", target, matchCandidates: [],
                 summary: target, sessionRuleKey: target, sessionRuleLabel: target,
+                details: "args" in request ? describeArgs("Argumentos", request.args, redact) : undefined,
                 managedApprovalRequired, requireOnce: true,
             };
         }
@@ -450,7 +558,7 @@ function isApprovedByPolicyRules(policy, descriptor, workflowId, approveAllReaso
     }
     switch (descriptor.category) {
         case "write":
-            return matchesAnyRule(descriptor.matchCandidates, policy.allowWrite, policy.workingDirectory)
+            return (descriptor.requiredCandidates ?? [descriptor.matchCandidates]).every(candidates => matchesAnyRule(candidates, policy.allowWrite, policy.workingDirectory))
                 ? { matched: true, reason: "regra allow_write" }
                 : { matched: false };
         case "shell":
@@ -488,7 +596,9 @@ export async function evaluatePermissionRequest(input) {
             ...policy,
             mode: autopilotActive ? "approve-all" : resolveFallbackPermissionMode(policy),
         };
-    const key = createHash("sha256").update(JSON.stringify([context.workflowId, descriptor.sessionRuleKey])).digest("hex");
+    const hashKey = (ruleKey) => createHash("sha256").update(JSON.stringify([context.workflowId, ruleKey])).digest("hex");
+    const key = hashKey(descriptor.sessionRuleKey);
+    const keys = descriptor.sessionRuleKeys?.map(hashKey) ?? [key];
     const requireOnce = descriptor.managedApprovalRequired || descriptor.requireOnce || descriptor.noSession;
     const label = sanitizePermissionText(descriptor.sessionRuleLabel, input.redact);
     const id = `perm-${randomUUID().slice(0, 8)}`;
@@ -527,7 +637,7 @@ export async function evaluatePermissionRequest(input) {
         };
     }
     // 2. Verifica memória "sempre nesta sessão" (exceto quando managedApprovalRequired exige confirmação humana)
-    if (!requireOnce && memory.has(key)) {
+    if (!requireOnce && keys.every(item => memory.has(item))) {
         const record = buildRecord("approved_session", label);
         input.onDecisionRecorded?.(record);
         return {
@@ -592,7 +702,8 @@ export async function evaluatePermissionRequest(input) {
         };
     }
     if (response.action === "approve_session" && !requireOnce) {
-        memory.remember(key);
+        for (const item of keys)
+            memory.remember(item);
         const record = buildRecord("approved_session", label);
         input.onDecisionRecorded?.(record);
         return {
@@ -647,7 +758,7 @@ export function createSdkPermissionHandler(options) {
             ...(request.fileEdits ?? []).flatMap(edit => [edit.before?.path, edit.after?.path]),
         ] : [];
         const evaluated = await evaluatePermissionRequest({
-            protectedWrite: options.readOnlyFiles?.some(file => paths.some(candidate => candidate && path.relative(file, path.resolve(options.policy.workingDirectory, candidate)) === "")),
+            protectedWrite: options.readOnlyFiles?.some(file => paths.some(candidate => candidate && path.relative(canonicalPath(file, options.policy.workingDirectory), canonicalPath(candidate, options.policy.workingDirectory)) === "")),
             redact: options.redact,
             policy: options.policy,
             memory: options.memory,

@@ -1,3 +1,4 @@
+import { linesOutsideFences } from "./markdown.js";
 export const RESERVED_TRANSITION_TARGETS = new Set([
     "next",
     "gate",
@@ -11,31 +12,11 @@ export const RESERVED_TRANSITION_TARGETS = new Set([
  */
 export function stripNonDirectiveLines(text) {
     const result = [];
-    let fenceChar = null;
-    let fenceLength = 0;
-    for (const rawLine of text.split(/\r?\n/)) {
-        const trimmed = rawLine.trim();
-        const fenceMatch = rawLine.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-        if (fenceMatch) {
-            const marker = fenceMatch[1];
-            const rest = fenceMatch[2].trim();
-            const ch = marker[0];
-            if (!fenceChar) {
-                fenceChar = ch;
-                fenceLength = marker.length;
-                continue;
-            }
-            if (ch === fenceChar && marker.length >= fenceLength && rest === "") {
-                fenceChar = null;
-                fenceLength = 0;
-                continue;
-            }
-        }
-        if (fenceChar)
+    for (const line of linesOutsideFences(text)) {
+        if (/^\s*>/.test(line))
             continue;
-        if (/^\s*>/.test(rawLine))
-            continue;
-        if (trimmed && !/^(?: {4}| {0,3}\t)/.test(rawLine)) {
+        const trimmed = line.trim();
+        if (trimmed && !/^(?: {4}| {0,3}\t)/.test(line)) {
             result.push(trimmed);
         }
     }

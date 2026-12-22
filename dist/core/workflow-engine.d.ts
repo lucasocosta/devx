@@ -166,7 +166,15 @@ export declare class WorkflowEngine {
     private emit;
     private running;
     run(options: WorkflowRunOptions): Promise<WorkflowRunState>;
+    /** A sessão e as que ela retomou, da mais recente para a mais antiga, enquanto estiverem no histórico. */
+    private resumeChain;
+    /** Soma a cadeia de retomadas: sessões sem teto não guardam o consumo das anteriores. */
+    private accumulatedUsage;
     private runWorkflow;
+    /** Confere na sessão retomada se a aprovação obrigatória da etapa já foi decidida. */
+    private wasApprovalSettled;
     private executeSelection;
     private executeWorkflowFrame;
+    private draftCopyPath;
+    private runWorkflowFrame;
 }

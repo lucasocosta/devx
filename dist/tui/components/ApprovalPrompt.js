@@ -1,9 +1,10 @@
 import { jsx as _jsx, jsxs as _jsxs, Fragment as _Fragment } from "react/jsx-runtime";
 import { sanitizeTerminalDiffText } from "../../sandbox/git-worktree-sandbox.js";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
 import wrapAnsi from "wrap-ansi";
-import { eraseLast, useTerminalSize, useModalInput } from "../input.js";
+import { eraseLast, useTerminalSize, useModalInput, usePasteGuard } from "../input.js";
 export const ApprovalPrompt = ({ request, modalInput, modalMouse, onResolve, maxPreviewLines = 14, initialFeedbackMode = false, initialFeedbackText = "", }) => {
     const isOptionalStage = request.kind === "optional_stage";
     const isOptionalStageRef = useRef(isOptionalStage);
@@ -86,6 +87,7 @@ export const ApprovalPrompt = ({ request, modalInput, modalMouse, onResolve, max
         feedbackTextRef.current = initialFeedbackText;
         revertOnSubmitRef.current = false;
     }, [request.kind, request.workflowId, request.callPath, request.stageId, request.attempt, initialFeedbackMode, initialFeedbackText]);
+    const isPaste = usePasteGuard();
     const handleInput = useCallback((input, key) => {
         // Allow scrolling the artifact at any time (even while composing feedback)
         if (key.upArrow) {
@@ -149,7 +151,7 @@ export const ApprovalPrompt = ({ request, modalInput, modalMouse, onResolve, max
             }
             return;
         }
-        if (key.ctrl || key.meta)
+        if (key.ctrl || key.meta || isPaste(input, key))
             return;
         const lower = input.toLowerCase();
         if (isOptionalStageRef.current) {
@@ -193,7 +195,7 @@ export const ApprovalPrompt = ({ request, modalInput, modalMouse, onResolve, max
         else if (lower === "q") {
             onResolveRef.current({ action: "abort", feedback: "Abortado pelo usuário na TUI" });
         }
-    }, []);
+    }, [isPaste]);
     useModalInput(handleInput, modalInput);
     useLayoutEffect(() => {
         if (!modalMouse)

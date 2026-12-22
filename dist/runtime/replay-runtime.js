@@ -33,10 +33,16 @@ function sanitizeInteraction(item, previousId) {
     }));
     return { ...item, ...payload };
 }
+// Identificadores que o replay compara com a etapa solicitada ou usa para associar pedidos e respostas.
+const SCOPE = { workflowId: true, stageId: true, callPath: true, agentId: true, rootStageId: true, parentStageKey: true };
+const REQUEST = { ...SCOPE, id: true };
 // Duas opções distintas não podem virar a mesma máscara. Para texto livre com
 // restrições de tamanho/formato, o replay aceita apenas o valor já mascarado.
 function redactInteraction(item) {
-    const safe = redactSecretsInPayload(item);
+    const safe = redactSecretsInPayload(item, {
+        ...SCOPE, key: true, requiredSkills: { "*": true }, response: { userInputs: { "*": REQUEST } },
+        events: { "*": { ...SCOPE, skillName: true, request: REQUEST, record: REQUEST } },
+    });
     const records = [
         ...safe.events.flatMap(e => e.type === "user_input.resolved" ? [e.record] : []),
         ...(safe.response.userInputs ?? []),
@@ -385,10 +391,20 @@ export class RecordReplayRuntime {
     }
     async stop() {
         if (this.mode === "record") {
-            await this.innerRuntime?.stop?.();
-            if (!this.loaded || !this.recordedInteractions.length)
-                return;
-            this.loaded = false;
+            try {
+                await this.innerRuntime?.stop?.();
+            }
+            finally {
+                // Uma falha ao encerrar o SDK não pode descartar a gravação.
+                await this.saveCassette();
+            }
+        }
+    }
+    async saveCassette() {
+        if (!this.loaded || !this.recordedInteractions.length)
+            return;
+        this.loaded = false;
+        try {
             await mkdir(path.dirname(this.cassettePath), { recursive: true });
             const hasV3Features = this.recordedInteractions.some((i) => (i.response.userInputs?.length ?? 0) > 0 ||
                 (i.attachments?.length ?? 0) > 0 ||
@@ -408,6 +424,10 @@ export class RecordReplayRuntime {
             finally {
                 await rm(temporary, { force: true });
             }
+        }
+        catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            throw new Error(`Não foi possível gravar o cassette em ${this.cassettePath}: ${reason}`, { cause: error });
         }
     }
 }

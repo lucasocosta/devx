@@ -150,6 +150,12 @@ export interface SessionRecord {
     artifacts: Record<string, string>;
     artifactRecords: Record<string, ArtifactRecord>;
     artifactsDir?: string;
+    /** Arquivos já aprovados que uma etapa em andamento está regravando, com a cópia do conteúdo aprovado. */
+    draftArtifacts?: Array<{
+        key: string;
+        relativePath: string;
+        backupPath?: string;
+    }>;
     attachments?: RunAttachmentMetadata[];
     projectContextSources?: ProjectContextSourceRef[];
     loadedAgents: string[];
@@ -350,6 +356,7 @@ export declare class SessionRecorder {
     private pushTimelineEvent;
     private trackModel;
     onEvent(event: HarnessEvent): void;
+    setDraftArtifacts(drafts: NonNullable<SessionRecord["draftArtifacts"]>): void;
     finalizeOnError(error: unknown, aborted?: boolean): Promise<void>;
     persistForm(event: Extract<HarnessEvent, {
         type: "user_input.resolved";
@@ -376,6 +383,11 @@ export declare class SessionStore {
     private readRecord;
     /** IDs presentes no disco, em qualquer formato. */
     private sessionIdsOnDisk;
+    /**
+     * Muda se um dos arquivos da sessão for alterado, trocado ou tiver as permissões ajustadas. A versão
+     * entra porque outra pode aceitar um registro que esta recusa.
+     */
+    private fileSignature;
     private cachedIndex;
     /**
      * Converte `<runId>.json` em `<runId>.jsonl`. O original só é removido depois que a cópia
@@ -386,9 +398,12 @@ export declare class SessionStore {
         dryRun?: boolean;
     }): Promise<SessionMigrationReport>;
     private migrateLegacyUnsafe;
+    private hasPendingWorktree;
     private removeSessionFiles;
     /** Read-only preflight. Unlike list(), never silently repair a damaged index. */
     inspectIndex(workingDirectory: string): Promise<number>;
+    /** IDs dos registros que não podem ser lidos. Não altera arquivos. */
+    listUnreadable(): Promise<string[]>;
     /** Exige a trava de gravação: também converte registros legados. */
     private readIndexUnsafe;
     private rebuildIndexFromDiskUnsafe;
@@ -402,9 +417,12 @@ export declare class SessionStore {
     resolveRunId(runIdOrPrefix: string): Promise<string | undefined>;
     get(runIdOrPrefix: string): Promise<SessionRecord | undefined>;
     stats(options?: SessionStatsOptions): Promise<SessionStats>;
-    delete(runIdOrPrefix: string): Promise<SessionSummary>;
+    /** De um registro ilegível só se conhece o ID. */
+    delete(runIdOrPrefix: string): Promise<Pick<SessionSummary, "runId"> & Partial<SessionSummary>>;
     prune(options?: PruneSessionsOptions): Promise<{
         removed: SessionSummary[];
+        /** Sessões que seriam removidas, mas ainda têm worktree ou alterações na branch dela. */
+        keptWorktrees: SessionSummary[];
         remaining: number;
     }>;
 }

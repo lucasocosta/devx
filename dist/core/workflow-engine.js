@@ -1,16 +1,17 @@
 import { redactSecrets } from "./redact.js";
-import { lstat, mkdir } from "node:fs/promises";
+import { lstat, mkdir, rm } from "node:fs/promises";
 import { stripVTControlCharacters } from "node:util";
 import path from "node:path";
 import { statusLabels, complexityLabels } from "./labels.js";
 import { MAX_ATTACHMENTS_PER_RUN, toAttachmentMetadata, verifyAttachments } from "./attachments.js";
 import { formatElicitationActionLabel, formatElicitationAnswerSummary, normalizeElicitationSchema, validateElicitationResponse, } from "./elicitation.js";
-import { budgetUsage, accumulateUsage, createEmptyUsageMetrics, formatPtBrNumber } from "./usage.js";
-import { findMissingRequiredSections, formatRelativeArtifactPath, readArtifactFileIfExists, publishParallelArtifacts, resolveWorkspaceArtifactPath, slugifyTask, writeWorkspaceArtifact, } from "./artifacts.js";
+import { budgetUsage, accumulateUsage, createEmptyUsageMetrics, formatPtBrNumber, mergeUsageMetrics } from "./usage.js";
+import { findMissingRequiredSections, formatRelativeArtifactPath, readArtifactBytesIfExists, readArtifactFileIfExists, publishParallelArtifacts, resolveWorkspaceArtifactPath, slugifyTask, writeWorkspaceArtifact, } from "./artifacts.js";
+import { PublishedFiles, restoreApprovedFile } from "./published-files.js";
 import { randomUUID } from "node:crypto";
 import { ArtifactKeySchema, READ_ONLY_BUILTIN_TOOLS } from "./schemas.js";
 import { RESERVED_TRANSITION_TARGETS, chooseDefaultMockVerdict, extractLegacyStatus, stripNonDirectiveLines, extractStageVerdict, } from "./verdict.js";
-import { aggregateForEachOutputs, computeForEachFingerprint, formatCompletedItemsSummary, parseAndOrderForEachItems, sha256Hex, } from "./for-each.js";
+import { aggregateForEachOutputs, computeForEachFingerprint, forEachCheckpointKey, formatCompletedItemsSummary, hashItemExports, parseAndOrderForEachItems, persistedText, sha256Hex, } from "./for-each.js";
 import { createSdkPermissionHandler, evaluatePermissionRequest, PermissionSessionMemory, SecretFilter, resolvePermissionPolicy, resolveSandboxConfig, sanitizePermissionText, } from "./permissions.js";
 import { MAX_WORKFLOW_DEPTH } from "./workflow-registry.js";
 import { BlockedScriptExecutor, LocalScriptExecutor, MockScriptExecutor } from "./script-executor.js";
@@ -286,6 +287,27 @@ export class WorkflowEngine {
             this.running = false;
         }
     }
+    /** A sessão e as que ela retomou, da mais recente para a mais antiga, enquanto estiverem no histórico. */
+    async *resumeChain(session) {
+        const seen = new Set();
+        for (let current = session; current && !seen.has(current.runId);) {
+            seen.add(current.runId);
+            yield current;
+            current = current.resumedFromRunId
+                ? await this.sessionStore?.get(current.resumedFromRunId).catch(() => undefined) : undefined;
+        }
+    }
+    /** Soma a cadeia de retomadas: sessões sem teto não guardam o consumo das anteriores. */
+    async accumulatedUsage(session) {
+        let usage;
+        for await (const item of this.resumeChain(session)) {
+            const own = budgetUsage(item.usage, item.budget);
+            usage = usage ? mergeUsageMetrics(own, usage) : own;
+            if (item.budget?.previousUsage)
+                break;
+        }
+        return usage;
+    }
     async runWorkflow(options) {
         const runId = `run-${randomUUID().slice(0, 8)}`;
         const startedAt = new Date().toISOString();
@@ -313,6 +335,30 @@ export class WorkflowEngine {
             await release?.().catch(() => { }); // Cleanup must not mask execution errors.
         }
     }
+    /** Confere na sessão retomada se a aprovação obrigatória da etapa já foi decidida. */
+    async wasApprovalSettled(session, stageId, approval) {
+        const visited = new Set();
+        for (let current = session; current && !visited.has(current.runId);) {
+            visited.add(current.runId);
+            const prior = current.stages.find(stage => stage.id === stageId);
+            if (!prior || (prior.status !== "completed" && prior.status !== "skipped"))
+                return false;
+            if (prior.gateAllowSkip === false)
+                return true;
+            if (!approval.workflowId)
+                return false;
+            // Até a v1.1.0 a sessão não marcava a aprovação do sub-workflow. Exija a decisão registrada.
+            if (prior.status === "completed") {
+                return current.decisions.some(decision => decision.action === "approve" && decision.kind !== "optional_stage" &&
+                    decision.stageId === approval.stageId && decision.callPath?.startsWith(`${stageId}#`) &&
+                    decision.callPath.split("/").at(-2) === approval.workflowId);
+            }
+            const parent = current.resumedFromRunId
+                ? await this.sessionStore?.get(current.resumedFromRunId) : undefined;
+            current = parent?.workflowId === session.workflowId && parent.complexity === session.complexity ? parent : undefined;
+        }
+        return false;
+    }
     async executeSelection(options, selection, workflowEntry, enrichedTask, runId, startedAt) {
         const workflow = selection.workflow;
         // Validate references lazily (uses discovered IDs only, without reading full files).
@@ -336,12 +382,15 @@ export class WorkflowEngine {
         // A group is private to this execution; history resumes rebuild it from artifacts.
         const initialReusableSessions = Object.fromEntries(Object.entries(options.initialReusableSessions ?? {})
             .filter(([key]) => !key.startsWith("session-group:")));
+        // Sessões antigas guardam a tentativa do pai na chave; a mais recente prevalece.
+        const initialForEachCheckpoints = Object.fromEntries(Object.entries(options.initialForEachCheckpoints ?? {})
+            .map(([key, checkpoint]) => [forEachCheckpointKey(key), checkpoint]));
         const state = {
             runId,
             ...(options.initialUserInputs?.length ? { userInputs: [...options.initialUserInputs] } : {}),
             ...(attachmentMetadata ? { attachments: attachmentMetadata } : {}),
-            ...(options.initialForEachCheckpoints && Object.keys(options.initialForEachCheckpoints).length > 0
-                ? { forEachCheckpoints: structuredClone(options.initialForEachCheckpoints) }
+            ...(Object.keys(initialForEachCheckpoints).length > 0
+                ? { forEachCheckpoints: structuredClone(initialForEachCheckpoints) }
                 : {}),
             ...(Object.keys(initialReusableSessions).length > 0
                 ? { reusableSessions: structuredClone(initialReusableSessions) }
@@ -391,14 +440,11 @@ export class WorkflowEngine {
                 const available = workflow.stages.map((s) => s.id).join(", ");
                 throw new Error(`Etapa inicial desconhecida "${options.fromStage}" no workflow "${workflow.id}". Etapas disponíveis: ${available}`);
             }
-            const mandatory = workflow.stages.slice(0, targetIdx).filter(item => !item.gate_allow_skip &&
-                (!item.when_complexity?.length || item.when_complexity.includes(selection.complexity)));
-            if (mandatory.length) {
-                for (const item of mandatory) {
-                    const prior = previous?.stages.find(s => s.id === item.id);
+            for (const item of workflow.stages.slice(0, targetIdx)) {
+                for (const approval of this.workflowRegistry.findMandatoryApprovals(workflowEntry, [item], [selection.complexity])) {
                     if (previous?.workflowId !== workflow.id || previous.complexity !== selection.complexity ||
-                        prior?.gateAllowSkip !== false || (prior.status !== "completed" && prior.status !== "skipped")) {
-                        throw new Error(`--from-stage não pode pular a aprovação obrigatória "${item.id}".`);
+                        !(await this.wasApprovalSettled(previous, item.id, approval))) {
+                        throw new Error(`--from-stage não pode pular a aprovação obrigatória "${approval.path}".`);
                     }
                 }
             }
@@ -457,7 +503,7 @@ export class WorkflowEngine {
         }
         const resolvedBudget = resolvedMaxAiCredits !== undefined || resolvedMaxCalls !== undefined
             ? {
-                ...(previous ? { previousUsage: budgetUsage(previous.usage, previous.budget) } : {}),
+                ...(previous ? { previousUsage: await this.accumulatedUsage(previous) } : {}),
                 ...(resolvedMaxAiCredits !== undefined ? { maxAiCredits: resolvedMaxAiCredits } : {}),
                 ...(resolvedMaxCalls !== undefined ? { maxCalls: resolvedMaxCalls } : {}),
             }
@@ -541,7 +587,7 @@ export class WorkflowEngine {
                         throw new Error("A etapa exige aprovação humana. Informe approvalHandler ou autoApprove: true.");
                     }),
             seenUsageIds: new Set(initialUsageKeys),
-            forEachCheckpoints: new Map(Object.entries(options.initialForEachCheckpoints ?? {}).map(([k, v]) => [k, structuredClone(v)])),
+            forEachCheckpoints: new Map(Object.entries(initialForEachCheckpoints).map(([k, v]) => [k, structuredClone(v)])),
             reusableSessions: new Map(Object.entries(initialReusableSessions).map(([k, v]) => [k, structuredClone(v)])),
             rootState: state,
             budget: resolvedBudget,
@@ -562,6 +608,25 @@ export class WorkflowEngine {
         };
         try {
             const preloadedEvents = [];
+            const resolvePrevious = (file) => path.resolve(sandboxCtx.workingDirectory, file);
+            const restored = new Map();
+            const adopted = new Set(Object.values(options.initialArtifacts ?? {})
+                .map(spec => typeof spec === "string" ? spec : spec.path).filter(file => file !== undefined).map(resolvePrevious));
+            for (const draft of previous?.draftArtifacts ?? []) {
+                if (!draft.backupPath)
+                    continue;
+                // A sessão anterior caiu com um rascunho sem aprovação no lugar do arquivo aprovado.
+                const file = resolvePrevious(draft.relativePath);
+                const backup = resolvePrevious(draft.backupPath);
+                const content = await readArtifactBytesIfExists(backup, sandboxCtx.workingDirectory);
+                if (content === undefined)
+                    continue;
+                if (!adopted.has(file)) {
+                    await restoreApprovedFile(file, content, sandboxCtx.workingDirectory, () => path.resolve(path.dirname(backup), "../../rascunhos", draft.key, path.basename(file)));
+                    restored.set(file, content.toString("utf8"));
+                }
+                await rm(backup, { force: true });
+            }
             if (options.initialArtifacts) {
                 for (const [key, spec] of Object.entries(options.initialArtifacts)) {
                     ArtifactKeySchema.parse(key);
@@ -585,6 +650,11 @@ export class WorkflowEngine {
                     }
                     else if (typeof normalized.content === "string") {
                         content = normalized.content;
+                        const file = previous?.artifactRecords[key]?.relativePath;
+                        if (file && restored.get(resolvePrevious(file)) === content) {
+                            resolvedPath = resolvePrevious(file);
+                            relativePath = formatRelativeArtifactPath(resolvedPath, sandboxCtx.workingDirectory);
+                        }
                     }
                     else {
                         throw new Error(`Artefato pré-carregado "${key}" deve informar path ou content.`);
@@ -680,11 +750,29 @@ export class WorkflowEngine {
                                 ? "parallel"
                                 : (s.agent ?? "agent"),
                     gate: s.gate,
-                    gateAllowSkip: s.gate_allow_skip,
+                    // Inclui as aprovações dos sub-workflows, para que a retomada também as reconheça.
+                    gateAllowSkip: s.gate_allow_skip &&
+                        !this.workflowRegistry.findMandatoryApprovals(workflowEntry, [s], [selection.complexity]).length,
                     kind: s.kind,
                     ...(s.optional ? { optional: true, optionalDefault: s.optional_default ?? "skip" } : {}),
                 })),
             });
+            // Trabalho deixado por outra etapa na sessão anterior não pertence à etapa que vai começar.
+            if (checkpointSandbox && sandboxCtx.worktree && previous?.worktree?.pendingTree) {
+                const owner = previous.stageRuns.findLast(run => !run.parentStageKey);
+                if (owner?.stageId !== options.fromStage) {
+                    const checkpoint = await checkpointSandbox.createCheckpoint(sandboxCtx, {
+                        stageId: owner?.stageId ?? "retomada",
+                        stageName: owner?.stageTitle ?? "Alterações da sessão anterior",
+                        attempt: owner?.attempt ?? 1,
+                    });
+                    state.worktree = structuredClone(sandboxCtx.worktree);
+                    if (checkpoint)
+                        this.emit({
+                            type: "worktree.checkpoint", timestamp: checkpoint.createdAt, checkpoint, headCommit: checkpoint.afterCommit,
+                        });
+                }
+            }
             for (const item of preloadedEvents) {
                 this.emit({
                     type: "artifact.saved",
@@ -695,6 +783,38 @@ export class WorkflowEngine {
                     source: "preloaded",
                     content: state.artifacts[item.key],
                 });
+            }
+            const publishedFiles = new PublishedFiles(sandboxCtx.workingDirectory, async (drafts) => {
+                this.activeRecorder?.setDraftArtifacts(drafts.map(({ file, key, backupFile }) => ({
+                    key,
+                    relativePath: formatRelativeArtifactPath(file, sandboxCtx.workingDirectory),
+                    ...(backupFile ? { backupPath: formatRelativeArtifactPath(backupFile, sandboxCtx.workingDirectory) } : {}),
+                })));
+                await this.activeRecorder?.flush();
+            });
+            // Uma retomada só carrega os artefatos das etapas anteriores à inicial. Os que ela vai refazer
+            // podem ter sido aprovados em qualquer sessão da cadeia.
+            if (previous?.workflowId === workflow.id) {
+                const checked = new Set();
+                for await (const session of this.resumeChain(previous)) {
+                    if (session.workflowId !== workflow.id)
+                        break;
+                    for (const draft of session.draftArtifacts ?? [])
+                        if (!draft.backupPath)
+                            checked.add(draft.relativePath);
+                    for (const { relativePath } of Object.values(session.artifactRecords)) {
+                        if (!relativePath || checked.has(relativePath))
+                            continue;
+                        checked.add(relativePath);
+                        const content = await readArtifactFileIfExists(resolvePrevious(relativePath), sandboxCtx.workingDirectory).catch(() => undefined);
+                        if (content?.trim())
+                            publishedFiles.publish(resolvePrevious(relativePath), content);
+                    }
+                }
+            }
+            for (const record of Object.values(state.artifactRecords)) {
+                if (record.path)
+                    publishedFiles.publish(record.path, record.content);
             }
             preparing = false;
             const rootResult = await this.executeWorkflowFrame(shared, {
@@ -709,6 +829,7 @@ export class WorkflowEngine {
                 artifactRecords: state.artifactRecords,
                 preloadedCount: preloadedEvents.length,
                 skipInternalGates: false,
+                publishedFiles,
             });
             state.status = rootResult.status;
             if (state.status !== "completed") {
@@ -749,7 +870,14 @@ export class WorkflowEngine {
                         });
                         return { done: true };
                     }
-                    await checkpointSandbox.keepBranch(sandboxCtx, { removeWorktreeDir });
+                    try {
+                        await checkpointSandbox.keepBranch(sandboxCtx, { removeWorktreeDir });
+                    }
+                    catch (error) {
+                        if (!removeWorktreeDir)
+                            throw error;
+                        return { done: false, applyError: { applied: false, reason: error instanceof Error ? error.message : String(error) } };
+                    }
                     this.emit({
                         type: "worktree.finalized",
                         timestamp: new Date().toISOString(),
@@ -835,6 +963,15 @@ export class WorkflowEngine {
                     await this.runtime.stop?.();
                 }
             }
+            catch (error) {
+                // O encerramento não muda o resultado nem substitui o erro original da execução.
+                this.emit({
+                    type: "runtime.warning",
+                    timestamp: new Date().toISOString(),
+                    code: "runtime_stop_failed",
+                    message: shared.secrets.redact(redactSecrets(`Falha ao encerrar o runtime: ${describeError(error)}`)),
+                });
+            }
             finally {
                 await sandbox.dispose(sandboxCtx);
             }
@@ -865,7 +1002,28 @@ export class WorkflowEngine {
         return state;
     }
     async executeWorkflowFrame(shared, frame) {
-        const { workflow, workflowEntry, isRoot, depth, stageStatuses, stageResults, artifacts, artifactRecords, skipInternalGates, } = frame;
+        const cwd = shared.sandboxCtx.workingDirectory;
+        const publishedFiles = frame.publishedFiles ?? new PublishedFiles(cwd);
+        try {
+            return await this.runWorkflowFrame(shared, { ...frame, publishedFiles });
+        }
+        finally {
+            // Falha, aborto ou exceção: nenhum rascunho fica no lugar do arquivo aprovado.
+            await publishedFiles.discard(this.draftCopyPath(shared, frame)).catch(error => this.emit({
+                type: "runtime.warning",
+                timestamp: new Date().toISOString(),
+                code: "artifact_restore_failed",
+                message: `Não foi possível restaurar o artefato aprovado: ${error instanceof Error ? error.message : String(error)}`,
+            }));
+        }
+    }
+    draftCopyPath(shared, frame) {
+        const id = randomUUID().slice(0, 8);
+        return (key, file) => shared.artifactsDir && path.join(shared.artifactsDir, frame.frameArtifactsSubdir ?? path.join(".calls", shared.runId), "rascunhos", id, key, path.basename(file));
+    }
+    async runWorkflowFrame(shared, frame) {
+        const { workflow, workflowEntry, isRoot, depth, stageStatuses, stageResults, artifacts, artifactRecords, skipInternalGates, publishedFiles, } = frame;
+        const discardDrafts = () => publishedFiles.discard(this.draftCopyPath(shared, frame));
         const { options, sandboxCtx, approvalHandler, seenUsageIds, rootState } = shared;
         if (frame.itemBudget && workflow.stages.some(s => s.for_each)) {
             throw new Error(`for_each aninhado não é permitido no workflow "${workflow.id}".`);
@@ -884,8 +1042,16 @@ export class WorkflowEngine {
         const stageAttempts = new Map();
         const correctingFormat = new Set();
         const feedbackByStage = new Map();
+        // Parecer que manda refazer uma etapa de sub-workflow. Se um item falhar no caminho, os itens
+        // restantes do lote (próprio ou aninhado) ainda precisam dele nas tentativas seguintes.
+        const batchFeedback = new Map();
+        const setReviewFeedback = (stageId, feedback) => {
+            feedbackByStage.set(stageId, feedback);
+            if (workflow.stages[stageIndexById.get(stageId) ?? -1]?.kind === "workflow")
+                batchFeedback.set(stageId, feedback);
+        };
         if (isRoot && options.fromStage && options.initialFeedback) {
-            feedbackByStage.set(options.fromStage, options.initialFeedback);
+            setReviewFeedback(options.fromStage, options.initialFeedback);
         }
         let terminalFailure = false;
         const skipSatisfiedStages = isRoot ? (options.skipSatisfiedStages ?? true) : false;
@@ -919,6 +1085,26 @@ export class WorkflowEngine {
             ? formatRelativeArtifactPath(frameArtifactsDir, sandboxCtx.workingDirectory)
             : undefined;
         const groupSessionKey = (group) => `session-group:${JSON.stringify([frame.callPathPrefix ?? "", workflow.id, group])}`;
+        // Verificados antes do salto para que o parecer fique registrado e chegue à retomada.
+        const skippedApproval = (first, targetIdx) => {
+            const [approval] = this.workflowRegistry.findMandatoryApprovals(workflowEntry, workflow.stages.slice(first, Math.max(first, targetIdx)), [shared.complexity]);
+            return approval && `O salto para "${workflow.stages[targetIdx].id}" não pode ignorar a aprovação obrigatória "${approval.path}".`;
+        };
+        const jumpLimit = (targetIdx, first = cursor + 1) => {
+            const target = workflow.stages[targetIdx];
+            const approval = skippedApproval(first, targetIdx);
+            if (approval)
+                return approval;
+            if (shared.totalStepsExecuted >= shared.maxTotalSteps) {
+                return `Limite global de etapas (${shared.maxTotalSteps}) excedido durante o workflow "${workflow.id}".`;
+            }
+            return (stageAttempts.get(target.id) ?? 0) >= target.max_attempts
+                ? `Etapa "${target.id}" atingiu o limite de tentativas (${target.max_attempts}/${target.max_attempts}).`
+                : undefined;
+        };
+        const blockedJump = (targetIdx, feedback) => targetIdx <= cursor
+            ? { transition: { statuses: { ...stageStatuses }, invalidated: [], feedback, target: workflow.stages[targetIdx].id } }
+            : {};
         options.signal?.throwIfAborted();
         while (cursor < workflow.stages.length) {
             options.signal?.throwIfAborted();
@@ -939,14 +1125,19 @@ export class WorkflowEngine {
                     stageId: old.stageId, stageKey: key, checkpoint: { ...old, completedItems: [] },
                 });
             };
-            const invalidateFrom = (target) => {
-                for (const candidate of workflow.stages.slice(target)) {
-                    const prefix = frame.callPathPrefix ? `${frame.callPathPrefix}/${candidate.id}` : candidate.id;
-                    for (const key of shared.forEachCheckpoints.keys()) {
-                        if (key === prefix || key.startsWith(prefix + "#"))
-                            clearCheckpoint(key);
-                    }
+            const batchKey = (stageId) => forEachCheckpointKey(frame.callPathPrefix ? `${frame.callPathPrefix}/${stageId}` : stageId);
+            // Inclui os lotes aninhados nos sub-workflows chamados pela etapa.
+            const clearStageCheckpoints = (stageId) => {
+                const own = batchKey(stageId);
+                batchFeedback.delete(stageId);
+                for (const key of [...shared.forEachCheckpoints.keys()]) {
+                    if (key === own || key.startsWith(own + "/"))
+                        clearCheckpoint(key);
                 }
+            };
+            const invalidateFrom = (target) => {
+                for (const candidate of workflow.stages.slice(target))
+                    clearStageCheckpoints(candidate.id);
             };
             const stageAgentLabel = stage.kind === "script"
                 ? "script"
@@ -1179,7 +1370,7 @@ export class WorkflowEngine {
                         else {
                             optionalAction = "run";
                             if (decision.feedback?.trim()) {
-                                feedbackByStage.set(stage.id, [feedbackByStage.get(stage.id), decision.feedback.trim()].filter(Boolean).join("\n\n"));
+                                setReviewFeedback(stage.id, [feedbackByStage.get(stage.id), decision.feedback.trim()].filter(Boolean).join("\n\n"));
                             }
                         }
                     }
@@ -1322,6 +1513,7 @@ export class WorkflowEngine {
                     });
                 };
                 const interventionsSnapshot = stage.kind === "workflow" || stage.kind === "parallel" ? [] : this.pendingInterventions.splice(0);
+                let interventionsSent = false;
                 const feedback = [frame.feedback, feedbackByStage.get(stage.id)].filter(Boolean).join("\n\n") || undefined;
                 feedbackByStage.delete(stage.id);
                 const artifactPathCtx = {
@@ -1370,6 +1562,18 @@ export class WorkflowEngine {
                     else {
                         resolvedOutputs.push({ output: out });
                     }
+                }
+                const directOutputs = resolvedOutputs.flatMap(({ output, absolutePath, draftAbsolutePath }) => absolutePath && !draftAbsolutePath && stage.kind !== "parallel" ? [{ key: output.key, file: absolutePath }] : []);
+                if (frameArtifactsDir && !resolvedOutputs.length && (stage.kind === "agent" || stage.artifact_key)) {
+                    const key = stage.artifact_key ?? stage.id;
+                    directOutputs.push({ key, file: path.join(frameArtifactsDir, `${key}.md`) });
+                }
+                for (const { key, file } of directOutputs) {
+                    // A cópia só serve à retomada. Na worktree ela apareceria no diff, e o histórico já guarda o conteúdo.
+                    const backup = isRoot && frameArtifactsDir && !sandboxCtx.worktree && this.activeRecorder
+                        ? path.join(frameArtifactsDir, ".calls", shared.runId, "aprovados", key, path.basename(file))
+                        : undefined;
+                    await publishedFiles.open(file, key, backup);
                 }
                 const sandbox = options.sandboxOverride ?? this.sandbox;
                 const checkpointSandbox = isRoot && isCheckpointableSandbox(sandbox) && sandboxCtx.worktree?.enabled
@@ -1491,7 +1695,7 @@ export class WorkflowEngine {
                             ],
                         });
                         if (!trust.ok) {
-                            return { ok: false, error: trust.error };
+                            return { ok: false, error: trust.error, denied: true };
                         }
                         const callPrefixToken = stageCallPath ?? `${stage.id}-${attempt}`;
                         const toolCallId = `hook-${phase}-${callPrefixToken}-${i + 1}${hookContext.suffix ? `-${hookContext.suffix}` : ""}`;
@@ -1573,7 +1777,7 @@ export class WorkflowEngine {
                                 return { ok: false, error: refreshed.error };
                             if (stage.on && refreshed.changed) {
                                 const before = resolvedVerdict;
-                                const verdict = evaluateVerdict(runtimeResponse.output);
+                                const verdict = evaluateVerdict(verdictText);
                                 if (!verdict.ok)
                                     return verdict;
                                 if (before !== resolvedVerdict) {
@@ -1739,19 +1943,32 @@ export class WorkflowEngine {
                                     return child ? signature(child, depthLeft - 1) : null;
                                 }),
                             ]));
+                            // Na retomada, tarefa, lista e entradas podem vir do histórico, já com os segredos ocultos.
+                            const rawList = artifacts[stage.for_each];
+                            const list = persistedText(rawList);
+                            let listItems = orderedItems;
+                            if (list !== rawList) {
+                                try {
+                                    listItems = parseAndOrderForEachItems(list, { artifactKey: stage.for_each, maxItems: stage.max_items ?? 20 });
+                                }
+                                catch {
+                                    listItems = []; // A própria lista já entra na assinatura.
+                                }
+                            }
                             const childWorkflowSignature = sha256Hex(JSON.stringify({
                                 workflow: signature(childEntry, MAX_WORKFLOW_DEPTH - depth),
-                                stage, complexity: shared.complexity, task: shared.enrichedTask,
-                                list: artifacts[stage.for_each], cwd: sandboxCtx.workingDirectory,
+                                stage, complexity: shared.complexity, task: persistedText(shared.enrichedTask),
+                                list, cwd: sandboxCtx.workingDirectory,
                             }));
                             const fingerprint = computeForEachFingerprint({
                                 stageId: stage.id,
                                 childWorkflowId: childEntry.workflow.id,
                                 childWorkflowSignature,
-                                items: orderedItems,
-                                parentInputs: baseChildArtifacts,
+                                items: listItems,
+                                parentInputs: Object.fromEntries(Object.entries(baseChildArtifacts).map(([key, content]) => [key, persistedText(content)])),
                             });
-                            const existingCheckpoint = shared.forEachCheckpoints.get(checkpointKey);
+                            const forEachKey = batchKey(stage.id);
+                            const existingCheckpoint = shared.forEachCheckpoints.get(forEachKey);
                             const reusableCompleted = existingCheckpoint && existingCheckpoint.fingerprint === fingerprint
                                 ? existingCheckpoint.completedItems
                                 : [];
@@ -1760,15 +1977,41 @@ export class WorkflowEngine {
                                 ? stage.outputs.filter(o => o.required).map(o => o.from ?? o.key)
                                 : ["__output__"];
                             for (const entry of reusableCompleted) {
-                                if (entry.id !== orderedItems[completedById.size]?.id ||
-                                    entry.exportsHash !== sha256Hex(JSON.stringify(entry.exports)) ||
-                                    Object.values(entry.exports).some(value => !value.trim() || value.endsWith(" caracteres truncados no histórico]")) ||
+                                const item = orderedItems[completedById.size];
+                                // Sem saídas declaradas, a resposta do item pode ser vazia (ex.: script silencioso).
+                                if (!item || persistedText(entry.id) !== persistedText(item.id) ||
+                                    entry.exportsHash !== hashItemExports(entry.exports) ||
+                                    Object.values(entry.exports).some(value => (stage.outputs.length > 0 && !value.trim()) || value.endsWith(" caracteres truncados no histórico]")) ||
                                     requiredExports.some(key => !Object.hasOwn(entry.exports, key)))
                                     break;
-                                completedById.set(entry.id, entry);
+                                completedById.set(item.id, entry);
                             }
+                            const saveCompleted = () => {
+                                const checkpoint = {
+                                    stageId: stage.id,
+                                    fingerprint,
+                                    completedItems: orderedItems
+                                        .filter((it) => completedById.has(it.id))
+                                        .map((it) => completedById.get(it.id)),
+                                };
+                                shared.forEachCheckpoints.set(forEachKey, checkpoint);
+                                rootState.forEachCheckpoints ??= {};
+                                rootState.forEachCheckpoints[forEachKey] = structuredClone(checkpoint);
+                                this.emit({
+                                    type: "for_each.checkpoint",
+                                    timestamp: new Date().toISOString(),
+                                    ...stageScope,
+                                    stageId: stage.id,
+                                    stageKey: forEachKey,
+                                    checkpoint: structuredClone(checkpoint),
+                                });
+                            };
                             if (existingCheckpoint && completedById.size !== existingCheckpoint.completedItems.length) {
-                                clearCheckpoint(checkpointKey);
+                                // Os itens íntegros antes do primeiro inválido continuam valendo, mesmo se o próximo falhar.
+                                if (completedById.size)
+                                    saveCompleted();
+                                else
+                                    clearCheckpoint(forEachKey);
                             }
                             const parentKey = stageCallPath ?? `${stage.id}#${attempt}`;
                             const childSubdir = path.posix.join(frame.frameArtifactsSubdir ?? path.posix.join(".calls", shared.runId), `${stage.id}-${attempt}`);
@@ -1885,27 +2128,10 @@ export class WorkflowEngine {
                                         id: item.id,
                                         ...(item.title ? { title: item.title } : {}),
                                         exports: itemExports,
-                                        exportsHash: sha256Hex(JSON.stringify(itemExports)),
+                                        exportsHash: hashItemExports(itemExports),
                                         completedAt: new Date().toISOString(),
                                     });
-                                    const updatedCheckpoint = {
-                                        stageId: stage.id,
-                                        fingerprint,
-                                        completedItems: orderedItems
-                                            .filter((it) => completedById.has(it.id))
-                                            .map((it) => completedById.get(it.id)),
-                                    };
-                                    shared.forEachCheckpoints.set(checkpointKey, updatedCheckpoint);
-                                    rootState.forEachCheckpoints ??= {};
-                                    rootState.forEachCheckpoints[checkpointKey] = structuredClone(updatedCheckpoint);
-                                    this.emit({
-                                        type: "for_each.checkpoint",
-                                        timestamp: new Date().toISOString(),
-                                        ...stageScope,
-                                        stageId: stage.id,
-                                        stageKey: checkpointKey,
-                                        checkpoint: structuredClone(updatedCheckpoint),
-                                    });
+                                    saveCompleted();
                                     await this.activeRecorder?.flush(true);
                                 }
                             }
@@ -2131,6 +2357,7 @@ export class WorkflowEngine {
                                 displayCommand: safeDisplayCmd,
                             });
                             options.signal?.throwIfAborted();
+                            interventionsSent = true;
                             const execRes = secrets.payload(await this.scriptExecutor.execute({
                                 label: `${stage.id}#${attempt}`,
                                 command: stage.command,
@@ -2203,7 +2430,7 @@ export class WorkflowEngine {
                     options.signal?.throwIfAborted();
                     if (!shared.runtimeStarted) {
                         shared.runtimeStarted = true;
-                        await this.runtime.start?.();
+                        await startRuntime(this.runtime, options.signal);
                     }
                     options.signal?.throwIfAborted();
                     const effortForParallel = async (agent, branchEffortOverride, model) => {
@@ -2335,9 +2562,9 @@ export class WorkflowEngine {
                                 }
                                 const branchModel = options.modelOverride ??
                                     branch.model ??
-                                    options.agentModelOverrides?.[branchAgent.id] ??
-                                    branchAgent.model ??
                                     workflow.default_model ??
+                                    agentModel(branchAgent.id) ??
+                                    branchAgent.model ??
                                     options.defaultModel;
                                 const branchEffort = await effortForParallel(branchAgent, branch.reasoning_effort, branchModel);
                                 const branchRequiredSkillIds = Array.from(new Set([...branch.skills, ...branchAgent.default_skills]));
@@ -2608,7 +2835,7 @@ export class WorkflowEngine {
                     const ensureRuntime = async () => {
                         if (!shared.runtimeStarted) {
                             shared.runtimeStarted = true; // stop also cleans up a partially started runtime.
-                            await this.runtime.start?.();
+                            await startRuntime(this.runtime, options.signal);
                         }
                         options.signal?.throwIfAborted();
                     };
@@ -3147,6 +3374,7 @@ export class WorkflowEngine {
                                 this.activeParallelCount === 0 && this.activeAgentRunCount === 1
                                     ? { key: steeringKey, stageId: stage.id }
                                     : undefined;
+                            interventionsSent = true;
                             try {
                                 runtimeResponse = await this.runtime.executeStage({
                                     signal: stageSignal,
@@ -3209,6 +3437,9 @@ export class WorkflowEngine {
                                     },
                                 });
                                 runtimeResponse = secrets.payload(runtimeResponse);
+                                // Sem sessão aberta (ex.: tempo esgotado ao criá-la), o prompt não chegou ao agente.
+                                if (runtimeResponse.status === "failed" && !runtimeResponse.sdkSessionId)
+                                    interventionsSent = false;
                             }
                             catch (error) {
                                 if (!permissionAborted) {
@@ -3256,6 +3487,9 @@ export class WorkflowEngine {
                         }
                     }
                 }
+                // Hook before, entrada ausente, recusa de confiança ou sessão não aberta: a orientação segue para a próxima tentativa.
+                if (!interventionsSent)
+                    this.pendingInterventions.unshift(...interventionsSnapshot);
                 if (permissionAborted) {
                     childAborted = true;
                     terminalFailure = true;
@@ -3474,6 +3708,9 @@ export class WorkflowEngine {
                         }
                     }
                 }
+                // O marcador do veredito fica na resposta. Editar um arquivo só o substitui se mudar o marcador nele.
+                let verdictText = runtimeResponse.output;
+                const verdictMarker = (text) => extractStageVerdict(text, stageVerdictField, stageVerdictKeys)?.raw.toLowerCase();
                 const refreshCandidates = async (origin) => {
                     const errors = [];
                     let changed = false;
@@ -3510,9 +3747,13 @@ export class WorkflowEngine {
                             continue;
                         }
                         changed ||= item.content !== updated;
+                        const marker = verdictMarker(updated);
+                        const markerEdited = marker !== undefined && marker !== verdictMarker(item.content);
                         item.content = updated;
                         if (item.source === "stage-capture" || (stage.kind === "agent" && producedArtifacts.length === 1)) {
                             runtimeResponse.output = updated;
+                            if (item.source === "stage-capture" || markerEdited)
+                                verdictText = updated;
                         }
                     }
                     if (stage.kind === "parallel") {
@@ -3581,13 +3822,19 @@ export class WorkflowEngine {
                     };
                 };
                 // Run deterministic `after` hooks BEFORE the HITL approval gate
+                let hookDenied = false;
                 if (effectiveStatus === "passed" && stage.after.length > 0) {
                     const afterRes = await runHooks("after", stage.after, buildAfterHookContext);
                     if (!afterRes.ok) {
                         effectiveStatus = "failed";
                         effectiveError = afterRes.error;
+                        hookDenied = Boolean(afterRes.denied);
                     }
                 }
+                // Contrato ou hook reprovou o resultado completo: os itens precisam rodar de novo com o parecer.
+                const batchRejected = effectiveStatus === "failed" && childFrameResult?.status === "completed" && !hookDenied;
+                if (batchRejected)
+                    clearStageCheckpoints(stage.id);
                 const durationMs = Date.now() - stageStartMs;
                 const stageResult = {
                     stageId: stage.id,
@@ -3612,6 +3859,31 @@ export class WorkflowEngine {
                     ...(stageParallelBranches ? { parallelBranches: stageParallelBranches } : {}),
                     ...(runtimeResponse.changePreview ? { changePreview: runtimeResponse.changePreview } : {}),
                     error: effectiveError,
+                };
+                // Todo avanço para outra etapa passa por aqui: uma reversão posterior só pode descartar a etapa seguinte.
+                const commitStageCheckpoint = async () => {
+                    if (!checkpointSandbox || !stageBeforeCommit)
+                        return;
+                    const cp = await checkpointSandbox.createCheckpoint(sandboxCtx, {
+                        stageId: stage.id,
+                        stageName: displayTitle,
+                        callPath: stageCallPath,
+                        attempt,
+                        beforeCommit: stageBeforeCommit,
+                    });
+                    if (cp) {
+                        stageResult.worktreeCheckpoint = cp;
+                        if (sandboxCtx.worktree) {
+                            rootState.worktree = structuredClone(sandboxCtx.worktree);
+                        }
+                        this.emit({
+                            type: "worktree.checkpoint",
+                            timestamp: cp.createdAt,
+                            ...stageScope,
+                            checkpoint: cp,
+                            headCommit: cp.afterCommit,
+                        });
+                    }
                 };
                 const saveCleanSession = () => {
                     // Salva handle de sessão reutilizável SOMENTE após êxito limpo e detach confirmado.
@@ -3731,7 +4003,7 @@ export class WorkflowEngine {
                                 if (refreshed.changed && stage.on) {
                                     delete stageResult.verdict;
                                     delete stageResult.verdictTarget;
-                                    const reVerdict = evaluateVerdict(runtimeResponse.output);
+                                    const reVerdict = evaluateVerdict(verdictText);
                                     if (!reVerdict.ok) {
                                         effectiveStatus = stageResult.status = "failed";
                                         effectiveError = stageResult.error = reVerdict.error;
@@ -3781,8 +4053,10 @@ export class WorkflowEngine {
                                     `A etapa "${stage.id}" possui aprovação obrigatória (gate_allow_skip = false) e não pode ser pulada.`;
                             }
                             else {
-                                if (stage.for_each)
-                                    clearCheckpoint(checkpointKey);
+                                if (stage.kind === "workflow")
+                                    clearStageCheckpoints(stage.id);
+                                await discardDrafts();
+                                await commitStageCheckpoint();
                                 stageStatuses[stage.id] = "skipped";
                                 const skippedResult = {
                                     ...stageResult,
@@ -3823,9 +4097,18 @@ export class WorkflowEngine {
                                     reason: decision.feedback?.trim() || "Rejeitado com reversão da etapa",
                                 });
                             }
-                            const limit = checkBudgetExceeded(shared);
+                            const targetId = stage.on_reject ?? stage.id;
+                            const targetIdx = stageIndexById.get(targetId) ?? cursor;
+                            const reviewFeedback = decision.feedback?.trim() || "O desenvolvedor solicitou ajustes.";
+                            if (targetIdx !== cursor) {
+                                await discardDrafts();
+                                if (!decision.revertChanges)
+                                    await commitStageCheckpoint();
+                            }
+                            const budgetLimit = checkBudgetExceeded(shared);
+                            const limit = budgetLimit ?? jumpLimit(targetIdx);
                             if (limit) {
-                                terminalFailure = true;
+                                terminalFailure ||= Boolean(budgetLimit);
                                 frameStatus = "failed";
                                 stageStatuses[stage.id] = "failed";
                                 stageResult.status = "failed";
@@ -3837,8 +4120,9 @@ export class WorkflowEngine {
                                 timestamp: new Date().toISOString(),
                                 ...stageScope,
                                 result: stageResult,
+                                ...(limit ? blockedJump(targetIdx, reviewFeedback) : {}),
                             });
-                            if (limit)
+                            if (budgetLimit)
                                 break;
                             // A revisão humana mantém a conversa limpa para receber o feedback.
                             if (!decision.revertChanges)
@@ -3854,11 +4138,11 @@ export class WorkflowEngine {
                                     this.emit({ type: "session.reusable_updated", timestamp: new Date().toISOString(), ...stageScope, stageKey: key, entry: undefined });
                                 }
                             }
-                            const targetId = stage.on_reject ?? stage.id;
-                            const targetIdx = stageIndexById.get(targetId) ?? cursor;
-                            feedbackByStage.set(targetId, decision.feedback?.trim() || "O desenvolvedor solicitou ajustes.");
+                            if (limit)
+                                break;
                             if (targetIdx <= cursor)
                                 invalidateFrom(targetIdx);
+                            setReviewFeedback(targetId, reviewFeedback);
                             cursor = targetIdx;
                             continue;
                         }
@@ -3918,6 +4202,22 @@ export class WorkflowEngine {
                         };
                         producedKeys.add(legacy.key);
                     }
+                    const budgetExhausted = shared.totalStepsExecuted >= shared.maxTotalSteps;
+                    const failTargetIdx = !terminalFailure && !formatError && !budgetExhausted && stage.on_fail && attempt < stage.max_attempts
+                        ? stageIndexById.get(stage.on_fail) : undefined;
+                    // O SDK pode resumir a falha em uma mensagem genérica. Preserve o diagnóstico do agente.
+                    const diagnostico = runtimeResponse.output.trim();
+                    const feedbackDeFalha = `A etapa "${stage.id}" falhou na tentativa ${attempt}:\n${effectiveError && extractLegacyStatus(diagnostico) === "FAIL" && !effectiveError.includes(diagnostico)
+                        ? `${effectiveError}\n${diagnostico}`
+                        : effectiveError ?? runtimeResponse.output}`;
+                    const failJumpLimit = failTargetIdx === undefined ? undefined : jumpLimit(failTargetIdx, cursor);
+                    if (failJumpLimit)
+                        effectiveError = stageResult.error = [effectiveError, failJumpLimit].filter(Boolean).join(" · ");
+                    // O bloco paralelo já foi restaurado acima.
+                    if (failTargetIdx !== undefined && failTargetIdx !== cursor && stage.kind !== "parallel") {
+                        await discardDrafts();
+                        await commitStageCheckpoint();
+                    }
                     stageStatuses[stage.id] = "failed";
                     stageResults.push(stageResult);
                     this.emit({
@@ -3925,11 +4225,11 @@ export class WorkflowEngine {
                         timestamp: new Date().toISOString(),
                         ...stageScope,
                         result: stageResult,
+                        ...(failJumpLimit ? blockedJump(failTargetIdx, feedbackDeFalha) : {}),
                     });
                     lastStageOutput = runtimeResponse.output;
                     lastStageError = effectiveError ?? runtimeResponse.output;
-                    const budgetExhausted = shared.totalStepsExecuted >= shared.maxTotalSteps;
-                    if (terminalFailure) {
+                    if (terminalFailure || failJumpLimit) {
                         frameStatus = "failed";
                         break;
                     }
@@ -3948,23 +4248,19 @@ export class WorkflowEngine {
                         ].join("\n"));
                         continue;
                     }
-                    if (!budgetExhausted && stage.on_fail && attempt < stage.max_attempts) {
-                        const targetIdx = stageIndexById.get(stage.on_fail);
-                        if (targetIdx !== undefined) {
-                            // O SDK pode resumir a falha em uma mensagem genérica. Preserve o diagnóstico do agente.
-                            const diagnostico = runtimeResponse.output.trim();
-                            const feedbackDeFalha = effectiveError && extractLegacyStatus(diagnostico) === "FAIL" && !effectiveError.includes(diagnostico)
-                                ? `${effectiveError}\n${diagnostico}`
-                                : effectiveError ?? runtimeResponse.output;
-                            feedbackByStage.set(stage.on_fail, `A etapa "${stage.id}" falhou na tentativa ${attempt}:\n${feedbackDeFalha}`);
-                            if (targetIdx <= cursor)
-                                invalidateFrom(targetIdx);
-                            cursor = targetIdx;
-                            continue;
-                        }
+                    if (failTargetIdx !== undefined) {
+                        if (failTargetIdx <= cursor)
+                            invalidateFrom(failTargetIdx);
+                        setReviewFeedback(stage.on_fail, feedbackDeFalha);
+                        cursor = failTargetIdx;
+                        continue;
                     }
                     else if (!budgetExhausted && !missingInputs.length && attempt < stage.max_attempts) {
-                        feedbackByStage.set(stage.id, `A tentativa anterior (${attempt}) falhou:\n${effectiveError ?? runtimeResponse.output}`);
+                        const retryFeedback = `A tentativa anterior (${attempt}) falhou:\n${effectiveError ?? runtimeResponse.output}`;
+                        if (batchRejected)
+                            setReviewFeedback(stage.id, retryFeedback);
+                        else
+                            feedbackByStage.set(stage.id, [batchFeedback.get(stage.id), retryFeedback].filter(Boolean).join("\n\n"));
                         continue;
                     }
                     if (budgetExhausted || attempt >= stage.max_attempts) {
@@ -3977,6 +4273,7 @@ export class WorkflowEngine {
                     break;
                 }
                 // Publish approved/completed artifacts into frame state (promoting staged workflow exports on approval)
+                await publishedFiles.approve();
                 for (const key of keysToClearOnPublish) {
                     delete artifacts[key];
                     delete artifactRecords[key];
@@ -3997,6 +4294,8 @@ export class WorkflowEngine {
                         source: item.source,
                     };
                     producedKeys.add(item.key);
+                    if (item.absolutePath)
+                        publishedFiles.publish(item.absolutePath, item.content);
                     if (item.absolutePath || item.relativePath || resolvedOutputs.length > 0) {
                         finalProducedRefs.push({
                             key: item.key,
@@ -4022,32 +4321,8 @@ export class WorkflowEngine {
                 if (pendingPublish.length) {
                     stageResult.artifactContents = Object.fromEntries(pendingPublish.map(({ key, content }) => [key, content]));
                 }
-                const commitStageCheckpoint = async () => {
-                    if (!checkpointSandbox || !stageBeforeCommit)
-                        return;
-                    const cp = await checkpointSandbox.createCheckpoint(sandboxCtx, {
-                        stageId: stage.id,
-                        stageName: displayTitle,
-                        callPath: stageCallPath,
-                        attempt,
-                        beforeCommit: stageBeforeCommit,
-                    });
-                    if (cp) {
-                        stageResult.worktreeCheckpoint = cp;
-                        if (sandboxCtx.worktree) {
-                            rootState.worktree = structuredClone(sandboxCtx.worktree);
-                        }
-                        this.emit({
-                            type: "worktree.checkpoint",
-                            timestamp: cp.createdAt,
-                            ...stageScope,
-                            checkpoint: cp,
-                            headCommit: cp.afterCommit,
-                        });
-                    }
-                };
-                if (stage.for_each)
-                    clearCheckpoint(checkpointKey);
+                if (stage.kind === "workflow")
+                    clearStageCheckpoints(stage.id);
                 lastStageOutput = runtimeResponse.output;
                 // Roteamento condicional por veredito ([stages.on]) — achados já foram publicados acima.
                 if (resolvedVerdict && resolvedVerdictTarget) {
@@ -4090,7 +4365,7 @@ export class WorkflowEngine {
                         if (limit)
                             terminalFailure = true;
                         const attempts = stageAttempts.get(resolvedVerdictTarget) ?? 0;
-                        let reason = limit;
+                        let reason = limit ?? (targetIdx === undefined ? undefined : skippedApproval(cursor + 1, targetIdx));
                         if (!reason && budgetExhausted) {
                             reason = `Limite global de etapas (${shared.totalStepsExecuted}/${shared.maxTotalSteps}).`;
                         }
@@ -4102,6 +4377,8 @@ export class WorkflowEngine {
                         }
                         if (reason || targetIdx === undefined) {
                             reason ??= `Destino de veredito desconhecido "${resolvedVerdictTarget}".`;
+                            if (targetIdx !== undefined && targetIdx !== cursor)
+                                await commitStageCheckpoint();
                             const limitMsg = `${reason} Veredito "${resolvedVerdict}" de "${stage.id}" para "${resolvedVerdictTarget}".`;
                             stageStatuses[stage.id] = "failed";
                             stageResult.status = "failed";
@@ -4123,7 +4400,6 @@ export class WorkflowEngine {
                         await commitStageCheckpoint();
                         saveCleanSession();
                         stageStatuses[stage.id] = "completed";
-                        feedbackByStage.set(resolvedVerdictTarget, feedback);
                         const invalidated = [];
                         if (targetIdx <= cursor) {
                             invalidateFrom(targetIdx);
@@ -4144,6 +4420,7 @@ export class WorkflowEngine {
                             for (const candidate of workflow.stages.slice(cursor + 1, targetIdx))
                                 stageStatuses[candidate.id] = "skipped";
                         }
+                        setReviewFeedback(resolvedVerdictTarget, feedback);
                         stageResults.push(stageResult);
                         this.emit({
                             type: "stage.completed",
@@ -4218,6 +4495,28 @@ async function waitForApproval(handler, request, signal) {
     finally {
         signal.removeEventListener("abort", abort);
     }
+}
+/** O aborto não espera o runtime iniciar; quem encerra a inicialização pendente é stop(). */
+async function startRuntime(runtime, signal) {
+    if (!runtime.start)
+        return;
+    signal?.throwIfAborted();
+    let abort;
+    const cancelled = new Promise((_, reject) => { abort = () => reject(signal.reason); });
+    signal?.addEventListener("abort", abort, { once: true });
+    try {
+        await Promise.race([runtime.start(), cancelled]);
+    }
+    finally {
+        signal?.removeEventListener("abort", abort);
+    }
+}
+function describeError(error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!(error instanceof AggregateError))
+        return message;
+    const causes = [...new Set(error.errors.map(describeError))].join("; ");
+    return causes ? `${message} ${causes}` : message;
 }
 function buildRunSummary(state) {
     const lines = [

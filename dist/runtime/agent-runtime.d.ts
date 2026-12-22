@@ -127,6 +127,7 @@ export interface StageRunResponse {
     invokedSkills: string[];
     userInputs?: UserInputRecord[];
     userInputFailure?: "cancelled" | "failed";
+    /** Ausente em uma falha quando a sessão não chegou a abrir e, portanto, o agente não recebeu o prompt. */
     sdkSessionId?: string;
     sessionMode?: SessionReuseMode;
     sessionFallbackReason?: string;

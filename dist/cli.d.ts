@@ -45,7 +45,8 @@ export interface ParsedCliArgs {
     dryRun?: boolean;
 }
 export declare function parseCliArgs(argv: string[], defaultCwd?: string): ParsedCliArgs;
-export declare function createApprovalPrompt(): {
+/** `onInterrupt` recebe o Ctrl+C digitado em um pedido, quando o terminal não gera SIGINT. */
+export declare function createApprovalPrompt(onInterrupt?: () => void): {
     close: () => void | undefined;
     ask(request: HumanApprovalRequest): Promise<GateDecision>;
     askWorktreeFinalize(request: WorktreeFinalizeRequest): Promise<WorktreeFinalizeDecision>;

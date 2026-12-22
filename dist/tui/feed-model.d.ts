@@ -65,10 +65,13 @@ export interface StageRunRecord {
     lastInputTokens?: number;
     contextWindow?: ContextWindowUsage;
 }
-export type FeedTimelineItem = {
+export type FeedTimelineItem = 
+/** `merged` conta decisões automáticas da mesma etapa que saíram da timeline pelo limite. */
+{
     kind: "permission";
     id: string;
     record: PermissionDecisionRecord;
+    merged?: number;
 } | {
     kind: "stage";
     id: string;
@@ -81,6 +84,12 @@ export type FeedTimelineItem = {
     detail: string;
     meta?: string;
 };
+/**
+ * Acrescenta um item e, acima do limite, descarta o mais antigo que possa sair.
+ * A linha da etapa sempre fica, pois as ferramentas e o progresso dependem dela.
+ * Permissões automáticas são somadas à primeira da etapa para manter a contagem.
+ */
+export declare function appendTimelineItem(timeline: FeedTimelineItem[], item: FeedTimelineItem): FeedTimelineItem[];
 export type FeedRow = {
     id: string;
     kind: "stage";

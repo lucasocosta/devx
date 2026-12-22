@@ -2,6 +2,38 @@ import { permissionCategoryLabel, permissionDecisionLabel } from "../core/permis
 import stringWidth from "string-width";
 import { createEmptyUsageMetrics } from "../core/usage.js";
 import { buildToolPreviewLines, formatContextBadge, formatDurationMs, formatToolAction, relativizePath, summarizeToolCounts, } from "./tool-format.js";
+const MAX_TIMELINE_ITEMS = 200;
+const permissionStageKey = (record) => record.callPath ?? `${record.stageId}#${record.attempt}`;
+/**
+ * Acrescenta um item e, acima do limite, descarta o mais antigo que possa sair.
+ * A linha da etapa sempre fica, pois as ferramentas e o progresso dependem dela.
+ * Permissões automáticas são somadas à primeira da etapa para manter a contagem.
+ */
+export function appendTimelineItem(timeline, item) {
+    const next = [...timeline, item];
+    if (next.length <= MAX_TIMELINE_ITEMS)
+        return next;
+    const firstAutomatic = new Map();
+    // O item recém-chegado nunca é o descartado.
+    for (let index = 0; index < timeline.length; index++) {
+        const current = next[index];
+        if (current.kind === "stage")
+            continue;
+        if (current.kind === "permission" && current.record.decision === "approved_by_rule") {
+            const key = permissionStageKey(current.record);
+            const first = firstAutomatic.get(key);
+            if (first === undefined) {
+                firstAutomatic.set(key, index);
+                continue;
+            }
+            const kept = next[first];
+            next[first] = { ...kept, merged: (kept.merged ?? 0) + 1 + (current.merged ?? 0) };
+        }
+        next.splice(index, 1);
+        break;
+    }
+    return next;
+}
 export function createStageRunRecord(params) {
     return {
         key: params.key ?? `${params.stageId}#${params.attempt}`,
@@ -45,7 +77,7 @@ export function buildFeedRows(params) {
     for (const item of timeline) {
         if (item.kind === "permission") {
             const { record } = item;
-            const key = record.callPath ?? `${record.stageId}#${record.attempt}`;
+            const key = permissionStageKey(record);
             if (!params.showDetails && record.decision === "approved_by_rule") {
                 let group = automatic.get(key);
                 if (!group) {
@@ -55,7 +87,7 @@ export function buildFeedRows(params) {
                     automatic.set(key, group);
                     rows.push(row);
                 }
-                const count = ++group.count;
+                const count = group.count += 1 + (item.merged ?? 0);
                 group.row.detail = `${stageRuns[key]?.stageTitle ?? record.stageId} · ${count} ${count === 1 ? "automática" : "automáticas"}`;
                 continue;
             }
@@ -67,6 +99,12 @@ export function buildFeedRows(params) {
                 entryKind: record.decision.startsWith("approved") ? "decision" : "error",
                 detail: `${pilot}${permissionCategoryLabel(record.category)}: ${target} → ${permissionDecisionLabel(record.decision)}`,
             });
+            if (item.merged) {
+                rows.push({
+                    id: `${item.id}:omitidas`, kind: "event", entryKind: "info", label: "permissões", selectable: false,
+                    detail: `${stageRuns[key]?.stageTitle ?? record.stageId} · +${item.merged} ${item.merged === 1 ? "automática omitida" : "automáticas omitidas"}`,
+                });
+            }
             continue;
         }
         if (item.kind === "event") {

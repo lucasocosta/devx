@@ -1,5 +1,6 @@
 import { constants, lstat, mkdir, open, unlink } from "node:fs/promises";
 import path from "node:path";
+import { linesOutsideFences } from "./markdown.js";
 /**
  * Generates a safe, readable kebab-case slug from a natural-language task.
  */
@@ -172,6 +173,9 @@ export async function assertWorkspaceRegularFile(workingDirectory, targetPath, l
     return assertRegularFileUnderRoot(workingDirectory, targetPath, label);
 }
 export async function readArtifactFileIfExists(filePath, workingDirectory) {
+    return (await readArtifactBytesIfExists(filePath, workingDirectory))?.toString("utf8");
+}
+export async function readArtifactBytesIfExists(filePath, workingDirectory) {
     const safePath = await assertPathWithinRoot(workingDirectory, filePath, "leitura");
     try {
         const file = await open(safePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
@@ -179,7 +183,7 @@ export async function readArtifactFileIfExists(filePath, workingDirectory) {
             const stat = await file.stat();
             if (!stat.isFile() || stat.nlink !== 1)
                 throw new Error(`Arquivo de artefato inseguro: ${safePath}`);
-            return await file.readFile("utf8");
+            return await file.readFile();
         }
         finally {
             await file.close();
@@ -198,19 +202,9 @@ export function findMissingRequiredSections(content, requiredSections) {
     const normalize = (line) => line.trim().normalize("NFD").replace(/\p{M}/gu, "")
         .toLowerCase().replace(/\s+/g, " ").replace(/^(#{1,6} )\d+[.)] +/, "$1").replace(/ +#+$/, "");
     const headings = new Set();
-    let fence;
-    for (const line of content.split(/\r?\n/)) {
-        const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-        if (fence) {
-            if (marker?.[1]?.startsWith(fence) && !marker[2]?.trim())
-                fence = undefined;
-        }
-        else if (marker) {
-            fence = marker[1];
-        }
-        else if (!/^( {4}|\t)/.test(line)) {
+    for (const line of linesOutsideFences(content)) {
+        if (!/^( {4}|\t)/.test(line))
             headings.add(normalize(line));
-        }
     }
     return requiredSections.filter((required) => !headings.has(normalize(required)));
 }

@@ -293,45 +293,64 @@ export class SkillRegistry {
      *
      * - `listSkills()` returns lightweight descriptors without loading full skill bodies.
      * - `readSkill(name)` loads the full SKILL.md on demand when the agent/model invokes it.
+     *   It accepts the announced name, which may differ from the folder, or the folder ID.
      */
     createScopedCopilotSkillProvider(options) {
         const allowedSet = new Set(options.allowedSkillIds);
         const reads = new Map();
         for (const skill of options.requiredSkills ?? []) {
-            reads.set(skill.metadata.name, Promise.resolve(skill.rawContent));
+            reads.set(path.basename(skill.directory), Promise.resolve(skill.rawContent));
         }
+        // Nome anunciado -> pasta. A pasta é usada se o nome do frontmatter já identificar outra skill da etapa.
+        const announce = async (ids) => {
+            const names = new Map();
+            for (const id of ids) {
+                const { name } = await this.getDescriptor(id);
+                names.set(allowedSet.has(name) || names.has(name) ? id : name, id);
+            }
+            return names;
+        };
+        const resolveId = async (name) => {
+            if (allowedSet.has(name))
+                return this.index.has(name) ? name : undefined;
+            const readable = [];
+            for (const id of allowedSet) {
+                // Uma skill ilegível não impede a leitura das outras.
+                if (this.index.has(id) && await this.getDescriptor(id).catch(() => undefined))
+                    readable.push(id);
+            }
+            return (await announce(readable)).get(name);
+        };
         return {
             listSkills: async () => {
                 await this.ensureDiscovered();
                 const descriptors = [];
-                for (const id of allowedSet) {
-                    if (!this.index.has(id))
-                        continue;
-                    const entry = this.index.get(id);
+                for (const [name, id] of await announce([...allowedSet].filter((item) => this.index.has(item)))) {
                     const meta = await this.getDescriptor(id);
                     descriptors.push({
-                        name: meta.name,
+                        name,
                         description: meta.description,
-                        directory: entry.directory,
+                        directory: this.index.get(id).directory,
                     });
                 }
                 return descriptors;
             },
             readSkill: async (name) => {
-                if (!allowedSet.has(name) || !this.index.has(name)) {
+                await this.ensureDiscovered();
+                const id = await resolveId(name);
+                if (!id)
                     return null;
-                }
-                let read = reads.get(name);
+                let read = reads.get(id);
                 if (!read) {
-                    read = this.loadSkill(name, {
+                    read = this.loadSkill(id, {
                         stageId: options.stageId,
                         trigger: "runtime-on-demand",
                         onLoaded: options.onLoaded,
                     }).then((skill) => skill.rawContent).catch((error) => {
-                        reads.delete(name);
+                        reads.delete(id);
                         throw error;
                     });
-                    reads.set(name, read);
+                    reads.set(id, read);
                 }
                 return read;
             },

@@ -23,3 +23,7 @@ export interface InteractiveComposerProps {
     } | null;
 }
 export declare const InteractiveComposer: React.FC<InteractiveComposerProps>;
+/** Rascunho que segura o teclado enquanto um pedido aguarda resposta. */
+export declare const HeldDraft: React.FC<{
+    value: string;
+}>;

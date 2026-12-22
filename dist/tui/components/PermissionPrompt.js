@@ -1,8 +1,10 @@
 import { jsxs as _jsxs, jsx as _jsx } from "react/jsx-runtime";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
+import { sanitizeTerminalDiffText } from "../../sandbox/git-worktree-sandbox.js";
 import wrapAnsi from "wrap-ansi";
-import { useModalInput, useTerminalSize } from "../input.js";
+import { useModalInput, usePasteGuard, useTerminalSize } from "../input.js";
 import { permissionCategoryLabel } from "../../core/permissions.js";
 export const PermissionPrompt = ({ request, modalInput, onResolve, onEnableAutopilot, }) => {
     const options = useMemo(() => {
@@ -43,12 +45,13 @@ export const PermissionPrompt = ({ request, modalInput, onResolve, onEnableAutop
     }, [request.id]);
     const { columns } = useTerminalSize();
     const width = Math.max(24, (columns || 80) - 8);
-    const lines = useMemo(() => [request.summary, ...(request.details ?? [])].flatMap((text, index) => wrapAnsi(text, width, { hard: true, trim: false }).split("\n")
+    const lines = useMemo(() => [request.summary, ...(request.details ?? [])].flatMap((text, index) => wrapAnsi(sanitizeTerminalDiffText(text), width, { hard: true, trim: false }).split("\n")
         .map(line => ({ line, detail: index > 0 }))), [request.summary, request.details, width]);
     const pageSize = 6;
     const [page, setPage] = useState(0);
     const pageCount = Math.ceil(lines.length / pageSize);
     useLayoutEffect(() => setPage(0), [request.id, width]);
+    const isPaste = usePasteGuard();
     const handleInput = useCallback((input, key) => {
         if (key.ctrl && input.toLowerCase() === "c") {
             onResolveRef.current({ action: "abort" });
@@ -59,6 +62,8 @@ export const PermissionPrompt = ({ request, modalInput, onResolve, onEnableAutop
             return;
         }
         if (!key.escape && (key.ctrl || key.meta))
+            return;
+        if (isPaste(input, key))
             return;
         if (key.pageUp || key.pageDown) {
             setPage(current => Math.max(0, Math.min(pageCount - 1, current + (key.pageUp ? -1 : 1))));
@@ -101,7 +106,7 @@ export const PermissionPrompt = ({ request, modalInput, onResolve, onEnableAutop
                 onResolveRef.current({ action: matched.action });
             }
         }
-    }, [pageCount]);
+    }, [isPaste, pageCount]);
     useModalInput(handleInput, modalInput);
     return (_jsx(Box, { flexDirection: "column", marginTop: 1, children: _jsxs(Box, { flexDirection: "column", borderStyle: "round", borderColor: "yellow", paddingX: 2, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, children: [_jsxs(Text, { bold: true, color: "yellow", wrap: "truncate", children: ["PERMISS\u00C3O \u00B7 ", permissionCategoryLabel(request.category), " \u00B7 ", request.stageTitle] }), _jsx(Box, { flexShrink: 0, children: _jsx(Text, { dimColor: true, children: request.source === "sdk" ? "SDK" : "devx" }) })] }), _jsx(Box, { flexDirection: "column", marginTop: 1, children: lines.slice(page * pageSize, (page + 1) * pageSize).map(({ line, detail }, idx) => (_jsx(Text, { dimColor: detail, bold: !detail && idx === 0, wrap: "truncate", children: line || " " }, idx))) }), _jsx(Box, { flexDirection: "column", marginTop: 1, children: options.map((opt, idx) => {
                         const selected = idx === selectedIndex;

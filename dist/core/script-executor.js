@@ -146,6 +146,26 @@ function boundedOutput(limit) {
         },
     };
 }
+// Uma saída forçada (process.exit) não espera o prazo do SIGTERM: o que ainda roda é encerrado aqui.
+const runningGroups = new Set();
+function killRunningGroups() {
+    for (const pid of runningGroups) {
+        try {
+            process.kill(-pid, "SIGKILL");
+        }
+        catch { /* group already gone */ }
+    }
+}
+function trackGroup(pid) {
+    if (!runningGroups.size)
+        process.on("exit", killRunningGroups);
+    runningGroups.add(pid);
+    return () => {
+        runningGroups.delete(pid);
+        if (!runningGroups.size)
+            process.off("exit", killRunningGroups);
+    };
+}
 export class LocalScriptExecutor {
     name = "local-script";
     async execute(request) {
@@ -206,6 +226,7 @@ export class LocalScriptExecutor {
                 });
                 return;
             }
+            const untrackGroup = useProcessGroup && child.pid ? trackGroup(child.pid) : undefined;
             const terminateChild = () => {
                 // The leader can exit while descendants still own its output pipes.
                 const killGroup = (signal) => {
@@ -258,6 +279,7 @@ export class LocalScriptExecutor {
                 if (settled)
                     return;
                 settled = true;
+                untrackGroup?.();
                 clearTimeout(timeoutHandle);
                 if (killTimer) {
                     clearTimeout(killTimer);

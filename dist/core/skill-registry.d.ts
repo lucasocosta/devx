@@ -59,6 +59,7 @@ export declare class SkillRegistry {
      *
      * - `listSkills()` returns lightweight descriptors without loading full skill bodies.
      * - `readSkill(name)` loads the full SKILL.md on demand when the agent/model invokes it.
+     *   It accepts the announced name, which may differ from the folder, or the folder ID.
      */
     createScopedCopilotSkillProvider(options: {
         stageId: string;

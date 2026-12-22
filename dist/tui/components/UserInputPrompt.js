@@ -1,8 +1,10 @@
 import { jsxs as _jsxs, jsx as _jsx, Fragment as _Fragment } from "react/jsx-runtime";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
+import { sanitizeTerminalDiffText } from "../../sandbox/git-worktree-sandbox.js";
 import wrapAnsi from "wrap-ansi";
-import { eraseLast, useModalInput, useTerminalSize } from "../input.js";
+import { eraseLast, useModalInput, usePasteGuard, useTerminalSize } from "../input.js";
 export const UserInputPrompt = ({ request, modalInput, onResolve, }) => {
     const choices = request.choices ?? [];
     const hasChoices = choices.length > 0;
@@ -36,13 +38,14 @@ export const UserInputPrompt = ({ request, modalInput, onResolve, }) => {
     }, [request.id]);
     const { columns, rows } = useTerminalSize();
     const width = Math.max(20, (columns || 80) - 8);
-    const questionLines = useMemo(() => wrapAnsi(request.question.replaceAll("\t", "    "), width, { hard: true, trim: false }).split("\n"), [request.question, width]);
+    const questionLines = useMemo(() => wrapAnsi(sanitizeTerminalDiffText(request.question).replaceAll("\t", "    "), width, { hard: true, trim: false }).split("\n"), [request.question, width]);
     const available = Math.max(4, (rows || 24) - 12);
     const questionRows = Math.min(questionLines.length, Math.max(1, available - (freeformMode ? 3 : Math.min(6, optionCount))));
     const maxOffset = questionLines.length - questionRows;
     const firstLine = Math.min(offset, maxOffset);
     const visibleOptions = Math.max(1, available - questionRows);
     const firstChoice = Math.max(0, selectedIndex - visibleOptions + 1);
+    const isPaste = usePasteGuard();
     const handleInput = useCallback((input, key) => {
         if (key.ctrl && input.toLowerCase() === "c") {
             onResolveRef.current({ answer: "", wasFreeform: true, cancelled: true });
@@ -92,6 +95,8 @@ export const UserInputPrompt = ({ request, modalInput, onResolve, }) => {
         }
         if (!key.escape && (key.ctrl || key.meta))
             return;
+        if (isPaste(input, key))
+            return;
         if (key.upArrow) {
             selectedRef.current = (selectedRef.current + totalOptions - 1) % totalOptions;
             setSelectedIndex(selectedRef.current);
@@ -129,7 +134,7 @@ export const UserInputPrompt = ({ request, modalInput, onResolve, }) => {
                 setFreeformMode(true);
             }
         }
-    }, [maxOffset, questionRows]);
+    }, [isPaste, maxOffset, questionRows]);
     useModalInput(handleInput, modalInput);
     return (_jsx(Box, { flexDirection: "column", marginTop: 1, children: _jsxs(Box, { flexDirection: "column", borderStyle: "round", borderColor: "magenta", paddingX: 2, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, children: [_jsxs(Text, { bold: true, color: "magenta", wrap: "truncate", children: ["PERGUNTA DO AGENTE \u00B7 ", request.stageTitle, " (", request.agentId, ")"] }), _jsx(Box, { flexShrink: 0, children: _jsx(Text, { dimColor: true, children: maxOffset ? `PgUp/PgDn ${firstLine + 1}–${firstLine + questionRows}/${questionLines.length}` : "ask_user" }) })] }), _jsx(Box, { flexDirection: "column", marginY: 1, children: questionLines.slice(firstLine, firstLine + questionRows).map((line, idx) => (_jsx(Text, { color: "white", bold: idx === 0, wrap: "truncate", children: line || " " }, `q-line-${idx}`))) }), freeformMode ? (_jsxs(_Fragment, { children: [_jsx(Text, { color: "cyan", children: "\u25B8 Digite sua resposta:" }), _jsxs(Text, { wrap: "truncate-start", children: ["\u276F ", draft.replace(/[\r\n]/g, " "), "\u258C"] }), _jsx(Text, { dimColor: true, children: hasChoices ? "Enter envia · Esc volta às opções" : "Enter envia · Esc cancela" })] })) : (_jsxs(Box, { flexDirection: "column", children: [choices.map((choice, idx) => {
                             if (idx < firstChoice || idx >= firstChoice + visibleOptions)

@@ -1,15 +1,16 @@
-import { jsxs as _jsxs, jsx as _jsx, Fragment as _Fragment } from "react/jsx-runtime";
+import { jsx as _jsx, jsxs as _jsxs, Fragment as _Fragment } from "react/jsx-runtime";
 import { GitWorktreeSandbox, sanitizeTerminalDiffText } from "../sandbox/git-worktree-sandbox.js";
 import { statusLabels, decisionLabels, optionalDecisionLabels } from "../core/labels.js";
 import { accumulateUsage, createEmptyUsageMetrics, formatAiCreditsBadge } from "../core/usage.js";
 import { useCallback, useEffect, useMemo, useLayoutEffect, useRef, useState } from "react";
 import stringWidth from "string-width";
-import { Box, Text, useApp, useInput, useStdin, useStdout } from "ink";
+import { Box, useApp, useInput, useStdin, useStdout } from "ink";
+import { Text } from "./components/Text.js";
 import { buildResumePlan, computeResumePoint, normalizeWorkingDirectory, } from "../core/session-store.js";
 import { classifyTaskComplexity } from "../core/workflow-registry.js";
 import { FALLBACK_COPILOT_MODELS } from "../runtime/copilot-runtime.js";
 import { feedLayout, frameHeight, eraseLast, useTerminalSize } from "./input.js";
-import { activeStageIndex, buildFeedRows, computeStagePipelineHitRegions, stagePipelineWidth, createStageRunRecord, withToolHistory, } from "./feed-model.js";
+import { activeStageIndex, appendTimelineItem, buildFeedRows, computeStagePipelineHitRegions, stagePipelineWidth, createStageRunRecord, withToolHistory, } from "./feed-model.js";
 import { clickedLabel, createMouseInput, writeMouseTracking } from "./mouse.js";
 import { Header } from "./components/Header.js";
 import { StagePipeline, pipelineDetails } from "./components/StagePipeline.js";
@@ -24,9 +25,12 @@ import { ShellAuthPrompt } from "./components/ShellAuthPrompt.js";
 import { MAX_ATTACHMENTS_PER_RUN, checkAttachmentLimits, resolveRunAttachment, toAttachmentMetadata, } from "../core/attachments.js";
 import { resolveFallbackPermissionMode, resolvePermissionPolicy, } from "../core/permissions.js";
 import { ComposeView, computeComposeStageViewport, resolveComposeMatchedWorkflow, } from "./components/ComposeView.js";
-import { InteractiveComposer } from "./components/InteractiveComposer.js";
+import { HeldDraft, InteractiveComposer } from "./components/InteractiveComposer.js";
 import { ModelPicker } from "./components/ModelPicker.js";
 import { SessionHistoryModal } from "./components/SessionHistoryModal.js";
+// Quem estava digitando quando um pedido abriu não pode respondê-lo sem perceber.
+const RECENT_TYPING_MS = 1000;
+const IGNORED_TYPING_MS = 400;
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 export function parseAutopilotCommand(raw) {
     const normalized = raw.trim().toLowerCase().replace(/\s+/g, " ");
@@ -39,7 +43,7 @@ export function parseAutopilotCommand(raw) {
     return null;
 }
 function summarizeMessageText(content) {
-    const cleaned = content
+    const cleaned = sanitizeTerminalDiffText(content)
         .split("\n")
         .map((l) => l.trim().replace(/^#+\s*/, ""))
         .find((l) => l.length > 0);
@@ -107,6 +111,8 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const saveVersion = useRef(0);
     const [errorMessage, setErrorMessage] = useState(null);
     const [liveUsage, setSessionUsage] = useState(() => createEmptyUsageMetrics());
+    // O teto vale por execução; o total acima soma todas as tarefas abertas nesta TUI.
+    const [runUsage, setRunUsage] = useState(() => createEmptyUsageMetrics());
     const [liveBudget, setLiveBudget] = useState(() => runOptions.maxAiCredits !== undefined || runOptions.maxCalls !== undefined
         ? {
             ...(runOptions.maxAiCredits !== undefined ? { maxAiCredits: runOptions.maxAiCredits } : {}),
@@ -118,6 +124,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const [viewingHistorySession, setViewingHistorySession] = useState(null);
     const sessionUsage = viewingHistorySession?.usage ?? liveUsage;
     const sessionBudget = viewingHistorySession ? viewingHistorySession.budget : liveBudget;
+    const displayedUsage = !viewingHistorySession && liveBudget ? runUsage : sessionUsage;
     const [modelsCatalog, setModelsCatalog] = useState(availableModels && availableModels.length > 0 ? availableModels : FALLBACK_COPILOT_MODELS);
     const [loadingModels, setLoadingModels] = useState(false);
     const [modelStatusNote, setModelStatusNote] = useState(null);
@@ -195,7 +202,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const layout = feedLayout((termRows || 24) - (isFullScreen ? 0 : 2) - (showVerdict ? 1 : 0), stages.length, showDetails, activeTab === "feed" && !!streamingText, !!errorMessage);
     const visibleRows = isFullScreen ? layout.visibleRows : bounded ? Math.min(12, layout.visibleRows) : 12;
     const detailRows = bounded ? layout.detailRows : stages.length + 4;
-    const details = pipelineDetails(stages.length, detailRows, termColumns || 80, sessionUsage, sessionBudget, activeStageIndex(stages));
+    const details = pipelineDetails(stages.length, detailRows, termColumns || 80, displayedUsage, sessionBudget, activeStageIndex(stages));
     const gateRows = termRows
         ? Math.max(1, isFullScreen ? frameHeight(termRows) - 12 : Math.min(14, termRows - 14))
         : 14;
@@ -341,7 +348,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     }, [mode]);
     const pushTimelineEvent = useCallback((entryKind, label, detail, meta) => {
         const id = `ev-${++entryCounterRef.current}`;
-        setTimeline((prev) => [...prev.slice(-199), { kind: "event", id, entryKind, label, detail, meta }]);
+        setTimeline((prev) => appendTimelineItem(prev, { kind: "event", id, entryKind, label, detail, meta }));
     }, []);
     const drainPendingPermissionsForAutopilot = useCallback(() => {
         const remaining = [];
@@ -1089,10 +1096,88 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     }, [runOptions.workingDirectory, sessionStore]);
     const resumeHistoricalSessionRef = useRef(resumeHistoricalSession);
     resumeHistoricalSessionRef.current = resumeHistoricalSession;
+    const activePrompt = pendingShellAuth ?? pendingPermission ?? pendingElicitation ?? pendingUserInput
+        ?? pendingGate ?? pendingWorktreeFinalize;
+    const activePromptRef = useRef(activePrompt);
+    activePromptRef.current = activePrompt;
+    // O rascunho aberto quando um pedido chega fica com o teclado até Enter ou Esc.
+    const [draftHold, setDraftHold] = useState(false);
+    const draftHoldRef = useRef(draftHold);
+    const lastTyping = useRef({ at: 0, onlyEnter: false });
+    const ignoredTyping = useRef({ until: 0, onlyEnter: false });
+    // Fora da execução, Enter inicia a tarefa e já encerra a digitação.
+    const noteTyping = useCallback(() => {
+        if (modeRef.current === "running")
+            lastTyping.current = { at: Date.now(), onlyEnter: false };
+    }, []);
+    useLayoutEffect(() => {
+        if (activePrompt && composerInputRef.current)
+            draftHoldRef.current = true;
+        else if (!activePrompt)
+            draftHoldRef.current = false;
+        if (activePrompt && Date.now() - lastTyping.current.at < RECENT_TYPING_MS) {
+            ignoredTyping.current = { until: Date.now() + IGNORED_TYPING_MS, onlyEnter: lastTyping.current.onlyEnter };
+        }
+        setDraftHold(draftHoldRef.current);
+    }, [activePrompt]);
+    /** Edita a mensagem ao vivo. Retorna `true` quando Enter ou Esc encerra o rascunho. */
+    const editLiveDraft = useCallback((input, key) => {
+        if (key.escape) {
+            composerInputRef.current = "";
+            setComposerInput("");
+            return true;
+        }
+        if (key.return) {
+            const msg = composerInputRef.current.trim();
+            composerInputRef.current = "";
+            setComposerInput("");
+            if (!msg)
+                return true;
+            const autopilotCmd = parseAutopilotCommand(msg);
+            if (autopilotCmd) {
+                lastTyping.current.onlyEnter = true;
+                setAutopilotStateRef.current(autopilotCmd === "toggle" ? !autopilotEnabledRef.current : autopilotCmd === "on");
+                return true;
+            }
+            setLastSentNote({ text: msg });
+            void engine.intervene(msg).catch((error) => {
+                setErrorMessage(error instanceof Error ? error.message : String(error));
+            });
+            return true;
+        }
+        if (key.backspace || key.delete) {
+            composerInputRef.current = eraseLast(composerInputRef.current);
+            setComposerInput(composerInputRef.current);
+        }
+        else if (!key.ctrl && !key.meta && !key.tab && input) {
+            composerInputRef.current += input;
+            setComposerInput(composerInputRef.current);
+        }
+        return false;
+    }, [engine]);
     const handleGlobalInput = useCallback((input, key) => {
-        if (pendingElicitationRef.current && key.ctrl && input === "c") {
-            runController.current?.abort();
+        const interrupt = key.ctrl && input === "c";
+        if (pendingElicitationRef.current && interrupt) {
+            exit();
             return;
+        }
+        if (!activePromptRef.current) {
+            noteTyping();
+        }
+        else if (!interrupt && (pendingShellAuthRef.current || !(key.ctrl && input.toLowerCase() === "y"))) {
+            const ignored = ignoredTyping.current;
+            if (draftHoldRef.current) {
+                if (editLiveDraft(input, key)) {
+                    draftHoldRef.current = false;
+                    setDraftHold(false);
+                    ignoredTyping.current = { until: Date.now() + IGNORED_TYPING_MS, onlyEnter: false };
+                }
+                return;
+            }
+            if (Date.now() < ignored.until && (key.return || !ignored.onlyEnter)) {
+                ignored.until = Date.now() + IGNORED_TYPING_MS;
+                return;
+            }
         }
         // Segurança: ShellAuthPrompt captura todas as teclas para nunca vazar entrada no campo de senha.
         if (pendingShellAuthRef.current) {
@@ -1471,54 +1556,26 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             return;
         }
         // Running mode: always-visible interactive composer (type directly + Enter)
-        if (key.escape) {
-            composerInputRef.current = "";
-            setComposerInput("");
-            return;
-        }
-        if (key.return) {
-            const msg = composerInputRef.current.trim();
-            if (msg) {
-                const autopilotCmd = parseAutopilotCommand(msg);
-                if (autopilotCmd) {
-                    composerInputRef.current = "";
-                    setComposerInput("");
-                    setAutopilotStateRef.current(autopilotCmd === "toggle" ? !autopilotEnabledRef.current : autopilotCmd === "on");
-                    return;
-                }
-                setLastSentNote({ text: msg });
-                void engine.intervene(msg).catch((error) => {
-                    setErrorMessage(error instanceof Error ? error.message : String(error));
-                });
-                composerInputRef.current = "";
-                setComposerInput("");
+        if (key.return && !composerInputRef.current.trim()) {
+            if (activeTabRef.current !== "feed")
+                return;
+            const rows = feedRowsRef.current;
+            const selected = rows.find((r) => r.id === selectedRowIdRef.current) ??
+                [...rows].reverse().find((r) => r.kind === "stage");
+            if (selected?.kind === "stage") {
+                selectedRowIdRef.current = selected.id;
+                setSelectedRowId(selected.id);
+                toggleStageExpanded(selected.stageKey);
             }
-            else if (activeTabRef.current === "feed") {
-                const rows = feedRowsRef.current;
-                const selected = rows.find((r) => r.id === selectedRowIdRef.current) ??
-                    [...rows].reverse().find((r) => r.kind === "stage");
-                if (selected?.kind === "stage") {
-                    selectedRowIdRef.current = selected.id;
-                    setSelectedRowId(selected.id);
-                    toggleStageExpanded(selected.stageKey);
-                }
-                else if (selected?.kind === "tool") {
-                    toggleToolExpanded(selected.id);
-                }
+            else if (selected?.kind === "tool") {
+                toggleToolExpanded(selected.id);
             }
             return;
         }
-        if (key.backspace || key.delete) {
-            composerInputRef.current = eraseLast(composerInputRef.current);
-            setComposerInput(composerInputRef.current);
-            return;
-        }
-        if (!key.ctrl && !key.meta && input) {
-            composerInputRef.current += input;
-            setComposerInput(composerInputRef.current);
-        }
+        editLiveDraft(input, key);
     }, [
-        engine,
+        editLiveDraft,
+        noteTyping,
         ensureRowVisible,
         exit,
         interactiveLoop,
@@ -1529,7 +1586,13 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     ]);
     const mouseInput = useMemo(() => createMouseInput(handleGlobalInput, handleMouseEvent), [handleGlobalInput, handleMouseEvent]);
     useEffect(() => mouseInput.dispose, [mouseInput]);
-    useInput(mouseInput.handle);
+    const handleRawInput = useCallback((input, key) => {
+        // O Esc sozinho chega ao tratador com atraso; o momento da digitação é este.
+        if (key.escape && !activePromptRef.current)
+            noteTyping();
+        mouseInput.handle(input, key);
+    }, [mouseInput, noteTyping]);
+    useInput(handleRawInput);
     // Ink 5 discards End in useInput, so read just that key before normalization.
     const { internal_eventEmitter } = useStdin();
     useEffect(() => {
@@ -1554,6 +1617,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                     setWorkflowName(event.workflowName);
                     setComplexity(event.complexity);
                     setLiveBudget(event.budget);
+                    setRunUsage(createEmptyUsageMetrics());
                     setWorktreeBranch(event.worktree?.branch);
                     setStatus("running");
                     setProjectContextSources(event.projectContextSources ?? []);
@@ -1624,7 +1688,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                     }
                     setStageRuns((prev) => ({ ...prev, [stageKey]: record }));
                     const tlId = `tl-${++entryCounterRef.current}`;
-                    setTimeline((prev) => [...prev.slice(-199), { kind: "stage", id: tlId, stageKey }]);
+                    setTimeline((prev) => appendTimelineItem(prev, { kind: "stage", id: tlId, stageKey }));
                     break;
                 }
                 case "resource.loaded": {
@@ -1975,6 +2039,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                         seenUsage.current.add(id);
                     }
                     setSessionUsage((prev) => accumulateUsage(prev, event));
+                    setRunUsage((prev) => accumulateUsage(prev, event));
                     const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
                     if (stageKey) {
                         setStageRuns((prev) => {
@@ -2020,7 +2085,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                 }
                 case "permission.resolved": {
                     const id = `ev-${++entryCounterRef.current}`;
-                    setTimeline((prev) => [...prev.slice(-199), { kind: "permission", id, record: event.record }]);
+                    setTimeline((prev) => appendTimelineItem(prev, { kind: "permission", id, record: event.record }));
                     break;
                 }
                 case "runtime.warning": {
@@ -2283,30 +2348,33 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             paddingY: 1,
             ...(bounded && mouseEnabled ? { height: frameHeight(termRows), overflow: "hidden" } : {}),
         };
+    const promptNotice = (text) => draftHold
+        ? _jsx(HeldDraft, { value: composerInput })
+        : _jsx(Text, { dimColor: true, wrap: "truncate-end", children: text });
     if (pendingShellAuth) {
-        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: "Autentica\u00E7\u00E3o de shell solicitada pelo comando (resposta enviada apenas ao processo)" }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ShellAuthPrompt, { modalInput: modalInput, request: pendingShellAuth, onResolve: handleResolveShellAuth }, pendingShellAuth.id) })] }));
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), promptNotice("Autenticação de shell solicitada pelo comando (resposta enviada apenas ao processo)"), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ShellAuthPrompt, { paused: draftHold, modalInput: modalInput, request: pendingShellAuth, onResolve: handleResolveShellAuth }, pendingShellAuth.id) })] }));
     }
     if (pendingPermission) {
-        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: pendingPermission.managedApprovalRequired ? "Confirmação humana obrigatória" : "Confirmação de permissão" }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(PermissionPrompt, { modalInput: modalInput, request: pendingPermission, onResolve: handleResolvePermission, onEnableAutopilot: () => {
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), promptNotice(pendingPermission.managedApprovalRequired ? "Confirmação humana obrigatória" : "Confirmação de permissão"), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(PermissionPrompt, { modalInput: modalInput, request: pendingPermission, onResolve: handleResolvePermission, onEnableAutopilot: () => {
                             if (activePermissionEntryRef.current?.request === pendingPermission) {
                                 setAutopilotStateRef.current(true);
                             }
                         } }) })] }));
     }
     if (pendingElicitation) {
-        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: "Formul\u00E1rio estruturado do agente (preencha para continuar na mesma sess\u00E3o)" }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ElicitationPrompt, { modalInput: modalInput, request: pendingElicitation, onResolve: handleResolveElicitation }) })] }));
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), promptNotice("Formulário estruturado do agente (preencha para continuar na mesma sessão)"), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ElicitationPrompt, { modalInput: modalInput, request: pendingElicitation, onResolve: handleResolveElicitation }) })] }));
     }
     if (pendingUserInput) {
-        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: "Pergunta interativa do agente (responda para continuar na mesma sess\u00E3o)" }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(UserInputPrompt, { modalInput: modalInput, request: pendingUserInput, onResolve: handleResolveUserInput }) })] }));
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), promptNotice("Pergunta interativa do agente (responda para continuar na mesma sessão)"), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(UserInputPrompt, { modalInput: modalInput, request: pendingUserInput, onResolve: handleResolveUserInput }) })] }));
     }
     if (pendingGate) {
-        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: pendingGate.kind === "optional_stage"
-                        ? "Etapa opcional (custo zero se pulada — nenhum agente/skill carregado)"
-                        : `Sob demanda: ${pendingGate.loadedSkills.join(", ")}` }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ApprovalPrompt, { modalMouse: modalMouse, modalInput: modalInput, maxPreviewLines: Math.max(1, gateRows - (pendingGate.diffSummary || pendingGate.changePreview ? 1 : 0) - (pendingGate.verdict ? 1 : 0)), request: pendingGate, onResolve: handleResolveGate }) })] }));
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), promptNotice(pendingGate.kind === "optional_stage"
+                    ? "Etapa opcional (custo zero se pulada — nenhum agente/skill carregado)"
+                    : `Sob demanda: ${pendingGate.loadedSkills.join(", ")}`), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ApprovalPrompt, { modalMouse: modalMouse, modalInput: modalInput, maxPreviewLines: Math.max(1, gateRows - (pendingGate.diffSummary || pendingGate.changePreview ? 1 : 0) - (pendingGate.verdict ? 1 : 0)), request: pendingGate, onResolve: handleResolveGate }) })] }));
     }
     if (pendingWorktreeFinalize) {
-        const wtRows = Math.max(1, (termRows || 24) - (pendingWorktreeFinalize.lastApplyError ? 13 : 10));
-        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { bold: true, color: "green", wrap: "truncate-end", children: [workflowName, " \u00B7 worktree:", sanitizeTerminalDiffText(pendingWorktreeFinalize.branch)] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(WorktreeFinalizePrompt, { modalInput: modalInput, maxPreviewLines: Math.max(1, wtRows), request: pendingWorktreeFinalize, onResolve: (decision) => {
+        const wtRows = Math.max(1, (termRows || 24) - 10 - (draftHold ? 1 : 0));
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { bold: true, color: "green", wrap: "truncate-end", children: [workflowName, " \u00B7 worktree:", sanitizeTerminalDiffText(pendingWorktreeFinalize.branch)] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), draftHold ? _jsx(HeldDraft, { value: composerInput }) : null, _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(WorktreeFinalizePrompt, { modalInput: modalInput, maxPreviewLines: Math.max(1, wtRows), request: pendingWorktreeFinalize, onResolve: (decision) => {
                             const resolver = worktreeFinalizeResolverRef.current;
                             worktreeFinalizeResolverRef.current = null;
                             setPendingWorktreeFinalize(null);
@@ -2319,7 +2387,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         : undefined;
     const displayedRuntimeName = viewingHistorySession ? viewingHistorySession.runtimeName : runtimeName;
     const displayedSandboxKind = viewingHistorySession ? viewingHistorySession.sandboxKind : worktreeBranch ? "git-worktree" : sandboxKind;
-    return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsx(Header, { workflowName: workflowName, workflowId: mode === "compose" ? selectedWorkflowChoice : workflowId, complexity: mode === "compose" ? adaptivePreview?.complexity : complexity, runtimeName: displayedRuntimeName, modelName: displayedModel, reasoningEffort: mode === "compose" ? selectedEffort : activeEffort, sandboxKind: displayedSandboxKind, status: status, task: activeTask || taskDraft || "(aguardando tarefa do desenvolvedor)", elapsedSeconds: mode === "compose" ? undefined : elapsedSeconds, usage: sessionUsage, budget: sessionBudget, attachmentsCount: viewingHistorySession ? (viewingHistorySession.attachments?.length ?? 0) : attachments.length, worktreeBranch: viewingHistorySession ? viewingHistorySession.worktree?.branch : worktreeBranch, autopilotEnabled: autopilotEnabled }), historyOpen && sessionStore ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(SessionHistoryModal, { sessionStore: sessionStore, workingDirectory: runOptions.workingDirectory, modalInput: modalInput, modalMouse: modalMouse, firstListRow: isFullScreen ? 7 : 8, maxContentLines: termRows ? frameHeight(termRows) - (isFullScreen ? 2 : 4) : 18, onOpenSession: openHistoricalSession, onResumeSession: resumeHistoricalSession, onClose: () => {
+    return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsx(Header, { workflowName: workflowName, workflowId: mode === "compose" ? selectedWorkflowChoice : workflowId, complexity: mode === "compose" ? adaptivePreview?.complexity : complexity, runtimeName: displayedRuntimeName, modelName: displayedModel, reasoningEffort: mode === "compose" ? selectedEffort : activeEffort, sandboxKind: displayedSandboxKind, status: status, task: activeTask || taskDraft || "(aguardando tarefa do desenvolvedor)", elapsedSeconds: mode === "compose" ? undefined : elapsedSeconds, usage: displayedUsage, budget: sessionBudget, attachmentsCount: viewingHistorySession ? (viewingHistorySession.attachments?.length ?? 0) : attachments.length, worktreeBranch: viewingHistorySession ? viewingHistorySession.worktree?.branch : worktreeBranch, autopilotEnabled: autopilotEnabled }), historyOpen && sessionStore ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(SessionHistoryModal, { sessionStore: sessionStore, workingDirectory: runOptions.workingDirectory, modalInput: modalInput, modalMouse: modalMouse, firstListRow: isFullScreen ? 7 : 8, maxContentLines: termRows ? frameHeight(termRows) - (isFullScreen ? 2 : 4) : 18, onOpenSession: openHistoricalSession, onResumeSession: resumeHistoricalSession, onClose: () => {
                         historyOpenRef.current = false;
                         setHistoryOpen(false);
                     } }) })) : mode === "compose" ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: modelPickerOpen ? (_jsx(ModelPicker, { models: modelsCatalog, modalInput: modalInput, currentEffort: selectedEffort, currentModel: selectedModel, loading: loadingModels, onSelect: handleSelectModel, onCancel: () => {
@@ -2328,7 +2396,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                     } })) : (_jsx(ComposeView, { taskDraft: taskDraft, workflowChoices: workflowChoices, columns: termColumns, rows: termRows, isFullScreen: isFullScreen, stageScrollOffset: composeStageViewport.scrollOffset, selectedWorkflowChoice: selectedWorkflowChoice, selectedModel: selectedModel, reasoningEffort: selectedEffort, modelStatusNote: modelStatusNote, agentModelOverrides: runOptions.agentModelOverrides, availableWorkflows: availableWorkflows, detectedComplexity: adaptivePreview?.complexity, loadedCount: loadedAgents.length + loadedSkills.length, availableAgentsCount: availableAgentsCount, availableSkillsCount: availableSkillsCount, initialArtifacts: runController.current ? undefined : runOptions.initialArtifacts, attachments: attachments.map(toAttachmentMetadata), attachmentNote: attachmentNote, fromStage: runController.current ? undefined : runOptions.fromStage, workingDirectory: runOptions.workingDirectory, hasHistory: Boolean(sessionStore), autopilotEnabled: autopilotEnabled, autopilotNote: autopilotNote })) })) : inspectedAgent && inspectedStageRun ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(AgentModal, { stageRun: inspectedStageRun, initialTab: inspectedAgent.tab, initialToolCallId: inspectedAgent.toolCallId, workingDirectory: displayedDirectory, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, maxContentLines: agentModalRows, modalInput: modalInput, modalMouse: modalMouse, topRow: isFullScreen ? 4 : 5, onClose: () => {
                         inspectedAgentRef.current = null;
                         setInspectedAgent(null);
-                    } }) })) : (_jsxs(_Fragment, { children: [_jsx(StagePipeline, { detailRows: detailRows, stages: stages, loadedAgents: viewingHistorySession?.loadedAgents ?? loadedAgents, loadedSkills: viewingHistorySession?.loadedSkills ?? loadedSkills, projectContextSources: viewingHistorySession ? viewingHistorySession.projectContextSources ?? [] : projectContextSources, totalAgentsCount: availableAgentsCount, totalSkillsCount: availableSkillsCount, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, showDetails: showDetails, usage: sessionUsage, budget: sessionBudget }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ActivityFeed, { streamRows: bounded ? layout.streamRows : undefined, maxVisible: visibleRows, rows: feedRows, selectedRowId: selectedRowId, streamingText: streamingText, activeAgent: activeAgent, spinnerFrame: SPINNER_FRAMES[spinnerIdx], artifacts: artifacts, activeTab: activeTab, scrollOffset: scrollOffset }) }), showVerdict ? _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["\u00DAltimo parecer: ", lastVerdict] }) : null, errorMessage ? (_jsx(Box, { borderStyle: "round", borderColor: "red", paddingX: 1, marginTop: 1, width: "100%", children: _jsxs(Text, { color: "red", wrap: "truncate-end", children: ["Erro: ", errorMessage.replace(/\s+/g, " ")] }) })) : null, _jsx(InteractiveComposer, { mode: mode, value: composerInput, interactiveLoop: interactiveLoop, lastSentNote: lastSentNote, hasArtifacts: artifacts.length > 0, activeTab: activeTab, showDetails: showDetails, mouseEnabled: mouseEnabled, autopilotEnabled: autopilotEnabled, hasHistory: Boolean(sessionStore), resumeAdjustment: resumeAdjustment, canResume: Boolean(sessionStore && (viewingHistorySession ? activeHistoryResumePoint : currentRunIdRef.current && status !== "completed")), historySession: viewingHistorySession
+                    } }) })) : (_jsxs(_Fragment, { children: [_jsx(StagePipeline, { detailRows: detailRows, stages: stages, loadedAgents: viewingHistorySession?.loadedAgents ?? loadedAgents, loadedSkills: viewingHistorySession?.loadedSkills ?? loadedSkills, projectContextSources: viewingHistorySession ? viewingHistorySession.projectContextSources ?? [] : projectContextSources, totalAgentsCount: availableAgentsCount, totalSkillsCount: availableSkillsCount, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, showDetails: showDetails, usage: displayedUsage, budget: sessionBudget }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ActivityFeed, { streamRows: bounded ? layout.streamRows : undefined, maxVisible: visibleRows, rows: feedRows, selectedRowId: selectedRowId, streamingText: streamingText, activeAgent: activeAgent, spinnerFrame: SPINNER_FRAMES[spinnerIdx], artifacts: artifacts, activeTab: activeTab, scrollOffset: scrollOffset }) }), showVerdict ? _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["\u00DAltimo parecer: ", lastVerdict] }) : null, errorMessage ? (_jsx(Box, { borderStyle: "round", borderColor: "red", paddingX: 1, marginTop: 1, width: "100%", children: _jsxs(Text, { color: "red", wrap: "truncate-end", children: ["Erro: ", errorMessage.replace(/\s+/g, " ")] }) })) : null, _jsx(InteractiveComposer, { mode: mode, value: composerInput, interactiveLoop: interactiveLoop, lastSentNote: lastSentNote, hasArtifacts: artifacts.length > 0, activeTab: activeTab, showDetails: showDetails, mouseEnabled: mouseEnabled, autopilotEnabled: autopilotEnabled, hasHistory: Boolean(sessionStore), resumeAdjustment: resumeAdjustment, canResume: Boolean(sessionStore && (viewingHistorySession ? activeHistoryResumePoint : currentRunIdRef.current && status !== "completed")), historySession: viewingHistorySession
                             ? {
                                 runId: viewingHistorySession.runId,
                                 resumableFromStage: activeHistoryResumePoint?.fromStage,

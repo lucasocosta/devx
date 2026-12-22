@@ -25,6 +25,14 @@ export interface WorkflowReferenceValidationResult {
     valid: boolean;
     errors: string[];
 }
+/** Aprovação obrigatória encontrada na árvore de sub-workflows. */
+export interface MandatoryApproval {
+    /** Caminho legível desde a etapa inspecionada, como "aprovar › decidir". */
+    path: string;
+    stageId: string;
+    /** Sub-workflow que declara a aprovação. Ausente quando ela é da própria etapa. */
+    workflowId?: string;
+}
 export interface AdaptiveSelectionResult {
     workflow: WorkflowDefinition;
     entry?: ResolvedWorkflowEntry;
@@ -72,6 +80,8 @@ export declare class WorkflowRegistry {
     private discovery?;
     private builtins;
     private workflows;
+    /** Raízes instaladas ignoradas e o ID embutido com que conflitam. */
+    private conflicts;
     private readonly scopedAgents;
     private readonly scopedSkills;
     private readonly scopedTools;
@@ -101,6 +111,11 @@ export declare class WorkflowRegistry {
      * scripts or hooks. Auto-skip also checks interactive and routing stages.
      */
     workflowTreeHasScriptsOrHooks(entry: ResolvedWorkflowEntry | undefined, visited?: Set<string>, includeDecisions?: boolean): boolean;
+    /**
+     * Lista as aprovações obrigatórias (gate_allow_skip = false) das etapas informadas e dos
+     * sub-workflows delas, em qualquer profundidade, que podem abrir em alguma das complexidades.
+     */
+    findMandatoryApprovals(entry: ResolvedWorkflowEntry | undefined, stages: readonly WorkflowDefinition["stages"][number][], complexities: readonly TaskComplexity[], ancestors?: readonly string[]): MandatoryApproval[];
     /**
      * Returns resource registries scoped to a workflow bundle.
      * When the workflow has no private resource directories, returns the shared base registries

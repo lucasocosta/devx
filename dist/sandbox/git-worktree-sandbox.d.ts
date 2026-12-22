@@ -42,6 +42,9 @@ export declare class GitWorktreeSandbox implements CheckpointableSandbox {
      */
     dispose(_context: SandboxContext): Promise<void>;
     private assertSafeWorktree;
+    private assertGitLink;
+    /** Aceita como último checkpoint o commit "final" que uma queda impediu de registrar na sessão. */
+    private adoptFinalCheckpoint;
     getHeadCommit(context: SandboxContext): Promise<string>;
     createCheckpoint(context: SandboxContext, meta: CheckpointMeta): Promise<WorktreeCheckpoint | null>;
     getStageDiff(context: SandboxContext, fromCommit: string, toCommit?: string): Promise<WorktreeDiffSummary>;
@@ -54,8 +57,13 @@ export declare class GitWorktreeSandbox implements CheckpointableSandbox {
         removeWorktreeDir?: boolean;
     }): Promise<void>;
     discard(context: SandboxContext): Promise<void>;
+    private recreateFromBranch;
+    /** Commit da branch quando a pasta não existe, null sem a branch, ou undefined quando a pasta existe. */
+    private findBranchWithoutFolder;
     private removeWorktreeAndBranch;
     recordPendingChanges(context: SandboxContext): Promise<void>;
     validateExisting(context: SandboxContext): Promise<WorktreeValidationResult>;
 }
+/** Alterações que só existem na branch: com a pasta ausente, `apply` e `discard` a recriam a partir dela. */
+export declare function hasRecoverableBranch({ branch, originalRoot, baseCommit, headCommit }: SessionWorktreeState): Promise<boolean>;
 export declare function createExistingWorktreeContext(worktree: SessionWorktreeState): SandboxContext;

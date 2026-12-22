@@ -24,7 +24,7 @@ export declare function resolveWorkspaceArtifactPath(template: string, context: 
     absolutePath: string;
     relativePath: string;
 }>;
-export declare function writeWorkspaceArtifact(absolutePath: string, workingDirectory: string, content: string): Promise<void>;
+export declare function writeWorkspaceArtifact(absolutePath: string, workingDirectory: string, content: string | Uint8Array): Promise<void>;
 /** Verifica todos os destinos antes da primeira escrita e desfaz o lote em caso de erro. */
 export declare function publishParallelArtifacts(outputs: readonly {
     absolutePath?: string;
@@ -33,5 +33,6 @@ export declare function publishParallelArtifacts(outputs: readonly {
 export declare function assertRegularFileUnderRoot(rootDir: string, targetPath: string, label?: string): Promise<string>;
 export declare function assertWorkspaceRegularFile(workingDirectory: string, targetPath: string, label?: string): Promise<string>;
 export declare function readArtifactFileIfExists(filePath: string, workingDirectory: string): Promise<string | undefined>;
+export declare function readArtifactBytesIfExists(filePath: string, workingDirectory: string): Promise<Buffer | undefined>;
 /** Match complete headings outside Markdown code fences, allowing numbering and accents. */
 export declare function findMissingRequiredSections(content: string, requiredSections: string[]): string[];

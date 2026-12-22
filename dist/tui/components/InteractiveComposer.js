@@ -1,6 +1,7 @@
 import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
 import { useTerminalSize } from "../input.js";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
 export const InteractiveComposer = ({ mode, value, interactiveLoop = false, lastSentNote, hasArtifacts = false, activeTab = "feed", showDetails = false, mouseEnabled = true, autopilotEnabled = false, hasHistory = false, canResume = false, resumeAdjustment, historySession = null, }) => {
     const isTyping = value.length > 0;
     const { columns } = useTerminalSize();
@@ -39,5 +40,10 @@ export const InteractiveComposer = ({ mode, value, interactiveLoop = false, last
                                             : "Enter envia ao vivo (ou enfileira)" }) })] }), _jsxs(Box, { width: "100%", children: [_jsx(Text, { bold: true, color: isTyping ? "cyan" : "gray", children: "❯ " }), isTyping ? (_jsxs(Text, { color: "white", wrap: "truncate-start", children: [value.replace(/\s+/g, " "), _jsx(Text, { color: "cyan", children: "\u258C" })] })) : (_jsx(Text, { dimColor: true, wrap: "truncate-end", children: "Escreva um ajuste ou orienta\u00E7\u00E3o durante a execu\u00E7\u00E3o..." }))] })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: compact
                     ? `${pilot}  ${mouse}  [Ctrl+O] Agente  [Ctrl+C] Sair`
                     : `[Enter] ${isTyping ? "Enviar" : "Abrir"} · [Ctrl+O] Agente · [Ctrl+D] ${showDetails ? "Ocultar" : "Detalhes"} · [Ctrl+C] Sair${hasArtifacts ? " · [Tab]" : ""} · ${pilot} · ${mouse}` })] }));
+};
+/** Rascunho que segura o teclado enquanto um pedido aguarda resposta. */
+export const HeldDraft = ({ value }) => {
+    const { columns } = useTerminalSize();
+    return (_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { color: "cyan", bold: true, wrap: "truncate-start", children: ["\u276F ", value.replace(/\s+/g, " "), "\u258C"] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", children: [(columns || 80) < 72 ? "" : "Conclua a mensagem: ", "Enter envia \u00B7 Esc descarta"] }) })] }));
 };
 //# sourceMappingURL=InteractiveComposer.js.map

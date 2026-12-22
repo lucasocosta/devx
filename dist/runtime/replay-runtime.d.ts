@@ -58,4 +58,5 @@ export declare class RecordReplayRuntime implements AgentRuntime {
     steer(targetKey: string, prompt: string): Promise<boolean>;
     executeStage(request: StageRunRequest): Promise<StageRunResponse>;
     stop(): Promise<void>;
+    private saveCassette;
 }

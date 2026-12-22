@@ -1,6 +1,7 @@
 import { jsxs as _jsxs, jsx as _jsx } from "react/jsx-runtime";
 import { useRef, useState } from "react";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
 import { useModalInput, useVisibleRows } from "../input.js";
 import { ReasoningEffortSchema } from "../../core/schemas.js";
 function levelsFor(model) {

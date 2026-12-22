@@ -1,6 +1,7 @@
 import { redactSecrets, redactSecretsInPayload } from "./redact.js";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
+import { createRequire } from "node:module";
 import { constants, lstat, mkdir, open, readdir, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -10,7 +11,7 @@ import { decodeJsonl, encodeJsonl, sameJsonDocument } from "./jsonl.js";
 import { normalizeContextPath } from "./workspace-text.js";
 import { withFileLock } from "./file-lock.js";
 import { decisionLabels, optionalDecisionLabels, statusLabels } from "./labels.js";
-import { createExistingWorktreeContext, GitWorktreeSandbox, } from "../sandbox/git-worktree-sandbox.js";
+import { createExistingWorktreeContext, GitWorktreeSandbox, hasRecoverableBranch, } from "../sandbox/git-worktree-sandbox.js";
 import { accumulateUsage, createEmptyUsageMetrics, mergeUsageMetrics } from "./usage.js";
 export const SESSION_RECORD_VERSION = 1;
 const MAX_STAGE_TOOLS = 200;
@@ -26,6 +27,14 @@ export const SessionIdSchema = z
     .string()
     .regex(/^[a-zA-Z0-9_-]{3,80}$/, "ID de sessão inválido.")
     .refine((id) => id.toLowerCase() !== "index", "ID de sessão reservado.");
+function devxVersion() {
+    try {
+        return createRequire(import.meta.url)("../../package.json").version;
+    }
+    catch {
+        return "?"; // Código empacotado fora da estrutura do pacote.
+    }
+}
 /** Uma linha por etapa, passo, evento, artefato e decisão. O cabeçalho guarda os demais campos. */
 export const SESSION_JSONL = {
     kind: "session",
@@ -35,6 +44,71 @@ export const SESSION_JSONL = {
     ],
 };
 const INDEX_JSONL = { kind: "index", fields: ["sessions"] };
+// Identificadores e caminhos que o devx usa para localizar o projeto, a worktree e as etapas. A redação
+// tem falsos positivos, como uma pasta "sk-learn-classification-demo", e o valor alterado deixaria a
+// sessão inacessível. Texto livre e respostas humanas nunca entram aqui.
+const LIST = { "*": true };
+const FILES = { "*": { path: true } };
+const SCOPE = { stageId: true, callPath: true, rootStageId: true, parentStageKey: true };
+const REQUEST = { ...SCOPE, id: true, workflowId: true };
+const WORKTREE_REF = { originalRoot: true, worktreePath: true, branch: true };
+const SUMMARY_STRUCTURE = {
+    runId: true, resumedFromRunId: true, workingDirectory: true, workflowId: true,
+    resumableFromStage: true, worktree: WORKTREE_REF,
+};
+const WORKTREE_STRUCTURE = {
+    ...WORKTREE_REF, baseCommit: true, headCommit: true, pendingTree: true,
+    checkpoints: { "*": { ...SCOPE, beforeCommit: true, afterCommit: true, nestedGitDirs: LIST } },
+    finalDiffSummary: { files: { "*": { path: true, oldPath: true } } },
+};
+const RECORD_STRUCTURE = {
+    ...SUMMARY_STRUCTURE,
+    artifactsDir: true,
+    worktree: WORKTREE_STRUCTURE,
+    stages: { "*": { id: true, agent: true } },
+    stageRuns: { "*": {
+            ...SCOPE, key: true, agentId: true, childWorkflowId: true, verdictTarget: true, lastCompletedToolId: true,
+            requiredSkills: LIST, optionalSkills: LIST, invokedSkills: LIST, loadedSkills: { "*": { id: true } },
+            customTools: LIST, mcpServers: LIST, deliveredInputs: LIST,
+            subagents: { "*": { toolCallId: true, name: true } },
+            tools: { "*": { stageKey: true, stageId: true, agentId: true, toolCallId: true, toolName: true, mcpServer: true, fileEdits: FILES } },
+            producedArtifacts: { "*": { key: true, path: true, relativePath: true } },
+            forEachProgress: { failedItemId: true },
+            parallelBranches: { "*": { id: true, agentId: true, deliveredInputs: LIST } },
+        } },
+    timeline: { "*": { stageKey: true } },
+    pendingJump: { target: true, source: true },
+    artifactRecords: { "*": { key: true, path: true, relativePath: true, stageId: true } },
+    draftArtifacts: { "*": { key: true, relativePath: true, backupPath: true } },
+    attachments: { "*": { relativePath: true } },
+    projectContextSources: { "*": { relativePath: true } },
+    loadedAgents: LIST,
+    loadedSkills: LIST,
+    interventions: { "*": { stageId: true } },
+    userInputs: { "*": REQUEST },
+    permissionDecisions: { "*": REQUEST },
+    decisions: { "*": SCOPE },
+    forEachCheckpoints: { "*": { stageId: true, fingerprint: true, completedItems: { "*": { id: true, exportsHash: true } } } },
+    usageKeys: LIST,
+    reusableSessions: { "*": { stageKey: true, sessionId: true, fingerprint: true } },
+    resumePoint: { fromStage: true, availableArtifacts: LIST, worktree: WORKTREE_STRUCTURE },
+};
+/** A sessão é o único caminho dos comandos `devx worktree` até as alterações ainda não aplicadas. */
+async function hasPendingWorktree({ worktree }, readState) {
+    if (!worktree || !["active", "kept"].includes(worktree.status))
+        return false;
+    try {
+        await lstat(worktree.worktreePath);
+        return true;
+    }
+    catch (error) {
+        // Outra falha não prova que a pasta foi removida.
+        if (!["ENOENT", "ENOTDIR"].includes(error.code ?? ""))
+            return true;
+        const state = await readState();
+        return Boolean(state && await hasRecoverableBranch(state));
+    }
+}
 const usageSchema = z.object({
     aiCredits: z.number().nonnegative(),
     aiCreditsReportedCalls: z.number().nonnegative(),
@@ -112,6 +186,9 @@ const recordSchema = sessionMetadata.extend({
     })).optional(),
     artifacts: z.record(z.string(), z.string()),
     artifactRecords: z.record(z.string(), z.object({ content: z.string(), path: z.string().optional(), relativePath: z.string().optional() })),
+    draftArtifacts: z.array(z.object({
+        key: z.string(), relativePath: z.string(), backupPath: z.string().optional(),
+    })).optional(),
     decisions: z.array(z.object({
         stageId: z.string(), timestamp: z.string(), callPath: z.string().optional(),
         kind: z.enum(["approval", "optional_stage"]).optional(),
@@ -188,6 +265,7 @@ const recordSchema = sessionMetadata.extend({
             deletions: z.number().int().nonnegative(),
             createdAt: z.string(),
             reverted: z.boolean().optional(),
+            nestedGitDirs: z.array(z.string()).optional(),
         })),
         finalDiffSummary: z.object({
             filesChanged: z.number().int().nonnegative(),
@@ -410,6 +488,17 @@ export async function buildResumePlan(session, options = {}) {
             : artifact.path
                 ? path.resolve(artifact.path)
                 : undefined;
+        const draft = session.draftArtifacts?.find(item => path.resolve(artifactBaseDir, item.relativePath) === candidatePath);
+        if (draft) {
+            // O arquivo em disco é um rascunho sem aprovação, a não ser que a cópia já tenha sido desfeita.
+            const approved = draft.backupPath
+                ? await readArtifactFileIfExists(path.resolve(artifactBaseDir, draft.backupPath), artifactBaseDir).catch(() => undefined)
+                : artifact.content;
+            if (approved?.trim()) {
+                loadSnapshot(key, approved);
+                continue;
+            }
+        }
         if (candidatePath) {
             // Apply the same containment, symlink and hardlink checks as the engine before reading.
             const disk = await readArtifactFileIfExists(candidatePath, artifactBaseDir).catch(() => undefined);
@@ -432,7 +521,7 @@ export async function buildResumePlan(session, options = {}) {
     const eligibleForEach = {};
     if (session.forEachCheckpoints) {
         for (const [stageId, checkpoint] of Object.entries(session.forEachCheckpoints)) {
-            if (stageId.split("#")[0] === fromStage && checkpoint.completedItems.length > 0) {
+            if (stageId.split(/[#/]/)[0] === fromStage && checkpoint.completedItems.length > 0) {
                 eligibleForEach[stageId] = structuredClone(checkpoint);
             }
         }
@@ -1228,6 +1317,15 @@ export class SessionRecorder {
             }
         }
     }
+    setDraftArtifacts(drafts) {
+        if (!this.record)
+            return;
+        if (drafts.length)
+            this.record.draftArtifacts = drafts;
+        else
+            delete this.record.draftArtifacts;
+        this.scheduleCheckpoint();
+    }
     async finalizeOnError(error, aborted = false) {
         if (!this.record)
             return;
@@ -1308,8 +1406,8 @@ export class SessionStore {
             await rm(tmpPath, { force: true }).catch(() => { });
         }
     }
-    async writeIndex(sessions) {
-        const index = redactSecretsInPayload({ version: SESSION_RECORD_VERSION, sessions });
+    async writeIndex({ sessions, unreadable }) {
+        const index = redactSecretsInPayload({ version: SESSION_RECORD_VERSION, sessions, ...(unreadable.length ? { unreadable } : {}) }, { sessions: { "*": SUMMARY_STRUCTURE }, unreadable: { "*": { runId: true } } });
         await this.atomicWrite(this.indexPath, encodeJsonl(index, INDEX_JSONL));
         await rm(path.join(this.sessionsDir, ".index-dirty"), { force: true });
         await rm(path.join(this.sessionsDir, "index.json"), { force: true });
@@ -1394,6 +1492,17 @@ export class SessionStore {
         }
         return { all, legacy, dirty };
     }
+    /**
+     * Muda se um dos arquivos da sessão for alterado, trocado ou tiver as permissões ajustadas. A versão
+     * entra porque outra pode aceitar um registro que esta recusa.
+     */
+    async fileSignature(runId) {
+        const parts = await Promise.all(["jsonl", "json"].map(async (ext) => {
+            const stat = await lstat(this.sessionFilePath(runId, ext)).catch(() => undefined);
+            return stat ? `${stat.ino}:${stat.size}:${stat.ctimeMs}` : "-";
+        }));
+        return [devxVersion(), ...parts].join("/");
+    }
     async cachedIndex() {
         try {
             const parsed = decodeJsonl(await this.readHistoryFile(this.indexPath), INDEX_JSONL);
@@ -1408,12 +1517,21 @@ export class SessionStore {
             // A crash between the record rename/removal and index publication leaves stale membership.
             // A legacy record is either pending conversion or newer than its converted copy.
             const disk = await this.sessionIdsOnDisk();
-            if (disk.dirty || disk.legacy.length || disk.all.size !== ids.size)
+            if (disk.dirty)
+                return;
+            const unreadable = parsed.unreadable ?? [];
+            const skipped = new Set();
+            for (const { runId, signature } of unreadable) {
+                if (ids.has(runId) || !signature || await this.fileSignature(runId) !== signature)
+                    return;
+                skipped.add(runId);
+            }
+            if (disk.legacy.some((id) => !skipped.has(id)) || disk.all.size !== ids.size + skipped.size)
                 return;
             for (const id of disk.all)
-                if (!ids.has(id))
+                if (!ids.has(id) && !skipped.has(id))
                     return;
-            return parsed.sessions;
+            return { sessions: parsed.sessions, unreadable };
         }
         catch {
             // Missing, unreadable or malformed cache. Individual records are authoritative.
@@ -1477,6 +1595,9 @@ export class SessionStore {
         }
         return report;
     }
+    hasPendingWorktree(session) {
+        return hasPendingWorktree(session, async () => (await this.readRecord(session.runId))?.record.worktree);
+    }
     async removeSessionFiles(runId) {
         await rm(this.sessionFilePath(runId, "json"), { force: true });
         await rm(this.sessionFilePath(runId), { force: true });
@@ -1500,7 +1621,13 @@ export class SessionStore {
         if (!index)
             throw new Error("Índice de sessões ausente, inválido ou desatualizado.");
         const target = normalizeWorkingDirectory(workingDirectory);
-        return index.filter(item => normalizeWorkingDirectory(item.workingDirectory) === target).length;
+        return index.sessions.filter(item => normalizeWorkingDirectory(item.workingDirectory) === target).length;
+    }
+    /** IDs dos registros que não podem ser lidos. Não altera arquivos. */
+    async listUnreadable() {
+        await this.writeQueue.catch(() => { });
+        const { unreadable } = await this.cachedIndex() ?? await this.rebuildIndexFromDiskUnsafe();
+        return unreadable.map((item) => item.runId).sort();
     }
     /** Exige a trava de gravação: também converte registros legados. */
     async readIndexUnsafe() {
@@ -1511,50 +1638,61 @@ export class SessionStore {
         return this.rebuildIndexFromDiskUnsafe();
     }
     async rebuildIndexFromDiskUnsafe() {
-        const summaries = [];
-        for (const id of (await this.sessionIdsOnDisk()).all) {
+        const sessions = [];
+        const unreadable = [];
+        for (const runId of (await this.sessionIdsOnDisk()).all) {
+            // Antes da leitura: se o arquivo mudar durante ela, a assinatura fica desatualizada.
+            let signature = await this.fileSignature(runId);
             try {
-                const found = await this.readRecord(id);
-                if (found)
-                    summaries.push(summarizeSessionRecord(found.record));
+                const found = await this.readRecord(runId);
+                const summary = found && summarizeSessionRecord(found.record);
+                if (summarySchema.safeParse(summary).success) {
+                    sessions.push(summary);
+                    continue;
+                }
             }
-            catch {
-                // Skip unreadable or partial files
+            catch (error) {
+                const { code } = error;
+                const denied = code === "EACCES" && process.platform !== "win32";
+                if (code && !denied)
+                    signature = "";
             }
+            // Arquivos parciais ou inválidos ficam onde estão, para exame ou exclusão explícita.
+            unreadable.push({ runId, signature });
         }
-        summaries.sort((a, b) => parseTimestampMs(b.startedAt) - parseTimestampMs(a.startedAt));
-        return summaries;
+        sessions.sort((a, b) => parseTimestampMs(b.startedAt) - parseTimestampMs(a.startedAt));
+        return { sessions, unreadable };
     }
     createRecorder(meta) {
         return new SessionRecorder(this, meta);
     }
     async save(record) {
         SessionIdSchema.parse(record.runId);
-        record = redactSecretsInPayload(record);
+        record = redactSecretsInPayload(record, RECORD_STRUCTURE);
         const summary = summarizeSessionRecord(record);
         await this.enqueue(async () => {
-            const current = await this.readIndexUnsafe();
+            const { sessions, unreadable } = await this.readIndexUnsafe();
             // Updating an existing run leaves membership unchanged if publication is interrupted.
-            if (current.some((s) => s.runId === record.runId)) {
+            if ([...sessions, ...unreadable].some((s) => s.runId === record.runId)) {
                 await this.atomicWrite(path.join(this.sessionsDir, ".index-dirty"), record.runId);
             }
             await this.atomicWrite(this.sessionFilePath(record.runId), encodeJsonl(record, SESSION_JSONL));
             await rm(this.sessionFilePath(record.runId, "json"), { force: true });
-            const filtered = current.filter((item) => item.runId !== summary.runId);
+            const filtered = sessions.filter((item) => item.runId !== summary.runId);
             filtered.unshift(summary);
             filtered.sort((a, b) => parseTimestampMs(b.startedAt) - parseTimestampMs(a.startedAt));
-            await this.writeIndex(filtered);
+            await this.writeIndex({ sessions: filtered, unreadable: unreadable.filter((item) => item.runId !== summary.runId) });
         });
     }
     async list(options = {}) {
         await this.writeQueue.catch(() => { });
-        let allSessions = await this.cachedIndex();
-        if (!allSessions) {
+        let index = await this.cachedIndex();
+        if (!index) {
             // Recheck under the writer lock to avoid publishing over a newer checkpoint.
-            allSessions = await this.enqueue(async () => {
-                const sessions = await this.readIndexUnsafe();
-                await this.writeIndex(sessions);
-                return sessions;
+            index = await this.enqueue(async () => {
+                const current = await this.readIndexUnsafe();
+                await this.writeIndex(current);
+                return current;
             }).catch(() => this.rebuildIndexFromDiskUnsafe());
         }
         const targetDir = !options.all && options.workingDirectory
@@ -1563,7 +1701,7 @@ export class SessionStore {
         const cutoffMs = typeof options.days === "number" && options.days > 0
             ? Date.now() - options.days * 24 * 60 * 60 * 1000
             : undefined;
-        let result = allSessions.filter((s) => {
+        let result = index.sessions.filter((s) => {
             if (targetDir && normalizeWorkingDirectory(s.workingDirectory) !== targetDir)
                 return false;
             if (options.status && s.status !== options.status)
@@ -1717,11 +1855,13 @@ export class SessionStore {
             byModel,
         };
     }
+    /** De um registro ilegível só se conhece o ID. */
     async delete(runIdOrPrefix) {
         if (!runIdOrPrefix.trim())
             throw new Error("Informe um ID de sessão.");
         return this.enqueue(async () => {
-            const current = await this.readIndexUnsafe();
+            const { sessions, unreadable } = await this.readIndexUnsafe();
+            const current = [...sessions, ...unreadable.map(({ runId }) => ({ runId }))];
             const lower = runIdOrPrefix.trim().toLowerCase();
             const exact = current.find((s) => s.runId === runIdOrPrefix.trim());
             let target = exact;
@@ -1742,15 +1882,19 @@ export class SessionStore {
             if (!target) {
                 throw new Error(`Sessão "${runIdOrPrefix}" não encontrada no histórico.`);
             }
+            if (await this.hasPendingWorktree(target)) {
+                throw new Error(`A sessão "${target.runId}" ainda tem alterações na worktree ${target.worktree.worktreePath} ou na branch ${target.worktree.branch}. ` +
+                    `Antes de excluir, execute \`devx worktree apply ${target.runId}\` ou \`devx worktree discard ${target.runId}\`.`);
+            }
             await this.removeSessionFiles(target.runId);
-            const next = current.filter((s) => s.runId !== target.runId);
-            await this.writeIndex(next);
+            const others = (item) => item.runId !== target.runId;
+            await this.writeIndex({ sessions: sessions.filter(others), unreadable: unreadable.filter(others) });
             return target;
         });
     }
     async prune(options = {}) {
         return this.enqueue(async () => {
-            const current = await this.readIndexUnsafe();
+            const { sessions: current, unreadable } = await this.readIndexUnsafe();
             const targetDir = !options.all && options.workingDirectory
                 ? normalizeWorkingDirectory(options.workingDirectory)
                 : undefined;
@@ -1771,8 +1915,14 @@ export class SessionStore {
             });
             const removed = [];
             const kept = [];
+            const keptWorktrees = [];
             for (const item of current) {
-                if (toRemoveIds.has(item.runId)) {
+                const selected = toRemoveIds.has(item.runId);
+                if (selected && await this.hasPendingWorktree(item)) {
+                    keptWorktrees.push(item);
+                    kept.push(item);
+                }
+                else if (selected) {
                     await this.removeSessionFiles(item.runId);
                     removed.push(item);
                 }
@@ -1780,8 +1930,8 @@ export class SessionStore {
                     kept.push(item);
                 }
             }
-            await this.writeIndex(kept);
-            return { removed, remaining: kept.length };
+            await this.writeIndex({ sessions: kept, unreadable });
+            return { removed, keptWorktrees, remaining: kept.length };
         });
     }
 }

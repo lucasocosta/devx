@@ -48,7 +48,7 @@ export interface CopilotScriptToolContext {
     agentId: string;
     exposure: ToolExposure;
     scriptExecutor: ScriptExecutor;
-    authorize?: (invocation: ToolInvocation) => Promise<boolean>;
+    authorize?: (invocation: ToolInvocation, args: unknown) => Promise<boolean>;
     signal?: AbortSignal;
 }
 /**
@@ -73,6 +73,8 @@ export declare class CopilotSdkRuntime implements AgentRuntime {
     private readonly options;
     private client?;
     private stopping?;
+    /** Abortado por stop() para liberar criações de sessão pendentes. */
+    private closing;
     private readonly active;
     private readonly activeSessions;
     constructor(options?: CopilotSdkRuntimeOptions);
