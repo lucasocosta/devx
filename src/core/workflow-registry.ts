@@ -216,6 +216,8 @@ export class WorkflowRegistry {
   private discovery?: Promise<void>;
   private builtins = new Map<string, ResolvedWorkflowEntry>();
   private workflows = new Map<string, ResolvedWorkflowEntry>();
+  /** Raízes instaladas ignoradas e o ID embutido com que conflitam. */
+  private conflicts = new Map<string, string>();
   private readonly scopedAgents = new Map<string, AgentRegistry>();
   private readonly scopedSkills = new Map<string, SkillRegistry>();
   private readonly scopedTools = new Map<string, ToolRegistry>();
@@ -321,6 +323,7 @@ export class WorkflowRegistry {
         }
       }
     }
+    const conflicts = new Map<string, string>();
     if (this.workflowStore) {
       const lock = await this.workflowStore.readLock();
       const loadedNodeEntries = new Map<string, ResolvedWorkflowEntry>();
@@ -421,10 +424,11 @@ export class WorkflowRegistry {
       };
 
       for (const [rootId, rootNodeKey] of Object.entries(lock.roots).sort(([a], [b]) => a.localeCompare(b))) {
-        if (builtins.has(rootId)) {
-          throw new Error(
-            `Colisão entre workflow instalado "${rootId}" e um workflow built-in do devx. Remova o instalado com \`devx workflow remove ${rootId}\`.`,
-          );
+        // O embutido prevalece. A raiz instalada fica fora do catálogo até ser removida.
+        const conflict = builtins.has(rootId) ? rootId : this.workflowStore.findBuiltinConflict(lock, rootNodeKey);
+        if (conflict) {
+          conflicts.set(rootId, conflict);
+          continue;
         }
         const entry = await loadLockNode(rootNodeKey, rootId);
         workflows.set(rootId, entry);
@@ -433,6 +437,7 @@ export class WorkflowRegistry {
 
     this.builtins = builtins;
     this.workflows = workflows;
+    this.conflicts = conflicts;
     this.scopedAgents.clear();
     this.scopedSkills.clear();
     this.scopedTools.clear();
@@ -944,6 +949,12 @@ export class WorkflowRegistry {
     if (options.workflowId) {
       const explicitEntry = this.getEntry(options.workflowId);
       if (!explicitEntry) {
+        const conflict = this.conflicts.get(options.workflowId);
+        if (conflict) {
+          throw new Error(
+            `O workflow instalado "${options.workflowId}" depende de "${conflict}", ID que agora pertence a um workflow embutido do devx. Atualize-o com \`devx workflow update ${options.workflowId}\`, se a origem já tiver mudado, ou remova-o com \`devx workflow remove ${options.workflowId}\`.`,
+          );
+        }
         const available = this.list()
           .map((w) => w.id)
           .join(", ");

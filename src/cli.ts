@@ -1065,13 +1065,15 @@ export async function runCli(argv: string[]): Promise<number> {
       const entries = await store.list();
       const roots = entries.filter((e) => e.isRoot);
       const transitives = entries.filter((e) => !e.isRoot);
+      const flags = (e: (typeof entries)[number]) => (e.missing ? " [AUSENTE OU ADULTERADO NO STORE]" : "") +
+        (e.builtinConflict ? ` [IGNORADO: "${e.builtinConflict}" é um workflow embutido]` : "");
       console.log(`Workflows instalados em ${store.devxHomeDir}:`);
       if (roots.length === 0) {
         console.log("  (nenhum workflow instalado — use `devx workflow add <origem>`)");
       } else {
         for (const item of roots) {
           const rev = item.commit ? item.commit.slice(0, 12) : item.sourceKind;
-          const status = item.missing ? " [AUSENTE OU ADULTERADO NO STORE]" : "";
+          const status = flags(item);
           console.log(
             `  - ${item.id} (v${item.version}) · ${item.source}${item.ref ? `#${item.ref}` : ""} [${rev}]${status}`,
           );
@@ -1084,7 +1086,7 @@ export async function runCli(argv: string[]): Promise<number> {
       if (transitives.length > 0) {
         console.log("\nDependências transitivas no store:");
         for (const dep of transitives) {
-          const status = dep.missing ? " [AUSENTE OU ADULTERADO NO STORE]" : "";
+          const status = flags(dep);
           console.log(`  - ${dep.nodeKey} (v${dep.version}) · ${dep.source}${status}`);
         }
       }
@@ -1102,7 +1104,12 @@ export async function runCli(argv: string[]): Promise<number> {
         return 1;
       }
       const updated = await store.update(targetId);
+      const skipped = targetId ? [] : (await store.list()).filter((item) => item.isRoot && item.builtinConflict);
+      for (const item of skipped) {
+        console.log(`! ${item.id} não foi atualizado: "${item.builtinConflict}" agora é um workflow embutido. Remova com \`devx workflow remove ${item.id}\`.`);
+      }
       if (updated.length === 0) {
+        if (skipped.length) return 0;
         console.log("Nenhum workflow instalado para atualizar.");
         return 0;
       }

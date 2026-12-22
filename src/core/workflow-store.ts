@@ -789,6 +789,10 @@ export interface WorkflowStoreListEntry {
   storePath: string;
   deps: Record<string, string>;
   missing?: boolean;
+  /** Acompanha `missing` quando a pasta existe, mas o conteúdo mudou: `update` não a substitui. */
+  altered?: boolean;
+  /** ID de um workflow embutido usado por este nó ou por uma dependência. O nó fica fora do catálogo. */
+  builtinConflict?: string;
 }
 
 export class WorkflowStore {
@@ -835,8 +839,10 @@ export class WorkflowStore {
       const depths = new Map<string, number>();
       const visit = (id: string, target: string, depth: number) => {
         const node = lock.nodes[target];
-        if (!node || node.id !== id || this.reservedBuiltinIds.has(id)) {
-          throw new Error(`Lockfile inconsistente: nó ausente, reservado ou incompatível para "${id}" (${target}).`);
+        // Um ID reservado é aceito aqui: o built-in pode ter surgido depois da instalação, e a
+        // remoção precisa ler o lockfile. `add` recusa esses IDs e o catálogo os ignora.
+        if (!node || node.id !== id) {
+          throw new Error(`Lockfile inconsistente: nó ausente ou incompatível para "${id}" (${target}).`);
         }
         if (depth > MAX_WORKFLOW_DEPTH) throw new Error("Ciclo ou profundidade excessiva no lockfile.");
         if ((depths.get(target) ?? -1) >= depth) return;
@@ -864,6 +870,22 @@ export class WorkflowStore {
       visit(root, key, 0);
     }
     if (visited.size !== Object.keys(lock.nodes).length) throw new Error("Lockfile inconsistente: nós órfãos.");
+  }
+
+  /** Primeiro ID do grafo que pertence a um workflow embutido. */
+  findBuiltinConflict(lock: WorkflowsLockFile, rootKey: string): string | undefined {
+    const seen = new Set<string>();
+    const visit = (key: string): string | undefined => {
+      const node = lock.nodes[key];
+      if (!node || seen.has(key)) return undefined;
+      seen.add(key);
+      if (this.reservedBuiltinIds.has(node.id)) return node.id;
+      for (const target of Object.values(node.deps)) {
+        const found = target.startsWith("builtin:") ? undefined : visit(target);
+        if (found) return found;
+      }
+    };
+    return visit(rootKey);
   }
 
   private async checkStoreDirectory(): Promise<void> {
@@ -1308,9 +1330,16 @@ export class WorkflowStore {
   async update(targetId?: string): Promise<InstalledWorkflowReport[]> {
     return this.withStoreLock(async () => {
       const currentLock = await this.readLock();
-      const targetIds = targetId ? [targetId] : Object.keys(currentLock.roots).sort();
+      // Uma raiz em conflito não pode impedir a atualização das demais.
+      const targetIds = targetId ? [targetId] : Object.keys(currentLock.roots).sort()
+        .filter((id) => !this.findBuiltinConflict(currentLock, currentLock.roots[id]!));
       if (targetId !== undefined && !Object.hasOwn(currentLock.roots, targetId)) {
         throw new Error(`Workflow instalado "${targetId}" não encontrado.`);
+      }
+      if (targetId !== undefined && this.reservedBuiltinIds.has(targetId)) {
+        throw new Error(
+          `O ID "${targetId}" agora pertence a um workflow embutido do devx. Remova o instalado com \`devx workflow remove ${targetId}\`.`,
+        );
       }
       if (targetIds.length === 0) return [];
 
@@ -1439,11 +1468,14 @@ export class WorkflowStore {
     for (const [nodeKey, node] of Object.entries(lock.nodes).sort(([a], [b]) => a.localeCompare(b))) {
       const storePath = this.resolveNodeStorePath(node);
       let missing = false;
+      let altered = false;
       try {
         await this.verifyNode(node);
       } catch {
         missing = true;
+        altered = await lstat(storePath).then(() => true, (err: NodeJS.ErrnoException) => err.code !== "ENOENT");
       }
+      const builtinConflict = this.findBuiltinConflict(lock, nodeKey);
       entries.push({
         id: node.id,
         nodeKey,
@@ -1456,6 +1488,8 @@ export class WorkflowStore {
         storePath,
         deps: { ...node.deps },
         ...(missing ? { missing: true } : {}),
+        ...(altered ? { altered: true } : {}),
+        ...(builtinConflict ? { builtinConflict } : {}),
       });
     }
 

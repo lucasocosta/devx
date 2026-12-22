@@ -636,6 +636,66 @@ it("recupera trava abandonada sem tomar trava antiga de processo ativo", async (
   expect(await readdir(store.devxHomeDir)).toEqual(["store", "workflows.lock.toml"]);
 });
 
+it("mantém o store utilizável quando um ID instalado passa a ser embutido", async () => {
+  const homeDir = await makeTempDir("devx-embutido-");
+  const old = new WorkflowStore({ homeDir, reservedBuiltinIds: new Set(["quick-fix"]) });
+  await old.add(await bundle(homeDir, "workflow-author"));
+  await old.add(await bundle(homeDir, "usa-author", parent("workflow-author")));
+  await old.add(await bundle(homeDir, "outro"));
+
+  const harness = createHarness({ workingDirectory: homeDir, homeDir, mock: true });
+  const { workflowRegistry: registry, workflowStore: store } = harness;
+  const conflicts = async () => (await store.list()).filter((n) => n.builtinConflict).map((n) => n.id).sort();
+  expect(await conflicts()).toEqual(["usa-author", "workflow-author"]);
+
+  // O embutido prevalece, e só as raízes sem conflito entram no catálogo.
+  await registry.discover();
+  expect(registry.getEntry("workflow-author")).toMatchObject({ sourceKind: "builtin" });
+  expect(registry.getEntry("outro")?.sourceKind).toBe("installed");
+  expect(registry.getEntry("usa-author")).toBeUndefined();
+  await expect(registry.selectWorkflow("x", { workflowId: "usa-author" })).rejects.toThrow(/devx workflow remove usa-author/);
+
+  const storeCheck = async () => (await runDoctor({ ...harness, workingDirectory: homeDir })).checks.find((c) => c.id === "workflows.store")!;
+  expect(await storeCheck()).toMatchObject({ status: "warn", details: ["usa-author", "workflow-author"],
+    hint: expect.stringContaining("`devx workflow remove workflow-author`") });
+
+  expect((await store.update()).map((r) => r.id)).toEqual(["outro"]);
+  await expect(store.update("workflow-author")).rejects.toThrow(/devx workflow remove workflow-author/);
+  await expect(store.update("usa-author")).rejects.toThrow(/reservado/);
+  await expect(store.add(path.join(homeDir, "workflow-author"), { force: true })).rejects.toThrow(/reservado/);
+  expect((await store.add(await bundle(homeDir, "novo"))).id).toBe("novo");
+
+  expect((await store.remove("outro")).removedId).toBe("outro");
+  expect((await store.remove("workflow-author")).stillReferencedBy).toEqual(["usa-author"]);
+  expect((await store.remove("usa-author")).removedId).toBe("usa-author");
+  expect(await conflicts()).toEqual([]);
+  expect(await storeCheck()).toMatchObject({ status: "ok" });
+});
+
+it("o doctor indica comandos que recuperam workflows ausentes e alterados", async () => {
+  const homeDir = await makeTempDir("devx-dica-");
+  const harness = createHarness({ workingDirectory: homeDir, homeDir, mock: true });
+  const { workflowStore: store } = harness;
+  await bundle(homeDir, "folha");
+  // Duas raízes dependem do conteúdo alterado: remover só uma não libera a pasta.
+  for (const id of ["a", "b"]) await store.add(await bundle(homeDir, id, parent("folha")));
+  await store.add(await bundle(homeDir, "c"));
+  const entry = async (id: string) => (await store.list()).find((n) => n.id === id)!;
+  await writeFile(path.join((await entry("folha")).storePath, "extra.txt"), "alterado");
+  await rm((await entry("c")).storePath, { recursive: true });
+
+  const storeCheck = async () => (await runDoctor({ ...harness, workingDirectory: homeDir })).checks.find((c) => c.id === "workflows.store")!;
+  const check = await storeCheck();
+  expect(check).toMatchObject({ status: "error", details: ["c", "folha"] });
+  const commands = [...check.hint!.matchAll(/`devx workflow (\w+) "?([^"`]+)"?`/g)].map((m) => [m[1], m[2]] as const);
+  expect(commands).toEqual([
+    ["update", "c"], ["remove", "a"], ["remove", "b"], ["add", (await entry("a")).source], ["add", (await entry("b")).source],
+  ]);
+  for (const [action, target] of commands) await store[action as "add" | "update" | "remove"](target);
+  expect(await storeCheck()).toMatchObject({ status: "ok" });
+  expect((await store.list()).filter((n) => n.isRoot).map((n) => n.id)).toEqual(["a", "b", "c"]);
+});
+
 it("instala logo depois de uma instalação interrompida", async () => {
   const homeDir = await makeTempDir("devx-interrompido-");
   const source = await bundle(homeDir, "a");
