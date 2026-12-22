@@ -239,7 +239,7 @@ describe("queda em qualquer operação de disco", () => {
       const finished = crash.count < at;
       if (finished) expect(error).toBeUndefined();
       crash.at = Infinity;
-      // Um processo morto deixa a trava, que o devx descarta por PID após 60 s.
+      // A queda simulada mantém este processo vivo. Com o dono encerrado, o devx descartaria a trava pelo PID.
       await rm(path.join(dir, ".sessions.lock"), { force: true });
 
       const store = new SessionStore({ homeDir: home });

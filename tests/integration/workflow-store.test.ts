@@ -1,4 +1,5 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile, stat, utimes } from "node:fs/promises";
 import os from "node:os";
 import { pathToFileURL } from "node:url";
@@ -634,6 +635,28 @@ it("recupera trava abandonada sem tomar trava antiga de processo ativo", async (
   expect(Object.keys((await store.readLock()).roots)).toEqual(["a", "b"]);
   expect(await readdir(store.devxHomeDir)).toEqual(["store", "workflows.lock.toml"]);
 });
+
+it("instala logo depois de uma instalação interrompida", async () => {
+  const homeDir = await makeTempDir("devx-interrompido-");
+  const source = await bundle(homeDir, "a");
+  // Uma origem que nunca responde: o processo é interrompido com a trava em mãos.
+  const script = `
+    import { WorkflowStore } from ${JSON.stringify(pathToFileURL(path.resolve("src/index.ts")).href)};
+    const store = new WorkflowStore({ homeDir: process.argv[1] });
+    store.resolveGraphTransaction = () => { console.log("instalando"); return new Promise(() => setInterval(() => {}, 1000)); };
+    await store.add(process.argv[2]);`;
+  const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script, homeDir, source],
+    { stdio: ["ignore", "pipe", "inherit"] });
+  await once(child.stdout, "data");
+  const store = new WorkflowStore({ homeDir });
+  expect(await readdir(store.devxHomeDir)).toContain(".workflows.lock");
+  child.kill("SIGINT");
+  await once(child, "close");
+  const started = performance.now();
+  expect((await store.add(source)).id).toBe("a");
+  expect(performance.now() - started).toBeLessThan(4_000);
+  expect(await readdir(store.devxHomeDir)).toEqual(["store", "workflows.lock.toml"]);
+}, 30_000);
 
 it("valida refs, subpastas e URLs SSH", () => {
   expect(parseWorkflowSource("ssh://git@host:2222/path.git//wf#fix/issue")).toMatchObject({ ref: "fix/issue", subpath: "wf" });
