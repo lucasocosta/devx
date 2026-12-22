@@ -92,21 +92,20 @@ async function collectGitUnstagedFallback(
   try {
     const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
     const [numstatRes, statRes] = await Promise.all([
-      execFileAsync("git", ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--numstat"], { cwd: workingDirectory, env, timeout: 4_000, encoding: "utf8" }),
-      execFileAsync("git", ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--stat"], { cwd: workingDirectory, env, timeout: 4_000, encoding: "utf8" }),
+      execFileAsync("git", ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--numstat", "-z"], { cwd: workingDirectory, env, timeout: 4_000, encoding: "utf8" }),
+      execFileAsync("git", ["-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--stat"], { cwd: workingDirectory, env, timeout: 4_000, encoding: "utf8" }),
     ]);
     const files: Array<{ path: string; changeType: string }> = [];
     let insertions = 0;
     let deletions = 0;
-    for (const line of numstatRes.stdout.split(/\r?\n/)) {
-      if (!line.trim()) continue;
+    for (const line of numstatRes.stdout.split("\0")) {
       const parts = line.split("\t");
       if (parts.length < 3) continue;
       const ins = parts[0] === "-" ? 0 : Number.parseInt(parts[0]!, 10) || 0;
       const del = parts[1] === "-" ? 0 : Number.parseInt(parts[1]!, 10) || 0;
       insertions += ins;
       deletions += del;
-      files.push({ path: parts[2]!, changeType: parts[0] === "-" ? "binary" : "modified" });
+      files.push({ path: parts.slice(2).join("\t"), changeType: parts[0] === "-" ? "binary" : "modified" });
     }
     const statText =
       statRes.stdout.trim() ||

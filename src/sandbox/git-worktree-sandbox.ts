@@ -82,7 +82,8 @@ function buildCleanGitEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-const gitDefaults = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "color.ui=false"];
+const gitDefaults = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "color.ui=false",
+  "-c", "core.quotePath=false"];
 const statusArgs = ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"];
 const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames"];
 
@@ -192,6 +193,22 @@ function isPathStrictlyInside(parentDir: string, candidatePath: string): boolean
   return rel !== "" && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
 }
 
+function displayPath(name: string): string {
+  const escapes: Record<string, string> = { "\n": "\\n", "\r": "\\r", "\t": "\\t" };
+  return sanitizeTerminalDiffText(name.replace(/[\n\r\t]/g, char => escapes[char]!));
+}
+
+function parseStatusPaths(stdout: string): string[] {
+  const parts = stdout.split("\0");
+  const paths: string[] = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    if (!parts[i]) continue;
+    paths.push(parts[i]!.slice(3));
+    if (/^(?:.[RC]|[RC])/.test(parts[i]!)) i += 1; // O nome antigo vem em seguida.
+  }
+  return paths;
+}
+
 function sanitizeSlug(raw: string): string {
   const cleaned = raw
     .toLowerCase()
@@ -220,65 +237,38 @@ function truncatePatch(
   };
 }
 
+// Com -z, cada renomeação ocupa três campos em --name-status e deixa o caminho vazio em --numstat.
 function parseNameStatusAndNumstat(
   nameStatusOut: string,
   numstatOut: string,
 ): WorktreeDiffFile[] {
-  const statusMap = new Map<
-    string,
-    { status: WorktreeDiffFile["status"]; oldPath?: string }
-  >();
-
-  for (const rawLine of nameStatusOut.split(/\r?\n/)) {
-    const line = rawLine;
-    if (!line) continue;
-    const parts = line.split("\t");
-    const code = parts[0] ?? "";
-    if (code.startsWith("R") && parts.length >= 3) {
-      statusMap.set(parts[2]!, { status: "renamed", oldPath: parts[1] });
-    } else if (parts.length >= 2) {
-      const filePath = parts[1]!;
-      if (code.startsWith("A")) statusMap.set(filePath, { status: "added" });
-      else if (code.startsWith("D")) statusMap.set(filePath, { status: "deleted" });
-      else statusMap.set(filePath, { status: "modified" });
-    }
+  const stats = new Map<string, [insertions: string, deletions: string]>();
+  const numbers = numstatOut.split("\0");
+  for (let i = 0; i < numbers.length; i += 1) {
+    const [, insertions, deletions, name] = numbers[i]!.match(/^(-|\d+)\t(-|\d+)\t([\s\S]*)$/) ?? [];
+    if (insertions === undefined || deletions === undefined) continue;
+    stats.set(name || numbers[i += 2]!, [insertions, deletions]);
   }
 
   const files: WorktreeDiffFile[] = [];
-  const seen = new Set<string>();
-
-  const names = [...statusMap.keys()];
-  for (const rawLine of numstatOut.split(/\r?\n/)) {
-    if (!rawLine.trim()) continue;
-    const parts = rawLine.split("\t");
-    if (parts.length < 3) continue;
-    const [insStr, delStr] = parts;
-    const filePath = names[files.length] ?? parts[2]!;
-    const binary = insStr === "-" || delStr === "-";
-    const insertions = binary ? 0 : Number.parseInt(insStr!, 10) || 0;
-    const deletions = binary ? 0 : Number.parseInt(delStr!, 10) || 0;
-    const info = statusMap.get(filePath);
+  const names = nameStatusOut.split("\0");
+  for (let i = 0; i + 1 < names.length; i += 2) {
+    const code = names[i]!;
+    const oldPath = /^[RC]/.test(code) ? names[i += 1] : undefined;
+    const filePath = names[i + 1]!;
+    const [insertions = "0", deletions = "0"] = stats.get(filePath) ?? [];
+    const binary = insertions === "-" || deletions === "-";
     files.push({
       path: filePath,
-      status: binary ? "binary" : (info?.status ?? "modified"),
-      ...(info?.oldPath ? { oldPath: info.oldPath } : {}),
-      insertions,
-      deletions,
-    });
-    seen.add(filePath);
-  }
-
-  for (const [filePath, info] of statusMap.entries()) {
-    if (seen.has(filePath)) continue;
-    files.push({
-      path: filePath,
-      status: info.status,
-      ...(info.oldPath ? { oldPath: info.oldPath } : {}),
-      insertions: 0,
-      deletions: 0,
+      status: binary ? "binary"
+        : code.startsWith("R") ? "renamed"
+        : code.startsWith("A") || code.startsWith("C") ? "added"
+        : code.startsWith("D") ? "deleted" : "modified",
+      ...(oldPath !== undefined && code.startsWith("R") ? { oldPath } : {}),
+      insertions: binary ? 0 : Number.parseInt(insertions, 10),
+      deletions: binary ? 0 : Number.parseInt(deletions, 10),
     });
   }
-
   return files;
 }
 
@@ -716,8 +706,8 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     await runGit(["add", "-A", "--", "."], wt.worktreePath);
 
     const [nameStatusRes, numstatRes] = await Promise.all([
-      runGit([...diffArgs, "--cached", "--name-status"], wt.worktreePath),
-      runGit([...diffArgs, "--cached", "--numstat"], wt.worktreePath),
+      runGit([...diffArgs, "--cached", "--name-status", "-z"], wt.worktreePath),
+      runGit([...diffArgs, "--cached", "--numstat", "-z"], wt.worktreePath),
     ]);
     const files = parseNameStatusAndNumstat(nameStatusRes.stdout, numstatRes.stdout);
     const insertions = files.reduce((acc, f) => acc + f.insertions, 0);
@@ -785,8 +775,8 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     const rangeArgs = [fromCommit, toCommit ?? await snapshot(worktreePath), "--"];
 
     const [nameStatusRes, numstatRes, patchRes] = await Promise.all([
-      runGit([...diffArgs, "--name-status", ...rangeArgs], worktreePath),
-      runGit([...diffArgs, "--numstat", ...rangeArgs], worktreePath),
+      runGit([...diffArgs, "--name-status", "-z", ...rangeArgs], worktreePath),
+      runGit([...diffArgs, "--numstat", "-z", ...rangeArgs], worktreePath),
       runGit([...diffArgs, ...rangeArgs], worktreePath),
     ]);
 
@@ -801,8 +791,8 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
         : `${files.length} ${files.length === 1 ? "arquivo alterado" : "arquivos alterados"}, +${insertions} -${deletions}`;
 
     const statText = [summaryLine, ...files.map(file => {
-      const name = file.oldPath ? `${file.oldPath} → ${file.path}` : file.path;
-      return `${sanitizeTerminalDiffText(name)} | ${file.status === "binary" ? "binário" : `+${file.insertions} -${file.deletions}`}`;
+      const name = file.oldPath ? `${displayPath(file.oldPath)} → ${displayPath(file.path)}` : displayPath(file.path);
+      return `${name} | ${file.status === "binary" ? "binário" : `+${file.insertions} -${file.deletions}`}`;
     })].join("\n");
 
     return {
@@ -845,13 +835,13 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
       return { applied: false, reason: "HEAD diverge do último checkpoint salvo." };
     }
     // Ensure original repo is still clean before applying.
-    const origStatus = await runGit(statusArgs, wt.originalRoot);
-    if (origStatus.stdout.trim()) {
+    const origStatus = await runGit([...statusArgs, "-z"], wt.originalRoot);
+    if (origStatus.stdout) {
       return {
         applied: false,
         reason:
           "O repositório original possui alterações locais não commitadas. Faça commit ou stash antes de aplicar as mudanças da worktree.",
-        conflicts: origStatus.stdout.trimEnd().split("\n").map(line => sanitizeTerminalDiffText(line.slice(3))),
+        conflicts: parseStatusPaths(origStatus.stdout).map(displayPath),
       };
     }
 
