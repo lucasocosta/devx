@@ -1220,6 +1220,11 @@ export class WorkflowStore {
       // Recover published snapshots left by an interrupted process. Ignore unrelated entries.
       for (const entry of await readdir(this.storeDir, { withFileTypes: true })) {
         const name = entry.name;
+        // Esta operação já publicou as próprias cópias, e só quem tem a trava cria outras: esta foi interrompida.
+        if (entry.isDirectory() && /^\.tmp-[A-Za-z0-9]{6}$/.test(name)) {
+          await rm(path.join(this.storeDir, name), { recursive: true, force: true }).catch(() => {});
+          continue;
+        }
         if (!entry.isDirectory() || kept.has(name) || candidates.has(name) || !StoreDirNameSchema.safeParse(name).success) continue;
         try {
           const dir = path.join(this.storeDir, name);

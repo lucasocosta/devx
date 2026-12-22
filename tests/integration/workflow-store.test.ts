@@ -718,6 +718,30 @@ it("instala logo depois de uma instalação interrompida", async () => {
   expect(await readdir(store.devxHomeDir)).toEqual(["store", "workflows.lock.toml"]);
 }, 30_000);
 
+it("remove as cópias de instalações interrompidas, sem tocar em outras pastas nem em instalações em andamento", async () => {
+  const homeDir = await makeTempDir("devx-copias-");
+  const store = new WorkflowStore({ homeDir });
+  const storeDir = path.join(store.devxHomeDir, "store");
+  const orphans = async () => (await readdir(storeDir)).filter((name) => name.startsWith("."));
+  const interrupt = async () => {
+    const dir = await mkdtemp(path.join(storeDir, ".tmp-"));
+    await writeFile(path.join(dir, "workflow.toml"), "");
+  };
+  await mkdir(path.join(storeDir, ".tmp-do-usuario"), { recursive: true });
+  await interrupt();
+  await store.add(await bundle(homeDir, "a"));
+  expect(await orphans()).toEqual([".tmp-do-usuario"]);
+  await interrupt();
+  await store.update();
+  expect(await orphans()).toEqual([".tmp-do-usuario"]);
+
+  await interrupt();
+  const sources = await Promise.all(["b", "c", "d", "e"].map((id) => bundle(homeDir, id)));
+  await Promise.all([...sources.map((source) => new WorkflowStore({ homeDir }).add(source)), new WorkflowStore({ homeDir }).remove("a")]);
+  expect((await store.list()).map((item) => [item.id, item.missing])).toEqual(["b", "c", "d", "e"].map((id) => [id, undefined]));
+  expect(await orphans()).toEqual([".tmp-do-usuario"]);
+});
+
 it("valida refs, subpastas e URLs SSH", () => {
   expect(parseWorkflowSource("ssh://git@host:2222/path.git//wf#fix/issue")).toMatchObject({ ref: "fix/issue", subpath: "wf" });
   for (const ref of ["a//b", "+main", ".", "topic/.x", "a.lock/b", "bad.", "@", "a:b", "-x", "a~1"]) {
