@@ -274,7 +274,7 @@ describe("SecretFilter e variáveis de env", () => {
   });
 
   it.each(["JIRA_TOKEN", "DB_PASSWORD", "API_KEY", "GITHUB_PAT", "DB_PWD", "accessToken",
-    "API_KEY2", "DB_PASS1", "CHAVE_API", "DBPWD"])(
+    "API_KEY2", "DB_PASS1", "CHAVE_API", "DBPWD", "SEGREDO_API", "CREDENCIAL_DB"])(
     "filtra por inteiro, com qualquer tamanho, a variável %s", name => {
       expect(filterFor({ [name]: "k" }).redact("k ok 1")).toBe("[oculto] o[oculto] 1");
     });

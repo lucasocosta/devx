@@ -89,7 +89,7 @@ export function resolveSandboxConfig(
 }
 
 const SECRET_NAME =
-  /TOKEN|SECRET|PASSW(?:OR)?D|PASSPHRASE|PASSCODE|SENHA|MNEMONIC|SEED|CREDENTIAL|COOKIE|BEARER|OAUTH|AUTHORIZATION|JWT|WEBHOOK|SIGNATURE|(?:KEYS?|CHAVES?|CREDS?|AUTH|PASS|PAT|PIN|OTP|DSN|SALT|(?<!^|OLD)PWD)\d*(?:_|$)/i;
+  /TOKEN|SECRET|PASSW(?:OR)?D|PASSPHRASE|PASSCODE|SENHA|SEGREDO|CREDENCIA|MNEMONIC|SEED|CREDENTIAL|COOKIE|BEARER|OAUTH|AUTHORIZATION|JWT|WEBHOOK|SIGNATURE|(?:KEYS?|CHAVES?|CREDS?|AUTH|PASS|PAT|PIN|OTP|DSN|SALT|(?<!^|OLD)PWD)\d*(?:_|$)/i;
 const COMMON_VALUE = /^(?:x86_64|x64|amd64|arm64|aarch64|win32|utf-?8|es\d{1,4}|v?\d{1,11}(?:\.\d{1,11})*(?:[a-z]{1,2})?)$/i;
 const COMMON_SEGMENT = /^(?!\p{L}{16})(?:\p{Lu}?\p{Ll}{1,15}|\p{Lu}{1,15}|\p{Lu}?\p{Ll}{2,}(?:\p{Lu}\p{Ll}{2,}){1,3}|v?\d{1,11})$/u;
 
@@ -363,7 +363,7 @@ export interface PermissionEvaluationDescriptor {
   noSession?: boolean;
 }
 
-const SECRET_ARG = new RegExp("passw(?:or)?d|passphrase|passcode|senha|secret|credential|authorization|bearer|cookie|jwt|" +
+const SECRET_ARG = new RegExp("passw(?:or)?d|passphrase|passcode|senha|secret|(?:^|[_-])segredo|credential|credencia|authorization|bearer|cookie|jwt|" +
   "(?:api|access|private|signing|encryption)[_-]?key|(?:^|[_-])(?:auth|pass)$|[_-]pwd$|token$|^tokens$", "i");
 /** O valor pode chegar a um shell; nesse caso ele aparece mesmo em um campo de senha. */
 const ACTIVE_ARG = /\$[({]|[<>]\(|&&|[`;|\r\n]/;
