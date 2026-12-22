@@ -115,3 +115,54 @@ describe("limite da timeline", () => {
     expect(timeline).toEqual([automatic(1), automatic(2)]);
   });
 });
+
+describe("orçamento por execução no cabeçalho", () => {
+  it("compara o teto com a execução atual, não com o total das tarefas da TUI", async () => {
+    const runtime = new MockAgentRuntime({ scripts: {
+      implement: { output: "ok", aiCredits: 0.9 },
+      test: { output: "ok", aiCredits: 0 },
+      review: { output: "ok", aiCredits: 0 },
+    } });
+    const { engine } = createHarness({ workingDirectory: projectDir, homeDir, sessionStore: null, runtime });
+    let runs = 0;
+    const app = render(<HarnessApp engine={engine} runtimeName="mock" sandboxKind="local" interactiveLoop
+      onComplete={() => { runs++; }}
+      runOptions={{ task: "primeira", workflowId: "quick-fix", workingDirectory: projectDir, autoApprove: true, maxAiCredits: 1 }} />);
+    try {
+      await waitForFrame(app.lastFrame, (f) => runs === 1 && f.includes("CONCLUÍDO") && f.includes("0,90"));
+      app.stdin.write("segunda");
+      await waitForFrame(app.lastFrame, (f) => f.includes("segunda"));
+      app.stdin.write("\r");
+      const second = await waitForFrame(app.lastFrame, (f) => runs === 2 && f.includes("CONCLUÍDO") && /\d,\d+\/1,00/.test(f));
+      expect(second).toContain("0,900/1,00 AI credits");
+      app.stdin.write("\x04");
+      const details = await waitForFrame(app.lastFrame, (f) => f.includes("Consumo da sessão:"));
+      expect(details).not.toMatch(/1,80/);
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it("soma o uso anterior uma única vez após Ctrl+R", async () => {
+    let calls = 0;
+    const runtime = new MockAgentRuntime({ scripts: {
+      implement: async () => ++calls <= 2
+        ? { status: "failed", output: "falhou", error: "indisponível", aiCredits: 0.25 }
+        : { output: "ok", aiCredits: 0.1 },
+      test: { output: "ok", aiCredits: 0 },
+      review: { output: "ok", aiCredits: 0 },
+    } });
+    const { engine, sessionStore } = createHarness({ workingDirectory: projectDir, homeDir, runtime });
+    const app = render(<HarnessApp engine={engine} sessionStore={sessionStore} runtimeName="mock" sandboxKind="local" interactiveLoop
+      runOptions={{ task: "teste", workflowId: "quick-fix", workingDirectory: projectDir, autoApprove: true, maxAiCredits: 1 }} />);
+    try {
+      const failed = await waitForFrame(app.lastFrame, (f) => f.includes("[Ctrl+R]") && f.includes("(2/2)"));
+      expect(failed).toContain("0,500/1,00 AI credits");
+      app.stdin.write("\x12");
+      const resumed = await waitForFrame(app.lastFrame, (f) => f.includes("CONCLUÍDO"));
+      expect(resumed).toContain("0,600/1,00 AI credits");
+    } finally {
+      app.unmount();
+    }
+  });
+});

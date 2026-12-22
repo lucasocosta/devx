@@ -235,6 +235,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const saveVersion = useRef(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [liveUsage, setSessionUsage] = useState<UsageMetrics>(() => createEmptyUsageMetrics());
+  // O teto vale por execução; o total acima soma todas as tarefas abertas nesta TUI.
+  const [runUsage, setRunUsage] = useState<UsageMetrics>(() => createEmptyUsageMetrics());
   const [liveBudget, setLiveBudget] = useState<RunBudget | undefined>(() =>
     runOptions.maxAiCredits !== undefined || runOptions.maxCalls !== undefined
       ? {
@@ -248,6 +250,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [viewingHistorySession, setViewingHistorySession] = useState<SessionRecord | null>(null);
   const sessionUsage = viewingHistorySession?.usage ?? liveUsage;
   const sessionBudget = viewingHistorySession ? viewingHistorySession.budget : liveBudget;
+  const displayedUsage = !viewingHistorySession && liveBudget ? runUsage : sessionUsage;
   const [modelsCatalog, setModelsCatalog] = useState<RuntimeModelInfo[]>(
     availableModels && availableModels.length > 0 ? availableModels : FALLBACK_COPILOT_MODELS,
   );
@@ -375,7 +378,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     stages.length,
     detailRows,
     termColumns || 80,
-    sessionUsage,
+    displayedUsage,
     sessionBudget,
     activeStageIndex(stages),
   );
@@ -1836,6 +1839,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           setWorkflowName(event.workflowName);
           setComplexity(event.complexity);
           setLiveBudget(event.budget);
+          setRunUsage(createEmptyUsageMetrics());
           setWorktreeBranch(event.worktree?.branch);
           setStatus("running");
           setProjectContextSources(event.projectContextSources ?? []);
@@ -2281,6 +2285,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             seenUsage.current.add(id);
           }
           setSessionUsage((prev) => accumulateUsage(prev, event));
+          setRunUsage((prev) => accumulateUsage(prev, event));
           const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
           if (stageKey) {
             setStageRuns((prev) => {
@@ -2884,7 +2889,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         status={status}
         task={activeTask || taskDraft || "(aguardando tarefa do desenvolvedor)"}
         elapsedSeconds={mode === "compose" ? undefined : elapsedSeconds}
-        usage={sessionUsage}
+        usage={displayedUsage}
         budget={sessionBudget}
         attachmentsCount={viewingHistorySession ? (viewingHistorySession.attachments?.length ?? 0) : attachments.length}
         worktreeBranch={viewingHistorySession ? viewingHistorySession.worktree?.branch : worktreeBranch}
@@ -2999,7 +3004,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             spinnerFrame={SPINNER_FRAMES[spinnerIdx]}
             nowMs={nowMs}
             showDetails={showDetails}
-            usage={sessionUsage}
+            usage={displayedUsage}
             budget={sessionBudget}
           />
 

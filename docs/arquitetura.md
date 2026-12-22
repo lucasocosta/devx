@@ -82,7 +82,7 @@ Cada workflow em pasta (`<id>/workflow.toml`) resolve seus recursos primeiro na 
 A TUI roda em tela cheia (*alternate screen buffer*) e restaura o terminal automaticamente em qualquer caminho de saída (normal, erro, `Esc`, `Ctrl+C`, `SIGINT`, `SIGTERM`).
 
 ### Organização da tela
-- **Cabeçalho**: workflow ativo, complexidade, runtime, contador ao vivo de **AI Credits** (`⚡ X AI credits`) e seletor de modelo/effort.
+- **Cabeçalho**: workflow ativo, complexidade, runtime, contador ao vivo de **AI Credits** (`⚡ X AI credits`) e seletor de modelo/effort. Sem orçamento, o contador soma as tarefas abertas na mesma TUI. Com orçamento, mostra o consumo da execução atual contra o teto, incluindo uma única vez o uso anterior de uma retomada.
 - **Stepper horizontal**: todas as etapas do workflow em 1 linha com status, spinner e duração.
 - **Feed agrupado por etapa (accordion inline)**:
   - Por padrão, cada etapa exibe apenas o cabeçalho com resumo compacto das ações (ex.: `3 leituras · 2 edições · 1 comando`), badge de pressão de contexto (`[42% ctx]`) e a ação ao vivo enquanto está rodando.
