@@ -60,18 +60,18 @@ Os testes também foram testados. Remover o original antes de gravar a cópia ou
 | Cassettes convertidos e reproduzidos nos dois formatos | 5 de 5 equivalentes |
 | Espaço em disco | -20,8% |
 
-A conversão ocorre em lotes de 50 para não reter a trava do histórico. Com 1.000 sessões e outra execução gravando ao mesmo tempo, a maior espera medida foi de 2,0 s, para um limite de 5 s. A mediana de uma gravação ficou em 3,8 a 4,0 ms, contra 3,3 a 3,5 ms na v1.1.0, com uma sessão no histórico. Com 200 sessões, a diferença ficou dentro da variação entre rodadas.
+A conversão ocorre em lotes de 50 para não reter a trava do histórico. Com 1.000 sessões e outra execução gravando ao mesmo tempo, a maior espera medida foi de 1,3 s em três rodadas, para um limite de 5 s. Com uma sessão no histórico, a mediana de uma gravação ficou em 6,3 a 6,5 ms, contra 2,7 a 3,3 ms na v1.1.0. A diferença vem do formato, da fila e das conferências da trava antes de cada renomeação e remoção.
 
 ## Testes do sistema
 
 | Verificação | v1.1.0 | Esta branch |
 | --- | --- | --- |
-| `npm test` | 489 de 489 | 953 de 953 |
+| `npm test` | 489 de 489 | 1.153 de 1.153 |
 | `typecheck`, `build`, `validate` e `doctor --mock` | não medido | todos com saída 0 |
 | Evals `superpowers`, `bmad`, `spec-kit` e `sessions`, com runtime simulado | não medido | 4 de 4 com saída 0 |
 | Matriz da CLI | 273 de 273 | 273 de 273 |
 
-A cobertura da suíte é de 88,1% das linhas, 80,2% dos desvios e 87,5% das funções. Em `src/core/jsonl.ts` é de 100% nos três, e em `src/core/session-store.ts`, de 97,5% das linhas.
+A cobertura da suíte é de 88,9% das linhas, 81,3% dos desvios e 88,8% das funções. Em `src/core/jsonl.ts` é de 100% nos três, e em `src/core/session-store.ts`, de 97,6% das linhas.
 
 A matriz executa a CLI compilada como um processo separado, sem importar código do projeto, e confere o comportamento documentado. A coluna "Esta branch" se refere à versão final, já com a v1.2.0. Na v1.1.0, duas rodadas seguidas foram idênticas. Nove defeitos inseridos de propósito em cópias da CLI foram todos detectados. O script não faz parte deste repositório.
 
@@ -94,7 +94,7 @@ Passar em todos os casos não prova ausência de defeitos: as 43 falhas abaixo c
 
 - Execução com o Copilot real, incluindo `test:live`, evals com `--live`, `reuse_session` e sandbox nativa no serviço.
 - macOS. O Windows só é exercitado pela CI do PR.
-- Login MCP em provedores, navegador e cofres reais. Os testes usam servidor OAuth local e cofre simulado.
+- Login MCP em provedores, navegador e cofres reais. Os testes usam servidor OAuth local e cofre simulado. O processo auxiliar do cofre foi exercitado com o chaveiro do kernel Linux e com um D-Bus sem resposta, mas não com GNOME Keyring, KWallet, macOS ou Windows.
 - Mouse, área de transferência e aparência em emuladores de terminal reais. Os atalhos, o histórico e os gates da TUI são cobertos só pela suíte, com terminal simulado.
 - Instalação de workflows por `github:` ou `https://` e o uso de `npx`. A matriz usa um repositório Git local.
 - Scripts `.ps1`.
@@ -174,12 +174,14 @@ As falhas altas e o que passou a valer:
 
 ### Como as correções foram verificadas
 
-1. **Contraprova.** Para cada commit de correção, os testes rodaram com e sem a mudança em `src/`. Os 41 commits de código com teste da primeira rodada, os 45 das rodadas seguintes e os 4 ajustes feitos ao incorporar a v1.2.0 reprovam sem ela. `RT-11`, que corrige a documentação, reprova com os documentos antigos.
+1. **Contraprova.** Para cada commit de correção, os testes rodaram com e sem a mudança em `src/`. Os 41 commits de código com teste da primeira rodada, os 45 das rodadas seguintes, os 4 ajustes feitos ao incorporar a v1.2.0 e os 35 da última rodada reprovam sem ela. `RT-11`, que corrige a documentação, reprova com os documentos antigos.
 2. **Revisão independente.** Quem não escreveu as correções repetiu a reprodução original de cada achado e tentou variantes: queda do processo em cada comando Git, comandos gerados e executados de verdade, disputa de travas entre processos e contêineres. As correções dos revisores também foram revisadas por outros.
-3. **Fluxos aleatórios.** Na versão final, 250 fluxos com sub-workflows, `for_each`, rejeições, 271 quedas simuladas e retomadas, conferidos por um oráculo independente, e 250 aplicações de worktree com falhas injetadas. Nenhuma violação.
+3. **Fluxos aleatórios.** Na versão final, 250 fluxos com sub-workflows, `for_each`, rejeições, 244 quedas simuladas e retomadas, conferidos por um oráculo independente, e 250 aplicações de worktree com falhas injetadas. Nenhuma violação.
 4. **Compatibilidade.** Sessões, travas e cassettes gravados pela v1.1.0 continuam sendo lidos.
 
 A revisão encontrou problemas nas próprias correções, como uma trava que podia ter dois donos em contêineres com o mesmo nome. A CI no Windows revelou outro, também reproduzível no Linux com link simbólico: a retomada de `for_each` refazia itens prontos. Todos têm teste de regressão.
+
+Depois da incorporação da v1.2.0, uma última rodada tratou os limites e os defeitos do login MCP que este relatório listava como abertos. Quatro frentes foram corrigidas e revisadas em separado. Uma revisão final atacou só as interações entre elas e achou outros defeitos nas próprias correções, como desfazer no projeto o patch já gravado por outro processo e perder `STATUS: FAIL` depois de um item numerado com bloco de código. Todos foram corrigidos antes da validação acima.
 
 ### Outras correções
 
