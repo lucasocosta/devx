@@ -189,14 +189,25 @@ A seção `[permissions]` em `~/.devx/config.toml` unifica a política de permis
 mode = "ask"                  # "ask" | "rules" | "approve-all"
 allow_read = ["**"]
 allow_write = ["src/**", "tests/**"]
-allow_shell = ["npm test*", "git status"]
-allow_url = ["https://api.github.com/*"]
+allow_shell = ["npm test", "npm test **", "git status"]
+allow_url = ["https://api.github.com/**"]
 allow_mcp = ["github"]
 allow_scripts = ["lint", "scripts/check.sh"]
 trusted_workflows = ["feature"]
 sandbox = "off"               # "off" | "auto" | "required" (experimental)
 sandbox_mcp_servers = true
 ```
+
+### Curingas nas regras (`*` e `**`)
+
+Os curingas funcionam do mesmo modo em todas as listas, inclusive em comandos e URLs:
+
+- `*` corresponde a qualquer sequência de caracteres, **exceto `/`**. `npm test*` aprova `npm test -- --run`, mas não `npm test -- tests/a.test.ts`; `https://api.github.com/*` aprova `/user`, mas não `/repos/org/projeto`.
+- `**` corresponde a qualquer sequência, inclusive `/`. Use `npm test **` para aceitar argumentos com caminhos e `https://api.github.com/**` para a API inteira. O espaço em `npm test **` evita aprovar `npm testar`; por isso o exemplo também lista `npm test`, sem argumentos.
+- Uma regra com apenas `*` ou `**` aprova tudo naquela categoria.
+- Comandos com `;`, `&`, `|`, `<`, `>`, `$`, crase, barra invertida ou quebra de linha nunca são aprovados por `allow_shell`. Mesmo assim, `**` aceita qualquer argumento: prefira comandos cujos argumentos não executem outros programas.
+- Em `allow_url`, escreva o host completo e termine-o com `/`. `https://api.github.com**` também aprovaria `https://api.github.com.exemplo.net`, e `https://*.github.com/**` aprovaria `https://exemplo.net?x=.github.com/`. Uma regra só com o host, como `api.github.com`, vale para qualquer caminho e protocolo desse host.
+- Uma escrita que altera vários arquivos só é aprovada por `allow_write` se todos os caminhos forem cobertos e estiverem dentro do projeto. O mesmo vale para `[s]`, que memoriza a pasta de cada arquivo listado no pedido.
 
 ### Modos de permissão (`--permissions` / `--allow-all`)
 

@@ -760,6 +760,44 @@ describe("escrita, raiz por link e exemplos documentados", () => {
     expect(await run(write(path.join(real, "README.md")))).toEqual(denied);
     expect(await run(write(path.join(real, "src", "protegido.md")))).toEqual({ kind: "denied-by-rules", rules: [] });
   });
+
+  it("executa os exemplos de [permissions] da documentação", async () => {
+    const doc = await readFile(new URL("../../docs/mcp-e-configuracao.md", import.meta.url), "utf8");
+    const block = /```toml\r?\n(\[permissions\]\r?\nmode[\s\S]*?)```/.exec(doc)![1]!;
+    const home = await makeTempDir("devx-doc-");
+    await mkdir(path.join(home, ".devx"));
+    await writeFile(path.join(home, ".devx", "config.toml"), block);
+    const { config } = await loadDevxConfig(home, home);
+    const check = (rules: object, request: object) => createSdkPermissionHandler({
+      policy: resolvePermissionPolicy({ ...config.permissions, mode: "rules", ...rules }, "/workspace/repo"),
+      memory: new PermissionSessionMemory(), interactive: false, context: { ...context, workflowId: "outro" },
+    })(request as PermissionRequest, { sessionId: "s" });
+    const shell = (fullCommandText: string, rules = {}) => check(rules, { kind: "shell", fullCommandText });
+    const url = (address: string, rules = {}) => check(rules, { kind: "url", url: address });
+
+    for (const command of ["npm test", "npm test -- --run", "npm test -- tests/a.test.ts", "git status"]) {
+      expect(await shell(command), command).toEqual(approved);
+    }
+    for (const command of ["npm testar", "npm test -- a; reboot", "npm test\nreboot", "git status -s", "npm run x"]) {
+      expect(await shell(command), command).toEqual(denied);
+    }
+    for (const address of ["https://api.github.com/user", "https://api.github.com/repos/o/r?x=1"]) {
+      expect(await url(address), address).toEqual(approved);
+    }
+    for (const address of ["https://api.github.com.exemplo.net/", "http://api.github.com/user", "https://exemplo.net/api.github.com/"]) {
+      expect(await url(address), address).toEqual(denied);
+    }
+    expect(await check({}, write("/workspace/repo/src/sub/a.ts"))).toEqual(approved);
+    expect(await check({}, write("/workspace/repo/README.md"))).toEqual(denied);
+
+    // Afirmações da seção sobre curingas.
+    expect(await shell("npm test -- --run", { allow_shell: ["npm test*"] })).toEqual(approved);
+    expect(await shell("npm test -- tests/a.test.ts", { allow_shell: ["npm test*"] })).toEqual(denied);
+    expect(await url("https://api.github.com/repos/o/r", { allow_url: ["https://api.github.com/*"] })).toEqual(denied);
+    expect(await url("https://api.github.com.exemplo.net/", { allow_url: ["https://api.github.com**"] })).toEqual(approved);
+    expect(await url("https://exemplo.net?x=.github.com/", { allow_url: ["https://*.github.com/**"] })).toEqual(approved);
+    expect(await url("http://api.github.com/a/b", { allow_url: ["api.github.com"] })).toEqual(approved);
+  });
 });
 
 describe("criação de sessão pendente", () => {
