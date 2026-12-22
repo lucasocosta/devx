@@ -66,7 +66,7 @@ export class MockAgentRuntime {
             let sessionMode = "fresh";
             let sessionFallbackReason;
             let sdkSessionId;
-            if (request.resumeSessionId && !request.readOnlyStrict) {
+            if (request.resumeSessionId) {
                 if (behavior.failResume) {
                     sessionMode = "resumed_fallback";
                     sessionFallbackReason = behavior.failResume;
@@ -158,7 +158,7 @@ export class MockAgentRuntime {
             const askUserAnswers = [];
             for (const q of behavior.askUser ?? []) {
                 request.signal?.throwIfAborted();
-                if (request.readOnlyStrict || !request.askUser || !request.onUserInputRequest) {
+                if ((request.readOnlyStrict && !request.readOnlyAllowAskUser) || !request.askUser || !request.onUserInputRequest) {
                     return {
                         status: "failed",
                         output: "",
@@ -196,7 +196,7 @@ export class MockAgentRuntime {
             const elicitationAnswers = [];
             for (const form of behavior.elicitation ?? []) {
                 request.signal?.throwIfAborted();
-                if (request.readOnlyStrict || !request.askUser || (request.askUserMode ?? "legacy") !== "elicitation" || !request.onElicitationRequest) {
+                if ((request.readOnlyStrict && !request.readOnlyAllowAskUser) || !request.askUser || (request.askUserMode ?? "legacy") !== "elicitation" || !request.onElicitationRequest) {
                     return {
                         status: "failed",
                         output: "",

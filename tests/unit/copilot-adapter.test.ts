@@ -233,14 +233,23 @@ it("reutiliza o cliente da consulta, cancela a sessão ativa e limpa os listener
   }
 });
 
-it("não aprova uma resposta vazia do SDK", async () => {
-  const session = { on: () => () => {}, sendAndWait: async () => undefined, disconnect: async () => {} };
+it.each([false, true])("não aprova uma resposta vazia do SDK (recusa: %s)", async (rejected) => {
+  let emit: (event: SessionEvent) => void;
+  const session = {
+    on: (fn: typeof emit) => { emit = fn; return () => {}; },
+    sendAndWait: async () => {
+      if (rejected) emit({ type: "tool.execution_complete", data: {
+        toolCallId: "denied", success: false, error: { message: "The user rejected this tool call." },
+      } } as SessionEvent);
+    },
+    disconnect: async () => {},
+  };
   const client = { start: async () => {}, stop: async () => [], createSession: async () => session };
   const runtime = new CopilotSdkRuntime({ clientFactory: () => client as unknown as CopilotClient });
   const { engine } = createHarness({ workingDirectory: REPO_ROOT, runtime });
   const result = await engine.run({ task: "teste", workingDirectory: REPO_ROOT, autoApprove: true });
   expect(result.status).toBe("failed");
-  expect(result.stageResults[0]?.error).toContain("não retornou");
+  expect(result.stageResults[0]?.error).toContain(rejected ? "recusa de permissão" : "não retornou");
 });
 
 it.each([[undefined, 600_000], ["12345", 12345], ["-5", 600_000]] as const)(

@@ -333,6 +333,9 @@ export class WorkflowEngine {
         for (const stage of workflow.stages) {
             stageStatuses[stage.id] = "pending";
         }
+        // A group is private to this execution; history resumes rebuild it from artifacts.
+        const initialReusableSessions = Object.fromEntries(Object.entries(options.initialReusableSessions ?? {})
+            .filter(([key]) => !key.startsWith("session-group:")));
         const state = {
             runId,
             ...(options.initialUserInputs?.length ? { userInputs: [...options.initialUserInputs] } : {}),
@@ -340,8 +343,8 @@ export class WorkflowEngine {
             ...(options.initialForEachCheckpoints && Object.keys(options.initialForEachCheckpoints).length > 0
                 ? { forEachCheckpoints: structuredClone(options.initialForEachCheckpoints) }
                 : {}),
-            ...(options.initialReusableSessions && Object.keys(options.initialReusableSessions).length > 0
-                ? { reusableSessions: structuredClone(options.initialReusableSessions) }
+            ...(Object.keys(initialReusableSessions).length > 0
+                ? { reusableSessions: structuredClone(initialReusableSessions) }
                 : {}),
             ...(options.resumedFromRunId ? { resumedFromRunId: options.resumedFromRunId } : {}),
             task: enrichedTask,
@@ -539,13 +542,23 @@ export class WorkflowEngine {
                     }),
             seenUsageIds: new Set(initialUsageKeys),
             forEachCheckpoints: new Map(Object.entries(options.initialForEachCheckpoints ?? {}).map(([k, v]) => [k, structuredClone(v)])),
-            reusableSessions: new Map(Object.entries(options.initialReusableSessions ?? {}).map(([k, v]) => [k, structuredClone(v)])),
+            reusableSessions: new Map(Object.entries(initialReusableSessions).map(([k, v]) => [k, structuredClone(v)])),
             rootState: state,
             budget: resolvedBudget,
             runtimeStarted: false,
             maxTotalSteps: options.maxTotalSteps ?? Infinity,
             totalStepsExecuted: 0,
             activeStack: [workflowEntry?.nodeKey ?? workflowEntry?.filePath ?? workflow.id],
+        };
+        const discardSessionGroups = () => {
+            for (const key of shared.reusableSessions.keys()) {
+                if (!key.startsWith("session-group:"))
+                    continue;
+                shared.reusableSessions.delete(key);
+                if (state.reusableSessions)
+                    delete state.reusableSessions[key];
+                this.emit({ type: "session.reusable_updated", timestamp: new Date().toISOString(), stageKey: key, entry: undefined });
+            }
         };
         try {
             const preloadedEvents = [];
@@ -699,6 +712,7 @@ export class WorkflowEngine {
             });
             state.status = rootResult.status;
             if (state.status !== "completed") {
+                discardSessionGroups();
                 state.stopReason = rootResult.error || (state.status === "aborted" ? "Execução interrompida." : "Execução sem conclusão.");
             }
             // Finalização explícita da worktree apenas quando o workflow concluir com sucesso.
@@ -804,6 +818,7 @@ export class WorkflowEngine {
             }
         }
         catch (error) {
+            discardSessionGroups();
             const record = this.activeRecorder?.currentRecord;
             if (record && checkpointSandbox && sandboxCtx.worktree?.status === "active") {
                 await checkpointSandbox.recordPendingChanges?.(sandboxCtx).catch(() => { });
@@ -903,11 +918,15 @@ export class WorkflowEngine {
         const frameRelativeArtifactsDir = frameArtifactsDir
             ? formatRelativeArtifactPath(frameArtifactsDir, sandboxCtx.workingDirectory)
             : undefined;
+        const groupSessionKey = (group) => `session-group:${JSON.stringify([frame.callPathPrefix ?? "", workflow.id, group])}`;
         options.signal?.throwIfAborted();
         while (cursor < workflow.stages.length) {
             options.signal?.throwIfAborted();
             const stage = workflow.stages[cursor];
             const checkpointKey = frame.callPathPrefix ? `${frame.callPathPrefix}/${stage.id}` : stage.id;
+            const sessionHandleKey = stage.session_group
+                ? groupSessionKey(stage.session_group)
+                : checkpointKey;
             const clearCheckpoint = (key) => {
                 const old = shared.forEachCheckpoints.get(key);
                 if (!old)
@@ -1270,14 +1289,14 @@ export class WorkflowEngine {
                         parentStageKey: frame.parentStageKey,
                     };
                 // Consumir o handle antes de qualquer hook, validação ou envio desta tentativa.
-                const existingHandle = shared.reusableSessions.get(checkpointKey);
+                const existingHandle = shared.reusableSessions.get(sessionHandleKey);
                 if (existingHandle) {
-                    shared.reusableSessions.delete(checkpointKey);
+                    shared.reusableSessions.delete(sessionHandleKey);
                     if (rootState.reusableSessions)
-                        delete rootState.reusableSessions[checkpointKey];
+                        delete rootState.reusableSessions[sessionHandleKey];
                     this.emit({
                         type: "session.reusable_updated", timestamp: new Date().toISOString(),
-                        ...stageScope, stageKey: checkpointKey, entry: undefined,
+                        ...stageScope, stageKey: sessionHandleKey, entry: undefined,
                     });
                     await this.activeRecorder?.flush(true);
                 }
@@ -2941,7 +2960,7 @@ export class WorkflowEngine {
                         // Validação de confiança para custom_tools e mcp_servers locais antes de iniciar a sessão do agente.
                         secrets.collect(loadedMcpServers, loadedCustomTools.flatMap(tool => tool.env));
                         let localTrustFailure;
-                        for (const tool of loadedCustomTools) {
+                        for (const tool of stage.read_only ? [] : loadedCustomTools) {
                             const displayToolCmd = tool.script
                                 ? [tool.script, ...tool.args].join(" ")
                                 : [...(tool.command ?? []), ...tool.args].join(" ");
@@ -2970,7 +2989,7 @@ export class WorkflowEngine {
                             }
                         }
                         if (!localTrustFailure) {
-                            for (const [serverId, serverDef] of Object.entries(loadedMcpServers)) {
+                            for (const [serverId, serverDef] of stage.read_only ? [] : Object.entries(loadedMcpServers)) {
                                 const detail = "url" in serverDef
                                     ? `URL: ${sanitizePermissionText(serverDef.url, secrets.redact)}`
                                     : `Comando: ${sanitizePermissionText([serverDef.command, ...serverDef.args].join(" "), secrets.redact)}`;
@@ -2995,14 +3014,18 @@ export class WorkflowEngine {
                         }
                         else {
                             const effectiveMaxToolTurns = stage.max_tool_turns ?? primaryAgent.max_tool_turns;
+                            const requiredSkillPrompt = stage.session_group || stage.read_only
+                                ? requiredSkills.map(skill => `Skill obrigatória ${skill.metadata.name}:\n${skill.body}`).join("\n\n")
+                                : "";
                             let resumeSessionId;
-                            if (stage.reuse_session && !stage.isolated) {
-                                reusableSessionKey = checkpointKey;
+                            if ((stage.reuse_session || stage.session_group) && !stage.isolated) {
+                                reusableSessionKey = sessionHandleKey;
                                 const sessionDirectory = normalizeWorkingDirectory(sandboxCtx.workingDirectory);
                                 reusableSessionFingerprint = sha256Hex(JSON.stringify({
                                     workingDirectory: sessionDirectory,
                                     workflowId: workflow.id,
-                                    stageId: stage.id,
+                                    stageId: stage.session_group ? null : stage.id,
+                                    ...(!stage.session_group && stage.read_only !== undefined ? { readOnly: stage.read_only } : {}),
                                     agentId: primaryAgent.id,
                                     item: frame.itemBudget?.fingerprint,
                                     model: effectiveModel ?? null,
@@ -3010,12 +3033,12 @@ export class WorkflowEngine {
                                     maxToolTurns: effectiveMaxToolTurns ?? null,
                                     agent: primaryAgent,
                                     subagents: loadedSubagents,
-                                    requiredSkills,
-                                    optionalSkills: [...stage.optional_skills].sort(),
+                                    requiredSkills: stage.session_group ? null : requiredSkills,
+                                    optionalSkills: stage.session_group ? null : [...stage.optional_skills].sort(),
                                     customTools: loadedCustomTools,
                                     mcpServers: loadedMcpServers,
-                                    askUser: Boolean(stage.ask_user),
-                                    askUserMode: askUserMode ?? null,
+                                    askUser: stage.session_group ? null : Boolean(stage.ask_user),
+                                    askUserMode: stage.session_group ? null : askUserMode ?? null,
                                     attachments: rootState.attachments,
                                     tools: primaryAgent.tools ?? null,
                                     permissions: { ...shared.permissionPolicy, workingDirectory: sessionDirectory },
@@ -3132,7 +3155,11 @@ export class WorkflowEngine {
                                     attempt,
                                     callPath: stageCallPath,
                                     rootWorkflowId: rootState.workflowId,
-                                    prompt,
+                                    prompt: stage.session_group
+                                        ? `Etapa atual: ${stage.id}. Tentativa: ${attempt}. O contrato e as instruções abaixo governam esta chamada; instruções de etapas anteriores são apenas histórico.\n${requiredSkillPrompt}\n${prompt}`
+                                        : stage.read_only ? `${requiredSkillPrompt}\n${prompt}` : prompt,
+                                    readOnlyStrict: stage.read_only || undefined,
+                                    readOnlyAllowAskUser: stage.read_only ? stage.ask_user : undefined,
                                     captureSections: stage.outputs.find((out) => out.mode === "capture")?.required_sections,
                                     verdictSpec: stageVerdictSpec,
                                     askUser: stage.ask_user || undefined,
@@ -3152,10 +3179,12 @@ export class WorkflowEngine {
                                     ...(options.infiniteSessions ? { infiniteSessions: options.infiniteSessions } : {}),
                                     ...(options.trackFileChanges && !sandboxCtx.worktree ? { trackFileChanges: true } : {}),
                                     resumeSessionId,
-                                    agent: { ...primaryAgent, reasoning_effort: reasoningEffort },
+                                    agent: { ...primaryAgent, reasoning_effort: reasoningEffort,
+                                        ...(stage.read_only ? { tools: (primaryAgent.tools ?? ["view", "grep", "glob"]).filter(tool => ["view", "grep", "glob"].includes(tool)) } : {}),
+                                    },
                                     subagents: loadedSubagents,
                                     requiredSkills,
-                                    optionalSkillIds: stage.optional_skills,
+                                    optionalSkillIds: stage.read_only ? [] : stage.optional_skills,
                                     skillProvider,
                                     customTools: loadedCustomTools.length > 0 ? loadedCustomTools : undefined,
                                     customToolScriptRoots: Object.keys(customToolScriptRoots).length > 0 ? customToolScriptRoots : undefined,
@@ -3586,7 +3615,7 @@ export class WorkflowEngine {
                 };
                 const saveCleanSession = () => {
                     // Salva handle de sessão reutilizável SOMENTE após êxito limpo e detach confirmado.
-                    if (stage.reuse_session &&
+                    if ((stage.reuse_session || stage.session_group) &&
                         reusableSessionKey &&
                         reusableSessionFingerprint &&
                         isUsableSessionId(runtimeResponse.sdkSessionId) &&
@@ -3814,6 +3843,17 @@ export class WorkflowEngine {
                             // A revisão humana mantém a conversa limpa para receber o feedback.
                             if (!decision.revertChanges)
                                 saveCleanSession();
+                            else {
+                                for (const candidate of workflow.stages) {
+                                    if (!candidate.session_group)
+                                        continue;
+                                    const key = groupSessionKey(candidate.session_group);
+                                    shared.reusableSessions.delete(key);
+                                    if (rootState.reusableSessions)
+                                        delete rootState.reusableSessions[key];
+                                    this.emit({ type: "session.reusable_updated", timestamp: new Date().toISOString(), ...stageScope, stageKey: key, entry: undefined });
+                                }
+                            }
                             const targetId = stage.on_reject ?? stage.id;
                             const targetIdx = stageIndexById.get(targetId) ?? cursor;
                             feedbackByStage.set(targetId, decision.feedback?.trim() || "O desenvolvedor solicitou ajustes.");

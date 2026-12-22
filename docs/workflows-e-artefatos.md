@@ -121,6 +121,8 @@ O pré-gate vale para agentes, scripts e sub-workflows. A TUI aceita **E** ou **
 | `isolated` | booleano | Em etapas `agent`, omite anexos, contexto automático e respostas anteriores do prompt e inicia uma sessão nova. Não restringe ferramentas, entradas explícitas ou acesso ao disco. |
 | `ask_user_mode` | `"legacy" \| "elicitation"` | Padrão `"legacy"`. Só aceito quando `ask_user = true` em etapas `kind = "agent"`. Em `"elicitation"`, ativa formulários estruturados tipados (`interaction.askUserVariant = "elicitation"` + `onElicitationRequest`) com campos `string`, `enum`, `boolean`, `number`/`integer` |
 | `reuse_session` | boolean | Padrão `false`. Quando `true`, tenta retomar a sessão anterior do Copilot SDK na mesma etapa (e mesmo item em `for_each`) em loops de correção, validando fingerprint (projeto, agente, modelo, esforço, skills, tools, MCP, `ask_user_mode`) e caindo para sessão nova caso o `resumeSession` falhe antes do envio |
+| `session_group` | string | Compartilha a conversa entre etapas sequenciais do mesmo agente. Incompatível com `isolated = true` e com qualquer declaração de `reuse_session`. |
+| `read_only` | boolean | Limita o agente às ferramentas de leitura permitidas e a perguntas se `ask_user = true`. O motor continua gravando saídas capturadas. |
 
 ### Roteamento por veredito (`[stages.on]`) e gate obrigatório (`gate_allow_skip = false`)
 
@@ -378,6 +380,31 @@ Quando executado com `--worktree`, o motor usa `GitWorktreeSandbox` para criar u
 Nos quatro fluxos de implementação, a skill `typescript-engineering` é opcional e só deve ser invocada para projetos TypeScript com Node.js. Em um repositório vazio, o plano técnico deve justificar a escolha de tecnologia se ela ainda estiver em aberto.
 
 O `tester` deve ler as asserções, cobrir lacunas e registrar evidências por critério, incluindo build e teste prático do entregável quando aplicáveis. Uma verificação inaplicável exige justificativa. Uma verificação essencial bloqueada, uma falha ou uma lacuna relevante exige `STATUS: FAIL`. O agente só deve emitir `STATUS: PASS` após comprovar os critérios. O `reviewer` confere o código, os testes e o relatório em modo somente leitura com `view`, `grep` e `glob`.
+
+## Reuso entre etapas
+
+```toml
+[[stages]]
+id = "analisar"
+title = "Analisar o pedido"
+agent = "developer"
+session_group = "principal"
+read_only = true
+prompt_template = "Analise {{task}}. Identifique os arquivos relevantes."
+
+[[stages]]
+id = "executar"
+title = "Implementar a mudança"
+agent = "developer"
+session_group = "principal"
+prompt_template = "Implemente {{task}} e valide o resultado."
+```
+
+Use um identificador alfanumérico que pode conter hífen ou sublinhado após o primeiro caractere. Cada grupo pertence a uma execução, invocação do workflow e item. Etapas intermediárias fora do grupo mantêm conversas próprias. Em uma nova execução por `devx resume`, os grupos começam sem conversa anterior. Declare entradas e saídas para que os artefatos continuem acessíveis mesmo se o SDK abrir uma sessão nova.
+
+O grupo permite trocar skills, perguntas e o modo de leitura. O devx envia as instruções das skills obrigatórias em cada etapa do grupo. A mudança de modelo, esforço, agente configurado, ferramentas externas, diretório, política de permissões ou sandbox pode exigir uma conversa nova. Confira `sessionMode` no histórico. Uma falha de retomada recuperável antes do envio aparece como `resumed_fallback`.
+
+`read_only` restringe as ferramentas do agente a `view`, `grep` e `glob` dentro do conjunto permitido, mais perguntas declaradas. Desabilita shell, edição, MCP, delegação e ferramentas personalizadas do agente. Scripts e hooks do workflow continuam sujeitos à política própria. A conversa pode conter informações de etapas anteriores. Para julgamentos independentes, deixe o revisor fora do grupo e use `isolated = true` quando precisar restringir as entradas.
 
 ## Confiança de scripts, hooks, tools e `reuse_session`
 

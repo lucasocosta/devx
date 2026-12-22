@@ -483,14 +483,14 @@ export function buildCopilotSessionOptions(
   }
 
   const askUserMode = request.askUserMode ?? "legacy";
-  const hasLegacyAskUser = !readOnlyStrict && Boolean(request.askUser && askUserMode === "legacy" && request.onUserInputRequest);
-  const hasElicitationAskUser = !readOnlyStrict && Boolean(request.askUser && askUserMode === "elicitation" && request.onElicitationRequest);
+  const hasLegacyAskUser = (!readOnlyStrict || request.readOnlyAllowAskUser) && Boolean(request.askUser && askUserMode === "legacy" && request.onUserInputRequest);
+  const hasElicitationAskUser = (!readOnlyStrict || request.readOnlyAllowAskUser) && Boolean(request.askUser && askUserMode === "elicitation" && request.onElicitationRequest);
 
   let readOnlyAllowedTools: string[] | undefined;
   if (readOnlyStrict) {
     const baseAllowed = (primaryAgentConfig.tools ?? []).filter((name) => READ_ONLY_BUILTIN_TOOLS.has(name));
     if (!baseAllowed.length) throw new Error("Branch somente leitura exige ferramentas de leitura explícitas.");
-    readOnlyAllowedTools = Array.from(new Set(baseAllowed));
+    readOnlyAllowedTools = Array.from(new Set([...baseAllowed, ...(hasLegacyAskUser || hasElicitationAskUser ? ["ask_user"] : [])]));
     primaryAgentConfig.tools = [...readOnlyAllowedTools];
   } else if ((hasLegacyAskUser || hasElicitationAskUser) && Array.isArray(primaryAgentConfig.tools)) {
     primaryAgentConfig.tools = Array.from(new Set([...primaryAgentConfig.tools, "ask_user"]));
@@ -673,58 +673,48 @@ export function buildCopilotSessionOptions(
             approvedToolCalls.set(permission.toolCallId, permission.toolName);
           }
         }
+        // The native host expects decision kinds, not legacy denial event names.
+        const result = decision.kind === "attributed" ? decision.result : decision;
+        if (result.kind.startsWith("denied-")) {
+          const rejected = { kind: "reject" as const };
+          return decision.kind === "attributed" ? { ...decision, result: rejected } : rejected;
+        }
         return decision;
       },
       ...(sdkSandboxConfig ? { sandbox: sdkSandboxConfig } : {}),
     },
-    ...(readOnlyToolSet
+    ...(readOnlyToolSet || sdkUserInputHandler || sdkElicitationHandler
       ? {
           hooks: {
             handlers: {
-              onPreToolUse(input) {
-                if (!readOnlyToolSet.has(input.toolName)) {
+              onPreToolUse(input, invocation) {
+                const tool = input.toolName.replace(/^builtin:/, "");
+                // The SDK exposes grep as rg in pre-tool events.
+                if (readOnlyToolSet && !readOnlyToolSet.has(tool === "rg" ? "grep" : tool)) return { permissionDecision: "deny" };
+                if (tool === "ask_user" && (input.agentId || input.parentAgentId || input.sessionId !== invocation.sessionId)) {
                   return { permissionDecision: "deny" };
                 }
               },
             },
           },
         }
-      : {
-          ...(sdkUserInputHandler || sdkElicitationHandler
-            ? {
-                hooks: {
-                  handlers: {
-                    onPreToolUse(input, invocation) {
-                      if ((input.toolName === "ask_user" || input.toolName === "builtin:ask_user") && (input.agentId || input.parentAgentId || input.sessionId !== invocation.sessionId)) {
-                        return { permissionDecision: "deny" };
-                      }
-                    },
-                  },
-                },
-              }
-            : {}),
-          ...(sdkUserInputHandler || sdkElicitationHandler || sdkShellAuthHandler
-            ? {
-                interaction: {
-                  ...(sdkElicitationHandler
-                    ? {
-                        askUserVariant: "elicitation" as const,
-                        onElicitationRequest: sdkElicitationHandler,
-                        ...(sdkUserInputHandler ? { onUserInputRequest: sdkUserInputHandler } : {}),
-                      }
-                    : sdkUserInputHandler
-                      ? {
-                          askUserVariant: "legacy" as const,
-                          onUserInputRequest: sdkUserInputHandler,
-                        }
-                      : {}),
-                  ...(sdkShellAuthHandler
-                    ? { onShellAuthenticationRequest: sdkShellAuthHandler }
-                    : {}),
-                },
-              }
-            : {}),
-        }),
+      : {}),
+    ...(sdkUserInputHandler || sdkElicitationHandler || sdkShellAuthHandler
+      ? {
+          interaction: {
+            ...(sdkElicitationHandler
+              ? {
+                  askUserVariant: "elicitation" as const,
+                  onElicitationRequest: sdkElicitationHandler,
+                  ...(sdkUserInputHandler ? { onUserInputRequest: sdkUserInputHandler } : {}),
+                }
+              : sdkUserInputHandler
+                ? { askUserVariant: "legacy" as const, onUserInputRequest: sdkUserInputHandler }
+                : {}),
+            ...(sdkShellAuthHandler ? { onShellAuthenticationRequest: sdkShellAuthHandler } : {}),
+          },
+        }
+      : {}),
     systemMessage: {
       mode: "append",
       content: [
@@ -967,7 +957,7 @@ export class CopilotSdkRuntime implements AgentRuntime {
       : request.onUserInputRequest;
 
     const wrappedElicitation =
-      !request.readOnlyStrict &&
+      (!request.readOnlyStrict || request.readOnlyAllowAskUser) &&
       request.askUser &&
       (request.askUserMode ?? "legacy") === "elicitation" &&
       request.onElicitationRequest
@@ -1098,7 +1088,7 @@ export class CopilotSdkRuntime implements AgentRuntime {
     let sessionMode: StageRunResponse["sessionMode"] = "fresh";
     let sessionFallbackReason: string | undefined;
 
-    if (request.resumeSessionId && !request.readOnlyStrict && typeof client.resumeSession === "function") {
+    if (request.resumeSessionId && typeof client.resumeSession === "function") {
       try {
         const {
           sessionId: _omitId,
@@ -1178,6 +1168,7 @@ export class CopilotSdkRuntime implements AgentRuntime {
     const seenUsageIds = new Set<string>();
     let streamedOutput = "";
     let sessionError: string | undefined;
+    let toolRejected = false;
 
     const onEvent = (event: SessionEvent) => {
       if (toolsController.signal.aborted) return;
@@ -1244,6 +1235,7 @@ export class CopilotSdkRuntime implements AgentRuntime {
             path: e.path,
           }));
           const toolError = event.data.error?.message ? redact(event.data.error.message) : undefined;
+          if (toolError?.includes("The user rejected this tool call")) toolRejected = true;
           const rawDetailed = started?.name === "ask_user" ? undefined :
             event.data.result?.detailedContent ??
             event.data.result?.content ??
@@ -1443,7 +1435,9 @@ export class CopilotSdkRuntime implements AgentRuntime {
           status: "failed",
           output: finalContent,
           invokedSkills: Array.from(invokedSkills),
-          error: sessionError ?? "O agente não retornou uma resposta.",
+          error: sessionError ?? (toolRejected
+            ? "O agente não retornou uma resposta após uma recusa de permissão."
+            : "O agente não retornou uma resposta."),
         };
       } else {
         const explicitFail = !request.verdictSpec && extractLegacyStatus(finalContent) === "FAIL";

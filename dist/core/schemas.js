@@ -250,7 +250,9 @@ export const WorkflowStageSchema = z
     max_item_steps: z.number().int().min(1).max(20).optional(),
     branches: z.array(ParallelBranchSchema).default([]),
     concurrency: z.number().int().min(1).max(4).optional(),
-    reuse_session: z.boolean({ error: "reuse_session deve ser true ou false." }).default(false),
+    reuse_session: z.boolean({ error: "reuse_session deve ser true ou false." }).optional(),
+    session_group: z.string().trim().min(1).regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/, "session_group deve ser um identificador não vazio.").optional(),
+    read_only: z.boolean({ error: "read_only deve ser true ou false." }).optional(),
     agent: z.string().min(1).optional(),
     subagents: z.array(z.string().min(1)).default([]),
     skills: z.array(z.string().min(1)).default([]),
@@ -288,6 +290,12 @@ export const WorkflowStageSchema = z
     max_tool_turns: z.number().int().min(1).max(200).optional(),
 })
     .superRefine((stage, ctx) => {
+    if (stage.session_group !== undefined && (stage.kind !== "agent" || stage.isolated || stage.reuse_session !== undefined)) {
+        ctx.addIssue({ code: "custom", path: ["session_group"], message: 'session_group exige etapa agent sequencial, sem isolated=true nem reuse_session explícito.' });
+    }
+    if (stage.read_only !== undefined && stage.kind !== "agent") {
+        ctx.addIssue({ code: "custom", path: ["read_only"], message: 'read_only só é aceito em etapas kind="agent".' });
+    }
     for (const phase of ["before", "after"]) {
         const names = new Set();
         stage[phase].forEach(({ name }, index) => {
@@ -685,6 +693,15 @@ export const WorkflowDefinitionSchema = z
     stages: z.array(WorkflowStageSchema).min(1),
 })
     .superRefine((workflow, ctx) => {
+    const groupAgents = new Map();
+    workflow.stages.forEach((stage, i) => {
+        if (!stage.session_group)
+            return;
+        if (groupAgents.has(stage.session_group) && groupAgents.get(stage.session_group) !== stage.agent) {
+            ctx.addIssue({ code: "custom", path: ["stages", i, "session_group"], message: 'session_group deve usar um único agente.' });
+        }
+        groupAgents.set(stage.session_group, stage.agent);
+    });
     const stageIds = new Set();
     for (let i = 0; i < workflow.stages.length; i++) {
         const stage = workflow.stages[i];

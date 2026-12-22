@@ -109,6 +109,8 @@ export interface StageRunRequest {
   userInputTimeoutMs?: number;
   /** Quando true (branches paralelos), restringe estritamente a ferramentas builtin de leitura e nega mutações por padrão. */
   readOnlyStrict?: boolean;
+  /** Permite perguntas declaradas em etapas read_only; branches continuam sem interação. */
+  readOnlyAllowAskUser?: boolean;
   /** Chave única desta execução de etapa para entrega de steering imediato no meio do turno. */
   steeringKey?: string;
   /** Limite máximo de turnos de ferramentas para o agente principal nesta etapa. */

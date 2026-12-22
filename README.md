@@ -33,7 +33,7 @@ Para instalar uma versão específica, atualizar ou remover:
 
 ```bash
 # Fixar uma versão específica:
-npm install -g https://github.com/lucasocosta/devx/releases/download/v1.0.4/devx.tgz
+npm install -g https://github.com/lucasocosta/devx/releases/download/v1.1.0/devx.tgz
 
 # Atualizar para a versão mais recente:
 npm install -g https://github.com/lucasocosta/devx/releases/latest/download/devx.tgz
@@ -65,6 +65,7 @@ npm link                 # opcional: aponta o comando global `devx` para este re
 - **Workflows em Pacotes Autocontidos + Distribuição via Git + Sub-workflows**:
   - Catálogo 100% global (`~/.devx/` + embutidos), sem sobrescritas implícitas por repositório. Cada workflow é uma pasta (`<id>/workflow.toml`) que pode embutir seus próprios `agents/`, `skills/`, `tools/` e `scripts/` privados.
   - **Distribuição via Git com store versionado**: `devx workflow add github:org/repo//subpath#v1`, `devx workflow list`, `devx workflow update` e `devx workflow remove <id>`, com lockfile em `~/.devx/workflows.lock.toml` e coexistência de versões diferentes para dependências em diamante.
+  - **Continuidade de contexto opcional**. Use `session_group` para compartilhar a sessão entre etapas sequenciais do mesmo agente e `read_only` para limitar as ferramentas nas etapas de leitura. Veja [contrato e exemplo](docs/workflows-e-artefatos.md#reuso-entre-etapas) e [resultados do piloto com o generalista](docs/generalista-e-revisores.md).
   - **Composição de workflows (`kind = "workflow"`), `for_each`, lentes paralelas (`kind = "parallel"`) e `reuse_session`**: um workflow pode rodar sozinho, ser chamado como etapa de outro, iterar sobre uma coleção JSON validada com ordenação topológica e retomada por item (`for_each`), rodar revisores independentes somente leitura em paralelo com isolamento estrito de entradas (`kind = "parallel"`) e reutilizar a sessão do Copilot SDK em loops de correção (`reuse_session = true`) com procedência gravada no histórico.
   - **Workflows embutidos**:
     - `quick-fix` (`simple` — Correção Rápida)
@@ -353,6 +354,32 @@ Cada caso cria um repositório Git temporário com um perfil fictício, adia a v
 | `gate` (offline) | O gate recebe `revise` após `decidir`, `intent_gap` ou `escalonar` | implementar |
 
 O diretório temporário impresso contém `results.json` e as sessões em `.devx/sessions/`. Confira perguntas, recusas de permissão, códigos de saída, veredito, decisão e etapa observada. `previousTextInReviewTools` indica se o trecho do relatório anterior apareceu nas saídas de ferramentas registradas para o reviewer. O comando retorna código 1 se algum caso divergir. Um resultado isolado do modelo não determina a causa de outra sessão.
+
+### Evals de continuidade de sessão
+
+```bash
+npm run build
+npm run eval:sessions
+npm run eval:sessions -- --live
+npm run eval:sessions -- --live generalista correcao
+```
+
+A comparação usa o Superpowers completo em repositórios Git temporários. A variante `atual` conserva o manifesto distribuído. Em `reuso`, cada agente principal tem seu próprio grupo e o planner retoma o planejamento ao preparar a entrega. Em `generalista`, um agente privado compartilha desenho, plano, implementação e entrega. Somente a implementação permite edição pelo generalista. Tester e reviewer mantêm sessões independentes. Veja o [contrato de reuso](docs/workflows-e-artefatos.md#reuso-entre-etapas).
+
+O caso `controle` altera uma linha do README. Em `correcao`, o executor desfaz a primeira alteração antes da verificação para exigir detecção e correção. As aprovações são simuladas e a revisão opcional de desenho fica desativada. A CI usa agentes simulados. Com `--live`, todas as etapas de agente usam GPT-6 Luna medium e consomem créditos.
+
+O diretório impresso contém `results.json`, os projetos, os manifestos e os históricos. `accepted` mede entrega e validação. `reuseOK` compara as retomadas observadas com o percurso esperado. Uma tentativa adicional pode mudar o percurso mesmo quando a entrega está correta. O processo sinaliza divergências com código 1.
+
+#### Cenário de código
+
+```bash
+npm run eval:sessions -- --live --code
+npm run eval:sessions -- --live --code generalista correcao
+```
+
+No Node 22.23.3 usado nesta avaliação, `--code` usa um serviço de estoque em memória. O fluxo deve manter a API existente, implementar reservas atômicas e idempotentes, adaptar os erros e escrever testes em Node. O caso `correcao` troca `<=` por `<` na função de disponibilidade após a primeira implementação, tornando uma reserva com saldo exato inválida. O tester pode modificar o arquivo de testes novo. Só a implementação pode corrigir o código do serviço.
+
+Esse cenário requer `--live`, consome créditos e executa o código gerado em diretórios temporários locais. Em `results.json`, confira `validation` para a suíte do projeto e os 12 grupos de asserções externos e uma sequência de 500 requisições, `injected` para a regressão e `stages` para os vereditos e retomadas. Uma aprovação do fluxo sozinha não satisfaz o eval. As verificações externas são executadas após a conclusão e não entram no prompt.
 
 ## Estabilidade e licença
 

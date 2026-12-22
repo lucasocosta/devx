@@ -306,7 +306,7 @@ describe("P1.2 e P1.3: Enforcement readOnlyStrict e resumeSession no CopilotSdkR
       { kind: "write" } as Parameters<NonNullable<NonNullable<typeof opts.permissions>["onRequest"]>>[0],
       { sessionId: "s1" },
     );
-    expect(permWrite).toEqual({ kind: "denied-by-rules", rules: [] });
+    expect(permWrite).toEqual({ kind: "reject" });
 
     const preBash = await opts.hooks!.handlers!.onPreToolUse!(
       { toolName: "bash", toolArgs: {}, timestamp: Date.now(), cwd: process.cwd() } as Parameters<

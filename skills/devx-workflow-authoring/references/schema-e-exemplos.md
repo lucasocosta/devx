@@ -53,6 +53,26 @@ Esta referência resume o contrato validado por `src/core/schemas.ts`, `src/core
 - `isolated = true` só vale em etapa `agent`. Use quando o revisor deve julgar o documento sem a entrevista. Tarefa, entradas, feedback, intervenções e acesso a disco continuam conforme o prompt e as ferramentas. Hooks ainda podem receber `userInputs`. Branches paralelos omitem anexos e respostas anteriores, mas compartilham contexto do projeto e disco.
 - Prefira `legacy` para entrevista sequencial. Com `ask_user = true` e `ask_user_mode = "elicitation"`, agrupe decisões independentes em formulários tipados de até 32 campos e 100 opções por campo, sem modo URL. Trate recusas e cancelamentos como decisões pendentes. O preenchimento requer interação, indisponível em CI, sem TTY ou com `-y`.
 - O steering tenta entregar a orientação durante o turno ativo e recorre à fila quando a entrega imediata está indisponível. Registre decisões duráveis no artefato aprovado.
+- No devx 1.1+, `session_group` aceita um nome iniciado por letra ou número, seguido de letras, números, hífens ou sublinhados. Use apenas em etapas sequenciais `agent` com o mesmo agente, sem `isolated = true` e sem declarar `reuse_session`. A conversa fica restrita à execução, invocação e item. O histórico inicia um grupo novo ao retomar. Mudanças de modelo, política ou ferramentas externas podem abrir outra sessão.
+- `read_only = true` limita uma etapa de agente a `view`, `grep`, `glob` dentro das ferramentas permitidas, mais perguntas explicitamente habilitadas. O histórico compartilhado continua visível. Preserve independência em revisões.
+
+```toml
+[[stages]]
+id = "analisar"
+title = "Analisar"
+agent = "developer"
+session_group = "principal"
+read_only = true
+prompt_template = "Analise {{task}} e identifique riscos."
+
+[[stages]]
+id = "executar"
+title = "Executar"
+agent = "developer"
+session_group = "principal"
+prompt_template = "Implemente {{task}} e teste."
+```
+
 - O fingerprint de `reuse_session` inclui diretório, etapa/item, agente, modelo, esforço, skills, ferramentas, MCP, turnos, modo de perguntas, metadados de anexos, permissões, sandbox e rastreamento. Mudanças podem exigir sessão nova. A gravação usa cassette v3 para anexos, eventos de resposta ou reuso de sessão. Proteja as gravações que contenham respostas.
 
 ### Placeholders em `prompt_template`

@@ -3,6 +3,13 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [1.1.0] - 2026-12-21
+
+- `session_group` permite retomar uma conversa entre etapas sequenciais do mesmo agente. O comportamento de `reuse_session` continua restrito à mesma etapa.
+- `read_only` limita as ferramentas do agente à leitura e às perguntas declaradas. A integração reconhece buscas `rg` quando `grep` está autorizado e envia recusas no formato aceito pelo SDK nativo.
+- A skill de autoria e a documentação incluem exemplos, restrições e medições. O generalista é experimental. Os fluxos distribuídos do Superpowers, BMAD e Spec Kit permanecem inalterados.
+- O repositório inclui evals de continuidade com cenários de documentação e código. As execuções reais são opcionais e consomem créditos.
+
 ## [1.0.4] - 2026-12-21
 
 - O motor lista todas as seções obrigatórias de saída mesmo quando os títulos aparecem em documentos de entrada.

@@ -345,7 +345,9 @@ export declare const WorkflowStageSchema: z.ZodObject<{
         max_tool_turns: z.ZodOptional<z.ZodNumber>;
     }, z.core.$strict>>>;
     concurrency: z.ZodOptional<z.ZodNumber>;
-    reuse_session: z.ZodDefault<z.ZodBoolean>;
+    reuse_session: z.ZodOptional<z.ZodBoolean>;
+    session_group: z.ZodOptional<z.ZodString>;
+    read_only: z.ZodOptional<z.ZodBoolean>;
     agent: z.ZodOptional<z.ZodString>;
     subagents: z.ZodDefault<z.ZodArray<z.ZodString>>;
     skills: z.ZodDefault<z.ZodArray<z.ZodString>>;
@@ -469,7 +471,6 @@ export declare function artifactProducers(stages: WorkflowStageDefinition[], key
         reasoning_effort?: "low" | "medium" | "high" | "xhigh" | undefined;
         max_tool_turns?: number | undefined;
     }[];
-    reuse_session: boolean;
     subagents: string[];
     skills: string[];
     optional_skills: string[];
@@ -520,6 +521,9 @@ export declare function artifactProducers(stages: WorkflowStageDefinition[], key
     max_items?: number | undefined;
     max_item_steps?: number | undefined;
     concurrency?: number | undefined;
+    reuse_session?: boolean | undefined;
+    session_group?: string | undefined;
+    read_only?: boolean | undefined;
     agent?: string | undefined;
     prompt_template?: string | undefined;
     command?: string[] | undefined;
@@ -633,7 +637,9 @@ export declare const WorkflowDefinitionSchema: z.ZodObject<{
             max_tool_turns: z.ZodOptional<z.ZodNumber>;
         }, z.core.$strict>>>;
         concurrency: z.ZodOptional<z.ZodNumber>;
-        reuse_session: z.ZodDefault<z.ZodBoolean>;
+        reuse_session: z.ZodOptional<z.ZodBoolean>;
+        session_group: z.ZodOptional<z.ZodString>;
+        read_only: z.ZodOptional<z.ZodBoolean>;
         agent: z.ZodOptional<z.ZodString>;
         subagents: z.ZodDefault<z.ZodArray<z.ZodString>>;
         skills: z.ZodDefault<z.ZodArray<z.ZodString>>;

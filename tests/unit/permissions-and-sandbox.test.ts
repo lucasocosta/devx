@@ -311,7 +311,7 @@ describe("Pacote 2: CopilotSdkRuntime (readOnlyStrict, shell auth e sandbox)", (
     for (const kind of ["shell", "url", "mcp", "memory", "custom-tool", "hook", "workflow",
       "extension-management", "extension-launch", "extension-env-access", "read"]) {
       expect(await opts.permissions!.onRequest!({ kind, path: "../outside" } as PermissionRequest,
-        { sessionId: "s" })).toEqual({ kind: "denied-by-rules", rules: [] });
+        { sessionId: "s" })).toEqual({ kind: "reject" });
     }
     expect(opts.permissions?.sandbox).toEqual({
       enabled: true,
@@ -323,7 +323,7 @@ describe("Pacote 2: CopilotSdkRuntime (readOnlyStrict, shell auth e sandbox)", (
       { kind: "write", fileName: "a.ts", intention: "edit", diff: "", canOfferSessionApproval: true } as PermissionRequest,
       { sessionId: "s1" },
     );
-    expect(writeRes).toEqual({ kind: "denied-by-rules", rules: [] });
+    expect(writeRes).toEqual({ kind: "reject" });
   });
 
   it("exige autorização ao invocar custom-tool mesmo sem callback prévio do SDK", async () => {
@@ -627,7 +627,7 @@ it("restaura allow_read vazio ao desligar o piloto até no fallback de um branch
   const read = () => opts.permissions!.onRequest!({ kind: "read", path: "arquivo" } as PermissionRequest, { sessionId: "s" });
   expect(await read()).toMatchObject({ kind: "approved" });
   active = false;
-  expect(await read()).toMatchObject({ kind: "denied-no-approval-rule-and-could-not-request-from-user" });
+  expect(await read()).toMatchObject({ kind: "reject" });
 });
 
 it("distingue aprovação avulsa da obrigatória na ativação e filtra segredos na auditoria", async () => {

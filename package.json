@@ -1,6 +1,6 @@
 {
   "name": "devx",
-  "version": "1.0.4",
+  "version": "1.1.0",
   "description": "AI-assisted software development orchestration harness (CLI/TUI) powered by Microsoft Copilot SDK 2.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -34,6 +34,7 @@
     "eval:superpowers": "node evals/workflows.mjs superpowers",
     "eval:bmad": "node evals/workflows.mjs bmad",
     "eval:spec-kit": "node evals/workflows.mjs spec-kit",
+    "eval:sessions": "node evals/sessions.mjs",
     "test:watch": "vitest",
     "test:live": "DEVX_LIVE_TESTS=1 vitest run tests/live/",
     "lint": "tsc --noEmit"

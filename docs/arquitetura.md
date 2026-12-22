@@ -4,6 +4,8 @@ O **`devx`** é um orquestrador CLI/TUI para desenvolvimento assistido por IA co
 
 Ele separa **orquestração determinística** (workflows TOML, artefatos, gates humanos, scripts de validação) de **execução inteligente** (agentes com prompts, ferramentas, skills e servidores MCP isolados por etapa).
 
+Veja o [piloto de generalista com revisões independentes](generalista-e-revisores.md) para comparar o consumo de contexto no Superpowers.
+
 ---
 
 ## 1. Visão Geral da Arquitetura

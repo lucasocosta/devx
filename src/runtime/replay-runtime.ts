@@ -337,7 +337,7 @@ export class RecordReplayRuntime implements AgentRuntime {
     const mismatch = () => new Error(`Cassette incompatível: pedido ou resposta de formulário ausente ou inválido em "${key}".`);
     if (forms.length !== answers.length || forms.length !== decisions.length ||
         new Set(forms.map(form => form.id)).size !== forms.length ||
-        (forms.length && (this.replayVersion !== 3 || !request.askUser || request.readOnlyStrict || request.askUserMode !== "elicitation"))) {
+        (forms.length && (this.replayVersion !== 3 || !request.askUser || (request.readOnlyStrict && !request.readOnlyAllowAskUser) || request.askUserMode !== "elicitation"))) {
       throw mismatch();
     }
     for (const [index, form] of forms.entries()) {
