@@ -658,6 +658,7 @@ export class WorkflowRegistry {
       _depth?: number;
       _pathPrefix?: string;
       _inForEach?: boolean;
+      _projectOutputs?: string[];
     } = {},
   ): Promise<WorkflowReferenceValidationResult> {
     await this.ensureDiscovered();
@@ -706,6 +707,9 @@ export class WorkflowRegistry {
         }
       }
       const scriptRoot = options.validateToolDefinitions || options.scriptsFrom ? entry?.scriptRoot ?? options.scriptsFrom : undefined;
+      // No projeto, o script pode ser a saída declarada de uma etapa anterior, inclusive das que chamam este workflow.
+      const priorOutputs = [...options._projectOutputs ?? [], ...workflow.stages.slice(0, index).flatMap(prior =>
+        prior.outputs.flatMap(output => output.path ? [path.normalize(output.path)] : []))];
       if (scriptRoot) {
         for (const item of [stage, ...stage.before, ...stage.after]) {
           if (!item.script) continue;
@@ -713,9 +717,10 @@ export class WorkflowRegistry {
             await resolveScriptInvocation({ script: item.script, workingDirectory: scriptRoot });
           } catch (err) {
             const missing = (err as NodeJS.ErrnoException)?.code === "ENOENT";
-            // No projeto, o script pode ser a saída declarada de uma etapa anterior.
-            if (missing && !entry?.scriptRoot && workflow.stages.slice(0, index).some(prior =>
-              prior.outputs.some(output => output.path && path.normalize(output.path) === path.normalize(item.script!)))) continue;
+            // Um hook after também pode conferir a saída da própria etapa.
+            const ownOutput = stage.after.some(hook => hook === item) &&
+              stage.outputs.some(output => output.path && path.normalize(output.path) === path.normalize(item.script!));
+            if (missing && !entry?.scriptRoot && (ownOutput || priorOutputs.includes(path.normalize(item.script)))) continue;
             errors.push(`${prefix}Etapa "${stage.id}", script "${item.script}": ${
               missing ? `arquivo não encontrado em "${path.resolve(scriptRoot, item.script)}".` : err instanceof Error ? err.message : err}`);
           }
@@ -853,6 +858,7 @@ export class WorkflowRegistry {
               _depth: depth + 1,
               _pathPrefix: `${prefix}${stage.id} › ${childEntry.workflow.id}`,
               _inForEach: nextInForEach,
+              _projectOutputs: priorOutputs,
             },
           );
           errors.push(...childCheck.errors);

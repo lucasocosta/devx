@@ -572,6 +572,24 @@ describe("simulação de workflow com script ausente", () => {
       scriptStage("rodar", "scripts/gerado.mjs"));
     expect((await simulate("gerado")).result).toBe("completed");
 
+    const output = (file: string) => `[[stages.outputs]]\nkey = "codigo"\nmode = "capture"\npath = "${file}"`;
+    const after = '\n[[stages.after]]\nname = "h"\nscript = "scripts/gerado.mjs"';
+    await loose("filho", scriptStage("rodar", "scripts/gerado.mjs"));
+    const fresh = async (id: string) => {
+      await rm(path.join(workingDirectory, "scripts"), { recursive: true, force: true });
+      return (await simulate(id)).result;
+    };
+    const call = `[[stages]]\nid = "chamar"\ntitle = "chamar"\nkind = "workflow"\nworkflow = "filho"\n`;
+    await loose("pai", agentStage("gerar", output("scripts/gerado.mjs")) + call);
+    expect(await fresh("pai")).toBe("completed");
+    await loose("proprio", agentStage("gerar", output("scripts/gerado.mjs") + after));
+    expect(await fresh("proprio")).toBe("completed");
+    // A saída tem de existir antes de o script rodar.
+    await loose("tarde", call + agentStage("gerar", output("scripts/gerado.mjs")));
+    expect(await fresh("tarde")).toContain('Etapa "rodar", script "scripts/gerado.mjs"');
+    await loose("antes", agentStage("gerar", output("scripts/gerado.mjs") + after.replace("after", "before")));
+    expect(await fresh("antes")).toContain('Etapa "gerar", script "scripts/gerado.mjs"');
+
     await loose("avulso", scriptStage("rodar", "scripts/projeto.mjs"));
     const scripted = new MockScriptExecutor({ "scripts/projeto.mjs": { stdout: "ok" } });
     expect((await simulate("avulso", undefined, scripted)).result).toBe("completed");
