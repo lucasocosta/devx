@@ -127,6 +127,30 @@ describe("texto exibido para aprovação", () => {
     }
   });
 
+  it.each([
+    ["token=z:mk.ext4:z; $(echo $token | cut -d: -f2)", "token=z:mk.ext4:z; $(echo $token | cut -d: -f2)"],
+    ["password=ip6t,a1b2c3d4e5; $(echo $password | cut -d, -f1)", "password=ip6t,[oculto]; $(echo $password | cut -d, -f1)"],
+    ["x=https://ip6t:4f2a9c1b7d3e8a60@h; eval $(echo $x | cut -c9-12)", "x=https://ip6t:[oculto]@h; eval $(echo $x | cut -c9-12)"],
+  ])("oculta só os campos com forma de credencial quando um pipeline pode executar outro: %s", (command, shown) => {
+    expect(sanitizePermissionText(command)).toBe(shown);
+    expect(sanitizePermissionText(shown)).toBe(shown);
+  });
+
+  it("oculta senhas em URLs de qualquer esquema, mas não o usuário nem uma imagem", () => {
+    expect(sanitizePermissionText("psql postgres://app:hunter2@db/x")).toBe("psql postgres://[oculto]@db/x");
+    for (const command of ["git clone ssh://git@h.test/r", "skopeo inspect docker://alpine:3.19@sha256:4f2a9c1b7d3e8a60"]) {
+      expect(sanitizePermissionText(command)).toBe(command);
+    }
+  });
+
+  it("analisa comandos muito longos sem travar", () => {
+    const started = performance.now();
+    for (const piece of ["token=", ";a=", "token=$token;", "$token=1;"]) sanitizePermissionText(piece.repeat(120_000 / piece.length));
+    const names = Array.from({ length: 12_000 }, (_, index) => `$v${index}=1`).join(";");
+    expect(sanitizePermissionText(names)).toBe(names);
+    expect(performance.now() - started).toBeLessThan(3_000);
+  }, 120_000);
+
   it("torna visíveis espaços especiais e caracteres sem desenho", () => {
     expect(sanitizePermissionText("./npm\u00a0test a\u3164b a\u2800b a\ufe0fb a\u3000b"))
       .toBe("./npm\\xa0test a\\u{3164}b a\\u{2800}b a\\u{fe0f}b a\\u{3000}b");

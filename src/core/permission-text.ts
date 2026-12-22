@@ -29,14 +29,17 @@ const AWK_EXECUTES = /\b(?:system|getline|ENVIRON)\b/;
 const LAUNCHES = new RegExp(
   "(?:^|[\\s;|&({\"'/\\\\])(?:env|exec|sudo|doas|su|nohup|time|nice|ionice|command|builtin|timeout|stdbuf|setsid|" +
   "watch|find|runuser|chroot|unshare|busybox|start|start-process)(?:\\.exe)?(?=$|\\s)", "i");
-/** Expansão no lugar do programa: o que será executado vem de um dado, que pode estar no próprio comando. */
-const COMMAND_EXPANSION = new RegExp(
-  `(?:(?:^|[;|&({${NEWLINE}])|(?<!\\S)(?:!|if|elif|then|else|while|until|do|time|coproc)(?=\\s))\\s*` +
-  `(?:\\w+\\+?=(?:"[^"]*"|'[^']*'|[^\\s"'])*\\s+)*["']*[$\`]`, "gi");
+/** Onde um comando pode começar. */
+const COMMAND_START = new RegExp(
+  `(?:[;|&({${NEWLINE}]|(?<!\\S)(?:!|if|elif|then|else|while|until|do|time|coproc)(?=\\s)|^)\\s*`, "gi");
+const ASSIGNMENT = /\w+\+?=(?:"[^"]*"|'[^']*'|[^\s"'])*/y;
+const EXPANSION = /["']*[$`]/y;
+/** Só um texto feito para isso esgota a análise. O que ficar sem analisar aparece por inteiro. */
+const analysisBudget = (text: string) => 1_000_000 + 50 * text.length;
 const PLAIN_URL = new RegExp(`^[a-z][a-z0-9+.-]*://[^\\s;|<>$\`(){}\\\\${NEWLINE}]+$`, "i");
 
 /** Forma típica de credencial, que não se confunde com um programa, caminho ou palavra. */
-function looksLikeCredential(value: string): boolean {
+export function looksLikeCredential(value: string): boolean {
   if (value.includes(MASK)) value = value.replaceAll(MASK, "");
   if (!value) return true;
   if (value.length < 8 || /\s/.test(value) || !/\d/.test(value) || !/[a-z]/i.test(value)) return false;
@@ -53,6 +56,11 @@ function looksLikeProgram(value: string): boolean {
     value.length < 20 && /^[a-z_.+-]*\d*[a-z_.+-]*$/i.test(value.replace(/^x86_64/i, ""));
 }
 
+/** Um pipeline pode executar só um dos campos de "a:b:c": cada um precisa ter forma de credencial para ser oculto. */
+export function maskParts(run: string): string {
+  return run.split(/([:@,]+)/).map(part => part && looksLikeCredential(part) && !looksLikeProgram(part) ? MASK : part).join("");
+}
+
 interface DataUse {
   /** Um texto literal do comando pode ser executado por outra parte dele. */
   runs: boolean;
@@ -60,17 +68,46 @@ interface DataUse {
   slices: boolean;
 }
 
+/**
+ * Expansões no lugar do programa, a partir do "$" ou da crase: o que será executado vem de um dado, que
+ * pode estar no próprio comando. Devolve undefined se a análise ficar cara demais.
+ */
+function commandExpansions(text: string): string[] | undefined {
+  const found: string[] = [];
+  let budget = analysisBudget(text);
+  let next = 0;
+  for (const match of text.matchAll(COMMAND_START)) {
+    if (match.index < next) continue;
+    let index = match.index + match[0].length;
+    while (true) {
+      const assignment = runAt(ASSIGNMENT, text, index);
+      const end = index + assignment.length;
+      // Uma aspa sem par faz a busca ir até o fim do texto.
+      budget -= assignment.length + (/["']/.test(text[end] ?? "") ? text.length - end : 0);
+      const space = assignment ? runAt(/\s+/y, text, end) : "";
+      if (!space) break;
+      index = end + space.length;
+    }
+    if (budget < 0) return undefined;
+    const expansion = runAt(EXPANSION, text, index);
+    if (!expansion) continue;
+    next = index + expansion.length;
+    found.push(text.slice(next - 1, next + 99));
+  }
+  return found;
+}
+
 function dataUse(text: string): DataUse {
-  const names = new Map<string, boolean>();
-  const expansions: string[] = [];
-  for (const match of text.matchAll(COMMAND_EXPANSION)) {
-    const end = match.index + match[0].length;
-    const expansion = text.slice(end - 1, end + 100);
+  const candidates = commandExpansions(text);
+  if (!candidates) return { runs: true, slices: true };
+  let bare: Set<string> | undefined;
+  const expansions = candidates.filter(expansion => {
     // "$nome = valor" é atribuição no PowerShell, salvo se o nome também aparecer sem "$", como no bash.
     const name = /^\$(?:\w+:)?([a-z_]\w*)\s*[+-]?=/i.exec(expansion)?.[1];
-    if (name && !names.has(name)) names.set(name, new RegExp(`(?<![$\\w:])${name}(?!\\w)`, "i").test(text));
-    if (!name || names.get(name)) expansions.push(expansion);
-  }
+    if (!name) return true;
+    bare ??= new Set(Array.from(text.matchAll(/(?<![$\w:])[a-z_]\w*/gi), ([word]) => word.toLowerCase()));
+    return bare.has(name.toLowerCase());
+  });
   const launched = LAUNCHES.test(text) && text.split(/[;|&\u23ce]/).some(part => {
     const launcher = LAUNCHES.exec(part);
     return launcher && /\s["']*[$`]/.test(part.slice(launcher.index + launcher[0].length));
@@ -133,7 +170,9 @@ function maskAfterNames(text: string, names: RegExp, use?: DataUse): string {
   const stateAt = quoteTracker(text);
   const parts: string[] = [];
   let cursor = 0;
+  let budget = analysisBudget(text);
   for (const match of matches) {
+    if (budget < 0) break;
     const nameEnd = match.index + match[0].length;
     if (nameEnd < cursor) continue;
     const separator = runAt(SEPARATOR, text, nameEnd);
@@ -164,8 +203,10 @@ function maskAfterNames(text: string, names: RegExp, use?: DataUse): string {
     } else {
       run = runAt(!command || (quoted && !risky) ? TEXT_RUN : UNQUOTED_RUN, text, start);
     }
+    budget -= match.index - wordStart + run.length;
     if (!run) continue;
 
+    let masked = MASK;
     if (command) {
       if (variable && !(quote && opens && /=/.test(separator))) continue;
       if (!quoted && !variable && /=\s+$/.test(separator)) continue;
@@ -173,23 +214,27 @@ function maskAfterNames(text: string, names: RegExp, use?: DataUse): string {
       // Em "./token mkfs.ext4", o nome é o próprio programa e o valor pode ser outro comando.
       const invoked = !attached &&
         (wordStart === 0 || /[;|&({\u23ce] ?$/.test(text.slice(Math.max(0, wordStart - 2), wordStart)));
-      const strong = !use.slices && looksLikeCredential(run) &&
-        !((risky || invoked || (launches && !attached)) && looksLikeProgram(run));
-      if (!strong && (risky || !(attached || flag))) continue;
+      const mayRun = risky || invoked || (launches && !attached);
+      const shown = use.slices ? run : mayRun ? maskParts(run) : looksLikeCredential(run) ? MASK : run;
+      if (shown !== run) masked = shown;
+      else if (risky || !(attached || flag)) continue;
     }
-    parts.push(text.slice(cursor, start), MASK);
+    parts.push(text.slice(cursor, start), masked);
     cursor = start + run.length;
   }
   return parts.length ? parts.join("") + text.slice(cursor) : text;
 }
 
 function maskUrlCredentials(text: string, use?: DataUse): string {
-  return text.replace(/(https?:\/\/)([^/\s?#]+)@/gi, (match, scheme: string, user: string) => {
+  // Em "docker://alpine:3@sha256:..." a parte antes da arroba é a imagem.
+  return text.replace(/(?<=(https?)?)(:\/\/)([^/\s?#]+)@(?!sha\d+:)/gi, (match, http: string | undefined, separator: string, user: string) => {
+    // Em "ssh://git@servidor" só há o nome do usuário.
+    if (!http && !user.includes(":")) return match;
     const run = runAt(UNQUOTED_RUN, user, 0);
     if (!run || user[run.length] === "\\") return match;
-    if (use?.runs && (use.slices ||
-        !run.split(":").some(part => looksLikeCredential(part) && !looksLikeProgram(part)))) return match;
-    return `${scheme}${MASK}${user.slice(run.length)}@`;
+    const masked = use?.slices && use.runs ? run : use?.runs ? maskParts(run) : MASK;
+    if (masked === run) return match;
+    return `${separator}${masked}${user.slice(run.length)}@`;
   });
 }
 
