@@ -125,6 +125,11 @@ async function applyPatch(cwd: string, patch: Buffer, check: boolean) {
 }
 
 const GITLINK = "160000";
+const FINAL_CHECKPOINT = { stageId: "final", stageName: "Alterações finais", attempt: 1 };
+
+function checkpointMessage(meta: { stageId: string; attempt: number }): string {
+  return `devx checkpoint: ${meta.stageId} (tentativa ${meta.attempt})`;
+}
 
 interface TreeEntry {
   mode: string;
@@ -799,6 +804,17 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
         `Operação bloqueada por segurança: worktree "${realWorktree}" está fora do diretório gerenciado "${realRoot}".`,
       );
     }
+    try {
+      await this.assertGitLink(wt, realOriginal, realWorktree);
+    } catch (error) {
+      const detail = error instanceof Error ? sanitizeTerminalDiffText(error.message).trim().split("\n").at(-1) : "erro desconhecido";
+      throw new Error(`A pasta "${realWorktree}" não pode ser usada como a worktree da sessão, e o devx não a alterou. ${detail} ` +
+        `Se não for possível corrigir o vínculo, mova a pasta para outro lugar e execute \`devx worktree apply\` ou \`discard\`: o devx usará o último checkpoint, na branch "${wt.branch}".`);
+    }
+    return wt;
+  }
+
+  private async assertGitLink(wt: SessionWorktreeState, realOriginal: string, realWorktree: string): Promise<void> {
     const topRes = await runGit(["rev-parse", "--show-toplevel"], realWorktree);
     const realTop = await realpath(topRes.stdout.trim());
     if (realTop !== realWorktree) {
@@ -830,7 +846,15 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
         branch.stdout.trim() !== "refs/heads/" + wt.branch) {
       throw new Error("Vínculo da worktree com o repositório ou a branch foi alterado externamente.");
     }
-    return wt;
+  }
+
+  /** Aceita como último checkpoint o commit "final" que uma queda impediu de registrar na sessão. */
+  private async adoptFinalCheckpoint(wt: SessionWorktreeState, tip: string): Promise<boolean> {
+    if (tip === wt.headCommit) return true;
+    const log = await runGit(["log", "-1", "--no-show-signature", "--format=%P%n%ae%n%s", tip], wt.originalRoot).then(result => result.stdout.trim(), () => "");
+    if (log !== `${wt.headCommit}\ndevx@local\n${checkpointMessage(FINAL_CHECKPOINT)}`) return false;
+    wt.headCommit = tip;
+    return true;
   }
 
   async getHeadCommit(context: SandboxContext): Promise<string> {
@@ -885,7 +909,7 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     const insertions = files.reduce((acc, f) => acc + f.insertions, 0);
     const deletions = files.reduce((acc, f) => acc + f.deletions, 0);
 
-    const commitMsg = `devx checkpoint: ${meta.stageId} (tentativa ${meta.attempt})`;
+    const commitMsg = checkpointMessage(meta);
     await runGit(
       [
         "-c",
@@ -935,6 +959,12 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
   }
 
   async getCumulativeDiff(context: SandboxContext): Promise<WorktreeDiffSummary> {
+    const tip = await this.findBranchWithoutFolder(context);
+    if (tip !== undefined) {
+      const wt = context.worktree!;
+      if (!tip) throw new Error(`A pasta e a branch "${wt.branch}" da worktree não existem mais.`);
+      return this.computeDiff({ ...wt, worktreePath: wt.originalRoot }, wt.baseCommit, tip);
+    }
     const wt = await this.assertSafeWorktree(context);
     return this.computeDiff(wt, wt.baseCommit);
   }
@@ -1027,7 +1057,7 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
   }
 
   private async applyLocked(context: SandboxContext, wt: SessionWorktreeState): Promise<WorktreeApplyResult> {
-    if (await this.getHeadCommit(context) !== wt.headCommit) {
+    if (!await this.adoptFinalCheckpoint(wt, await this.getHeadCommit(context))) {
       return { applied: false, reason: "HEAD diverge do último checkpoint salvo." };
     }
     // Ensure original repo is still clean before applying.
@@ -1047,11 +1077,7 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
 
     // Commit any remaining uncommitted changes in the worktree so baseCommit..HEAD is complete.
     if (tree !== await treeOf(wt.worktreePath)) {
-      await this.createCheckpoint(context, {
-        stageId: "final",
-        stageName: "Alterações finais",
-        attempt: 1,
-      });
+      await this.createCheckpoint(context, FINAL_CHECKPOINT);
     }
 
     const headCommit = await this.getHeadCommit(context);
@@ -1112,16 +1138,13 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
   ): Promise<void> {
     await this.recreateFromBranch(context);
     const wt = await this.assertSafeWorktree(context);
+    await this.adoptFinalCheckpoint(wt, await this.getHeadCommit(context));
     // Commit any pending changes in worktree before removing directory so branch has everything.
     const tree = await snapshot(wt);
     const blocked = options?.removeWorktreeDir ? await describeInnerRepositories(wt, tree) : undefined;
     if (blocked) throw new Error(blocked);
     if (tree !== await treeOf(wt.worktreePath)) {
-      await this.createCheckpoint(context, {
-        stageId: "final",
-        stageName: "Alterações finais",
-        attempt: 1,
-      });
+      await this.createCheckpoint(context, FINAL_CHECKPOINT);
     }
     if (options?.removeWorktreeDir) {
       await this.removeWorktreeAndBranch(wt, { deleteBranch: false });
@@ -1130,6 +1153,11 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
   }
 
   async discard(context: SandboxContext): Promise<void> {
+    if (await this.findBranchWithoutFolder(context) === null) {
+      // Uma queda pode ter ocorrido depois da limpeza e antes de a sessão ser salva.
+      context.worktree!.status = "discarded";
+      return;
+    }
     await this.recreateFromBranch(context);
     const wt = await this.assertSafeWorktree(context);
     await this.removeWorktreeAndBranch(wt, { deleteBranch: true });
@@ -1138,23 +1166,35 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
 
   // A pasta pode sumir com a branch intacta (queda durante a limpeza ou opção de manter só a branch).
   private async recreateFromBranch(context: SandboxContext): Promise<void> {
+    const tip = await this.findBranchWithoutFolder(context);
+    if (tip === undefined) return;
+    const wt = context.worktree!;
+    if (tip === null) {
+      throw new Error(`A pasta e a branch "${wt.branch}" da worktree não existem mais. ` +
+        "Confira se as alterações já estão no repositório original e encerre a sessão com `devx worktree discard`.");
+    }
+    if (!await this.adoptFinalCheckpoint(wt, tip)) {
+      throw new Error(`A pasta da worktree não existe mais e a branch "${wt.branch}" diverge do último checkpoint salvo. ` +
+        "Integre a branch manualmente ou, para descartá-la, apague-a com o Git e repita `devx worktree discard`.");
+    }
+    const parent = path.dirname(wt.worktreePath);
+    await mkdir(parent, { recursive: true, mode: 0o700 });
+    if (await realpath(parent) !== parent) throw new Error("Destino de worktree existente ou redirecionado.");
+    await runGit(["worktree", "add", "--force", "--", wt.worktreePath, wt.branch], wt.originalRoot);
+  }
+
+  /** Commit da branch quando a pasta não existe, null sem a branch, ou undefined quando a pasta existe. */
+  private async findBranchWithoutFolder(context: SandboxContext): Promise<string | null | undefined> {
     const wt = context.worktree;
-    if (!wt?.enabled || !["active", "kept"].includes(wt.status) || !wt.worktreePath || await inspectPath(wt.worktreePath)) return;
+    if (!wt?.enabled || !["active", "kept"].includes(wt.status) || !wt.worktreePath || await inspectPath(wt.worktreePath)) return undefined;
     checkOid(wt.headCommit);
     const [realRoot, realOriginal] = await Promise.all([this.resolveCanonicalWorktreesRoot(false), realpath(wt.originalRoot)]);
     const parent = path.join(realRoot, createHash("sha256").update(realOriginal).digest("hex").slice(0, 12));
     if (realOriginal !== wt.originalRoot || !/^devx\/[a-z0-9_-]+$/i.test(wt.branch) || wt.worktreePath !== path.join(parent, wt.branch.slice(5))) {
       throw new Error("Operação bloqueada: caminho ou branch fora da worktree gerenciada.");
     }
-    const tip = await runGit(["rev-parse", "--verify", "--quiet", "refs/heads/" + wt.branch], realOriginal)
-      .then(result => result.stdout.trim(), () => undefined);
-    if (!tip) throw new Error(`A pasta e a branch "${wt.branch}" da worktree não existem mais.`);
-    if (tip !== wt.headCommit) {
-      throw new Error(`A pasta da worktree não existe mais e a branch "${wt.branch}" diverge do último checkpoint salvo.`);
-    }
-    await mkdir(parent, { recursive: true, mode: 0o700 });
-    if (await realpath(parent) !== parent) throw new Error("Destino de worktree existente ou redirecionado.");
-    await runGit(["worktree", "add", "--force", "--", wt.worktreePath, wt.branch], realOriginal);
+    const refs = await runGit(["for-each-ref", "--format=%(objectname)", "refs/heads/" + wt.branch], realOriginal);
+    return refs.stdout.trim() || null;
   }
 
   private async removeWorktreeAndBranch(

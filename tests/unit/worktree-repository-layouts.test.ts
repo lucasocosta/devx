@@ -375,7 +375,7 @@ describe("limpeza interrompida da worktree", () => {
     expect(await exists(dir)).toBe(false);
     expect(wt.status).toBe("kept");
     const stale = structuredClone(ctx);
-    stale.worktree!.headCommit = wt.baseCommit;
+    stale.worktree!.headCommit = "1".repeat(40);
     await expect(sandbox.applyToOriginal(stale)).rejects.toThrow(/diverge/);
     await sandbox.keepBranch(ctx);
     expect(await read(dir, "app.txt")).toBe("alterado\n");
@@ -390,7 +390,66 @@ describe("limpeza interrompida da worktree", () => {
     await other.sandbox.discard(other.ctx);
     expect(await git(["branch", "--list", other.wt.branch], other.repo)).toBe("");
     other.wt.status = "kept";
-    await expect(other.sandbox.discard(other.ctx)).rejects.toThrow(/não existem mais/);
+    await expect(other.sandbox.applyToOriginal(other.ctx)).rejects.toThrow(/não existem mais/);
+    // Queda depois da limpeza e antes de salvar a sessão: não resta nada a apagar.
+    await other.sandbox.discard(other.ctx);
+    expect(other.wt.status).toBe("discarded");
+  });
+
+  it("reconhece o checkpoint final gravado antes de uma queda, mas não commits de terceiros", async () => {
+    for (const removed of [false, true]) {
+      const { repo, sandbox, ctx, dir, wt } = await setup();
+      await write(dir, { "app.txt": "alterado\n" });
+      const before = structuredClone(ctx);
+      await sandbox.keepBranch(ctx, { removeWorktreeDir: removed });
+      expect(wt.headCommit).not.toBe(wt.baseCommit);
+      expect(await sandbox.applyToOriginal(before)).toEqual({ applied: true });
+      expect(await read(repo, "app.txt")).toBe("alterado\n");
+    }
+
+    const { repo, sandbox, ctx, dir } = await setup();
+    await write(dir, { "app.txt": "externo\n" });
+    await git(["commit", "-am", "devx checkpoint: final (tentativa 1)"], dir);
+    expect(await sandbox.applyToOriginal(ctx)).toMatchObject({ applied: false, reason: expect.stringContaining("diverge") });
+    expect(await read(repo, "app.txt")).toBe("base\n");
+  });
+
+  it("mostra o diff a partir da branch quando a pasta já não existe, sem recriá-la", async () => {
+    const { repo, sandbox, ctx, dir } = await setup();
+    await write(dir, { "app.txt": "alterado\n", "novo.txt": "x\n" });
+    await sandbox.keepBranch(ctx, { removeWorktreeDir: true });
+    const diff = await sandbox.getCumulativeDiff(ctx);
+    expect(diff.files.map(file => file.path)).toEqual(["app.txt", "novo.txt"]);
+    expect(diff.patch).toContain("+alterado");
+    expect(await exists(dir)).toBe(false);
+    expect(await git(["status", "--porcelain"], repo)).toBe("");
+    await git(["branch", "-D", ctx.worktree!.branch], repo);
+    await expect(sandbox.getCumulativeDiff(ctx)).rejects.toThrow(/pasta e a branch .* não existem mais/);
+  });
+
+  it("não apaga uma pasta que deixou de ser a worktree e indica como prosseguir", async () => {
+    const damage: Record<string, (dir: string, repo: string) => Promise<unknown>> = {
+      "sem .git": dir => rm(path.join(dir, ".git")),
+      "vínculo removido": async (dir, repo) => rm(path.join(repo, ".git", "worktrees", path.basename(dir)), { recursive: true }),
+      "outra branch": dir => git(["switch", "-c", "outra"], dir),
+    };
+    for (const [name, apply] of Object.entries(damage)) for (const action of ["apply", "discard"] as const) {
+      const { repo, homeDir, sandbox, ctx, dir, wt } = await setup();
+      await write(dir, { "app.txt": "alterado\n" });
+      await checkpoint(sandbox, ctx);
+      await write(dir, { "desconhecido.txt": "conteúdo não salvo\n" });
+      await apply(dir, repo);
+      const run = () => action === "apply" ? sandbox.applyToOriginal(ctx) : sandbox.discard(ctx);
+      await expect(run(), name).rejects.toThrow(/mova a pasta para outro lugar/);
+      expect(await read(dir, "desconhecido.txt")).toBe("conteúdo não salvo\n");
+      expect(await git(["branch", "--list", wt.branch], repo)).toContain(wt.branch);
+      const saved = path.join(homeDir, "guardada");
+      await rename(dir, saved);
+      await run();
+      expect(wt.status).toBe(action === "apply" ? "applied" : "discarded");
+      expect(await read(repo, "app.txt")).toBe(action === "apply" ? "alterado\n" : "base\n");
+      expect(await read(saved, "desconhecido.txt")).toBe("conteúdo não salvo\n");
+    }
   });
 });
 
