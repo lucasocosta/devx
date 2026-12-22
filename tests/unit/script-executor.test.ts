@@ -1,6 +1,8 @@
+import { spawnSync } from "node:child_process";
 import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { expect, it, vi } from "vitest";
 import { buildSanitizedEnv, LocalScriptExecutor } from "../../src/core/script-executor.js";
 import { assertWorkspaceRegularFile } from "../../src/core/artifacts.js";
@@ -50,6 +52,34 @@ it.skipIf(process.platform === "win32")("times out a descendant holding pipes af
   expect(result.stdout).toContain("ready");
   expect(result.timedOut).toBe(true);
   expect(result.durationMs).toBeLessThan(3000);
+});
+
+it.skipIf(process.platform === "win32")("encerra na saída forçada o script que ignora SIGTERM", async () => {
+  const parent = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+import { spawnSync } from "node:child_process";
+import { readFileSync, existsSync, mkdtempSync } from "node:fs";
+import path from "node:path";
+const { LocalScriptExecutor } = await import(${JSON.stringify(pathToFileURL(path.resolve("src/core/script-executor.ts")).href)});
+const file = path.join(mkdtempSync(path.join(${JSON.stringify(os.tmpdir())}, "devx-saida-")), "pid");
+const local = new LocalScriptExecutor();
+await local.execute({ workingDirectory: process.cwd(), command: [process.execPath, "-e", "1"] });
+const controller = new AbortController();
+void local.execute({ workingDirectory: process.cwd(), signal: controller.signal, command: [process.execPath, "-e",
+  "process.on('SIGTERM',()=>{});require('fs').writeFileSync(process.argv[1],String(process.pid));setTimeout(()=>{},20000)", file] });
+while (!existsSync(file) || !readFileSync(file, "utf8")) await new Promise((r) => setTimeout(r, 20));
+console.log(readFileSync(file, "utf8"));
+controller.abort();
+process.exit(0);
+`], { encoding: "utf8", timeout: 9000 });
+  expect(parent.status, parent.stderr).toBe(0);
+  const pid = parent.stdout.trim();
+  expect(pid).toMatch(/^\d+$/);
+  try {
+    // Sem processo ou zumbi: em contêineres, o PID 1 pode não recolhê-lo.
+    await vi.waitFor(() => expect(spawnSync("ps", ["-o", "stat=", "-p", pid], { encoding: "utf8" }).stdout.trim()).toMatch(/^(?:Z.*)?$/));
+  } finally {
+    try { process.kill(-Number(pid), "SIGKILL"); } catch { /* já encerrado */ }
+  }
 });
 
 it("respects case on Linux, merges Windows aliases and excludes injection variables", () => {

@@ -272,6 +272,31 @@ command = ["node", "-e", "require('fs').writeFileSync('novo.txt', 'x')"]
   expect(await files()).toContain("novo.txt");
 }, 60_000);
 
+describe.skipIf(process.platform === "win32")("scripts que ignoram SIGTERM", () => {
+  // Zumbi conta como encerrado: em contêineres, o PID 1 pode não recolhê-lo.
+  const alive = async (pid: number) => {
+    const stat = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim();
+    return stat !== "" && !stat.startsWith("Z");
+  };
+
+  it("não sobrevivem ao sinal recebido depois que a TUI fecha", async () => {
+    await slowWorkflow("process.on('SIGTERM', () => {}); require('fs').writeFileSync('pid.txt', String(process.pid)); setTimeout(() => {}, 25000)");
+    const { child, out, closed, file, see } = start(withTerminal(["run", "teste", "-w", "lento", "--allow-all", "-y", "--cwd", project]));
+    await file("pid.txt");
+    const pid = Number(await vi.waitFor(async () => {
+      const text = await readFile(path.join(project, "pid.txt"), "utf8");
+      expect(text).not.toBe("");
+      return text;
+    }));
+    onTestFinished(() => { try { process.kill(-pid, "SIGKILL"); } catch { /* já encerrado */ } });
+    child.stdin.write("\x03");
+    await see("\x1b[?1049l");
+    child.kill("SIGTERM");
+    expect(await closed, out.stderr).toBe(143);
+    await vi.waitFor(async () => expect(await alive(pid)).toBe(false));
+  }, 30_000);
+});
+
 describe("saída fechada pelo leitor", () => {
   it.each([["stdout", false], ["stdout e stderr", true]] as const)(
     "interrompe a execução headless sem perder a sessão quando %s fecha", async (_name, closeStderr) => {

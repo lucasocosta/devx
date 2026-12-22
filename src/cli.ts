@@ -594,6 +594,12 @@ function watchInterruptions() {
   };
 }
 
+/** Fechada a TUI, scripts e sessões ainda encerram. Um novo sinal sai na hora, pelos tratadores de "exit". */
+function exitOnNextSignal() {
+  process.on("SIGINT", () => process.exit(130));
+  process.on("SIGTERM", () => process.exit(143));
+}
+
 /** `onInterrupt` recebe o Ctrl+C digitado em um pedido, quando o terminal não gera SIGINT. */
 export function createApprovalPrompt(onInterrupt?: () => void) {
   let rl: ReturnType<typeof createInterface> | undefined;
@@ -1944,7 +1950,10 @@ export async function runCli(argv: string[]): Promise<number> {
         return { defaultModel: config.default_model, defaultReasoningEffort: config.default_reasoning_effort };
       },
       interactiveLoop: true,
-    }).finally(() => stopRuntime(runtime));
+    }).finally(() => {
+      exitOnNextSignal();
+      return stopRuntime(runtime);
+    });
     return state && state.status !== "completed" ? 1 : 0;
   }
 
@@ -2148,7 +2157,7 @@ export async function runCli(argv: string[]): Promise<number> {
     },
     runtimeName: harness.runtime.name,
     sandboxKind: harness.sandbox.kind,
-  });
+  }).finally(exitOnNextSignal);
 
   return state?.status === "completed" ? 0 : 1;
 }
