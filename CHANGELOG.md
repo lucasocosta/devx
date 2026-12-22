@@ -15,7 +15,7 @@ As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang
 
 - `devx history migrate [cassette.json...] [--dry-run] [--json]` converte sessões ou cassettes. O `devx doctor` informa conversões pendentes.
 - `devx worktree apply <runId> --include-nested` aplica como comuns os arquivos de repositórios Git criados dentro da worktree e guarda cada `.git` fora do projeto.
-- `secret_env`, em `[permissions]`, declara variáveis cujo valor é sempre tratado como segredo. Versões até a 1.2.0 recusam uma configuração com esta chave.
+- `secret_env`, em `[permissions]`, declara variáveis cujo valor é sempre tratado como segredo. Versões até a 1.2.1 recusam uma configuração com esta chave.
 
 ### Mudanças de comportamento
 
@@ -95,20 +95,25 @@ As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang
 - Acentos decompostos e tabulações não deslocam mais as bordas da TUI.
 - Arquivos temporários de gravações interrompidas do histórico são removidos na próxima gravação.
 
-#### Login MCP (v1.2.0)
+#### Login MCP
 
 - A credencial obtida no login fica oculta em pedidos de permissão, eventos, sessões e cassettes, também nas etapas seguintes.
 - Cancelar funciona mesmo quando o cofre de credenciais do sistema não responde, e a sessão é salva.
 - Uma mensagem em digitação na TUI não abre o navegador. Pedidos de login entram na mesma fila dos demais.
 - Esc mostra a execução como abortada, em vez de deixar a TUI em "EXECUTANDO". Ctrl+C encerra a TUI.
 - Um novo login depois de perder a renovação funciona também em servidores que exigem o endereço de retorno exato.
-- Execuções simultâneas renovam a mesma credencial uma de cada vez, sem invalidar uma à outra. Um cancelamento durante a renovação espera até 2 segundos para gravá-la.
-- Um cofre ou D-Bus que não responde não bloqueia mais o devx: o acesso roda em um processo auxiliar, com limite de tempo.
+- Execuções simultâneas renovam a mesma credencial uma de cada vez, sem invalidar uma à outra. Um cancelamento durante a renovação espera até 2 segundos para gravá-la, mesmo que o Ctrl+C chegue quando a gravação começa.
+- Um cofre ou D-Bus que não responde não bloqueia mais o devx: o acesso roda em um processo auxiliar, com limite de tempo. No Windows, isso inclui as credenciais divididas em várias entradas.
 - Outros pedidos aparecem e podem ser respondidos enquanto a TUI espera o navegador.
 
 ### Dependências
 
 - `vitest` 5 elimina os avisos do `npm audit` em dependências de desenvolvimento.
+
+## [1.2.1] - 2026-12-22
+
+- No Windows, o devx divide credenciais OAuth grandes entre entradas do cofre do sistema. Credenciais salvas pela v1.2.0 continuam legíveis.
+- O login MCP agora informa quando o servidor aceitou a autenticação, mas a gravação da credencial falhou.
 
 ## [1.2.0] - 2026-12-22
 

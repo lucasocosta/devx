@@ -155,7 +155,7 @@ export async function authorize(id: string, url: URL, options: Options = {}): Pr
   };
   const save = async (value: Grant) => {
     await interruptible(commit.signal, store.setPassword(JSON.stringify(value), commit.signal)).catch(() => {
-      throw vaultError();
+      throw new LoginError("O MCP aceitou o login, mas o devx não conseguiu salvar a credencial no cofre do sistema.");
     });
   };
   let grant: Grant = {};
@@ -186,7 +186,7 @@ export async function authorize(id: string, url: URL, options: Options = {}): Pr
         return response;
       },
     });
-    const client = new Client({ name: "devx", version: "1.2.0" });
+    const client = new Client({ name: "devx", version: "1.2.1" });
     try {
       await client.connect(transport, { signal, timeout: 15000 });
       return undefined;
@@ -214,7 +214,7 @@ export async function authorize(id: string, url: URL, options: Options = {}): Pr
   });
   /**
    * Renova sem abrir o navegador nem registrar cliente. Um token de renovação rotativo vale uma única vez:
-   * outro processo pode tê-lo usado antes da trava ou, sem trava, como a v1.2.0, durante a renovação.
+   * outro processo pode tê-lo usado antes da trava ou, sem trava, como até a v1.2.1, durante a renovação.
    * Retorna `undefined` se for preciso um novo login.
    */
   async function renew(params: Parameters<typeof import("@modelcontextprotocol/sdk/client/auth.js").auth>[1]) {

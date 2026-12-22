@@ -1,18 +1,21 @@
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
+import { windowsMcpStore } from "./windows-mcp-store.js";
 /** Inclui o tempo para a pessoa desbloquear o cofre. */
 const VAULT_TIMEOUT_MS = 60_000;
 /** Um cofre que já esgotou o tempo não atrasa de novo cada etapa da mesma execução. */
 const MUTE_VAULT_TIMEOUT_MS = 5_000;
 const WORKER = `
 const { parentPort, workerData } = require("node:worker_threads");
-try {
-  const { Entry } = require(workerData.library);
-  const entry = new Entry(workerData.service, workerData.account);
-  parentPort.postMessage({ value: entry[workerData.method](...workerData.args) });
-} catch {
-  parentPort.postMessage({ failed: true });
-}`;
+parentPort.on("message", ({ id, account, method, args }) => {
+  try {
+    const { Entry } = require(workerData.library);
+    const entry = new Entry(workerData.service, account);
+    parentPort.postMessage({ id, value: entry[method](...args) });
+  } catch {
+    parentPort.postMessage({ id, failed: true });
+  }
+});`;
 /**
  * A biblioteca do cofre bloqueia a thread que a chama e, presa, impede até o encerramento normal do
  * processo. Por isso ela roda em uma thread do processo auxiliar, que se mata se o devx sumir. Só o devx
@@ -24,23 +27,29 @@ process.on("SIGINT", () => {});
 process.on("disconnect", () => process.kill(process.pid, "SIGKILL"));
 process.once("message", (workerData) => {
   const worker = new Worker(${JSON.stringify(WORKER)}, { eval: true, workerData });
-  worker.once("message", (reply) => process.send(reply));
-  worker.once("error", () => process.send({ failed: true }));
+  worker.on("message", (reply) => process.send(reply));
+  worker.once("error", () => process.kill(process.pid, "SIGKILL"));
+  process.on("message", (request) => worker.postMessage(request));
 });`;
+class VaultRefusal extends Error {
+}
 let mute = false;
-/** O segredo só passa pelo canal IPC: nunca por argumentos, ambiente ou arquivo. */
-function call(service, account, method, args, signal, options) {
+/**
+ * Executa a operação com um só processo auxiliar, mesmo que ela use várias entradas do cofre.
+ * O segredo só passa pelo canal IPC: nunca por argumentos, ambiente ou arquivo.
+ */
+function withHelper(service, signal, options, operation) {
     return new Promise((resolve, reject) => {
         signal?.throwIfAborted();
         const library = options.library ?? createRequire(import.meta.url).resolve("@napi-rs/keyring");
-        const child = spawn(process.execPath, ["--input-type=commonjs", "-e", HELPER], {
-            stdio: ["ignore", "ignore", "ignore", "ipc"],
-            env: { ...process.env, NODE_OPTIONS: "" },
-            windowsHide: true,
-            // Fora do grupo do terminal: um Ctrl+C antes de o auxiliar tratar o sinal interromperia uma gravação.
-            detached: process.platform !== "win32",
-        });
-        const settle = (finish) => {
+        const pending = new Map();
+        let ended;
+        let requests = 0;
+        let child;
+        const settle = (reason, finish) => {
+            if (ended)
+                return;
+            ended = { reason };
             clearTimeout(timer);
             signal?.removeEventListener("abort", abort);
             child.kill("SIGKILL");
@@ -48,35 +57,82 @@ function call(service, account, method, args, signal, options) {
                 child.disconnect();
             child.unref();
             finish();
+            for (const { reject: refuse } of pending.values())
+                refuse(reason);
         };
-        const fail = (reason) => settle(() => reject(reason));
+        const fail = (reason) => settle(reason, () => reject(reason));
         const abort = () => fail(signal.reason);
         const timer = setTimeout(() => {
             mute = true;
             fail(new Error("O cofre não respondeu a tempo."));
         }, options.timeoutMs ?? (mute ? MUTE_VAULT_TIMEOUT_MS : VAULT_TIMEOUT_MS));
         signal?.addEventListener("abort", abort, { once: true });
-        child.on("error", fail);
-        child.once("exit", () => fail(new Error("O acesso ao cofre foi interrompido.")));
-        child.once("message", (reply) => {
-            mute = false;
-            if (reply.failed)
-                fail(new Error("O cofre recusou a operação."));
-            else
-                settle(() => resolve(reply.value));
-        });
-        child.send({ library, service, account, method, args }, (error) => { if (error)
-            fail(error); });
+        // Uma falha de envio significa que o auxiliar morreu, e "exit" diz como.
+        const send = (message) => child.send(message, () => { });
+        const launch = () => {
+            child = spawn(process.execPath, ["--input-type=commonjs", "-e", HELPER], {
+                stdio: ["ignore", "ignore", "ignore", "ipc"],
+                env: { ...process.env, NODE_OPTIONS: "" },
+                windowsHide: true,
+                // Fora do grupo do terminal: um Ctrl+C antes de o auxiliar tratar o sinal interromperia uma gravação.
+                detached: process.platform !== "win32",
+            });
+            child.on("error", fail);
+            child.once("exit", (_code, killedBy) => {
+                // O auxiliar ignora SIGINT desde que começa: morrer por ele é ter nascido durante um Ctrl+C, sem executar nada.
+                if (killedBy === "SIGINT" && !ended)
+                    launch();
+                else
+                    fail(new Error("O acesso ao cofre foi interrompido."));
+            });
+            child.on("message", ({ id, value, failed }) => {
+                mute = false;
+                const request = pending.get(id);
+                pending.delete(id);
+                if (failed)
+                    request?.reject(new VaultRefusal("O cofre recusou a operação."));
+                else
+                    request?.resolve(value);
+            });
+            send({ library, service });
+            for (const { request } of pending.values())
+                send(request);
+        };
+        launch();
+        const entry = (account) => {
+            const call = (method, ...args) => new Promise((done, refuse) => {
+                if (ended)
+                    return refuse(ended.reason);
+                const request = { id: requests++, account, method, args };
+                pending.set(request.id, { request, resolve: done, reject: refuse });
+                send(request);
+            });
+            return {
+                getPassword: () => call("getPassword"),
+                setPassword: (value) => call("setPassword", value),
+                deleteCredential: () => call("deleteCredential"),
+            };
+        };
+        operation(entry).then((value) => settle(undefined, () => resolve(value)), fail);
     });
 }
-/** Mesmos serviço, conta e biblioteca da v1.2.0. O binário também é o mesmo, do que depende o acesso no macOS. */
+/**
+ * Mesmos serviço, contas, biblioteca e divisão das versões 1.2.0 e 1.2.1. O binário também é o mesmo, do que
+ * depende o acesso no macOS.
+ */
 export function openVault(service, account, options = {}) {
+    const split = (options.platform ?? process.platform) === "win32";
+    const run = (signal, operation) => withHelper(service, signal, options, (entry) => operation(split ? windowsMcpStore((suffix) => entry(account + suffix)) : entry(account)));
     return {
-        getPassword: (signal) => call(service, account, "getPassword", [], signal, options),
-        setPassword: async (value, signal) => {
-            await call(service, account, "setPassword", [value], signal, options);
-        },
-        deleteCredential: (signal) => call(service, account, "deleteCredential", [], signal, options),
+        getPassword: (signal) => run(signal, (store) => store.getPassword().catch((error) => {
+            // Outro processo pode ter trocado a credencial entre a leitura do índice e a das partes.
+            // Uma recusa é erro: repeti-la poderia fazer o cofre indisponível parecer vazio.
+            if (!split || error instanceof VaultRefusal)
+                throw error;
+            return store.getPassword();
+        })),
+        setPassword: (value, signal) => run(signal, (store) => store.setPassword(value)),
+        deleteCredential: (signal) => run(signal, (store) => store.deleteCredential()),
     };
 }
 //# sourceMappingURL=vault.js.map

@@ -1,6 +1,6 @@
 # Migração para JSON Lines e auditoria da v1.1.0
 
-Relatório de dezembro de 2026. A base de comparação é o commit `2a0601f` (v1.1.0). A v1.2.0, publicada durante o trabalho, já está incorporada. Os números vêm de Linux com Node.js 22.24.0.
+Relatório de dezembro de 2026. A base de comparação é o commit `2a0601f` (v1.1.0). A v1.2.0 e a v1.2.1, publicadas durante o trabalho, já estão incorporadas. Os números vêm de Linux com Node.js 22.24.0.
 
 ## Resultado
 
@@ -204,7 +204,7 @@ Os limites da primeira versão deste relatório e os quatro defeitos do login MC
 **Travas**
 
 - **Suspensão longa entre contêineres.** Um dono suspenso por mais de 60 s confere a trava antes de cada gravação e para se a perdeu. Resta a janela entre essa consulta e uma remoção, um comando do Git ou a troca de pasta da worktree. O agente também continua editando a worktree depois da perda.
-- **Versões até a 1.2.0 usadas ao mesmo tempo.** Elas não conhecem a fila da trava nem a trava da credencial MCP. A v1.1.0 pode esgotar os 5 s de espera enquanto a versão nova converte um histórico grande, como já ocorria.
+- **Versões até a 1.2.1 usadas ao mesmo tempo.** Elas não conhecem a fila da trava nem a trava da credencial MCP. A v1.1.0 pode esgotar os 5 s de espera enquanto a versão nova converte um histórico grande, como já ocorria.
 
 **Segredos e permissões**
 
@@ -216,6 +216,7 @@ Os limites da primeira versão deste relatório e os quatro defeitos do login MC
 
 - Se o processo for morto entre a resposta do servidor e a gravação no cofre, ou se um cancelamento passar de 2 s nesse ponto, a credencial renovada se perde e é preciso novo login.
 - Cada novo login pelo navegador registra outro cliente no servidor de autorização. O devx não apaga os anteriores.
+- No Windows, se o processo for morto enquanto grava uma credencial dividida, a anterior continua válida, mas partes sem uso podem ficar no Gerenciador de Credenciais. `devx mcp logout` não as remove.
 - Com o cofre sem resposta e sem cancelamento, a primeira consulta espera até 60 s, tempo reservado para desbloqueá-lo.
 
 **Worktree e retomada**

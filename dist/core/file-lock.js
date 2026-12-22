@@ -8,7 +8,7 @@ const LOCK_WAIT_MS = 5_000;
 const LOCK_STALE_MS = 60_000;
 /** O dono renova a data da trava: quem não pode consultar o PID dele só a descarta sem renovação. */
 const LOCK_RENEW_MS = 15_000;
-/** O primeiro da fila consulta a trava sem folga: versões até a 1.2.0 não conhecem a fila e a retomam em seguida. */
+/** O primeiro da fila consulta a trava sem folga: versões até a 1.2.1 não conhecem a fila e a retomam em seguida. */
 const FIRST_POLL_MS = 2;
 /** Quem está mais atrás consulta menos: com muitos processos, só as consultas já ocupariam a máquina. */
 const QUEUE_POLL_MS = 5;

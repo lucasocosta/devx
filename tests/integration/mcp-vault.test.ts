@@ -43,6 +43,69 @@ it("o segredo não passa por argumentos nem pelo ambiente do processo auxiliar",
   await expect(vault.deleteCredential()).rejects.toThrow("recusou");
 });
 
+/** Cofre com o limite por entrada do Windows. Registra o processo auxiliar de cada acesso. */
+const limited = `
+  const data = () => JSON.parse(fs.existsSync(root + "/dados") ? fs.readFileSync(root + "/dados", "utf8") : "{}");
+  const save = (value) => fs.writeFileSync(root + "/dados", JSON.stringify(value));
+  exports.Entry = class {
+    constructor(service, account) { this.account = account; fs.appendFileSync(root + "/pids", process.pid + "\\n"); }
+    getPassword() {
+      // Recusa só a primeira consulta, como a biblioteca real sem um cofre acessível.
+      if (fs.existsSync(root + "/bloqueado")) { fs.rmSync(root + "/bloqueado"); throw new Error("bloqueado"); }
+      const all = data();
+      if (this.account.endsWith(".1") && fs.existsSync(root + "/troca")) {
+        // Outro processo publica a credencial nova e apaga as partes da anterior.
+        fs.rmSync(root + "/troca"); save({ conta: "nova" }); return null;
+      }
+      return all[this.account] ?? null;
+    }
+    setPassword(value) {
+      if (value.length > 1280) throw new Error("limite");
+      if (this.account.endsWith(".2") && fs.existsSync(root + "/cheio")) throw new Error("cheio");
+      save({ ...data(), [this.account]: value });
+    }
+    deleteCredential() {
+      const all = data(); const found = this.account in all; delete all[this.account]; save(all); return found;
+    }
+  };`;
+
+it("no Windows, divide credenciais grandes com um só processo auxiliar por operação", async () => {
+  const { root, file } = await library(limited);
+  const vault = openVault("servico", "conta", { library: file, platform: "win32" });
+  const stored = async () => JSON.parse(await readFile(path.join(root, "dados"), "utf8")) as Record<string, string>;
+  const helpers = async () => {
+    const pids = (await readFile(path.join(root, "pids"), "utf8")).trim().split("\n");
+    await rm(path.join(root, "pids"));
+    return new Set(pids).size;
+  };
+
+  await writeFile(path.join(root, "dados"), JSON.stringify({ conta: "gravada pela v1.2.0" }));
+  expect(await vault.getPassword()).toBe("gravada pela v1.2.0");
+  const grant = JSON.stringify({ access_token: "🔐ç".repeat(1_500) });
+  await helpers();
+  await vault.setPassword(grant);
+  expect(await helpers()).toBe(1);
+  expect(Object.keys(await stored()).length).toBeGreaterThan(5);
+  expect(await vault.getPassword()).toBe(grant);
+  expect(await helpers()).toBe(1);
+
+  // Uma gravação recusada no meio preserva a credencial anterior e não deixa partes.
+  const before = await stored();
+  await writeFile(path.join(root, "cheio"), "");
+  await expect(vault.setPassword("y".repeat(9_000))).rejects.toThrow("recusou");
+  expect(await stored()).toEqual(before);
+  await rm(path.join(root, "cheio"));
+
+  await writeFile(path.join(root, "troca"), "");
+  expect(await vault.getPassword()).toBe("nova");
+  await vault.setPassword(grant);
+  expect(await vault.deleteCredential()).toBe(true);
+  expect(await stored()).toEqual({});
+  await writeFile(path.join(root, "bloqueado"), "");
+  await expect(vault.getPassword()).rejects.toThrow("recusou");
+  await expect(openVault("servico", "conta", { library: file, platform: "linux" }).setPassword(grant)).rejects.toThrow("recusou");
+});
+
 it("um cofre que bloqueia a própria thread não trava o devx, respeita o limite e o cancelamento", async () => {
   const { root, file } = await library(`
     exports.Entry = class {
@@ -99,6 +162,28 @@ it.runIf(process.platform === "linux")("um Ctrl+C encerra o devx com o D-Bus mud
   const [code] = await once(child, "exit", { signal: AbortSignal.timeout(4_000) });
   expect(output).toContain("Login MCP cancelado.");
   expect(code).toBe(1);
+}, 20_000);
+
+it.runIf(process.platform !== "win32")("um Ctrl+C no instante em que o processo auxiliar nasce não perde a gravação", async () => {
+  const { root, file } = await library(`
+    exports.Entry = class { setPassword(value) { fs.appendFileSync(root + "/gravado", value); } };`);
+  const module = new URL("../../src/runtime/vault.ts", import.meta.url).href;
+  // Mata o primeiro auxiliar antes de ele executar qualquer coisa, como o sinal pendente no nascimento.
+  const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    import cp from "node:child_process";
+    import { syncBuiltinESMExports } from "node:module";
+    const { spawn } = cp;
+    let births = 0;
+    cp.spawn = (...args) => { const helper = spawn(...args); if (births++ === 0) helper.kill("SIGINT"); return helper; };
+    syncBuiltinESMExports();
+    const { openVault } = await import(${JSON.stringify(module)});
+    await openVault("servico", "conta", { library: ${JSON.stringify(file)} }).setPassword("novo")
+      .then(() => console.log("gravou", births), (error) => console.log(error.message));
+  `], { stdio: ["ignore", "pipe", "ignore"] });
+  onTestFinished(() => { child.kill("SIGKILL"); });
+  const [result] = await once(child.stdout, "data", { signal: AbortSignal.timeout(10_000) });
+  expect(String(result).trim()).toBe("gravou 2");
+  expect(await readFile(path.join(root, "gravado"), "utf8")).toBe("novo");
 }, 20_000);
 
 it.runIf(process.platform !== "win32")("Ctrl+C do terminal não interrompe uma gravação que o devx decidiu concluir", async () => {
