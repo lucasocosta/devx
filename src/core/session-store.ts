@@ -9,7 +9,7 @@ import { z } from "zod";
 import { readArtifactFileIfExists } from "./artifacts.js";
 import { decodeJsonl, encodeJsonl, sameJsonDocument, type JsonlLayout } from "./jsonl.js";
 import { normalizeContextPath } from "./workspace-text.js";
-import { withFileLock } from "./file-lock.js";
+import { assertLockHeld, LockLostError, withFileLock } from "./file-lock.js";
 import { decisionLabels, optionalDecisionLabels, statusLabels } from "./labels.js";
 import {
   createExistingWorktreeContext,
@@ -1906,6 +1906,7 @@ export class SessionStore {
   readonly sessionsDir: string;
   readonly homeDir?: string;
   private readonly indexPath: string;
+  private readonly lockPath: string;
   private writeQueue: Promise<unknown> = Promise.resolve();
 
   constructor(options: SessionStoreOptions = {}) {
@@ -1914,11 +1915,12 @@ export class SessionStore {
       options.sessionsDir ?? resolveSessionsDir(options.homeDir),
     );
     this.indexPath = path.join(this.sessionsDir, "index.jsonl");
+    this.lockPath = path.join(this.sessionsDir, ".sessions.lock");
   }
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
     const next = this.writeQueue.catch(() => {}).then(() =>
-      withFileLock(path.join(this.sessionsDir, ".sessions.lock"), "histórico", fn),
+      withFileLock(this.lockPath, "histórico", fn),
     );
     this.writeQueue = next.catch(() => {});
     return next;
@@ -1934,10 +1936,17 @@ export class SessionStore {
     const tmpPath = `${targetPath}.${randomUUID()}.tmp`;
     try {
       await writeFile(tmpPath, content, { flag: "wx", mode: 0o600, flush });
+      // Quem assume a trava apaga os temporários antes de ler: se ela se perder depois desta consulta, a renomeação falha.
+      await assertLockHeld(this.lockPath);
       await rename(tmpPath, targetPath);
     } finally {
       await rm(tmpPath, { force: true }).catch(() => {});
     }
+  }
+
+  private async removeProtected(file: string): Promise<void> {
+    await assertLockHeld(this.lockPath);
+    await rm(file, { force: true });
   }
 
   private async writeIndex({ sessions, unreadable }: SessionIndex): Promise<void> {
@@ -1945,8 +1954,8 @@ export class SessionStore {
       { version: SESSION_RECORD_VERSION, sessions, ...(unreadable.length ? { unreadable } : {}) },
       { sessions: { "*": SUMMARY_STRUCTURE }, unreadable: { "*": { runId: true } } });
     await this.atomicWrite(this.indexPath, encodeJsonl(index, INDEX_JSONL));
-    await rm(path.join(this.sessionsDir, ".index-dirty"), { force: true });
-    await rm(path.join(this.sessionsDir, "index.json"), { force: true });
+    await this.removeProtected(path.join(this.sessionsDir, ".index-dirty"));
+    await this.removeProtected(path.join(this.sessionsDir, "index.json"));
   }
 
   private async readHistoryFile(file: string): Promise<string> {
@@ -2071,7 +2080,10 @@ export class SessionStore {
     if (!(await this.sessionIdsOnDisk()).legacy.length) return { dryRun: false, migrated: [], failed: [] };
     const migrated: string[] = [];
     while (true) {
-      const batch = await this.enqueue(() => this.migrateLegacyUnsafe());
+      const batch = await this.enqueue(async () => {
+        await this.removeTemporaryFilesUnsafe();
+        return this.migrateLegacyUnsafe();
+      });
       migrated.push(...batch.migrated);
       if (batch.migrated.length < MIGRATION_BATCH) {
         await this.enqueue(async () => this.writeIndex(await this.readIndexUnsafe()));
@@ -2100,10 +2112,11 @@ export class SessionStore {
           if (!sameJsonDocument(written, source.record)) {
             throw new Error("A cópia gravada diverge do original.");
           }
-          await rm(legacyFile);
+          await this.removeProtected(legacyFile);
         }
         report.migrated.push(id);
       } catch (error) {
+        if (error instanceof LockLostError) throw error;
         // SyntaxError inclui um trecho do arquivo, que pode ser sensível.
         const reason = error instanceof SyntaxError ? "JSON inválido." : error instanceof Error ? error.message : String(error);
         report.failed.push({ file: path.basename(legacyFile), reason });
@@ -2117,8 +2130,8 @@ export class SessionStore {
   }
 
   private async removeSessionFiles(runId: string): Promise<void> {
-    await rm(this.sessionFilePath(runId, "json"), { force: true });
-    await rm(this.sessionFilePath(runId), { force: true });
+    await this.removeProtected(this.sessionFilePath(runId, "json"));
+    await this.removeProtected(this.sessionFilePath(runId));
   }
 
   /** Read-only preflight. Unlike list(), never silently repair a damaged index. */
@@ -2149,6 +2162,7 @@ export class SessionStore {
   private async removeTemporaryFilesUnsafe(): Promise<void> {
     for (const entry of await readdir(this.sessionsDir, { withFileTypes: true })) {
       if (!entry.isFile() || !TEMPORARY_FILE.test(entry.name)) continue;
+      await assertLockHeld(this.lockPath);
       await rm(path.join(this.sessionsDir, entry.name), { force: true }).catch(() => {});
     }
   }
@@ -2206,7 +2220,7 @@ export class SessionStore {
         await this.atomicWrite(path.join(this.sessionsDir, ".index-dirty"), record.runId);
       }
       await this.atomicWrite(this.sessionFilePath(record.runId), encodeJsonl(record, SESSION_JSONL));
-      await rm(this.sessionFilePath(record.runId, "json"), { force: true });
+      await this.removeProtected(this.sessionFilePath(record.runId, "json"));
       const filtered = sessions.filter((item) => item.runId !== summary.runId);
       filtered.unshift(summary);
       filtered.sort((a, b) => parseTimestampMs(b.startedAt) - parseTimestampMs(a.startedAt));

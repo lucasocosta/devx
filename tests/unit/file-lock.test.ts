@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { withFileLock } from "../../src/core/file-lock.js";
+import { assertLockHeld, LockLostError, withFileLock } from "../../src/core/file-lock.js";
 
 // Executa uma ação de outro processo no instante em que a trava seria removida.
 const race = vi.hoisted((): { guard?: () => Promise<void>; opened: string[] } => ({ opened: [] }));
@@ -201,7 +201,7 @@ it("dois processos nunca têm a trava ao mesmo tempo, mesmo quando os donos morr
   await writeFile(lock, dead());
   // Cada processo soma ao contador sem atomicidade e morre com a trava na última rodada.
   const script = `
-    import { withFileLock } from ${JSON.stringify(LOCK_MODULE)};
+    import { assertLockHeld, LockLostError, withFileLock } from ${JSON.stringify(LOCK_MODULE)};
     import { readFile, rm, writeFile } from "node:fs/promises";
     const [lock, inside, counter] = process.argv.slice(1);
     for (let round = 1; round <= ${rounds}; round++) {
@@ -315,4 +315,50 @@ it("publica a trava já com o conteúdo, sem deixá-la vazia se o processo cair"
   race.opened = [];
   await withFileLock(lock, "teste", async () => expect(JSON.parse(await readFile(lock, "utf8")).pid).toBe(process.pid));
   expect(race.opened).not.toContain(lock);
+});
+
+describe("trava assumida por outro processo", () => {
+  const other = JSON.stringify({ pid: 1, host: "outra-maquina.invalid", token: "outro" });
+
+  it.each([["substituída", other], ["removida", undefined]])("o dono anterior percebe a trava %s", async (_, content) => {
+    await withFileLock(lock, "teste", async () => {
+      await assertLockHeld();
+      await rm(lock);
+      if (content) await writeFile(lock, content);
+      await expect(assertLockHeld()).rejects.toThrow(LockLostError);
+      await expect(assertLockHeld(lock)).rejects.toThrow("Outro processo assumiu a trava de teste");
+      await assertLockHeld(`${lock}-outra`);
+    });
+    expect(await readdir(dir)).toEqual(content ? [".lock"] : []);
+  });
+
+  it("confere também as travas externas, mas não as já devolvidas", async () => {
+    const inner = path.join(dir, ".interna");
+    let late!: () => Promise<void>;
+    await withFileLock(lock, "externa", async () => {
+      await withFileLock(inner, "interna", async () => {
+        late = async () => { await pauseTick(); await assertLockHeld(); };
+        await rm(lock);
+        await assertLockHeld(inner);
+        await expect(assertLockHeld()).rejects.toThrow("externa");
+      });
+    });
+    await late();
+  });
+  const pauseTick = () => new Promise((done) => setImmediate(done));
+
+  it("não renova a trava do novo dono", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      await withFileLock(lock, "teste", async () => {
+        await writeFile(lock, other);
+        await utimes(lock, 1, 1);
+        vi.advanceTimersByTime(15_000);
+        await new Promise((done) => setTimeout(done, 50));
+        expect((await lstat(lock)).mtimeMs).toBe(1_000);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

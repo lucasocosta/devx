@@ -15,7 +15,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import { isLiveProcess, withFileLock } from "./file-lock.js";
+import { assertLockHeld, isLiveProcess, withFileLock } from "./file-lock.js";
 import {
   WorkflowDefinitionSchema,
   WorkflowIdSchema,
@@ -908,7 +908,16 @@ export class WorkflowStore {
   }
 
   private async withStoreLock<T>(operation: () => Promise<T>): Promise<T> {
-    return withFileLock(this.lockMutexPath, "workflow", operation);
+    return withFileLock(this.lockMutexPath, "workflow", async () => {
+      // Um dono anterior suspenso não pode mais publicar o que já tinha escrito.
+      const prefix = `${path.basename(this.lockFilePath)}.`;
+      for (const name of await readdir(path.dirname(this.lockFilePath)).catch(() => [])) {
+        if (!name.startsWith(prefix) || !/^[0-9a-f-]{36}\.tmp$/.test(name.slice(prefix.length))) continue;
+        await assertLockHeld();
+        await rm(path.join(path.dirname(this.lockFilePath), name), { force: true }).catch(() => {});
+      }
+      return operation();
+    });
   }
 
   private async writeLockAtomically(lock: WorkflowsLockFile): Promise<void> {
@@ -918,6 +927,7 @@ export class WorkflowStore {
     const tmp = `${this.lockFilePath}.${randomUUID()}.tmp`;
     try {
       await writeFile(tmp, content, { flag: "wx", mode: 0o600, flush: true });
+      await assertLockHeld();
       await rename(tmp, this.lockFilePath);
     } finally {
       await rm(tmp, { force: true }).catch(() => {});
@@ -948,6 +958,7 @@ export class WorkflowStore {
       throw new Error(`Colisão de digest detectada no store para "${snapshot.storeDirName}".`);
     }
 
+    await assertLockHeld();
     await rename(snapshot.stagingDir, finalPath);
     publishedDirs.push(finalPath);
     return finalPath;
@@ -1195,6 +1206,13 @@ export class WorkflowStore {
         names.add(node.store_dir);
       }
       await writeFile(reader, JSON.stringify([...names]), { flag: "wx", mode: 0o600 });
+      try {
+        // Quem assumiu a trava antes deste registro pode ter removido o grafo.
+        await assertLockHeld();
+      } catch (err) {
+        await rm(reader, { force: true });
+        throw err;
+      }
       return names;
     });
     return async () => {
@@ -1222,6 +1240,7 @@ export class WorkflowStore {
         const name = entry.name;
         // Esta operação já publicou as próprias cópias, e só quem tem a trava cria outras: esta foi interrompida.
         if (entry.isDirectory() && /^\.tmp-[A-Za-z0-9]{6}$/.test(name)) {
+          await assertLockHeld();
           await rm(path.join(this.storeDir, name), { recursive: true, force: true }).catch(() => {});
           continue;
         }
@@ -1262,6 +1281,7 @@ export class WorkflowStore {
         await this.checkStoreDirectory();
         const st = await lstat(fullPath);
         if (!st.isDirectory()) continue;
+        await assertLockHeld();
         await rm(fullPath, { recursive: true, force: true });
         removed.push(name);
       } catch {

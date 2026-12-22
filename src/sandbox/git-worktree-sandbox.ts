@@ -1,4 +1,4 @@
-import { withFileLock } from "../core/file-lock.js";
+import { assertLockHeld, LockLostError, withFileLock } from "../core/file-lock.js";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink } from "node:fs/promises";
@@ -977,6 +977,7 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     const deletions = files.reduce((acc, f) => acc + f.deletions, 0);
 
     const commitMsg = checkpointMessage(meta);
+    await assertLockHeld();
     await runGit(
       [
         "-c",
@@ -1097,10 +1098,13 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     for (let i = 0; i + 1 < staged.length; i += 2) {
       if (staged[i]!.split(" ")[1] === GITLINK && !gitlinks.has(staged[i + 1]!)) created.push({ path: staged[i + 1]! });
     }
+    await assertLockHeld();
     await editGitlinks(wt, [...created, ...[...gitlinks].map(([name, oid]) => ({ path: name, oid }))]);
     // Limpe antes de restaurar .gitignore, preservando arquivos ignorados durante a etapa.
+    await assertLockHeld();
     await runGit(["clean", "-ffd", "--", "."], wt.worktreePath);
     await this.assertSafeWorktree(context);
+    await assertLockHeld();
     await runGit(["reset", "--hard", commit, "--"], wt.worktreePath);
     const checkpoint = wt.checkpoints.findLast(cp => cp.afterCommit === commit);
     // Sessões antigas não registram nestedGitDirs; nelas, preserve o .git encontrado.
@@ -1190,19 +1194,28 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     }
 
     let conflicts: string[] | undefined;
+    let lost: LockLostError | undefined;
     try {
       await protectPatchTargets(wt, async () => {
+        await assertLockHeld();
         const result = await applyPatch(wt.originalRoot, patch, false);
         if (result.code !== 0) {
           conflicts = parseApplyConflicts(result.stderr);
           throw new Error("O Git não conseguiu gravar o patch.");
         }
-        await this.removeWorktreeAndBranch(wt, { deleteBranch: true });
+        try {
+          await this.removeWorktreeAndBranch(wt, { deleteBranch: true });
+        } catch (error) {
+          // Desfazer o patch agora poderia apagar o que o novo dono da trava fez no repositório.
+          if (!(error instanceof LockLostError)) throw error;
+          lost = error;
+        }
       });
     } catch (error) {
       const detail = error instanceof Error ? sanitizeTerminalDiffText(error.message) : "erro desconhecido";
       return { applied: false, reason: `Falha ao aplicar alterações no repositório original: ${detail}`, conflicts };
     }
+    if (lost) return { applied: false, reason: `As alterações foram gravadas no repositório original, mas a worktree foi mantida: ${lost.message}` };
     wt.status = "applied";
     return { applied: true };
   }
@@ -1252,6 +1265,7 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     const parent = path.dirname(wt.worktreePath);
     await mkdir(parent, { recursive: true, mode: 0o700 });
     if (await realpath(parent) !== parent) throw new Error("Destino de worktree existente ou redirecionado.");
+    await assertLockHeld();
     await runGit(["worktree", "add", "--force", "--", wt.worktreePath, wt.branch], wt.originalRoot);
   }
 
@@ -1294,6 +1308,7 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     }
     // Tire a pasta do caminho antes de apagar: até a última etapa, uma falha devolve tudo ao lugar.
     const trash = path.join(parent, `.remover-${randomUUID().slice(0, 8)}`);
+    await assertLockHeld();
     await moveDirectory(wt.worktreePath, trash);
     try {
       const tip = options.deleteBranch ? (await runGit([gitDir, "rev-parse", "--verify", ref], parent)).stdout.trim() : undefined;

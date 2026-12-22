@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { readFileSync, readlinkSync } from "node:fs";
 import { constants, link, lstat, mkdir, open, readdir, readFile, rm, rmdir, utimes, writeFile } from "node:fs/promises";
@@ -221,6 +222,36 @@ class LockQueue {
   }
 }
 
+/** Trava em posse da operação atual. `outer` é a trava em que ela foi pedida. */
+interface Lease { lockPath: string; label: string; owner: string; released: boolean; outer?: Lease }
+const leases = new AsyncLocalStorage<Lease>();
+
+export class LockLostError extends Error {
+  constructor(label: string) {
+    super(`Outro processo assumiu a trava de ${label} enquanto este estava suspenso. ` +
+      "A gravação foi interrompida para não sobrescrever o trabalho dele. Tente novamente.");
+    this.name = "LockLostError";
+  }
+}
+
+/**
+ * Chame antes de cada renomeação ou remoção protegida: falha se outro processo assumiu a trava.
+ * Também a renova, para que só outra suspensão longa permita perdê-la entre a consulta e a gravação.
+ * Sem `lockPath`, confere todas as travas em posse da operação atual.
+ */
+export async function assertLockHeld(lockPath?: string): Promise<void> {
+  for (let lease = leases.getStore(); lease; lease = lease.outer) {
+    if (lease.released || (lockPath !== undefined && lease.lockPath !== lockPath)) continue;
+    const now = new Date();
+    await utimes(lease.lockPath, now, now).catch(() => {});
+    const current = await readFile(lease.lockPath, "utf8").catch((err) => {
+      if (errorCode(err) === "ENOENT") return undefined;
+      throw err;
+    });
+    if (current !== lease.owner) throw new LockLostError(lease.label);
+  }
+}
+
 export async function withFileLock<T>(lockPath: string, label: string, operation: () => Promise<T>): Promise<T> {
   await mkdir(path.dirname(lockPath), { recursive: true, mode: 0o700 });
   const deadline = Date.now() + LOCK_WAIT_MS;
@@ -272,15 +303,21 @@ export async function withFileLock<T>(lockPath: string, label: string, operation
     await queue.leave();
   }
 
-  const renewal = setInterval(() => {
+  let outer = leases.getStore();
+  while (outer?.released) outer = outer.outer;
+  const lease: Lease = { lockPath, label, owner, released: false, outer };
+  const renewal = setInterval(async () => {
+    // Renovar a trava de quem a assumiu impediria descartá-la se ele for encerrado.
+    if (await readFile(lockPath, "utf8").catch(() => null) !== owner) return;
     const now = new Date();
-    utimes(lockPath, now, now).catch(() => {});
+    await utimes(lockPath, now, now).catch(() => {});
   }, LOCK_RENEW_MS);
   renewal.unref();
   try {
-    return await operation();
+    return await leases.run(lease, operation);
   } finally {
     clearInterval(renewal);
+    lease.released = true;
     await release(lockPath, owner);
   }
 }
