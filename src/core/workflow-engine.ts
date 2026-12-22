@@ -35,7 +35,9 @@ import {
   aggregateForEachOutputs,
   computeForEachFingerprint,
   formatCompletedItemsSummary,
+  hashItemExports,
   parseAndOrderForEachItems,
+  persistedText,
   sha256Hex,
   type ForEachItemOutput,
 } from "./for-each.js";
@@ -2317,17 +2319,30 @@ export class WorkflowEngine {
                   return child ? signature(child, depthLeft - 1) : null;
                 }),
               ]));
+              // Na retomada, tarefa, lista e entradas podem vir do histórico, já com os segredos ocultos.
+              const rawList = artifacts[stage.for_each]!;
+              const list = persistedText(rawList);
+              let listItems = orderedItems;
+              if (list !== rawList) {
+                try {
+                  listItems = parseAndOrderForEachItems(list, { artifactKey: stage.for_each, maxItems: stage.max_items ?? 20 });
+                } catch {
+                  listItems = []; // A própria lista já entra na assinatura.
+                }
+              }
               const childWorkflowSignature = sha256Hex(JSON.stringify({
                 workflow: signature(childEntry, MAX_WORKFLOW_DEPTH - depth),
-                stage, complexity: shared.complexity, task: shared.enrichedTask,
-                list: artifacts[stage.for_each], cwd: sandboxCtx.workingDirectory,
+                stage, complexity: shared.complexity, task: persistedText(shared.enrichedTask),
+                list, cwd: sandboxCtx.workingDirectory,
               }));
               const fingerprint = computeForEachFingerprint({
                 stageId: stage.id,
                 childWorkflowId: childEntry.workflow.id,
                 childWorkflowSignature,
-                items: orderedItems,
-                parentInputs: baseChildArtifacts,
+                items: listItems,
+                parentInputs: Object.fromEntries(
+                  Object.entries(baseChildArtifacts).map(([key, content]) => [key, persistedText(content)]),
+                ),
               });
               const existingCheckpoint = shared.forEachCheckpoints.get(checkpointKey);
               const reusableCompleted =
@@ -2339,11 +2354,12 @@ export class WorkflowEngine {
                 ? stage.outputs.filter(o => o.required).map(o => o.from ?? o.key)
                 : ["__output__"];
               for (const entry of reusableCompleted) {
-                if (entry.id !== orderedItems[completedById.size]?.id ||
-                    entry.exportsHash !== sha256Hex(JSON.stringify(entry.exports)) ||
+                const item = orderedItems[completedById.size];
+                if (!item || persistedText(entry.id) !== persistedText(item.id) ||
+                    entry.exportsHash !== hashItemExports(entry.exports) ||
                     Object.values(entry.exports).some(value => !value.trim() || value.endsWith(" caracteres truncados no histórico]")) ||
                     requiredExports.some(key => !Object.hasOwn(entry.exports, key))) break;
-                completedById.set(entry.id, entry);
+                completedById.set(item.id, entry);
               }
               if (existingCheckpoint && completedById.size !== existingCheckpoint.completedItems.length) {
                 clearCheckpoint(checkpointKey);
@@ -2474,7 +2490,7 @@ export class WorkflowEngine {
                     id: item.id,
                     ...(item.title ? { title: item.title } : {}),
                     exports: itemExports,
-                    exportsHash: sha256Hex(JSON.stringify(itemExports)),
+                    exportsHash: hashItemExports(itemExports),
                     completedAt: new Date().toISOString(),
                   });
 

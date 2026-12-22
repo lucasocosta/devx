@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { redactSecrets } from "./redact.js";
 
 export interface ForEachItem {
   id: string;
@@ -20,6 +21,23 @@ const SAFE_ITEM_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
 export function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+/** Forma em que o histórico guarda o texto, estável mesmo quando a ocultação de segredos é reaplicada. */
+export function persistedText(text: string): string {
+  for (let pass = 0; pass < 10; pass++) {
+    const masked = redactSecrets(text);
+    if (masked === text) break;
+    text = masked;
+  }
+  return text;
+}
+
+/** Hash dos exports de um item na forma persistida, para conferir igual em memória e após a leitura do histórico. */
+export function hashItemExports(exports: Record<string, string>): string {
+  return sha256Hex(JSON.stringify(
+    Object.fromEntries(Object.entries(exports).map(([key, value]) => [key, persistedText(value)])),
+  ));
 }
 
 /**

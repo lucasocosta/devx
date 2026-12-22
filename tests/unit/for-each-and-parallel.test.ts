@@ -5,9 +5,12 @@ import {
   WorkflowDefinitionSchema,
   aggregateForEachOutputs,
   buildCopilotSessionOptions,
+  hashItemExports,
   parseAndOrderForEachItems,
   parseTomlString,
+  redactSecretsInPayload,
   resolveDefaultDirectories,
+  sha256Hex,
 } from "../../src/index.js";
 
 describe("P1.2: Parser estrito e ordenação topológica de for_each", () => {
@@ -52,6 +55,21 @@ describe("P1.2: Parser estrito e ordenação topológica de for_each", () => {
     ] as const) {
       expect(() => parseAndOrderForEachItems(texto, { artifactKey: "tasks", maxItems: 5 })).toThrow(erro);
     }
+  });
+
+  it("calcula o mesmo hash para os exports em memória, salvos uma vez ou salvos de novo", () => {
+    const exports = {
+      token: `use ghp_${"a1B2".repeat(8)}`,
+      url: "https://ana:senha@exemplo.dev/x",
+      vazio: "",
+    };
+    const salvo = redactSecretsInPayload(exports);
+    expect(salvo).not.toEqual(exports);
+    expect(hashItemExports(salvo)).toBe(hashItemExports(exports));
+    expect(hashItemExports(redactSecretsInPayload(salvo))).toBe(hashItemExports(exports));
+    expect(hashItemExports({ ...salvo, vazio: "x" })).not.toBe(hashItemExports(exports));
+    // Sem segredo, o valor coincide com o gravado pelas versões anteriores.
+    expect(hashItemExports({ res: "ok" })).toBe(sha256Hex(JSON.stringify({ res: "ok" })));
   });
 
   it("rejeita lista vazia, múltiplos blocos json, excesso de itens, ID inseguro/duplicado, dependência ausente e ciclo", () => {
