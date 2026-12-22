@@ -168,4 +168,45 @@ describe("TUI Worktree & Diff components (80x24)", () => {
     expect(decisions).toEqual([{ action: "keep" }]);
     unmount();
   });
+
+  it.each([80, 40])("mostra todo o motivo de não aplicar, por rolagem se preciso, em %i colunas", async (columns) => {
+    const reason = "Repositório Git aninhado na worktree: vendor/lib. O devx não aplica repositórios internos nem os remove, " +
+      "para não perder o conteúdo. Remova a pasta .git interna para incluir os arquivos ou mova o repositório para fora da worktree.";
+    const { lastFrame, stdin, stdout, unmount } = render(
+      <Box width={columns}>
+        <WorktreeFinalizePrompt
+          maxPreviewLines={5}
+          onResolve={() => {}}
+          request={{
+            runId: "r", branch: "devx/x", lastApplyError: { applied: false, reason, conflicts: ["vendor/lib"] },
+            diffSummary: { filesChanged: 1, insertions: 1, deletions: 0, statText: "a.ts | +1 -0", files: [] },
+          } as unknown as WorktreeFinalizeRequest}
+        />
+      </Box>,
+    );
+    try {
+      await vi.waitFor(() => expect(stdout.listenerCount("resize")).toBeGreaterThan(0));
+      Object.defineProperty(stdout, "columns", { value: columns, configurable: true });
+      stdout.emit("resize");
+      const height = lastFrame()!.split("\n").length;
+      const seen: string[] = [];
+      await vi.waitFor(() => {
+        const frame = lastFrame()!;
+        assertFitsWidth(frame, columns);
+        expect(frame.split("\n")).toHaveLength(height);
+        for (const line of frame.split("\n").slice(3, -5)) {
+          const text = line.replace(/^│ {0,2}|\s*│$/g, "");
+          if (text && !seen.includes(text)) seen.push(text);
+        }
+        if (!frame.includes("a.ts | +1 -0")) {
+          stdin.write("\x1b[B");
+          throw new Error("ainda há linhas abaixo");
+        }
+      }, { interval: 15 });
+      expect(seen.join("").replaceAll(" ", "")).toContain(reason.replaceAll(" ", ""));
+      expect(seen.join("")).toContain("Conflitos: vendor/lib");
+    } finally {
+      unmount();
+    }
+  });
 });

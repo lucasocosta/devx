@@ -34,13 +34,25 @@ export const WorktreeFinalizePrompt: React.FC<WorktreeFinalizePromptProps> = ({
   const width = Math.max(1, (columns || 80) - 8);
 
   const allLines = useMemo(() => {
+    const wrap = (text: string, style: { color?: string; bold?: boolean } = {}) =>
+      wrapAnsi(sanitizeTerminalDiffText(text).replaceAll("\t", "    "), width, { hard: true, trim: false })
+        .split("\n").map((line) => ({ line, ...style }));
+    // O motivo diz o que fazer: vem inteiro, no início da área rolável.
+    const error = request.lastApplyError;
+    const failure = error
+      ? [
+          ...wrap(`✗ Não foi possível aplicar: ${error.reason ?? "conflito"}`, { color: "red", bold: true }),
+          ...(error.conflicts?.length ? wrap(`Conflitos: ${error.conflicts.join(", ")}`, { color: "yellow" }) : []),
+          { line: "" },
+        ]
+      : [];
     const raw =
       request.diffSummary.statText ||
       (request.diffSummary.filesChanged === 0
         ? "Nenhuma alteração acumulada nesta worktree."
         : `${request.diffSummary.filesChanged} arquivo(s) alterado(s)`);
-    return wrapAnsi(sanitizeTerminalDiffText(raw).replaceAll("\t", "    "), width, { hard: true, trim: false }).split("\n");
-  }, [request.diffSummary, width]);
+    return [...failure, ...wrap(raw)] as Array<{ line: string; color?: string; bold?: boolean }>;
+  }, [request.diffSummary, request.lastApplyError, width]);
 
   const maxScroll = Math.max(0, allLines.length - maxPreviewLines);
   const maxScrollRef = useRef(maxScroll);
@@ -135,22 +147,9 @@ export const WorktreeFinalizePrompt: React.FC<WorktreeFinalizePromptProps> = ({
           </Box>
         </Box>
 
-        {request.lastApplyError ? (
-          <Box flexDirection="column" marginTop={1}>
-            <Text bold color="red" wrap="truncate">
-              ✗ Não foi possível aplicar: {sanitizeTerminalDiffText(request.lastApplyError.reason ?? "conflito")}
-            </Text>
-            {request.lastApplyError.conflicts?.length ? (
-              <Text color="yellow" wrap="truncate">
-                Conflitos: {sanitizeTerminalDiffText(request.lastApplyError.conflicts.join(", "))}
-              </Text>
-            ) : null}
-          </Box>
-        ) : null}
-
         <Box flexDirection="column" marginY={1}>
-          {visibleLines.map((line, idx) => (
-            <Text key={`wt-line-${clampedScroll + idx}`} wrap="truncate">
+          {visibleLines.map(({ line, ...style }, idx) => (
+            <Text key={`wt-line-${clampedScroll + idx}`} wrap="truncate" {...style}>
               {line || " "}
             </Text>
           ))}

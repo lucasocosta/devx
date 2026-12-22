@@ -2883,7 +2883,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   }
 
   if (pendingWorktreeFinalize) {
-    const wtRows = Math.max(1, (termRows || 24) - (pendingWorktreeFinalize.lastApplyError ? 13 : 10) - (draftHold ? 1 : 0));
+    const wtRows = Math.max(1, (termRows || 24) - 10 - (draftHold ? 1 : 0));
     return (
       <Box flexDirection="column" {...rootBoxProps}>
         <Box justifyContent="space-between" gap={2}>
