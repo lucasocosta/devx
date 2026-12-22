@@ -118,7 +118,7 @@ import { LocalSandbox } from "../sandbox/local-sandbox.js";
 import type { IntegrationProvider } from "../integrations/provider.js";
 import { loadDevxConfig, type ProjectContextConfig } from "./config.js";
 import { discoverProjectContext, type LoadedProjectContext } from "./project-context.js";
-import { describeReviews, normalizeWorkingDirectory, type SessionRecord, type SessionRecorder, type SessionStore } from "./session-store.js";
+import { describeReviews, normalizeWorkingDirectory, type ResumePlan, type SessionRecord, type SessionRecorder, type SessionStore } from "./session-store.js";
 
 const DEFER_VALIDATION = "Não consigo validar agora";
 const REJECT_VALIDATION = "Não, encontrei um problema";
@@ -559,6 +559,32 @@ export class WorkflowEngine {
     return undefined;
   }
 
+  /**
+   * Uma versão antiga que veio de outra retomada não dispensa a etapa que será refeita nem a aprovação dela.
+   * Só os achados de uma etapa com veredito também servem às etapas anteriores a ela.
+   */
+  private async isStaleArtifact(
+    previous: SessionRecord | undefined, workflow: WorkflowDefinition, fromStage: string | undefined, key: string,
+  ): Promise<boolean> {
+    if (!fromStage || previous?.workflowId !== workflow.id) return false;
+    const producer = await this.artifactProducer(previous, key);
+    const stageIdx = workflow.stages.findIndex(stage => stage.id === producer);
+    return stageIdx > workflow.stages.findIndex(stage => stage.id === fromStage) && !workflow.stages[stageIdx]!.on;
+  }
+
+  /** Artefatos do plano de retomada que a execução vai de fato carregar. */
+  async usableResumeArtifacts(
+    previous: SessionRecord, plan: Pick<ResumePlan, "fromStage" | "loadedArtifacts">, workflowId = previous.workflowId,
+  ): Promise<ResumePlan["loadedArtifacts"]> {
+    await this.workflowRegistry.ensureDiscovered();
+    const workflow = this.workflowRegistry.getEntry(workflowId)?.workflow;
+    const usable: ResumePlan["loadedArtifacts"] = [];
+    for (const artifact of plan.loadedArtifacts) {
+      if (!workflow || !await this.isStaleArtifact(previous, workflow, plan.fromStage, artifact.key)) usable.push(artifact);
+    }
+    return usable;
+  }
+
   /** Soma a cadeia de retomadas: sessões sem teto não guardam o consumo das anteriores. */
   private async accumulatedUsage(session: SessionRecord): Promise<UsageMetrics> {
     let usage: UsageMetrics | undefined;
@@ -960,13 +986,7 @@ export class WorkflowEngine {
         for (const [key, spec] of Object.entries(options.initialArtifacts)) {
           ArtifactKeySchema.parse(key);
           const normalized = typeof spec === "string" ? { path: spec } : spec;
-          if (typeof spec !== "string" && options.fromStage && previous?.workflowId === workflow.id) {
-            // Uma versão antiga que veio de outra retomada não dispensa a etapa que será refeita nem a aprovação dela.
-            // Só os achados de uma etapa com veredito também servem às etapas anteriores a ela.
-            const producer = await this.artifactProducer(previous, key);
-            const stageIdx = workflow.stages.findIndex(stage => stage.id === producer);
-            if (stageIdx > workflow.stages.findIndex(stage => stage.id === options.fromStage) && !workflow.stages[stageIdx]!.on) continue;
-          }
+          if (typeof spec !== "string" && await this.isStaleArtifact(previous, workflow, options.fromStage, key)) continue;
           let content: string;
           let resolvedPath: string | undefined;
           let relativePath: string | undefined;

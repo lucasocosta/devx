@@ -27,6 +27,7 @@ import {
   saveUserDevxConfig,
   permissionCategoryLabel,
   permissionDecisionLabel,
+  type WorkflowEngine,
   WorkflowStore,
   SessionStore,
   buildResumePlan,
@@ -1577,7 +1578,7 @@ export async function runCli(argv: string[]): Promise<number> {
   let effectiveInitialArtifacts: Record<string, InitialArtifactInput> | undefined = parsed.initialArtifacts;
   let resumedFromRunId: string | undefined;
   let resumedWorktree: SessionWorktreeState | undefined;
-  let resumeBanner: string | undefined;
+  let describeResume: ((engine: WorkflowEngine) => Promise<string>) | undefined;
 
   if (parsed.command === "resume") {
     const targetId = parsed.resumeTarget?.trim();
@@ -1627,12 +1628,15 @@ export async function runCli(argv: string[]): Promise<number> {
     };
     resumedFromRunId = plan.resumedFromRunId;
     resumedWorktree = plan.worktree;
-    const artNote =
-      plan.loadedArtifacts.length > 0
-        ? ` | artefatos=${plan.loadedArtifacts.map((a) => `${a.key}(${a.source === "disk" ? "disco" : "histórico"})`).join(", ")}`
-        : "";
-    const wtNote = resumedWorktree ? ` | worktree=${resumedWorktree.branch}` : "";
-    resumeBanner = `[retomada] sessão ${plan.sourceRunId} → etapa "${plan.fromStage}"${artNote}${wtNote}`;
+    describeResume = async (engine) => {
+      const artifacts = await engine.usableResumeArtifacts(session, plan, effectiveWorkflowId);
+      const artNote =
+        artifacts.length > 0
+          ? ` | artefatos=${artifacts.map((a) => `${a.key}(${a.source === "disk" ? "disco" : "histórico"})`).join(", ")}`
+          : "";
+      const wtNote = plan.worktree ? ` | worktree=${plan.worktree.branch}` : "";
+      return `[retomada] sessão ${plan.sourceRunId} → etapa "${plan.fromStage}"${artNote}${wtNote}`;
+    };
   }
 
   const loadedConfig = await loadDevxConfig(effectiveCwd);
@@ -2008,8 +2012,8 @@ export async function runCli(argv: string[]): Promise<number> {
   const useHeadless = parsed.headless || inCI || !process.stdout.isTTY || !process.stdin.isTTY;
 
   if (useHeadless) {
-    if (resumeBanner) {
-      print(resumeBanner);
+    if (describeResume) {
+      print(await describeResume(harness.engine));
     }
     const interruption = watchInterruptions();
     let startedRunId: string | undefined;
