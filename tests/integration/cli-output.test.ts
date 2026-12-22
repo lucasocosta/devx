@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { access, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -58,6 +58,34 @@ gate = "none"
     expect(list.stdout).toContain("hostil: Fluxo ação 🚀 [");
     expect(list.stdout).not.toMatch(controls);
   }, 30_000);
+
+  it("filtra os comandos de workflow e de histórico", async () => {
+    await workflow("fluxo", `
+id = "fluxo"
+name = "Fluxo"
+version = "${escaped}9.1"
+description = "teste"
+
+[[stages]]
+id = "um"
+title = "Um"
+kind = "script"
+command = ["node", "-e", "1"]
+`);
+    const call = (...args: string[]) => spawnSync(process.execPath, cli(...args).slice(0, -2), { encoding: "utf8", env: env(), timeout: 20_000 });
+    for (const args of [
+      ["workflow", "list"],
+      ["workflow", "update", "fluxo"],
+      ["workflow", "update", "\x1b]52;c;QUJD\x07\x1b[2Jfluxo"],
+      ["history", "show", "\x1b]52;c;QUJD\x07\x1b[2Jrun"],
+      ["history", "migrate", "\x1b]52;c;QUJD\x07\x1b[2Ja.json"],
+    ]) {
+      const child = call(...args);
+      expect(child.stdout + child.stderr, args.join(" ")).toMatch(/fluxo|run|a\.json/);
+      expect(child.stdout + child.stderr, args.join(" ")).not.toMatch(controls);
+    }
+    expect(call("workflow", "list").stdout).toContain("fluxo (v9.1)");
+  }, 60_000);
 
   it("filtra os pedidos e devolve ao agente a opção original", () => {
     const script = `
@@ -135,6 +163,15 @@ function start(args: string[]) {
 const sessions = () => new SessionStore({ homeDir: home, workingDirectory: project }).list();
 const files = () => readdir(project);
 
+// Um terminal em modo raw entrega Ctrl+C como tecla, sem sinal.
+const withTerminal = (args: string[]) => ["--import", "tsx", "--input-type=module", "-e", `
+Object.assign(process.stdin, { isTTY: true, setRawMode: () => process.stdin });
+process.stdout.isTTY = true;
+const { runCli } = await import(${JSON.stringify(pathToFileURL(path.resolve("src/cli.ts")).href)});
+process.exitCode = await runCli(${JSON.stringify(args)});
+process.stdin.destroy();
+`];
+
 describe("interrupção de --headless", () => {
   const run = (...extra: string[]) => cli("run", "teste", "-w", "lento", "--headless", ...extra);
 
@@ -183,15 +220,6 @@ describe("interrupção de --headless", () => {
     });
     expect(out.stderr).not.toContain("[retomada]");
   }, 30_000);
-
-  // Um terminal em modo raw entrega Ctrl+C como tecla, sem sinal.
-  const withTerminal = (args: string[]) => ["--import", "tsx", "--input-type=module", "-e", `
-Object.assign(process.stdin, { isTTY: true, setRawMode: () => process.stdin });
-process.stdout.isTTY = true;
-const { runCli } = await import(${JSON.stringify(pathToFileURL(path.resolve("src/cli.ts")).href)});
-process.exitCode = await runCli(${JSON.stringify(args)});
-process.stdin.destroy();
-`];
 
   it("Ctrl+C digitado em um pedido aborta a execução", async () => {
     await slowWorkflow();

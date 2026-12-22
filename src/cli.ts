@@ -459,7 +459,7 @@ async function stopRuntime(runtime: AgentRuntime): Promise<void> {
   try {
     await runtime.stop?.();
   } catch (error) {
-    console.error(`Aviso: falha ao encerrar o runtime: ${redactSecrets(error instanceof Error ? error.message : String(error))}`);
+    printError(`Aviso: falha ao encerrar o runtime: ${redactSecrets(error instanceof Error ? error.message : String(error))}`);
   }
 }
 
@@ -1087,7 +1087,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
     if (action === "add") {
       if (sub.length !== 2 || !sub[1]?.trim()) {
-        console.error("Uso: devx workflow add <origem> [--force]");
+        printError("Uso: devx workflow add <origem> [--force]");
         return 1;
       }
       const installed = await store.add(sub[1], {
@@ -1099,14 +1099,14 @@ export async function runCli(argv: string[]): Promise<number> {
         : installed.ref
           ? ` #${installed.ref}`
           : "";
-      console.log(`✓ Workflow "${installed.id}" (v${installed.version}) instalado em ${installed.storePath}`);
-      console.log(`  Origem: ${installed.source}${refSuffix}`);
+      print(`✓ Workflow "${installed.id}" (v${installed.version}) instalado em ${installed.storePath}`);
+      print(`  Origem: ${installed.source}${refSuffix}`);
       const depEntries = Object.entries(installed.dependencies);
       if (depEntries.length > 0) {
-        console.log(`  Dependências: ${depEntries.map(([k, v]) => `${k} -> ${v}`).join(", ")}`);
+        print(`  Dependências: ${depEntries.map(([k, v]) => `${k} -> ${v}`).join(", ")}`);
       }
       if (installed.requiredMcpServers.length > 0) {
-        console.log(
+        print(
           `  Servidores MCP requeridos: ${installed.requiredMcpServers.join(", ")} (configure em ~/.devx/config.toml ou .devx/config.toml)`,
         );
       }
@@ -1115,7 +1115,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
     if (action === "list") {
       if (sub.length !== 1) {
-        console.error("Uso: devx workflow list");
+        printError("Uso: devx workflow list");
         return 1;
       }
       const entries = await store.list();
@@ -1123,27 +1123,27 @@ export async function runCli(argv: string[]): Promise<number> {
       const transitives = entries.filter((e) => !e.isRoot);
       const flags = (e: (typeof entries)[number]) => (e.missing ? " [AUSENTE OU ADULTERADO NO STORE]" : "") +
         (e.builtinConflict ? ` [IGNORADO: "${e.builtinConflict}" é um workflow embutido]` : "");
-      console.log(`Workflows instalados em ${store.devxHomeDir}:`);
+      print(`Workflows instalados em ${store.devxHomeDir}:`);
       if (roots.length === 0) {
-        console.log("  (nenhum workflow instalado — use `devx workflow add <origem>`)");
+        print("  (nenhum workflow instalado — use `devx workflow add <origem>`)");
       } else {
         for (const item of roots) {
           const rev = item.commit ? item.commit.slice(0, 12) : item.sourceKind;
           const status = flags(item);
-          console.log(
+          print(
             `  - ${item.id} (v${item.version}) · ${item.source}${item.ref ? `#${item.ref}` : ""} [${rev}]${status}`,
           );
           const depKeys = Object.entries(item.deps);
           if (depKeys.length > 0) {
-            console.log(`      deps: ${depKeys.map(([k, v]) => `${k} -> ${v}`).join(", ")}`);
+            print(`      deps: ${depKeys.map(([k, v]) => `${k} -> ${v}`).join(", ")}`);
           }
         }
       }
       if (transitives.length > 0) {
-        console.log("\nDependências transitivas no store:");
+        print("\nDependências transitivas no store:");
         for (const dep of transitives) {
           const status = flags(dep);
-          console.log(`  - ${dep.nodeKey} (v${dep.version}) · ${dep.source}${status}`);
+          print(`  - ${dep.nodeKey} (v${dep.version}) · ${dep.source}${status}`);
         }
       }
       return 0;
@@ -1151,49 +1151,49 @@ export async function runCli(argv: string[]): Promise<number> {
 
     if (action === "update") {
       if (sub.length > 2) {
-        console.error("Uso: devx workflow update [id]");
+        printError("Uso: devx workflow update [id]");
         return 1;
       }
       const targetId = sub[1]?.trim();
       if (targetId !== undefined && !WorkflowIdSchema.safeParse(targetId).success) {
-        console.error(`ID de workflow inválido: "${targetId}".`);
+        printError(`ID de workflow inválido: "${targetId}".`);
         return 1;
       }
       const updated = await store.update(targetId);
       const skipped = targetId ? [] : (await store.list()).filter((item) => item.isRoot && item.builtinConflict);
       for (const item of skipped) {
-        console.log(`! ${item.id} não foi atualizado: "${item.builtinConflict}" agora é um workflow embutido. Remova com \`devx workflow remove ${item.id}\`.`);
+        print(`! ${item.id} não foi atualizado: "${item.builtinConflict}" agora é um workflow embutido. Remova com \`devx workflow remove ${item.id}\`.`);
       }
       if (updated.length === 0) {
         if (skipped.length) return 0;
-        console.log("Nenhum workflow instalado para atualizar.");
+        print("Nenhum workflow instalado para atualizar.");
         return 0;
       }
       for (const item of updated) {
         const rev = item.commit ? item.commit.slice(0, 12) : item.sourceKind;
-        console.log(`✓ ${item.id} (v${item.version}) atualizado [${rev}] (${item.nodeKey})`);
+        print(`✓ ${item.id} (v${item.version}) atualizado [${rev}] (${item.nodeKey})`);
       }
       return 0;
     }
 
     if (action === "remove") {
       if (sub.length !== 2 || !sub[1]?.trim() || !WorkflowIdSchema.safeParse(sub[1].trim()).success) {
-        console.error("Uso: devx workflow remove <id>");
+        printError("Uso: devx workflow remove <id>");
         return 1;
       }
       const res = await store.remove(sub[1].trim());
-      console.log(`✓ Workflow "${res.removedId}" removido dos workflows ativos.`);
+      print(`✓ Workflow "${res.removedId}" removido dos workflows ativos.`);
       if (res.stillReferencedBy.length > 0) {
-        console.log(
+        print(
           `  Nota: mantido no store porque ainda é dependência de: ${res.stillReferencedBy.join(", ")}.`,
         );
       } else if (res.prunedStoreDirs.length > 0) {
-        console.log(`  Store limpo: ${res.prunedStoreDirs.join(", ")}`);
+        print(`  Store limpo: ${res.prunedStoreDirs.join(", ")}`);
       }
       return 0;
     }
 
-    console.error("Uso: devx workflow <add <origem> | list | update [id] | remove <id>>");
+    printError("Uso: devx workflow <add <origem> | list | update [id] | remove <id>>");
     return 1;
   }
 
@@ -1207,7 +1207,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
     if (action === "list") {
       if (sub.length > 1) {
-        console.error("Uso: devx history [list] [--all] [--limit <n>] [--status <status>] [--workflow <id>] [--days <n>] [--real-only] [--json]");
+        printError("Uso: devx history [list] [--all] [--limit <n>] [--status <status>] [--workflow <id>] [--days <n>] [--real-only] [--json]");
         return 1;
       }
       const sessions = await sessionStore.list({
@@ -1222,32 +1222,32 @@ export async function runCli(argv: string[]): Promise<number> {
       if (parsed.json) {
         console.log(JSON.stringify(sessions, null, 2));
       } else {
-        console.log(formatSessionListCli(sessions, { scopeLabel, showProject: parsed.all }));
+        print(formatSessionListCli(sessions, { scopeLabel, showProject: parsed.all }));
       }
       return 0;
     }
 
     if (action === "show") {
       if (sub.length !== 2 || !sub[1]?.trim()) {
-        console.error("Uso: devx history show <runId> [--json]");
+        printError("Uso: devx history show <runId> [--json]");
         return 1;
       }
       const session = await sessionStore.get(sub[1].trim());
       if (!session) {
-        console.error(`Sessão "${sub[1].trim()}" não encontrada no histórico.`);
+        printError(`Sessão "${sub[1].trim()}" não encontrada no histórico.`);
         return 1;
       }
       if (parsed.json) {
         console.log(JSON.stringify(session, null, 2));
       } else {
-        console.log(formatSessionDetailCli(session));
+        print(formatSessionDetailCli(session));
       }
       return 0;
     }
 
     if (action === "stats") {
       if (sub.length > 1) {
-        console.error("Uso: devx history stats [--all] [--days <n>] [--workflow <id>] [--include-simulated] [--json]");
+        printError("Uso: devx history stats [--all] [--days <n>] [--workflow <id>] [--include-simulated] [--json]");
         return 1;
       }
       const stats = await sessionStore.stats({
@@ -1260,28 +1260,28 @@ export async function runCli(argv: string[]): Promise<number> {
       if (parsed.json) {
         console.log(JSON.stringify(stats, null, 2));
       } else {
-        console.log(formatSessionStatsCli(stats, scopeLabel));
+        print(formatSessionStatsCli(stats, scopeLabel));
       }
       return 0;
     }
 
     if (action === "delete" || action === "remove" || action === "rm") {
       if (sub.length !== 2 || !sub[1]?.trim()) {
-        console.error("Uso: devx history delete <runId>");
+        printError("Uso: devx history delete <runId>");
         return 1;
       }
       const removed = await sessionStore.delete(sub[1].trim());
       if (parsed.json) {
         console.log(JSON.stringify({ deleted: removed }, null, 2));
       } else {
-        console.log(`✓ Sessão "${removed.runId}" removida do histórico.`);
+        print(`✓ Sessão "${removed.runId}" removida do histórico.`);
       }
       return 0;
     }
 
     if (action === "prune" || action === "clear") {
       if (sub.length > 1) {
-        console.error("Uso: devx history prune [--keep <n>] [--older-than <dias>] [--all]");
+        printError("Uso: devx history prune [--keep <n>] [--older-than <dias>] [--all]");
         return 1;
       }
       const res = await sessionStore.prune({
@@ -1297,11 +1297,11 @@ export async function runCli(argv: string[]): Promise<number> {
           remaining: res.remaining,
         }, null, 2));
       } else {
-        console.log(
+        print(
           `✓ ${res.removed.length} ${res.removed.length === 1 ? "sessão removida" : "sessões removidas"} (${scopeLabel}). Restam ${res.remaining} no histórico.`,
         );
         if (res.keptWorktrees.length) {
-          console.log(
+          print(
             `${res.keptWorktrees.length} ${res.keptWorktrees.length === 1 ? "sessão mantida" : "sessões mantidas"} por ainda ter worktree ou alterações na branch: ${res.keptWorktrees.map((r) => r.runId).join(", ")}. Execute \`devx worktree apply <runId>\` ou \`devx worktree discard <runId>\`.`,
           );
         }
@@ -1325,19 +1325,19 @@ export async function runCli(argv: string[]): Promise<number> {
         console.log(JSON.stringify({ dryRun: Boolean(parsed.dryRun), migrated, failed }, null, 2));
       } else {
         const noun = files.length ? "cassette(s)" : "sessão(ões)";
-        if (!files.length && !migrated.length && !failed.length) console.log("Nenhuma sessão em JSON para converter.");
-        else console.log(parsed.dryRun
+        if (!files.length && !migrated.length && !failed.length) print("Nenhuma sessão em JSON para converter.");
+        else print(parsed.dryRun
           ? `Conversão verificada: ${migrated.length} ${noun}. Nenhum arquivo foi alterado.`
           : `✓ Conversão concluída: ${migrated.length} ${noun}. O conteúdo gravado foi conferido com o original.`);
-        if (files.length) for (const target of migrated) console.log(`  ${sanitizeTerminalDiffText(target)}`);
+        if (files.length) for (const target of migrated) print(`  ${target}`);
         for (const item of failed) {
-          console.error(`✗ ${sanitizeTerminalDiffText(item.file)}: ${sanitizeTerminalDiffText(item.reason)} Arquivo mantido.`);
+          printError(`✗ ${item.file}: ${item.reason} Arquivo mantido.`);
         }
       }
       return failed.length ? 1 : 0;
     }
 
-    console.error("Uso: devx history <list | show <runId> | stats | delete <runId> | prune | migrate | resume <runId>>");
+    printError("Uso: devx history <list | show <runId> | stats | delete <runId> | prune | migrate | resume <runId>>");
     return 1;
   }
 
@@ -1362,15 +1362,15 @@ export async function runCli(argv: string[]): Promise<number> {
         kept: "mantida",
         discarded: "descartada",
       };
-      console.log(`Worktrees gerenciadas pelo devx (${parsed.all ? "todos os projetos" : sanitizeTerminalDiffText(parsed.cwd)}):`);
+      print(`Worktrees gerenciadas pelo devx (${parsed.all ? "todos os projetos" : parsed.cwd}):`);
       if (withWorktree.length === 0) {
-        console.log("  (nenhuma worktree registrada)");
+        print("  (nenhuma worktree registrada)");
         return 0;
       }
       for (const s of withWorktree) {
         const wt = s.worktree!;
-        console.log(
-          `  • ${s.runId}  ${sanitizeTerminalDiffText(wt.branch)}  [${statusMap[wt.status] ?? wt.status}]  ${sanitizeTerminalDiffText(wt.worktreePath)}`,
+        print(
+          `  • ${s.runId}  ${wt.branch}  [${statusMap[wt.status] ?? wt.status}]  ${wt.worktreePath}`,
         );
       }
       return 0;
@@ -1378,17 +1378,17 @@ export async function runCli(argv: string[]): Promise<number> {
 
     const targetId = sub[1]?.trim();
     if (sub.length !== 2 || !SessionIdSchema.safeParse(targetId).success || !targetId || !["diff", "apply", "discard"].includes(action)) {
-      console.error("Uso: devx worktree <list [--all] [--json] | diff <runId> | apply <runId> | discard <runId> [-y]>");
+      printError("Uso: devx worktree <list [--all] [--json] | diff <runId> | apply <runId> | discard <runId> [-y]>");
       return 1;
     }
 
     const session = await sessionStore.get(targetId);
     if (!session) {
-      console.error(`Sessão "${targetId}" não encontrada no histórico.`);
+      printError(`Sessão "${targetId}" não encontrada no histórico.`);
       return 1;
     }
     if (!session.worktree?.enabled) {
-      console.error(`A sessão "${targetId}" não foi executada com --worktree.`);
+      printError(`A sessão "${targetId}" não foi executada com --worktree.`);
       return 1;
     }
 
@@ -1403,7 +1403,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
       if (action === "diff") {
         if (latest.worktree.status === "applied" || latest.worktree.status === "discarded") {
-          console.error(
+          printError(
             `A worktree da sessão "${targetId}" já foi ${latest.worktree.status === "applied" ? "aplicada" : "descartada"} e não possui mais pasta no disco.`,
           );
           return 1;
@@ -1413,20 +1413,20 @@ export async function runCli(argv: string[]): Promise<number> {
           console.log(JSON.stringify(diff, null, 2));
           return 0;
         }
-        console.log(`Worktree ${sanitizeTerminalDiffText(latest.worktree.branch)} (${latest.runId}):`);
-        console.log(`  Arquivos alterados: ${diff.filesChanged} (+${diff.insertions} -${diff.deletions})`);
-        if (diff.statText) console.log(`\n${diff.statText}`);
-        if (diff.patch) console.log(`\n${diff.patch}`);
+        print(`Worktree ${latest.worktree.branch} (${latest.runId}):`);
+        print(`  Arquivos alterados: ${diff.filesChanged} (+${diff.insertions} -${diff.deletions})`);
+        if (diff.statText) print(`\n${diff.statText}`);
+        if (diff.patch) print(`\n${diff.patch}`);
         return 0;
       }
 
       if (action === "apply") {
         if (latest.worktree.status === "applied") {
-          console.log(`A worktree da sessão "${targetId}" já foi aplicada anteriormente.`);
+          print(`A worktree da sessão "${targetId}" já foi aplicada anteriormente.`);
           return 0;
         }
         if (latest.worktree.status === "discarded") {
-          console.error(`A worktree da sessão "${targetId}" já foi descartada.`);
+          printError(`A worktree da sessão "${targetId}" já foi descartada.`);
           return 1;
         }
         const res = await wtSandbox.applyToOriginal(wtCtx);
@@ -1435,30 +1435,30 @@ export async function runCli(argv: string[]): Promise<number> {
             latest.worktree = wtCtx.worktree!;
             await sessionStore.save(latest);
           }
-          console.error(res.reason ?? "Não foi possível aplicar a worktree no repositório original.");
+          printError(res.reason ?? "Não foi possível aplicar a worktree no repositório original.");
           if (res.conflicts?.length) {
-            console.error(`Arquivos em conflito: ${sanitizeTerminalDiffText(res.conflicts.join(", "))}`);
+            printError(`Arquivos em conflito: ${res.conflicts.join(", ")}`);
           }
           return 1;
         }
         latest.worktree = wtCtx.worktree!;
         await sessionStore.save(latest);
-        console.log(`✓ Alterações da worktree "${sanitizeTerminalDiffText(latest.worktree.branch)}" aplicadas em ${sanitizeTerminalDiffText(latest.worktree.originalRoot)}.`);
+        print(`✓ Alterações da worktree "${latest.worktree.branch}" aplicadas em ${latest.worktree.originalRoot}.`);
         return 0;
       }
 
       if (action === "discard") {
         if (latest.worktree.status === "discarded") {
-          console.log(`A worktree da sessão "${targetId}" já foi descartada.`);
+          print(`A worktree da sessão "${targetId}" já foi descartada.`);
           return 0;
         }
         if (latest.worktree.status === "applied") {
-          console.error("Esta worktree já foi aplicada.");
+          printError("Esta worktree já foi aplicada.");
           return 1;
         }
         if (!parsed.autoApprove) {
           if (!inputStream.isTTY || !outputStream.isTTY) {
-            console.error("Confirmação necessária para descartar worktree em modo não-interativo. Informe --yes ou -y.");
+            printError("Confirmação necessária para descartar worktree em modo não-interativo. Informe --yes ou -y.");
             return 1;
           }
           const rl = createInterface({ input: inputStream, output: outputStream });
@@ -1467,7 +1467,7 @@ export async function runCli(argv: string[]): Promise<number> {
               await rl.question(`Descartar worktree e branch "${sanitizeTerminalDiffText(latest.worktree.branch)}"? [s/N]: `)
             ).trim().toLowerCase();
             if (answer !== "s" && answer !== "sim" && answer !== "y" && answer !== "yes") {
-              console.log("Descarte cancelado.");
+              print("Descarte cancelado.");
               return 0;
             }
           } finally {
@@ -1477,7 +1477,7 @@ export async function runCli(argv: string[]): Promise<number> {
         await wtSandbox.discard(wtCtx);
         latest.worktree = wtCtx.worktree!;
         await sessionStore.save(latest);
-        console.log(`✓ Worktree e branch "${sanitizeTerminalDiffText(latest.worktree.branch)}" descartadas.`);
+        print(`✓ Worktree e branch "${latest.worktree.branch}" descartadas.`);
         return 0;
       }
       return 1;
@@ -1535,13 +1535,13 @@ export async function runCli(argv: string[]): Promise<number> {
   if (parsed.command === "resume") {
     const targetId = parsed.resumeTarget?.trim();
     if (!targetId || (parsed.subArgs && parsed.subArgs.length > 1)) {
-      console.error("Uso: devx resume <runId> [--from-stage <etapa>] [opções]");
+      printError("Uso: devx resume <runId> [--from-stage <etapa>] [opções]");
       return 1;
     }
     const sessionStore = new SessionStore();
     const session = await sessionStore.get(targetId);
     if (!session) {
-      console.error(`Sessão "${targetId}" não encontrada no histórico.`);
+      printError(`Sessão "${targetId}" não encontrada no histórico.`);
       return 1;
     }
     const plan = await buildResumePlan(session, {
@@ -1550,13 +1550,13 @@ export async function runCli(argv: string[]): Promise<number> {
       overrideKeys: Object.keys(parsed.initialArtifacts ?? {}),
     });
     if (!statSync(plan.workingDirectory, { throwIfNoEntry: false })?.isDirectory()) {
-      console.error(
+      printError(
         `Diretório do projeto da sessão não encontrado: "${plan.workingDirectory}". Informe --cwd <dir> se o repositório foi movido.`,
       );
       return 1;
     }
     if (session.attachments?.length) {
-      console.log("[retomada] Anexos anteriores não são reenviados. Apenas os novos --attach serão usados.");
+      print("[retomada] Anexos anteriores não são reenviados. Apenas os novos --attach serão usados.");
     }
     effectiveCwd = plan.workingDirectory;
     effectiveTask = plan.task;
@@ -1632,7 +1632,7 @@ export async function runCli(argv: string[]): Promise<number> {
     });
   } else if (parsed.recordPath) {
     if (/\.json$/i.test(parsed.recordPath)) {
-      console.error("Aviso: --record grava JSON Lines. Prefira a extensão .jsonl.");
+      printError("Aviso: --record grava JSON Lines. Prefira a extensão .jsonl.");
     }
     runtime = new RecordReplayRuntime({
       mode: "record",
@@ -1654,21 +1654,21 @@ export async function runCli(argv: string[]): Promise<number> {
       if ((reset ? sub.length > 3 : sub.length !== 2 || parts.length > 2) ||
           (agent !== undefined && !AgentIdSchema.safeParse(agent).success) ||
           (level !== "auto" && !parsedLevel.success)) {
-        console.error("Uso: devx models effort [agente=]<auto|low|medium|high|xhigh> ou reset [agente]");
+        printError("Uso: devx models effort [agente=]<auto|low|medium|high|xhigh> ou reset [agente]");
         return 1;
       }
       const effort = parsedLevel.data ?? null;
       const saved = await saveUserDevxConfig(agent
         ? { agent_efforts: { [agent]: effort } }
         : { default_reasoning_effort: effort });
-      console.log(`✓ Esforço ${agent ?? "padrão"}: ${effort ?? "padrão global removido"} em ${saved.filePath}`);
+      print(`✓ Esforço ${agent ?? "padrão"}: ${effort ?? "padrão global removido"} em ${saved.filePath}`);
       return 0;
     }
 
     if (action === "set") {
       const arg = sub[1]?.trim();
       if (!arg || sub.length !== 2) {
-        console.error(
+        printError(
           "Uso: devx models set <modelo> ou devx models set <agente>=<modelo>",
         );
         return 1;
@@ -1676,25 +1676,25 @@ export async function runCli(argv: string[]): Promise<number> {
       if (arg.includes("=")) {
         const [agentId, modelId, extra] = arg.split("=");
         if (extra !== undefined || !agentId || !modelId || !AgentIdSchema.safeParse(agentId.trim()).success || !ModelIdSchema.safeParse(modelId).success) {
-          console.error("Formato inválido. Exemplo: devx models set planner=claude-opus-4.5");
+          printError("Formato inválido. Exemplo: devx models set planner=claude-opus-4.5");
           return 1;
         }
         const saved = await saveUserDevxConfig({
           agent_models: { [agentId.trim()]: modelId.trim() === "auto" ? null : modelId.trim() },
         });
-        console.log(
+        print(
           `✓ Modelo global do agente "${agentId.trim()}" salvo como "${modelId.trim()}" em ${saved.filePath}`,
         );
         return 0;
       }
       if (!ModelIdSchema.safeParse(arg).success) {
-        console.error("ID de modelo inválido.");
+        printError("ID de modelo inválido.");
         return 1;
       }
       const saved = await saveUserDevxConfig({
         default_model: arg === "auto" ? null : arg.trim(),
       });
-      console.log(
+      print(
         arg === "auto"
           ? `✓ Modelo padrão global removido de ${saved.filePath}`
           : `✓ Modelo padrão global salvo como "${arg.trim()}" em ${saved.filePath}`,
@@ -1705,23 +1705,23 @@ export async function runCli(argv: string[]): Promise<number> {
     if (action === "reset") {
       const targetAgent = sub[1]?.trim();
       if (sub.length > 2 || (sub.length === 2 && !AgentIdSchema.safeParse(targetAgent).success)) {
-        console.error("Uso: devx models reset [agente]");
+        printError("Uso: devx models reset [agente]");
         return 1;
       }
       if (targetAgent) {
         const saved = await saveUserDevxConfig({
           agent_models: { [targetAgent]: null },
         });
-        console.log(`✓ Modelo global do agente "${targetAgent}" removido em ${saved.filePath}`);
+        print(`✓ Modelo global do agente "${targetAgent}" removido em ${saved.filePath}`);
         return 0;
       }
       const saved = await saveUserDevxConfig({ default_model: null });
-      console.log(`✓ Modelo padrão global removido de ${saved.filePath}`);
+      print(`✓ Modelo padrão global removido de ${saved.filePath}`);
       return 0;
     }
 
     if (action !== undefined) {
-      console.error("Uso: devx models [set <modelo> | effort [agente=]<nível> | reset [agente]]");
+      printError("Uso: devx models [set <modelo> | effort [agente=]<nível> | reset [agente]]");
       return 1;
     }
     let models: RuntimeModelInfo[] = [];
@@ -1732,13 +1732,13 @@ export async function runCli(argv: string[]): Promise<number> {
       fromFallback = true;
       models = FALLBACK_COPILOT_MODELS;
       const reason = err instanceof Error ? err.message : String(err);
-      console.error(`Aviso: não foi possível consultar listModels() no Copilot SDK (${reason}).`);
-      console.error("Exibindo lista de referência local:\n");
+      printError(`Aviso: não foi possível consultar listModels() no Copilot SDK (${reason}).`);
+      printError("Exibindo lista de referência local:\n");
     } finally {
       await stopRuntime(runtime);
     }
 
-    console.log(
+    print(
       `Modelos disponíveis (${fromFallback ? "referência local" : runtime.name}):`,
     );
     for (const m of models) {
@@ -1749,24 +1749,24 @@ export async function runCli(argv: string[]): Promise<number> {
         ? ` · raciocínio: ${m.supportedReasoningEfforts?.join(", ") || "níveis não informados"}` +
           (m.defaultReasoningEffort ? ` (padrão: ${m.defaultReasoningEffort})` : "")
         : " · raciocínio: n/a";
-      console.log(`${marker}${m.id.padEnd(26)} ${m.name}${vendor}${reasoning}`);
+      print(`${marker}${m.id.padEnd(26)} ${m.name}${vendor}${reasoning}`);
     }
 
-    console.log(
+    print(
       `\nModelo padrão atual: ${devxConfig.default_model ?? "auto (padrão do agente / Copilot)"}`,
     );
-    console.log(`Esforço padrão atual: ${devxConfig.default_reasoning_effort ?? "auto"}`);
+    print(`Esforço padrão atual: ${devxConfig.default_reasoning_effort ?? "auto"}`);
     for (const [agent, effort] of Object.entries(devxConfig.agent_efforts)) {
-      console.log(`  - Esforço de ${agent}: ${effort}`);
+      print(`  - Esforço de ${agent}: ${effort}`);
     }
     const agentEntries = Object.entries(devxConfig.agent_models);
     if (agentEntries.length > 0) {
-      console.log("Modelos por agente (~/.devx/config.toml):");
+      print("Modelos por agente (~/.devx/config.toml):");
       for (const [agentId, modelId] of agentEntries) {
-        console.log(`  - ${agentId}: ${modelId}`);
+        print(`  - ${agentId}: ${modelId}`);
       }
     }
-    console.log(
+    print(
       '\nDicas: use `devx models set <id>`, `devx models set planner=<id>`, `devx --model <id>` ou `[Ctrl+P]` na TUI.',
     );
     return 0;
@@ -1777,7 +1777,7 @@ export async function runCli(argv: string[]): Promise<number> {
     throw new Error("Use --worktree-finalize com --worktree ou ao retomar uma worktree ativa.");
   }
   if (useWorktree && parsed.trackChanges) {
-    console.warn(
+    printWarning(
       "[aviso] --track-changes combinado com --worktree: --worktree já fornece diffs determinísticos via Git.",
     );
   }
@@ -1948,7 +1948,7 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 
   if (!effectiveTask) {
-    console.error("Informe a tarefa. Consulte `devx --help`.");
+    printError("Informe a tarefa. Consulte `devx --help`.");
     return 1;
   }
 
@@ -2161,7 +2161,7 @@ if (isDirectExecution) {
       process.exitCode ??= code;
     })
     .catch((err) => {
-      console.error(sanitizeTerminalDiffText(err instanceof Error ? err.message : String(err)));
+      printError(err instanceof Error ? err.message : String(err));
       process.exitCode = 1;
     });
 }

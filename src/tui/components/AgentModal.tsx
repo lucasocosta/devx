@@ -305,7 +305,7 @@ export const AgentModal: React.FC<AgentModalProps> = ({
       if (isExpanded) {
         if (tool.argsSummary || tool.args) {
           const rawArgs = tool.args ? JSON.stringify(tool.args) : tool.argsSummary ?? "";
-          for (const [idx, wrapped] of wrapAnsi(`args: ${rawArgs}`, Math.max(16, innerWidth - 6), { hard: true })
+          for (const [idx, wrapped] of wrapAnsi(`args: ${sanitizeTerminalDiffText(rawArgs)}`, Math.max(16, innerWidth - 6), { hard: true })
             .split("\n")
             .entries()) {
             lines.push({
@@ -326,7 +326,7 @@ export const AgentModal: React.FC<AgentModalProps> = ({
           });
         }
         if (tool.error) {
-          for (const [idx, wrapped] of wrapAnsi(`erro: ${tool.error}`, Math.max(16, innerWidth - 6), { hard: true })
+          for (const [idx, wrapped] of wrapAnsi(`erro: ${sanitizeTerminalDiffText(tool.error)}`, Math.max(16, innerWidth - 6), { hard: true })
             .split("\n")
             .entries()) {
             lines.push({
@@ -339,7 +339,7 @@ export const AgentModal: React.FC<AgentModalProps> = ({
         const body = tool.detailedOutput ?? tool.resultSummary;
         if (body) {
           const wrappedBody = wrapAnsi(
-            body.replaceAll("\t", "  ").replaceAll("\r", ""),
+            sanitizeTerminalDiffText(body).replaceAll("\t", "  "),
             Math.max(16, innerWidth - 6),
             { hard: true, trim: false },
           ).split("\n");
@@ -371,7 +371,7 @@ export const AgentModal: React.FC<AgentModalProps> = ({
         },
       ];
     }
-    return wrapAnsi(text.replaceAll("\t", "    ").replaceAll("\r", ""), innerWidth, {
+    return wrapAnsi(sanitizeTerminalDiffText(text).replaceAll("\t", "    "), innerWidth, {
       hard: true,
       trim: false,
     })

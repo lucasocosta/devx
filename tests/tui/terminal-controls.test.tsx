@@ -6,7 +6,9 @@ import { render } from "ink-testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MockAgentRuntime, createHarness, type WorkflowEngine, type WorkflowRunOptions } from "../../src/index.js";
 import { HarnessApp } from "../../src/tui/App.js";
+import { AgentModal } from "../../src/tui/components/AgentModal.js";
 import { Text } from "../../src/tui/components/Text.js";
+import { createStageRunRecord } from "../../src/tui/feed-model.js";
 
 // OSC (título e área de transferência), CSI, C1, BEL e bidi: nada disso pode sair em um quadro.
 const HOSTILE = "\x1b]0;titulo\x07\x1b]52;c;QUJD\x1b\\\x1b[2J\x1b[H\x1b[5m\x9b\x07\u202e";
@@ -127,6 +129,27 @@ describe("controles de terminal na TUI", () => {
       loadedSkills: [evil("skill")], verdict: { field: evil("VERDICT"), value: evil("ok"), target: evil("next") } });
     await see("Veredito: VERDICT=ok → next");
     clean();
+  });
+
+  it("quebra a saída com controles na modal do agente como se eles não existissem", async () => {
+    // Sem espaços nem "m", que o wrap-ansi toma por fim de uma sequência de cor.
+    const long = `${"abcdefghij".repeat(30)}FIN`;
+    const modal = async (text: string) => {
+      const record = { ...createStageRunRecord({ stageId: "s", stageTitle: "Etapa", agentId: "dev", attempt: 1, gate: "none",
+        requiredSkills: [], optionalSkills: [] }), output: text,
+        tools: [{ toolCallId: "t", toolName: "bash", status: "error" as const, startedAtMs: 0, error: text, detailedOutput: text }] };
+      const frames: string[] = [];
+      for (const [tab, toolId] of [["output", undefined], ["actions", "t"]] as const) {
+        const app = render(<AgentModal stageRun={record} initialTab={tab} initialToolCallId={toolId} maxContentLines={40} onClose={() => {}} />);
+        await vi.waitFor(() => expect(app.lastFrame()).toContain(tab === "output" ? "abcdefghij" : "erro:"));
+        frames.push(app.lastFrame()!);
+        app.unmount();
+      }
+      return frames;
+    };
+    const clean = await modal(long);
+    for (const frame of clean) expect(frame.replace(/[\s│]/g, "")).toContain(long);
+    expect(await modal(`\x1b[2K\x9b${long}`)).toEqual(clean);
   });
 
   it("filtra nomes de workflow na tela inicial", async () => {
