@@ -4,6 +4,8 @@ import { render } from "ink-testing-library";
 import stringWidth from "string-width";
 import { afterEach, expect, it, vi } from "vitest";
 import { HeldDraft, InteractiveComposer } from "../../src/tui/components/InteractiveComposer.js";
+import { PermissionPrompt } from "../../src/tui/components/PermissionPrompt.js";
+import { ShellAuthPrompt } from "../../src/tui/components/ShellAuthPrompt.js";
 import { UserInputPrompt } from "../../src/tui/components/UserInputPrompt.js";
 import { waitFor, waitForKeyboard } from "./wait.js";
 
@@ -40,4 +42,22 @@ it.each(Object.entries(samples))("mantém a borda da resposta ao agente com %s e
   expect(new Set(boxed(app.lastFrame()!)), app.lastFrame()).toEqual(empty);
   app.stdin.write("\r");
   await waitFor(() => expect(onResolve).toHaveBeenCalledWith(expect.objectContaining({ answer: value })));
+});
+
+it("mostra o fim de um comando com muitas tabulações nos pedidos de permissão e de senha", () => {
+  const command = `npm test${"\t".repeat(30)}; ./outro.sh`;
+  const common = { id: "1", stageTitle: "Etapa", program: "sudo", command };
+  for (const prompt of [
+    <PermissionPrompt onResolve={() => {}} request={{ ...common, category: "shell", source: "sdk", summary: "Executar shell",
+      details: [command], sessionRuleLabel: "este comando" } as never} />,
+    <ShellAuthPrompt onResolve={() => {}} request={{ ...common, inputKind: "secret", prompt: `Senha${"\t".repeat(30)}do sudo` } as never} />,
+  ]) {
+    app = render(prompt);
+    const frame = app.lastFrame()!;
+    expect(frame).toContain("; ./outro.sh");
+    if (prompt.type === ShellAuthPrompt) expect(frame).toContain("do sudo");
+    expect(frame).not.toContain("…");
+    expect(new Set(boxed(frame)).size, frame).toBe(1);
+    app.unmount();
+  }
 });

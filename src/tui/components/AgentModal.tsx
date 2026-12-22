@@ -326,7 +326,7 @@ export const AgentModal: React.FC<AgentModalProps> = ({
           });
         }
         if (tool.error) {
-          for (const [idx, wrapped] of wrapAnsi(`erro: ${sanitizeTerminalDiffText(tool.error)}`, Math.max(16, innerWidth - 6), { hard: true })
+          for (const [idx, wrapped] of wrapAnsi(`erro: ${sanitizeTerminalDiffText(tool.error).replaceAll("\t", "    ")}`, Math.max(16, innerWidth - 6), { hard: true })
             .split("\n")
             .entries()) {
             lines.push({

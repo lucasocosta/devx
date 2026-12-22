@@ -76,7 +76,7 @@ export const PermissionPrompt: React.FC<PermissionPromptProps> = ({
   const { columns } = useTerminalSize();
   const width = Math.max(24, (columns || 80) - 8);
   const lines = useMemo(() => [request.summary, ...(request.details ?? [])].flatMap(
-    (text, index) => wrapAnsi(sanitizeTerminalDiffText(text), width, { hard: true, trim: false }).split("\n")
+    (text, index) => wrapAnsi(sanitizeTerminalDiffText(text).replaceAll("\t", "    "), width, { hard: true, trim: false }).split("\n")
       .map(line => ({ line, detail: index > 0 })),
   ), [request.summary, request.details, width]);
   const pageSize = 6;
