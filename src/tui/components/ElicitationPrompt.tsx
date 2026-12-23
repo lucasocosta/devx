@@ -186,9 +186,13 @@ export const ElicitationPrompt: React.FC<ElicitationPromptProps> = ({
         submitForm();
         return;
       }
+      if (key.ctrl && input.toLowerCase() === "b") {
+        onResolveRef.current({ action: "defer" });
+        return;
+      }
 
       const currentEntries = entriesRef.current;
-      const total = currentEntries.length + 3;
+      const total = currentEntries.length + 4;
       const moveFocus = (delta: number) => {
         const next = (focusRef.current + delta + total) % total;
         focusRef.current = next;
@@ -217,7 +221,7 @@ export const ElicitationPrompt: React.FC<ElicitationPromptProps> = ({
 
       // Action buttons
       if (idx >= currentEntries.length) {
-        const actionIdx = idx - currentEntries.length; // 0=confirm, 1=decline, 2=cancel
+        const actionIdx = idx - currentEntries.length; // 0=confirm, 1=defer, 2=decline, 3=cancel
         if (key.leftArrow) {
           moveFocus(-1);
           return;
@@ -230,9 +234,14 @@ export const ElicitationPrompt: React.FC<ElicitationPromptProps> = ({
           onResolveRef.current({ action: "decline" });
           return;
         }
+        if (!key.ctrl && !key.meta && input.toLowerCase() === "b") {
+          onResolveRef.current({ action: "defer" });
+          return;
+        }
         if (key.return || input === " ") {
           if (actionIdx === 0) submitForm();
-          else if (actionIdx === 1) onResolveRef.current({ action: "decline" });
+          else if (actionIdx === 1) onResolveRef.current({ action: "defer" });
+          else if (actionIdx === 2) onResolveRef.current({ action: "decline" });
           else onResolveRef.current({ action: "cancel" });
         }
         return;
@@ -361,8 +370,9 @@ export const ElicitationPrompt: React.FC<ElicitationPromptProps> = ({
   const visibleEntries = entries.slice(firstField, firstField + maxVisibleFields);
 
   const confirmSelected = focusIndex === entries.length;
-  const declineSelected = focusIndex === entries.length + 1;
-  const cancelSelected = focusIndex === entries.length + 2;
+  const deferSelected = focusIndex === entries.length + 1;
+  const declineSelected = focusIndex === entries.length + 2;
+  const cancelSelected = focusIndex === entries.length + 3;
 
   return (
     <Box flexDirection="column" marginTop={1}>
@@ -454,6 +464,13 @@ export const ElicitationPrompt: React.FC<ElicitationPromptProps> = ({
             {confirmSelected ? " [Confirmar] " : "[Confirmar]"}
           </Text>
           <Text
+            color={deferSelected ? "black" : "cyan"}
+            backgroundColor={deferSelected ? "cyan" : undefined}
+            bold={deferSelected}
+          >
+            {deferSelected ? " [Adiar] " : "[Adiar]"}
+          </Text>
+          <Text
             color={declineSelected ? "black" : "yellow"}
             backgroundColor={declineSelected ? "yellow" : undefined}
             bold={declineSelected}
@@ -471,7 +488,7 @@ export const ElicitationPrompt: React.FC<ElicitationPromptProps> = ({
 
         <Box marginTop={0}>
           <Text dimColor wrap="truncate-end">
-            ↑↓ navega · Espaço/←→ alterna · Bksp limpa · Ctrl+S envia · Esc cancela
+            ↑↓ navega · Espaço/←→ alterna · Ctrl+S envia · Ctrl+B adia · Esc cancela
           </Text>
         </Box>
       </Box>

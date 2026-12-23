@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { type JsonlLayout } from "./jsonl.js";
-import type { ArtifactRecord, ContextWindowUsage, ForEachStageCheckpoint, GateAction, GateKind, GateMode, OptionalStageDefault, PendingReview, HarnessEvent, InterventionDelivery, ProducedArtifactRef, ProjectContextSourceRef, ReusableSessionEntry, RunAttachmentMetadata, RunBudget, SessionReuseMode, SessionWorktreeState, StageExecutionKind, StageExecutionResult, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, PermissionDecisionRecord, RecordedApproval, UserInputRecord, WorkflowRunState, WorktreeStatus } from "./types.js";
+import type { ArtifactRecord, ContextWindowUsage, ForEachStageCheckpoint, GateAction, GateKind, GateMode, OptionalStageDefault, PendingReview, HarnessEvent, InterventionDelivery, ProducedArtifactRef, ProjectContextSourceRef, ReusableSessionEntry, RunAttachmentMetadata, RunBudget, SessionReuseMode, SessionWorktreeState, StageExecutionKind, StageExecutionResult, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, PermissionDecisionRecord, RecordedApproval, UserInputRecord, WorkflowBlocker, WorkflowRunState, WorktreeStatus } from "./types.js";
 export declare const SESSION_RECORD_VERSION = 1;
 export declare const SessionIdSchema: z.ZodString;
 export interface SessionStageSummary {
@@ -183,6 +183,7 @@ export interface SessionRecord {
         action: GateAction;
         feedback?: string;
     }>;
+    blocker?: WorkflowBlocker;
     error?: string;
     resumePoint?: SessionResumePoint;
     worktree?: SessionWorktreeState;
@@ -221,6 +222,7 @@ export interface SessionSummary {
     artifactsCount: number;
     resumableFromStage?: string;
     worktree?: SessionSummaryWorktree;
+    blocker?: Pick<WorkflowBlocker, "stageId" | "callPath" | "source" | "reason">;
     error?: string;
 }
 /** Uma linha por etapa, passo, evento, artefato e decisão. O cabeçalho guarda os demais campos. */
@@ -262,6 +264,7 @@ export interface WorkflowStatsEntry {
     workflowName: string;
     sessions: number;
     completed: number;
+    blocked: number;
     failed: number;
     aborted: number;
     durationMs: number;
@@ -292,6 +295,7 @@ export interface PruneSessionsOptions {
     keep?: number;
     olderThanDays?: number;
     simulatedOnly?: boolean;
+    includeBlocked?: boolean;
 }
 export interface ResumePlan {
     sourceRunId: string;
@@ -302,6 +306,10 @@ export interface ResumePlan {
     initialFeedback?: string;
     initialPendingReviews?: PendingReview[];
     automaticResume: boolean;
+    resumeBlockedStageId?: string;
+    resumeBlockedCallPath?: string;
+    resumeBlockedItemId?: string;
+    blocker?: WorkflowBlocker;
     workingDirectory: string;
     task: string;
     workflowId: string;
@@ -329,12 +337,13 @@ export declare function normalizeWorkingDirectory(dir: string): string;
 export declare function resolveSessionsDir(homeDir?: string): string;
 /** Texto dos pareceres para quem recebe o primeiro passo do caminho. `itemId` identifica o item desse passo. */
 export declare function describeReviews(reviews: PendingReview[], itemId?: string): string;
-export declare function computeResumePoint(record: Pick<SessionRecord, "status" | "stages" | "stageRuns" | "artifactRecords" | "artifacts" | "worktree" | "pendingJump">): SessionResumePoint | undefined;
+export declare function computeResumePoint(record: Pick<SessionRecord, "status" | "stages" | "stageRuns" | "artifactRecords" | "artifacts" | "worktree" | "pendingJump" | "blocker">): SessionResumePoint | undefined;
 export declare function summarizeSessionRecord(record: SessionRecord): SessionSummary;
 export declare function buildResumePlan(session: SessionRecord, options?: {
     fromStage?: string;
     workingDirectory?: string;
     overrideKeys?: string[];
+    feedback?: string;
     homeDir?: string;
     worktreesRoot?: string;
 }): Promise<ResumePlan>;
@@ -459,6 +468,8 @@ export declare class SessionStore {
         removed: SessionSummary[];
         /** Sessões que seriam removidas, mas ainda têm worktree ou alterações na branch dela. */
         keptWorktrees: SessionSummary[];
+        /** Sessões que seriam removidas, mas estão bloqueadas aguardando desbloqueio. */
+        keptBlocked: SessionSummary[];
         remaining: number;
     }>;
 }

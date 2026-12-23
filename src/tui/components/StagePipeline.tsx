@@ -53,6 +53,8 @@ function stageBadge(
       return { icon: spinnerFrame, color: "cyan" };
     case "awaiting_approval":
       return { icon: "?", color: "yellow" };
+    case "blocked":
+      return { icon: "⊘", color: "yellow" };
     case "failed":
       return { icon: "✗", color: "red" };
     case "skipped":

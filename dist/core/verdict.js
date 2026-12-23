@@ -2,6 +2,7 @@ import { fenceReadings } from "./markdown.js";
 export const RESERVED_TRANSITION_TARGETS = new Set([
     "next",
     "gate",
+    "block",
     "fail",
     "complete",
 ]);

@@ -1,5 +1,6 @@
 export declare const statusLabels: {
     completed: string;
+    blocked: string;
     failed: string;
     aborted: string;
     running: string;

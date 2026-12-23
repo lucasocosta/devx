@@ -18,6 +18,7 @@ export declare class PublishedFiles {
         backupFile?: string;
     }>) => Promise<void>);
     publish(file: string, content: string): void;
+    isPublished(file: string): boolean;
     /** Chamado antes de a etapa executar. Só há o que proteger se o caminho já foi publicado. */
     open(file: string, key: string, backupFile?: string): Promise<void>;
     /** A saída da etapa foi aceita. */

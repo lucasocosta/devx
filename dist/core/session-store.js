@@ -60,6 +60,7 @@ const WORKTREE_REF = { originalRoot: true, worktreePath: true, branch: true };
 const SUMMARY_STRUCTURE = {
     runId: true, resumedFromRunId: true, workingDirectory: true, workflowId: true,
     resumableFromStage: true, worktree: WORKTREE_REF,
+    blocker: { stageId: true, callPath: true, source: true },
 };
 const WORKTREE_STRUCTURE = {
     ...WORKTREE_REF, baseCommit: true, headCommit: true, pendingTree: true,
@@ -78,9 +79,10 @@ const RECORD_STRUCTURE = {
             subagents: { "*": { toolCallId: true, name: true } },
             tools: { "*": { stageKey: true, stageId: true, agentId: true, toolCallId: true, toolName: true, mcpServer: true, fileEdits: FILES } },
             producedArtifacts: { "*": { key: true, path: true, relativePath: true } },
-            forEachProgress: { failedItemId: true },
+            forEachProgress: { failedItemId: true, blockedItemId: true },
             parallelBranches: { "*": { id: true, agentId: true, deliveredInputs: LIST } },
         } },
+    blocker: { stageId: true, callPath: true, itemId: true, source: true, verdict: true, diagnosticPaths: LIST },
     timeline: { "*": { stageKey: true } },
     pendingJump: { target: true, source: true },
     pendingReviews: { "*": { path: { "*": { stage: true } } } },
@@ -135,7 +137,7 @@ const sessionMetadata = z.object({
     workflowName: z.string(),
     runtimeName: z.string(),
     simulated: z.boolean(),
-    status: z.enum(["idle", "running", "awaiting_approval", "completed", "failed", "aborted"]),
+    status: z.enum(["idle", "running", "awaiting_approval", "completed", "blocked", "failed", "aborted"]),
     startedAt: z.string().refine((value) => Number.isFinite(Date.parse(value))),
     durationMs: z.number().nonnegative(),
     modelsUsed: z.array(z.string()),
@@ -154,6 +156,12 @@ const summarySchema = sessionMetadata.extend({
     toolCalls: z.number().nonnegative(),
     failedToolCalls: z.number().nonnegative(),
     artifactsCount: z.number().nonnegative(),
+    blocker: z.object({
+        stageId: z.string(),
+        callPath: z.string().optional(),
+        source: z.enum(["verdict", "user_input"]),
+        reason: z.string(),
+    }).optional(),
 });
 const recordSchema = sessionMetadata.extend({
     stages: z.array(z.object({
@@ -220,9 +228,20 @@ const recordSchema = sessionMetadata.extend({
         answer: z.string(),
         wasFreeform: z.boolean(),
         mode: z.enum(["legacy", "elicitation"]).optional(),
-        action: z.enum(["accept", "decline", "cancel"]).optional(),
+        action: z.enum(["accept", "decline", "cancel", "defer"]).optional(),
         fields: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.array(z.string())])).optional(),
     })).optional(),
+    blocker: z.object({
+        stageId: z.string(),
+        callPath: z.string().optional(),
+        itemId: z.string().optional(),
+        source: z.enum(["verdict", "user_input"]),
+        verdict: z.string().optional(),
+        reason: z.string(),
+        actionRequired: z.string().optional(),
+        diagnosticPaths: z.array(z.string()).optional(),
+        createdAt: z.string(),
+    }).optional(),
     permissionDecisions: z.array(z.object({
         id: z.string(),
         timestamp: z.string(),
@@ -386,13 +405,17 @@ export function computeResumePoint(record) {
     }
     const reason = resumeIdx < targetIdx
         ? `Retorno de "${jump.source}" para "${target.id}" com novas tentativas`
-        : target.status === "failed"
-            ? `Etapa "${target.id}" falhou`
-            : target.status === "awaiting_approval"
-                ? `Interrompida aguardando aprovação em "${target.id}"`
-                : target.status === "running"
-                    ? `Interrompida durante "${target.id}"`
-                    : `Próxima etapa pendente: "${target.id}"`;
+        : target.status === "blocked"
+            ? record.blocker?.reason
+                ? `Bloqueada em "${target.id}": ${record.blocker.reason}`
+                : `Etapa "${target.id}" bloqueada aguardando desbloqueio`
+            : target.status === "failed"
+                ? `Etapa "${target.id}" falhou`
+                : target.status === "awaiting_approval"
+                    ? `Interrompida aguardando aprovação em "${target.id}"`
+                    : target.status === "running"
+                        ? `Interrompida durante "${target.id}"`
+                        : `Próxima etapa pendente: "${target.id}"`;
     return {
         fromStage: target.id,
         fromStageTitle: target.title,
@@ -473,6 +496,16 @@ export function summarizeSessionRecord(record) {
                     status: record.worktree.status,
                     worktreePath: record.worktree.worktreePath,
                     originalRoot: record.worktree.originalRoot,
+                },
+            }
+            : {}),
+        ...(record.blocker
+            ? {
+                blocker: {
+                    stageId: record.blocker.stageId,
+                    ...(record.blocker.callPath ? { callPath: record.blocker.callPath } : {}),
+                    source: record.blocker.source,
+                    reason: truncateText(record.blocker.reason, 240),
                 },
             }
             : {}),
@@ -588,9 +621,17 @@ export async function buildResumePlan(session, options = {}) {
         }
     }
     const reviews = (session.pendingReviews ?? []).filter(({ path: [step] }) => session.stages.findIndex(stage => stage.id === step.stage) >= targetIdx);
+    const blockedStage = session.stages[targetIdx]?.status === "blocked" ||
+        (session.status === "blocked" && autoPoint?.fromStage === fromStage);
+    const userFeedback = options.feedback?.trim()
+        ? blockedStage && session.blocker
+            ? `Decisão/resposta para desbloqueio (${session.blocker.reason}):\n${options.feedback.trim()}`
+            : options.feedback.trim()
+        : undefined;
     const initialFeedback = [
         session.pendingJump?.target === fromStage ? session.pendingJump.feedback : undefined,
         describeReviews(reviews.filter(({ path: [step] }) => step.stage === fromStage)),
+        userFeedback,
     ].filter(Boolean).join("\n\n");
     return {
         sourceRunId: session.runId,
@@ -603,6 +644,10 @@ export async function buildResumePlan(session, options = {}) {
         ...(initialFeedback ? { initialFeedback } : {}),
         ...(reviews.length ? { initialPendingReviews: structuredClone(reviews) } : {}),
         automaticResume: !options.fromStage,
+        ...(blockedStage ? { resumeBlockedStageId: fromStage } : {}),
+        ...(blockedStage && session.blocker?.callPath ? { resumeBlockedCallPath: session.blocker.callPath } : {}),
+        ...(blockedStage && session.blocker?.itemId ? { resumeBlockedItemId: session.blocker.itemId } : {}),
+        ...(blockedStage && session.blocker ? { blocker: structuredClone(session.blocker) } : {}),
         workingDirectory: cwd,
         task: session.task,
         workflowId: session.workflowId,
@@ -1238,15 +1283,29 @@ export class SessionRecorder {
                     ? event.result.gateAction === "revise"
                         ? "skipped"
                         : "completed"
-                    : event.result.status === "skipped"
-                        ? "skipped"
-                        : "failed";
+                    : event.result.status === "blocked"
+                        ? "blocked"
+                        : event.result.status === "skipped"
+                            ? "skipped"
+                            : "failed";
                 if (!isChild) {
                     const summary = rec.stages.find((s) => s.id === event.result.stageId);
                     if (summary) {
                         summary.status = event.result.gateAction === "revise" ? "pending" : nextStatus;
                         summary.durationMs = event.result.durationMs;
                         summary.attempt = event.result.attempt;
+                    }
+                    if (event.result.blocker) {
+                        rec.blocker = {
+                            ...event.result.blocker,
+                            reason: truncateText(event.result.blocker.reason, MAX_TOOL_SUMMARY_CHARS) ?? event.result.blocker.reason,
+                            ...(event.result.blocker.actionRequired
+                                ? { actionRequired: truncateText(event.result.blocker.actionRequired, MAX_TOOL_SUMMARY_CHARS) }
+                                : {}),
+                            ...(event.result.blocker.diagnosticPaths
+                                ? { diagnosticPaths: [...event.result.blocker.diagnosticPaths] }
+                                : {}),
+                        };
                     }
                 }
                 if (!isChild && event.transition) {
@@ -1261,7 +1320,7 @@ export class SessionRecorder {
                     const findings = target === event.result.stageId && rec.pendingJump?.target === target ? jumpFindingsStage(rec) : undefined;
                     rec.pendingJump = { target, source: findings ?? event.result.stageId, feedback: truncateText(feedback, MAX_STAGE_OUTPUT_CHARS) };
                 }
-                else if (!isChild && rec.pendingJump?.target === event.result.stageId && nextStatus !== "failed") {
+                else if (!isChild && rec.pendingJump?.target === event.result.stageId && (nextStatus === "completed" || nextStatus === "skipped")) {
                     delete rec.pendingJump;
                 }
                 if (event.result.attempt === 0 && nextStatus === "skipped") {
@@ -1397,7 +1456,24 @@ export class SessionRecorder {
                         content: truncateText(artifact.content, MAX_ARTIFACT_CONTENT_CHARS) ?? "",
                     };
                 }
-                if (event.state.status === "failed" || event.state.status === "aborted") {
+                if (event.state.blocker) {
+                    rec.blocker = {
+                        ...event.state.blocker,
+                        reason: truncateText(event.state.blocker.reason, MAX_TOOL_SUMMARY_CHARS) ?? event.state.blocker.reason,
+                        ...(event.state.blocker.actionRequired
+                            ? { actionRequired: truncateText(event.state.blocker.actionRequired, MAX_TOOL_SUMMARY_CHARS) }
+                            : {}),
+                        ...(event.state.blocker.diagnosticPaths
+                            ? { diagnosticPaths: [...event.state.blocker.diagnosticPaths] }
+                            : {}),
+                    };
+                }
+                if (event.state.status === "blocked") {
+                    rec.error =
+                        truncateText(event.state.blocker?.reason || event.state.stopReason, MAX_TOOL_SUMMARY_CHARS) ||
+                            "Workflow bloqueado aguardando desbloqueio.";
+                }
+                else if (event.state.status === "failed" || event.state.status === "aborted") {
                     const last = event.state.stageResults.at(-1);
                     rec.error =
                         truncateText(event.state.stopReason || last?.error, MAX_TOOL_SUMMARY_CHARS) ||
@@ -1406,7 +1482,7 @@ export class SessionRecorder {
                                 ? "Execução abortada."
                                 : "Workflow finalizado sem concluir todas as etapas.");
                 }
-                this.pushTimelineEvent(event.state.status === "completed" ? "decision" : "error", "workflow", `Finalizado com status: ${statusLabels[event.state.status]}`, event.timestamp);
+                this.pushTimelineEvent(event.state.status === "completed" ? "decision" : event.state.status === "blocked" ? "info" : "error", "workflow", `Finalizado com status: ${statusLabels[event.state.status]}`, event.timestamp);
                 this.scheduleCheckpoint();
                 break;
             }
@@ -2019,6 +2095,7 @@ export class SessionStore {
                 workflowName: s.workflowName,
                 sessions: 0,
                 completed: 0,
+                blocked: 0,
                 failed: 0,
                 aborted: 0,
                 durationMs: 0,
@@ -2027,6 +2104,8 @@ export class SessionStore {
             wfEntry.sessions += 1;
             if (s.status === "completed")
                 wfEntry.completed += 1;
+            else if (s.status === "blocked")
+                wfEntry.blocked += 1;
             else if (s.status === "failed")
                 wfEntry.failed += 1;
             else if (s.status === "aborted")
@@ -2126,11 +2205,16 @@ export class SessionStore {
             const removed = [];
             const kept = [];
             const keptWorktrees = [];
+            const keptBlocked = [];
             const conflicts = await this.listConflicts();
             for (const item of current) {
                 const selected = toRemoveIds.has(item.runId);
                 if (selected && await this.hasPendingWorktree(item)) {
                     keptWorktrees.push(item);
+                    kept.push(item);
+                }
+                else if (selected && !options.includeBlocked && item.status === "blocked") {
+                    keptBlocked.push(item);
                     kept.push(item);
                 }
                 else if (selected) {
@@ -2142,7 +2226,7 @@ export class SessionStore {
                 }
             }
             await this.writeIndex({ sessions: kept, unreadable });
-            return { removed, keptWorktrees, remaining: kept.length };
+            return { removed, keptWorktrees, keptBlocked, remaining: kept.length };
         });
     }
 }

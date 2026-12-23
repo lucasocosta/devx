@@ -11,7 +11,7 @@ export interface PublishResultInput {
   issueId?: string;
   workflowId: string;
   summary: string;
-  status: "completed" | "failed" | "aborted";
+  status: "completed" | "blocked" | "failed" | "aborted";
   artifacts: Record<string, string>;
 }
 

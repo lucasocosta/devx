@@ -16,6 +16,8 @@ function statusDisplay(status) {
     switch (status) {
         case "completed":
             return { icon: "✓", label: "CONCLUÍDO", color: "green" };
+        case "blocked":
+            return { icon: "⊘", label: "BLOQUEADO", color: "yellow" };
         case "failed":
             return { icon: "✗", label: "FALHOU", color: "red" };
         case "aborted":

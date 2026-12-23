@@ -1008,7 +1008,7 @@ describe("validação humana no tester", () => {
     const options = { workingDirectory, task: "perfil", workflowId: "feature", approvalHandler,
       isAutopilotEnabled: () => true };
     const state = await engine.run({ ...options, userInputHandler: () => ({ answer: choices[2]!, wasFreeform: false }) });
-    expect(state.status).toBe("aborted");
+    expect(state.status).toBe("blocked");
     expect(state.stopReason).toContain("Validação manual adiada");
     expect(state.artifacts.test_report).toBeUndefined();
     expect(runtime.calls.map(c => c.stageId)).toEqual(["plan", "implement", "test"]);

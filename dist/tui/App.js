@@ -691,6 +691,9 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             initialArtifacts: extra?.initialArtifacts ?? (firstRun ? runOptions.initialArtifacts : undefined),
             fromStage: extra?.fromStage ?? (firstRun ? runOptions.fromStage : undefined),
             automaticResume: extra?.automaticResume ?? (firstRun && runOptions.automaticResume),
+            resumeBlockedStageId: extra?.resumeBlockedStageId ?? (firstRun ? runOptions.resumeBlockedStageId : undefined),
+            resumeBlockedCallPath: extra?.resumeBlockedCallPath ?? (firstRun ? runOptions.resumeBlockedCallPath : undefined),
+            resumeBlockedItemId: extra?.resumeBlockedItemId ?? (firstRun ? runOptions.resumeBlockedItemId : undefined),
             includeOptionalStages: firstRun && !extra?.resumedFromRunId ? runOptions.includeOptionalStages : undefined,
             skipOptionalStages: firstRun && !extra?.resumedFromRunId ? runOptions.skipOptionalStages : undefined,
             resumedFromRunId: extra?.resumedFromRunId ?? (firstRun ? runOptions.resumedFromRunId : undefined),
@@ -982,7 +985,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         setActiveStageModel(session.modelsUsed.at(-1));
         setActiveEffort(session.stageRuns.at(-1)?.reasoningEffort);
         setStreamingText("");
-        setErrorMessage(session.error ?? null);
+        setErrorMessage(session.blocker?.reason ?? session.error ?? null);
         stageTitlesRef.current = Object.fromEntries(session.stages.map((s) => [s.id, s.title]));
         stageGatesRef.current = Object.fromEntries(session.stages.map((s) => [s.id, s.gate]));
         setStages(session.stages.map((s) => ({
@@ -1101,7 +1104,12 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         const sourceRunId = currentRunIdRef.current;
         const sourceHistory = viewingHistorySessionRef.current;
         const sourceHistoryOpen = historyOpenRef.current;
-        const plan = await buildResumePlan(session, { workingDirectory: runOptions.workingDirectory, homeDir: sessionStore?.homeDir, fromStage });
+        const plan = await buildResumePlan(session, {
+            workingDirectory: runOptions.workingDirectory,
+            homeDir: sessionStore?.homeDir,
+            fromStage,
+            feedback: guidance,
+        });
         if (modeRef.current === "running" || (sourceHistoryOpen && !historyOpenRef.current) || currentRunIdRef.current !== sourceRunId || viewingHistorySessionRef.current !== sourceHistory)
             return;
         attachmentsRef.current = [];
@@ -1110,13 +1118,16 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         startWorkflowRunRef.current(plan.task, plan.workflowId, {
             fromStage: plan.fromStage,
             automaticResume: plan.automaticResume,
+            resumeBlockedStageId: plan.resumeBlockedStageId,
+            resumeBlockedCallPath: plan.resumeBlockedCallPath,
+            resumeBlockedItemId: plan.resumeBlockedItemId,
             initialArtifacts: plan.initialArtifacts,
             initialUserInputs: plan.initialUserInputs,
             initialForEachCheckpoints: plan.initialForEachCheckpoints,
             initialUsageKeys: plan.initialUsageKeys,
             initialReusableSessions: plan.initialReusableSessions,
             initialPendingReviews: plan.initialPendingReviews,
-            initialFeedback: [plan.initialFeedback, guidance].filter(Boolean).join("\n\n") || undefined,
+            initialFeedback: plan.initialFeedback,
             complexityOverride: plan.complexityOverride,
             resumedFromRunId: plan.resumedFromRunId,
             workingDirectory: plan.workingDirectory,
@@ -2190,9 +2201,11 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                     const isChild = Boolean(event.parentStageKey ?? event.result.parentStageKey);
                     const nextStatus = event.result.status === "passed"
                         ? event.result.gateAction === "revise" ? "skipped" : "completed"
-                        : event.result.status === "skipped"
-                            ? "skipped"
-                            : "failed";
+                        : event.result.status === "blocked"
+                            ? "blocked"
+                            : event.result.status === "skipped"
+                                ? "skipped"
+                                : "failed";
                     if (!isChild) {
                         setStages((prev) => prev.map((s) => s.id === event.result.stageId
                             ? {
@@ -2269,7 +2282,12 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                 }
                 case "workflow.completed":
                     setStatus(event.state.status);
-                    if (event.state.status === "failed" || event.state.status === "aborted") {
+                    if (event.state.status === "blocked") {
+                        setErrorMessage(event.state.blocker?.reason ||
+                            event.state.stopReason ||
+                            "Workflow bloqueado aguardando desbloqueio.");
+                    }
+                    else if (event.state.status === "failed" || event.state.status === "aborted") {
                         const last = event.state.stageResults.at(-1);
                         setErrorMessage(event.state.stopReason ||
                             last?.error ||
@@ -2282,7 +2300,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                     })));
                     setActiveAgent(undefined);
                     setStreamingText("");
-                    pushTimelineEvent(event.state.status === "completed" ? "decision" : "error", "workflow", `Finalizado com status: ${statusLabels[event.state.status]}`);
+                    pushTimelineEvent(event.state.status === "completed" ? "decision" : event.state.status === "blocked" ? "info" : "error", "workflow", `Finalizado com status: ${statusLabels[event.state.status]}`);
                     break;
             }
         });
@@ -2472,7 +2490,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                     } })) : (_jsx(ComposeView, { taskDraft: taskDraft, workflowChoices: workflowChoices, columns: termColumns, rows: termRows, isFullScreen: isFullScreen, stageScrollOffset: composeStageViewport.scrollOffset, selectedWorkflowChoice: selectedWorkflowChoice, selectedModel: selectedModel, reasoningEffort: selectedEffort, modelStatusNote: modelStatusNote, agentModelOverrides: runOptions.agentModelOverrides, availableWorkflows: availableWorkflows, detectedComplexity: adaptivePreview?.complexity, loadedCount: loadedAgents.length + loadedSkills.length, availableAgentsCount: availableAgentsCount, availableSkillsCount: availableSkillsCount, initialArtifacts: runController.current ? undefined : runOptions.initialArtifacts, attachments: attachments.map(toAttachmentMetadata), attachmentNote: attachmentNote, fromStage: runController.current ? undefined : runOptions.fromStage, workingDirectory: runOptions.workingDirectory, hasHistory: Boolean(sessionStore), autopilotEnabled: autopilotEnabled, autopilotNote: autopilotNote })) })) : inspectedAgent && inspectedStageRun ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(AgentModal, { stageRun: inspectedStageRun, initialTab: inspectedAgent.tab, initialToolCallId: inspectedAgent.toolCallId, workingDirectory: displayedDirectory, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, maxContentLines: agentModalRows, modalInput: modalInput, modalMouse: modalMouse, topRow: isFullScreen ? 4 : 5, onClose: () => {
                         inspectedAgentRef.current = null;
                         setInspectedAgent(null);
-                    } }) })) : (_jsxs(_Fragment, { children: [_jsx(StagePipeline, { detailRows: detailRows, stages: stages, loadedAgents: viewingHistorySession?.loadedAgents ?? loadedAgents, loadedSkills: viewingHistorySession?.loadedSkills ?? loadedSkills, projectContextSources: viewingHistorySession ? viewingHistorySession.projectContextSources ?? [] : projectContextSources, totalAgentsCount: availableAgentsCount, totalSkillsCount: availableSkillsCount, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, showDetails: showDetails, usage: displayedUsage, budget: sessionBudget }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ActivityFeed, { streamRows: bounded ? layout.streamRows : undefined, maxVisible: visibleRows, rows: feedRows, selectedRowId: selectedRowId, streamingText: streamingText, activeAgent: activeAgent, spinnerFrame: SPINNER_FRAMES[spinnerIdx], artifacts: artifacts, activeTab: activeTab, scrollOffset: scrollOffset }) }), showVerdict ? _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["\u00DAltimo parecer: ", lastVerdict] }) : null, errorMessage ? (_jsx(Box, { borderStyle: "round", borderColor: "red", paddingX: 1, marginTop: 1, width: "100%", children: _jsxs(Text, { color: "red", wrap: "truncate-end", children: ["Erro: ", errorMessage.replace(/\s+/g, " ")] }) })) : null, _jsx(InteractiveComposer, { mode: mode, value: composerInput, interactiveLoop: interactiveLoop, lastSentNote: lastSentNote, hasArtifacts: artifacts.length > 0, activeTab: activeTab, showDetails: showDetails, mouseEnabled: mouseEnabled, autopilotEnabled: autopilotEnabled, hasHistory: Boolean(sessionStore), resumeAdjustment: resumeAdjustment, canResume: Boolean(sessionStore && (viewingHistorySession ? activeHistoryResumePoint : currentRunIdRef.current && status !== "completed")), historySession: viewingHistorySession
+                    } }) })) : (_jsxs(_Fragment, { children: [_jsx(StagePipeline, { detailRows: detailRows, stages: stages, loadedAgents: viewingHistorySession?.loadedAgents ?? loadedAgents, loadedSkills: viewingHistorySession?.loadedSkills ?? loadedSkills, projectContextSources: viewingHistorySession ? viewingHistorySession.projectContextSources ?? [] : projectContextSources, totalAgentsCount: availableAgentsCount, totalSkillsCount: availableSkillsCount, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, showDetails: showDetails, usage: displayedUsage, budget: sessionBudget }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ActivityFeed, { streamRows: bounded ? layout.streamRows : undefined, maxVisible: visibleRows, rows: feedRows, selectedRowId: selectedRowId, streamingText: streamingText, activeAgent: activeAgent, spinnerFrame: SPINNER_FRAMES[spinnerIdx], artifacts: artifacts, activeTab: activeTab, scrollOffset: scrollOffset }) }), showVerdict ? _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["\u00DAltimo parecer: ", lastVerdict] }) : null, errorMessage ? (_jsx(Box, { borderStyle: "round", borderColor: status === "blocked" ? "yellow" : "red", paddingX: 1, marginTop: 1, width: "100%", children: _jsxs(Text, { color: status === "blocked" ? "yellow" : "red", wrap: "truncate-end", children: [status === "blocked" ? "Bloqueado: " : "Erro: ", errorMessage.replace(/\s+/g, " ")] }) })) : null, _jsx(InteractiveComposer, { mode: mode, value: composerInput, interactiveLoop: interactiveLoop, lastSentNote: lastSentNote, hasArtifacts: artifacts.length > 0, activeTab: activeTab, showDetails: showDetails, mouseEnabled: mouseEnabled, autopilotEnabled: autopilotEnabled, hasHistory: Boolean(sessionStore), resumeAdjustment: resumeAdjustment, canResume: Boolean(sessionStore && (viewingHistorySession ? activeHistoryResumePoint : currentRunIdRef.current && status !== "completed")), historySession: viewingHistorySession
                             ? {
                                 runId: viewingHistorySession.runId,
                                 resumableFromStage: activeHistoryResumePoint?.fromStage,

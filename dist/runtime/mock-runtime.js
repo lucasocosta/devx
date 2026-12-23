@@ -172,6 +172,15 @@ export class MockAgentRuntime {
                         ...(q.choices ? { choices: q.choices } : {}),
                         allowFreeform: q.allowFreeform !== false,
                     });
+                    if (res.deferred) {
+                        return {
+                            status: "failed",
+                            output: "",
+                            invokedSkills: Array.from(invokedSkills),
+                            userInputFailure: "deferred",
+                            error: "Pergunta ao usuário adiada para resposta posterior.",
+                        };
+                    }
                     if (res.cancelled) {
                         return {
                             status: "failed",
@@ -211,6 +220,15 @@ export class MockAgentRuntime {
                         mode: "form",
                         ...(form.elicitationSource ? { elicitationSource: form.elicitationSource } : {}),
                     });
+                    if (res.action === "defer") {
+                        return {
+                            status: "failed",
+                            output: "",
+                            invokedSkills: Array.from(invokedSkills),
+                            userInputFailure: "deferred",
+                            error: "Formulário adiado para preenchimento posterior.",
+                        };
+                    }
                     const cleanFields = res.action === "accept" && res.content
                         ? Object.fromEntries(Object.entries(res.content).filter(([, v]) => v !== undefined))
                         : undefined;

@@ -51,6 +51,12 @@ export interface WorkflowRunOptions {
     fromStage?: string;
     /** A resume cursor inferred from history is not an explicit instruction to run an optional stage. */
     automaticResume?: boolean;
+    /** ID da etapa raiz que estava bloqueada na sessão de origem (evita pular etapa opcional na retomada). */
+    resumeBlockedStageId?: string;
+    /** Caminho completo da etapa bloqueada (inclusive em sub-workflows/for_each) para evitar auto-skip na retomada. */
+    resumeBlockedCallPath?: string;
+    /** ID do item de for_each que bloqueou na sessão de origem (restringe feedback de desbloqueio ao item alvo). */
+    resumeBlockedItemId?: string;
     /**
      * Optional stage IDs to run automatically without prompting at the optional pre-gate.
      */

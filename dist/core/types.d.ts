@@ -137,7 +137,27 @@ export interface HumanApprovalRequest extends EventScopeMeta {
 }
 export type HumanApprovalHandler = (request: HumanApprovalRequest) => Promise<GateDecision> | GateDecision;
 export type AskUserMode = "legacy" | "elicitation";
-export type ElicitationAction = "accept" | "decline" | "cancel";
+export type ElicitationAction = "accept" | "decline" | "cancel" | "defer";
+export type BlockerSource = "verdict" | "user_input";
+export interface WorkflowBlocker {
+    /** Etapa raiz (ou folha) que originou o bloqueio. */
+    stageId: string;
+    /** Caminho estável para sub-workflows e itens de for_each. */
+    callPath?: string;
+    /** Identificador do item de for_each que bloqueou, quando aplicável. */
+    itemId?: string;
+    /** Origem do bloqueio: veredito de rota ou adiamento de ask_user/elicitation. */
+    source: BlockerSource;
+    /** Veredito emitido (quando source === "verdict"). */
+    verdict?: string;
+    /** Motivo objetivo do bloqueio. */
+    reason: string;
+    /** Ação ou decisão externa necessária para desbloquear. */
+    actionRequired?: string;
+    /** Caminhos relativos de diagnósticos preservados no disco (sem aprovação). */
+    diagnosticPaths?: string[];
+    createdAt: string;
+}
 export type ElicitationFieldValue = string | number | boolean | string[];
 export type ElicitationSchemaField = {
     type: "string";
@@ -281,6 +301,7 @@ export interface UserInputResponse {
     answer: string;
     wasFreeform: boolean;
     cancelled?: boolean;
+    deferred?: boolean;
 }
 export interface UserInputRecord extends EventScopeMeta {
     id: string;
@@ -374,7 +395,7 @@ export type ShellAuthResponse = {
     action: "cancel";
 };
 export type ShellAuthHandler = (request: ShellAuthRequest, signal?: AbortSignal) => Promise<ShellAuthResponse> | ShellAuthResponse;
-export type StageStatus = "pending" | "running" | "awaiting_approval" | "completed" | "failed" | "skipped";
+export type StageStatus = "pending" | "running" | "awaiting_approval" | "completed" | "blocked" | "failed" | "skipped";
 export interface LoadedResourceEvent extends EventScopeMeta {
     kind: "agent" | "skill" | "tool" | "mcp";
     id: string;
@@ -420,7 +441,7 @@ export interface StageExecutionResult extends EventScopeMeta {
     stageKind?: StageExecutionKind;
     agentId: string;
     childWorkflowId?: string;
-    status: "passed" | "failed" | "skipped" | "aborted";
+    status: "passed" | "blocked" | "failed" | "skipped" | "aborted";
     output: string;
     attempt: number;
     loadedAgents: string[];
@@ -446,17 +467,19 @@ export interface StageExecutionResult extends EventScopeMeta {
         completed: number;
         reused: number;
         failedItemId?: string;
+        blockedItemId?: string;
     };
     /** Resumo de execução para etapas kind="parallel". */
     parallelBranches?: Array<{
         id: string;
         agentId: string;
-        status: "passed" | "failed" | "aborted";
+        status: "passed" | "blocked" | "failed" | "aborted";
         deliveredInputs?: string[];
         error?: string;
     }>;
     changePreview?: ChangePreviewSummary;
     worktreeCheckpoint?: WorktreeCheckpoint;
+    blocker?: WorkflowBlocker;
     error?: string;
 }
 export type InterventionDelivery = "immediate" | "queued";
@@ -511,11 +534,12 @@ export interface WorkflowRunState {
     workflowId: string;
     workflowName: string;
     complexity: TaskComplexity;
-    status: "idle" | "running" | "awaiting_approval" | "completed" | "failed" | "aborted";
+    status: "idle" | "running" | "awaiting_approval" | "completed" | "blocked" | "failed" | "aborted";
     currentStageId?: string;
     stageStatuses: Record<string, StageStatus>;
     stageResults: StageExecutionResult[];
     stopReason?: string;
+    blocker?: WorkflowBlocker;
     artifacts: Record<string, string>;
     artifactRecords?: Record<string, ArtifactRecord>;
     artifactsDir?: string;

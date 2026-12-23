@@ -24,10 +24,12 @@ export interface ParsedCliArgs {
     days?: number;
     keep?: number;
     olderThanDays?: number;
+    includeBlocked?: boolean;
     statusFilter?: WorkflowRunState["status"];
     initialArtifacts?: Record<string, string>;
     attachSpecs?: string[];
     fromStage?: string;
+    feedback?: string;
     includeOptionalStages?: string[];
     skipOptionalStages?: string[];
     maxAiCredits?: number;

@@ -93,10 +93,10 @@ export function normalizeElicitationSchema(rawSchema, redact) {
     return schema;
 }
 export function validateElicitationResponse(schema, response) {
-    if (!response || (response.action !== "accept" && response.action !== "decline" && response.action !== "cancel")) {
-        return { ok: false, error: "Ação de formulário inválida (esperado: accept, decline ou cancel)." };
+    if (!response || (response.action !== "accept" && response.action !== "decline" && response.action !== "cancel" && response.action !== "defer")) {
+        return { ok: false, error: "Ação de formulário inválida (esperado: accept, decline, cancel ou defer)." };
     }
-    if (response.action === "decline" || response.action === "cancel") {
+    if (response.action === "decline" || response.action === "cancel" || response.action === "defer") {
         return { ok: true, action: response.action };
     }
     const rawContent = response.content ?? {};
@@ -214,6 +214,8 @@ export function formatElicitationActionLabel(action) {
             return "recusado";
         case "cancel":
             return "cancelado";
+        case "defer":
+            return "adiado (bloqueado)";
     }
 }
 export function formatElicitationAnswerSummary(action, content) {
@@ -221,6 +223,8 @@ export function formatElicitationAnswerSummary(action, content) {
         return "(formulário recusado)";
     if (action === "cancel")
         return "(formulário cancelado)";
+    if (action === "defer")
+        return "(formulário adiado para resposta posterior)";
     const entries = Object.entries(content ?? {});
     if (entries.length === 0)
         return "(formulário aceito sem campos)";

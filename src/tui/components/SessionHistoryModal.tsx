@@ -41,11 +41,12 @@ function statusColor(status: string): string {
   switch (status) {
     case "completed":
       return "green";
+    case "blocked":
+    case "awaiting_approval":
+      return "yellow";
     case "failed":
     case "aborted":
       return "red";
-    case "awaiting_approval":
-      return "yellow";
     case "running":
       return "cyan";
     default:
@@ -128,10 +129,11 @@ export const SessionHistoryModal: React.FC<SessionHistoryModalProps> = ({
     }
 
     const completed = stats.byStatus.completed ?? 0;
+    const blocked = stats.byStatus.blocked ?? 0;
     const failed = stats.byStatus.failed ?? 0;
     const aborted = stats.byStatus.aborted ?? 0;
     lines.push({
-      text: `Sessões: ${stats.totalSessions} (✓ ${completed} ok · ✗ ${failed} falhas · ✗ ${aborted} abort.) · Sucesso: ${String(stats.successRate).replace(".", ",")}%`,
+      text: `Sessões: ${stats.totalSessions} (✓ ${completed} ok${blocked > 0 ? ` · ⊘ ${blocked} bloq.` : ""} · ✗ ${failed} falhas · ✗ ${aborted} abort.) · Sucesso: ${String(stats.successRate).replace(".", ",")}%`,
       bold: true,
       color: "white",
     });
@@ -150,8 +152,9 @@ export const SessionHistoryModal: React.FC<SessionHistoryModalProps> = ({
       for (const wf of stats.byWorkflow) {
         const finished = wf.completed + wf.failed + wf.aborted;
         const rate = finished > 0 ? Math.round((wf.completed / finished) * 100) : 0;
+        const blockedSuffix = wf.blocked > 0 ? ` · ${wf.blocked} bloq.` : "";
         lines.push({
-          text: `  ${wf.workflowId.padEnd(15)} ${String(wf.sessions).padStart(2)}x · ${rate}% ok · ${formatSessionDuration(wf.durationMs).padEnd(7)} · ${formatAiCreditsBadge(wf.usage)}`,
+          text: `  ${wf.workflowId.padEnd(15)} ${String(wf.sessions).padStart(2)}x · ${rate}% ok${blockedSuffix} · ${formatSessionDuration(wf.durationMs).padEnd(7)} · ${formatAiCreditsBadge(wf.usage)}`,
         });
       }
     }
@@ -468,9 +471,10 @@ export const SessionHistoryModal: React.FC<SessionHistoryModalProps> = ({
               </Text>
             ) : selectedSession ? (
               <Text dimColor wrap="truncate-end">
-                {selectedSession.runId} · {statusLabels[selectedSession.status] ?? selectedSession.status} ·{" "}
-                {selectedSession.executedSteps} passos · {selectedSession.toolCalls} ferramentas ·{" "}
-                {formatUsageDetails(selectedSession.usage)}
+                {selectedSession.runId} · {statusLabels[selectedSession.status] ?? selectedSession.status}
+                {selectedSession.status === "blocked" && selectedSession.blocker?.reason
+                  ? ` · ${selectedSession.blocker.reason}`
+                  : ` · ${selectedSession.executedSteps} passos · ${selectedSession.toolCalls} ferramentas · ${formatUsageDetails(selectedSession.usage)}`}
               </Text>
             ) : (
               <Text dimColor wrap="truncate-end">

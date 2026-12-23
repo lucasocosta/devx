@@ -3,11 +3,12 @@ import { fenceReadings } from "./markdown.js";
 export const RESERVED_TRANSITION_TARGETS = new Set([
   "next",
   "gate",
+  "block",
   "fail",
   "complete",
 ]);
 
-export type ReservedTransitionTarget = "next" | "gate" | "fail" | "complete";
+export type ReservedTransitionTarget = "next" | "gate" | "block" | "fail" | "complete";
 
 /**
  * Remove linhas dentro de blocos cercados (``` ou ~~~) e citações Markdown (>),

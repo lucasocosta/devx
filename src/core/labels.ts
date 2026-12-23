@@ -1,5 +1,5 @@
 export const statusLabels = {
-  completed: "concluído", failed: "falhou", aborted: "abortado",
+  completed: "concluído", blocked: "bloqueado", failed: "falhou", aborted: "abortado",
   running: "em execução", awaiting_approval: "aguardando aprovação", idle: "pronto",
   passed: "aprovada", skipped: "pulada", pending: "pendente",
 };

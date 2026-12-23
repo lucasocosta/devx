@@ -40,6 +40,10 @@ export class PublishedFiles {
     this.approved.set(file, content);
   }
 
+  isPublished(file: string): boolean {
+    return this.approved.has(file);
+  }
+
   /** Chamado antes de a etapa executar. Só há o que proteger se o caminho já foi publicado. */
   async open(file: string, key: string, backupFile?: string): Promise<void> {
     const published = this.approved.get(file);

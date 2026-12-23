@@ -3,6 +3,16 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [2.1.0] - 2026-12-23
+
+### Adicionado
+
+- **Estado terminal `blocked` para bloqueios assíncronos/externos:** adiciona o status `blocked` em `WorkflowRunState`, `StageStatus`, `SessionRecord`, `SessionSummary` e `PublishResultInput` (além de metadados `blocker` com `stageId`, `callPath`, `itemId`, `source`, `verdict`, `reason`, `actionRequired` e `diagnosticPaths`).
+- **Destino reservado `"block"` em `[stages.on]`:** encerra a execução imediatamente em `blocked` **antes** de validar outputs obrigatórios, hooks `after`, gates HITL e publicação de artefatos, restaurando arquivos previamente aprovados via `PublishedFiles` e preservando diagnósticos fora dos aprovados. Rejeita IDs de etapa que colidam com alvos reservados (`next`, `gate`, `block`, `fail`, `complete`).
+- **Adiamento tipado em `ask_user` e `elicitation`:** permite adiar perguntas/formulários (`[b]` / `Ctrl+B` / `[Adiar]` na TUI e `"adiar"`/`"defer"` na CLI) e o `DEFER_VALIDATION` do `tester` para encerrar em `blocked` (distinto de cancelamento `aborted`), com suporte completo em `RecordReplayRuntime` (cassette v3).
+- **`devx resume <runId> --feedback "<decisão>"`:** entrega resposta/contexto de desbloqueio diretamente na etapa retomada, preserva `pendingJump`, `pendingReviews` e checkpoints de `for_each`, impede que etapas opcionais bloqueadas sejam puladas na retomada automática e mantém a worktree ativa.
+- **Histórico, métricas e retenção:** `devx history list --status blocked`, exibição dedicada de bloqueio em `devx history show` e TUI, contabilização separada em `devx history stats` (sem penalizar a taxa de sucesso) e proteção automática de sessões `blocked` em `devx history prune` (removíveis via `--include-blocked` ou `devx history delete <id>`).
+
 ## [2.0.2] - 2026-12-23
 
 ### Corrigido

@@ -1,5 +1,5 @@
 export declare const RESERVED_TRANSITION_TARGETS: Set<string>;
-export type ReservedTransitionTarget = "next" | "gate" | "fail" | "complete";
+export type ReservedTransitionTarget = "next" | "gate" | "block" | "fail" | "complete";
 /**
  * Remove linhas dentro de blocos cercados (``` ou ~~~) e citações Markdown (>),
  * evitando que exemplos, trechos de código ou textos citados disparem falsos

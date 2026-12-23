@@ -135,8 +135,12 @@ export const ElicitationPrompt = ({ request, modalInput, onResolve, }) => {
             submitForm();
             return;
         }
+        if (key.ctrl && input.toLowerCase() === "b") {
+            onResolveRef.current({ action: "defer" });
+            return;
+        }
         const currentEntries = entriesRef.current;
-        const total = currentEntries.length + 3;
+        const total = currentEntries.length + 4;
         const moveFocus = (delta) => {
             const next = (focusRef.current + delta + total) % total;
             focusRef.current = next;
@@ -163,7 +167,7 @@ export const ElicitationPrompt = ({ request, modalInput, onResolve, }) => {
             return;
         // Action buttons
         if (idx >= currentEntries.length) {
-            const actionIdx = idx - currentEntries.length; // 0=confirm, 1=decline, 2=cancel
+            const actionIdx = idx - currentEntries.length; // 0=confirm, 1=defer, 2=decline, 3=cancel
             if (key.leftArrow) {
                 moveFocus(-1);
                 return;
@@ -176,10 +180,16 @@ export const ElicitationPrompt = ({ request, modalInput, onResolve, }) => {
                 onResolveRef.current({ action: "decline" });
                 return;
             }
+            if (!key.ctrl && !key.meta && input.toLowerCase() === "b") {
+                onResolveRef.current({ action: "defer" });
+                return;
+            }
             if (key.return || input === " ") {
                 if (actionIdx === 0)
                     submitForm();
                 else if (actionIdx === 1)
+                    onResolveRef.current({ action: "defer" });
+                else if (actionIdx === 2)
                     onResolveRef.current({ action: "decline" });
                 else
                     onResolveRef.current({ action: "cancel" });
@@ -297,8 +307,9 @@ export const ElicitationPrompt = ({ request, modalInput, onResolve, }) => {
     const firstField = Math.max(0, focusedFieldIdx - maxVisibleFields + 1);
     const visibleEntries = entries.slice(firstField, firstField + maxVisibleFields);
     const confirmSelected = focusIndex === entries.length;
-    const declineSelected = focusIndex === entries.length + 1;
-    const cancelSelected = focusIndex === entries.length + 2;
+    const deferSelected = focusIndex === entries.length + 1;
+    const declineSelected = focusIndex === entries.length + 2;
+    const cancelSelected = focusIndex === entries.length + 3;
     return (_jsx(Box, { flexDirection: "column", marginTop: 1, children: _jsxs(Box, { flexDirection: "column", borderStyle: "round", borderColor: "magenta", paddingX: 2, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, children: [_jsxs(Text, { bold: true, color: "magenta", wrap: "truncate", children: ["FORMUL\u00C1RIO DO AGENTE \u00B7 ", request.stageTitle, " (", request.agentId, ")"] }), _jsx(Box, { flexShrink: 0, children: _jsx(Text, { dimColor: true, children: entries.length > maxVisibleFields
                                     ? `${firstField + 1}–${Math.min(entries.length, firstField + maxVisibleFields)}/${entries.length}`
                                     : "elicitation" }) })] }), _jsx(Box, { flexDirection: "column", marginY: 0, children: messageLines.slice(0, maxMsgRows).map((line, idx) => (_jsx(Text, { color: "white", bold: idx === 0, wrap: "truncate", children: line || " " }, `msg-${idx}`))) }), _jsx(Box, { flexDirection: "column", marginTop: 1, children: visibleEntries.map((entry, visIdx) => {
@@ -335,6 +346,6 @@ export const ElicitationPrompt = ({ request, modalInput, onResolve, }) => {
                             valueRender = focused ? `${Array.from(str).slice(-20).join("")}▌` : (str || "(vazio)");
                         }
                         return (_jsxs(Text, { wrap: "truncate-end", children: [_jsx(Text, { color: focused ? "black" : "cyan", backgroundColor: focused ? "magenta" : undefined, bold: focused, children: focused ? ` ❯ ${label}${reqMark}: ` : `   ${label}${reqMark}: ` }), _jsxs(Text, { color: focused ? "white" : "gray", bold: focused, children: [" ", valueRender] })] }, entry.key));
-                    }) }), validationError ? (_jsx(Box, { marginTop: 0, children: _jsxs(Text, { color: "red", wrap: "truncate-end", children: ["\u2717 ", validationError] }) })) : null, _jsxs(Box, { marginTop: 1, gap: 2, children: [_jsx(Text, { color: confirmSelected ? "black" : "green", backgroundColor: confirmSelected ? "green" : undefined, bold: confirmSelected, children: confirmSelected ? " [Confirmar] " : "[Confirmar]" }), _jsx(Text, { color: declineSelected ? "black" : "yellow", backgroundColor: declineSelected ? "yellow" : undefined, bold: declineSelected, children: declineSelected ? " [Recusar] " : "[Recusar]" }), _jsx(Text, { color: cancelSelected ? "black" : "red", backgroundColor: cancelSelected ? "red" : undefined, bold: cancelSelected, children: cancelSelected ? " [Cancelar] " : "[Cancelar]" })] }), _jsx(Box, { marginTop: 0, children: _jsx(Text, { dimColor: true, wrap: "truncate-end", children: "\u2191\u2193 navega \u00B7 Espa\u00E7o/\u2190\u2192 alterna \u00B7 Bksp limpa \u00B7 Ctrl+S envia \u00B7 Esc cancela" }) })] }) }));
+                    }) }), validationError ? (_jsx(Box, { marginTop: 0, children: _jsxs(Text, { color: "red", wrap: "truncate-end", children: ["\u2717 ", validationError] }) })) : null, _jsxs(Box, { marginTop: 1, gap: 2, children: [_jsx(Text, { color: confirmSelected ? "black" : "green", backgroundColor: confirmSelected ? "green" : undefined, bold: confirmSelected, children: confirmSelected ? " [Confirmar] " : "[Confirmar]" }), _jsx(Text, { color: deferSelected ? "black" : "cyan", backgroundColor: deferSelected ? "cyan" : undefined, bold: deferSelected, children: deferSelected ? " [Adiar] " : "[Adiar]" }), _jsx(Text, { color: declineSelected ? "black" : "yellow", backgroundColor: declineSelected ? "yellow" : undefined, bold: declineSelected, children: declineSelected ? " [Recusar] " : "[Recusar]" }), _jsx(Text, { color: cancelSelected ? "black" : "red", backgroundColor: cancelSelected ? "red" : undefined, bold: cancelSelected, children: cancelSelected ? " [Cancelar] " : "[Cancelar]" })] }), _jsx(Box, { marginTop: 0, children: _jsx(Text, { dimColor: true, wrap: "truncate-end", children: "\u2191\u2193 navega \u00B7 Espa\u00E7o/\u2190\u2192 alterna \u00B7 Ctrl+S envia \u00B7 Ctrl+B adia \u00B7 Esc cancela" }) })] }) }));
 };
 //# sourceMappingURL=ElicitationPrompt.js.map

@@ -85,6 +85,10 @@ export const UserInputPrompt: React.FC<UserInputPromptProps> = ({
         onResolveRef.current({ answer: "", wasFreeform: true, cancelled: true });
         return;
       }
+      if (key.ctrl && input.toLowerCase() === "b") {
+        onResolveRef.current({ answer: "", wasFreeform: false, deferred: true });
+        return;
+      }
 
       if (key.pageUp || key.pageDown) {
         setOffset(value => Math.max(0, Math.min(maxOffset, value + (key.pageDown ? questionRows : -questionRows))));
@@ -146,6 +150,10 @@ export const UserInputPrompt: React.FC<UserInputPromptProps> = ({
         onResolveRef.current({ answer: "", wasFreeform: true, cancelled: true });
         return;
       }
+      if (input.toLowerCase() === "b") {
+        onResolveRef.current({ answer: "", wasFreeform: false, deferred: true });
+        return;
+      }
       if (/^[1-9]$/.test(input)) {
         const idx = Number(input) - 1;
         if (idx < currentChoices.length) {
@@ -200,7 +208,7 @@ export const UserInputPrompt: React.FC<UserInputPromptProps> = ({
             <Text color="cyan">▸ Digite sua resposta:</Text>
             <Text wrap="truncate-start">❯ {draft.replace(/[\r\n]/g, " ")}▌</Text>
             <Text dimColor>
-              {hasChoices ? "Enter envia · Esc volta às opções" : "Enter envia · Esc cancela"}
+              {hasChoices ? "Enter envia · Ctrl+B adiar · Esc volta" : "Enter envia · Ctrl+B adiar · Esc cancela"}
             </Text>
           </>
         ) : (
@@ -230,7 +238,7 @@ export const UserInputPrompt: React.FC<UserInputPromptProps> = ({
               </Text>
             ) : null}
             <Box marginTop={1}>
-              <Text dimColor>[↑/↓] escolher · [Enter / 1-{Math.min(9, optionCount)}] confirmar · [Esc] cancelar</Text>
+              <Text dimColor>[↑/↓] escolher · [Enter/1-{Math.min(9, optionCount)}] ok · [b] adiar · [Esc] cancelar</Text>
             </Box>
           </Box>
         )}

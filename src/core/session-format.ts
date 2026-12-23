@@ -53,6 +53,8 @@ export function sessionStatusIcon(status: string): string {
     case "completed":
     case "passed":
       return "✓";
+    case "blocked":
+      return "⊘";
     case "failed":
     case "aborted":
       return "✗";
@@ -114,6 +116,9 @@ export function formatSessionListCli(
       `  ${icon} ${s.runId}  ${when}  ${s.workflowId.padEnd(15)} ${statusText.padEnd(10)} ${stagesText.padEnd(12)} ${dur.padEnd(8)} ${cost}${projectStr}${tagStr}`,
     );
     lines.push(`      ${truncateSingleLine(s.task, 100)}`);
+    if (s.status === "blocked" && s.blocker?.reason) {
+      lines.push(`      bloqueio (${s.blocker.callPath ?? s.blocker.stageId}): ${truncateSingleLine(s.blocker.reason, 95)}`);
+    }
   }
 
   return terminalLines(lines);
@@ -155,6 +160,19 @@ export function formatSessionDetailCli(session: SessionRecord): string {
     `  Período:    ${formatSessionFullDate(session.startedAt)} → ${formatSessionFullDate(session.finishedAt)} (${formatSessionDuration(session.durationMs)})`,
   );
   lines.push(`  Tarefa:     ${truncateSingleLine(session.task, 240)}`);
+  if (session.blocker) {
+    lines.push(`  Bloqueio:   ${truncateSingleLine(session.blocker.reason, 240)}`);
+    lines.push(
+      `  Origem:     ${session.blocker.callPath ?? session.blocker.stageId} (${session.blocker.source === "verdict" ? `veredito${session.blocker.verdict ? `=${session.blocker.verdict}` : ""}` : "ask_user adiado"})`,
+    );
+    if (session.blocker.actionRequired) {
+      lines.push(`  Desbloqueio: ${truncateSingleLine(session.blocker.actionRequired, 240)}`);
+    }
+    if (session.blocker.diagnosticPaths?.length) {
+      lines.push(`  Diagnóstico: ${session.blocker.diagnosticPaths.join(", ")}`);
+    }
+    lines.push(`  Retomar:    devx resume ${session.runId} --feedback "<decisão>"`);
+  }
   if (session.attachments && session.attachments.length > 0) {
     const attText = session.attachments.map((a) => formatAttachmentSummary(a)).join(", ");
     lines.push(`  Anexos:     ${attText}`);
@@ -238,7 +256,11 @@ export function formatSessionDetailCli(session: SessionRecord): string {
         lines.push(
           `${indent}    itens for_each: ${st.forEachProgress.completed}/${st.forEachProgress.total}` +
             (st.forEachProgress.reused > 0 ? ` (${st.forEachProgress.reused} reaproveitados)` : "") +
-            (st.forEachProgress.failedItemId ? ` · falhou em ${st.forEachProgress.failedItemId}` : ""),
+            (st.forEachProgress.blockedItemId
+              ? ` · bloqueado em ${st.forEachProgress.blockedItemId}`
+              : st.forEachProgress.failedItemId
+                ? ` · falhou em ${st.forEachProgress.failedItemId}`
+                : ""),
         );
       }
       if (st.parallelBranches && st.parallelBranches.length > 0) {
@@ -347,12 +369,13 @@ export function formatSessionStatsCli(stats: SessionStats, scopeLabel: string): 
   }
 
   const completed = stats.byStatus.completed ?? 0;
+  const blocked = stats.byStatus.blocked ?? 0;
   const failed = stats.byStatus.failed ?? 0;
   const aborted = stats.byStatus.aborted ?? 0;
   const running = (stats.byStatus.running ?? 0) + (stats.byStatus.awaiting_approval ?? 0);
 
   lines.push(
-    `  Sessões:       ${stats.totalSessions} (✓ ${completed} concluídas · ✗ ${failed} falharam · ✗ ${aborted} abortadas${running > 0 ? ` · ● ${running} em andamento` : ""})`,
+    `  Sessões:       ${stats.totalSessions} (✓ ${completed} concluídas${blocked > 0 ? ` · ⊘ ${blocked} bloqueadas` : ""} · ✗ ${failed} falharam · ✗ ${aborted} abortadas${running > 0 ? ` · ● ${running} em andamento` : ""})`,
   );
   lines.push(`  Taxa de êxito:  ${String(stats.successRate).replace(".", ",")}%`);
   lines.push(
@@ -368,8 +391,9 @@ export function formatSessionStatsCli(stats: SessionStats, scopeLabel: string): 
     for (const wf of stats.byWorkflow) {
       const finished = wf.completed + wf.failed + wf.aborted;
       const rate = finished > 0 ? Math.round((wf.completed / finished) * 100) : 0;
+      const blockedSuffix = wf.blocked > 0 ? ` · ${wf.blocked} bloq.` : "";
       lines.push(
-        `  - ${wf.workflowId.padEnd(16)} ${String(wf.sessions).padStart(3)} sessões · ${rate}% ok · ${formatSessionDuration(wf.durationMs).padEnd(8)} · ${formatAiCreditsBadge(wf.usage)}`,
+        `  - ${wf.workflowId.padEnd(16)} ${String(wf.sessions).padStart(3)} sessões · ${rate}% ok${blockedSuffix} · ${formatSessionDuration(wf.durationMs).padEnd(8)} · ${formatAiCreditsBadge(wf.usage)}`,
       );
     }
   }

@@ -160,7 +160,7 @@ export interface StageRunResponse {
   output: string;
   invokedSkills: string[];
   userInputs?: UserInputRecord[];
-  userInputFailure?: "cancelled" | "failed";
+  userInputFailure?: "cancelled" | "deferred" | "failed";
   /** Ausente em uma falha quando a sessão não chegou a abrir e, portanto, o agente não recebeu o prompt. */
   sdkSessionId?: string;
   sessionMode?: SessionReuseMode;

@@ -867,6 +867,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       extra?: {
         fromStage?: string;
         automaticResume?: boolean;
+        resumeBlockedStageId?: string;
+        resumeBlockedCallPath?: string;
+        resumeBlockedItemId?: string;
         initialUserInputs?: WorkflowRunOptions["initialUserInputs"];
         initialForEachCheckpoints?: WorkflowRunOptions["initialForEachCheckpoints"];
         initialUsageKeys?: string[];
@@ -953,6 +956,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           initialArtifacts: extra?.initialArtifacts ?? (firstRun ? runOptions.initialArtifacts : undefined),
           fromStage: extra?.fromStage ?? (firstRun ? runOptions.fromStage : undefined),
           automaticResume: extra?.automaticResume ?? (firstRun && runOptions.automaticResume),
+          resumeBlockedStageId: extra?.resumeBlockedStageId ?? (firstRun ? runOptions.resumeBlockedStageId : undefined),
+          resumeBlockedCallPath: extra?.resumeBlockedCallPath ?? (firstRun ? runOptions.resumeBlockedCallPath : undefined),
+          resumeBlockedItemId: extra?.resumeBlockedItemId ?? (firstRun ? runOptions.resumeBlockedItemId : undefined),
           includeOptionalStages: firstRun && !extra?.resumedFromRunId ? runOptions.includeOptionalStages : undefined,
           skipOptionalStages: firstRun && !extra?.resumedFromRunId ? runOptions.skipOptionalStages : undefined,
           resumedFromRunId: extra?.resumedFromRunId ?? (firstRun ? runOptions.resumedFromRunId : undefined),
@@ -1247,7 +1253,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     setActiveStageModel(session.modelsUsed.at(-1));
     setActiveEffort(session.stageRuns.at(-1)?.reasoningEffort);
     setStreamingText("");
-    setErrorMessage(session.error ?? null);
+    setErrorMessage(session.blocker?.reason ?? session.error ?? null);
 
     stageTitlesRef.current = Object.fromEntries(session.stages.map((s) => [s.id, s.title]));
     stageGatesRef.current = Object.fromEntries(session.stages.map((s) => [s.id, s.gate]));
@@ -1374,7 +1380,12 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       const sourceRunId = currentRunIdRef.current;
       const sourceHistory = viewingHistorySessionRef.current;
       const sourceHistoryOpen = historyOpenRef.current;
-      const plan = await buildResumePlan(session, { workingDirectory: runOptions.workingDirectory, homeDir: sessionStore?.homeDir, fromStage });
+      const plan = await buildResumePlan(session, {
+        workingDirectory: runOptions.workingDirectory,
+        homeDir: sessionStore?.homeDir,
+        fromStage,
+        feedback: guidance,
+      });
       if (modeRef.current === "running" || (sourceHistoryOpen && !historyOpenRef.current) || currentRunIdRef.current !== sourceRunId || viewingHistorySessionRef.current !== sourceHistory) return;
       attachmentsRef.current = [];
       setAttachments([]);
@@ -1382,13 +1393,16 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       startWorkflowRunRef.current(plan.task, plan.workflowId, {
         fromStage: plan.fromStage,
         automaticResume: plan.automaticResume,
+        resumeBlockedStageId: plan.resumeBlockedStageId,
+        resumeBlockedCallPath: plan.resumeBlockedCallPath,
+        resumeBlockedItemId: plan.resumeBlockedItemId,
         initialArtifacts: plan.initialArtifacts,
         initialUserInputs: plan.initialUserInputs,
         initialForEachCheckpoints: plan.initialForEachCheckpoints,
         initialUsageKeys: plan.initialUsageKeys,
         initialReusableSessions: plan.initialReusableSessions,
         initialPendingReviews: plan.initialPendingReviews,
-        initialFeedback: [plan.initialFeedback, guidance].filter(Boolean).join("\n\n") || undefined,
+        initialFeedback: plan.initialFeedback,
         complexityOverride: plan.complexityOverride,
         resumedFromRunId: plan.resumedFromRunId,
         workingDirectory: plan.workingDirectory,
@@ -2512,9 +2526,11 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           const nextStatus =
             event.result.status === "passed"
               ? event.result.gateAction === "revise" ? "skipped" : "completed"
-              : event.result.status === "skipped"
-                ? "skipped"
-                : "failed";
+              : event.result.status === "blocked"
+                ? "blocked"
+                : event.result.status === "skipped"
+                  ? "skipped"
+                  : "failed";
           if (!isChild) {
             setStages((prev) =>
               prev.map((s) =>
@@ -2596,7 +2612,13 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
 
         case "workflow.completed":
           setStatus(event.state.status);
-          if (event.state.status === "failed" || event.state.status === "aborted") {
+          if (event.state.status === "blocked") {
+            setErrorMessage(
+              event.state.blocker?.reason ||
+              event.state.stopReason ||
+              "Workflow bloqueado aguardando desbloqueio.",
+            );
+          } else if (event.state.status === "failed" || event.state.status === "aborted") {
             const last = event.state.stageResults.at(-1);
             setErrorMessage(
               event.state.stopReason ||
@@ -2614,7 +2636,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           setActiveAgent(undefined);
           setStreamingText("");
           pushTimelineEvent(
-            event.state.status === "completed" ? "decision" : "error",
+            event.state.status === "completed" ? "decision" : event.state.status === "blocked" ? "info" : "error",
             "workflow",
             `Finalizado com status: ${statusLabels[event.state.status]}`,
           );
@@ -3159,9 +3181,16 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
 
           {showVerdict ? <Text dimColor wrap="truncate-end">Último parecer: {lastVerdict}</Text> : null}
           {errorMessage ? (
-            <Box borderStyle="round" borderColor="red" paddingX={1} marginTop={1} width="100%">
-              <Text color="red" wrap="truncate-end">
-                Erro: {errorMessage.replace(/\s+/g, " ")}
+            <Box
+              borderStyle="round"
+              borderColor={status === "blocked" ? "yellow" : "red"}
+              paddingX={1}
+              marginTop={1}
+              width="100%"
+            >
+              <Text color={status === "blocked" ? "yellow" : "red"} wrap="truncate-end">
+                {status === "blocked" ? "Bloqueado: " : "Erro: "}
+                {errorMessage.replace(/\s+/g, " ")}
               </Text>
             </Box>
           ) : null}

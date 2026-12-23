@@ -13,11 +13,12 @@ function statusColor(status) {
     switch (status) {
         case "completed":
             return "green";
+        case "blocked":
+        case "awaiting_approval":
+            return "yellow";
         case "failed":
         case "aborted":
             return "red";
-        case "awaiting_approval":
-            return "yellow";
         case "running":
             return "cyan";
         default:
@@ -87,10 +88,11 @@ export const SessionHistoryModal = ({ sessionStore, workingDirectory, modalInput
             return lines;
         }
         const completed = stats.byStatus.completed ?? 0;
+        const blocked = stats.byStatus.blocked ?? 0;
         const failed = stats.byStatus.failed ?? 0;
         const aborted = stats.byStatus.aborted ?? 0;
         lines.push({
-            text: `Sessões: ${stats.totalSessions} (✓ ${completed} ok · ✗ ${failed} falhas · ✗ ${aborted} abort.) · Sucesso: ${String(stats.successRate).replace(".", ",")}%`,
+            text: `Sessões: ${stats.totalSessions} (✓ ${completed} ok${blocked > 0 ? ` · ⊘ ${blocked} bloq.` : ""} · ✗ ${failed} falhas · ✗ ${aborted} abort.) · Sucesso: ${String(stats.successRate).replace(".", ",")}%`,
             bold: true,
             color: "white",
         });
@@ -108,8 +110,9 @@ export const SessionHistoryModal = ({ sessionStore, workingDirectory, modalInput
             for (const wf of stats.byWorkflow) {
                 const finished = wf.completed + wf.failed + wf.aborted;
                 const rate = finished > 0 ? Math.round((wf.completed / finished) * 100) : 0;
+                const blockedSuffix = wf.blocked > 0 ? ` · ${wf.blocked} bloq.` : "";
                 lines.push({
-                    text: `  ${wf.workflowId.padEnd(15)} ${String(wf.sessions).padStart(2)}x · ${rate}% ok · ${formatSessionDuration(wf.durationMs).padEnd(7)} · ${formatAiCreditsBadge(wf.usage)}`,
+                    text: `  ${wf.workflowId.padEnd(15)} ${String(wf.sessions).padStart(2)}x · ${rate}% ok${blockedSuffix} · ${formatSessionDuration(wf.durationMs).padEnd(7)} · ${formatAiCreditsBadge(wf.usage)}`,
                 });
             }
         }
@@ -348,7 +351,9 @@ export const SessionHistoryModal = ({ sessionStore, workingDirectory, modalInput
                             const tagStr = tags.length > 0 ? ` [${tags.join(",")}]` : "";
                             const proj = scopeAll ? ` · ${path.basename(s.workingDirectory)}` : "";
                             return (_jsxs(Text, { wrap: "truncate-end", bold: active, color: active ? "cyan" : "white", children: [active ? "❯ " : "  ", _jsx(Text, { color: statusColor(s.status), children: icon }), ` ${when} · ${s.workflowId} · ${s.completedStages}/${s.totalStages} · ${dur} · ${cost}${tagStr}${proj} · ${truncateSingleLine(s.task, 48)}`] }, s.runId));
-                        })) }), _jsxs(Box, { flexDirection: "column", marginTop: 1, children: [confirmDeleteId ? (_jsxs(Text, { bold: true, color: "yellow", wrap: "truncate-end", children: ["Confirmar exclus\u00E3o de ", confirmDeleteId, "? [d/s] Sim \u00B7 [n/Esc] Cancelar"] })) : statusNote ? (_jsx(Text, { color: "yellow", wrap: "truncate-end", children: statusNote })) : selectedSession ? (_jsxs(Text, { dimColor: true, wrap: "truncate-end", children: [selectedSession.runId, " \u00B7 ", statusLabels[selectedSession.status] ?? selectedSession.status, " \u00B7", " ", selectedSession.executedSteps, " passos \u00B7 ", selectedSession.toolCalls, " ferramentas \u00B7", " ", formatUsageDetails(selectedSession.usage)] })) : (_jsx(Text, { dimColor: true, wrap: "truncate-end", children: "As execu\u00E7\u00F5es s\u00E3o salvas automaticamente em ~/.devx/sessions/" })), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: selectedSession?.resumableFromStage
+                        })) }), _jsxs(Box, { flexDirection: "column", marginTop: 1, children: [confirmDeleteId ? (_jsxs(Text, { bold: true, color: "yellow", wrap: "truncate-end", children: ["Confirmar exclus\u00E3o de ", confirmDeleteId, "? [d/s] Sim \u00B7 [n/Esc] Cancelar"] })) : statusNote ? (_jsx(Text, { color: "yellow", wrap: "truncate-end", children: statusNote })) : selectedSession ? (_jsxs(Text, { dimColor: true, wrap: "truncate-end", children: [selectedSession.runId, " \u00B7 ", statusLabels[selectedSession.status] ?? selectedSession.status, selectedSession.status === "blocked" && selectedSession.blocker?.reason
+                                        ? ` · ${selectedSession.blocker.reason}`
+                                        : ` · ${selectedSession.executedSteps} passos · ${selectedSession.toolCalls} ferramentas · ${formatUsageDetails(selectedSession.usage)}`] })) : (_jsx(Text, { dimColor: true, wrap: "truncate-end", children: "As execu\u00E7\u00F5es s\u00E3o salvas automaticamente em ~/.devx/sessions/" })), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: selectedSession?.resumableFromStage
                                     ? `Retomável em "${selectedSession.resumableFromStage}" · [Enter] Abrir · [r] Retomar · [d] Excluir · [a] Escopo · [Tab] Métricas · [Esc] Fechar`
                                     : `[↑/↓] Navegar · [Enter] Abrir · [d] Excluir · [a] Escopo · [Tab] Métricas · [Esc] Fechar` })] })] })) : (_jsxs(_Fragment, { children: [_jsx(Box, { flexDirection: "column", marginTop: 1, height: bodyRows + 1, overflow: "hidden", children: visibleStats.map((line, idx) => (_jsx(Text, { wrap: "truncate-end", color: line.color, bold: line.bold, dimColor: line.dim, children: line.text }, idx))) }), _jsx(Box, { marginTop: 1, children: _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["[\u2191/\u2193] Rolar \u00B7 [a] ", scopeAll ? "Só este projeto" : "Todos os projetos", " \u00B7 [m]", " ", includeSimulated ? "Ocultar" : "Incluir", " simuladas \u00B7 [Tab] Sess\u00F5es \u00B7 [Esc] Fechar"] }) })] }))] }));
 };

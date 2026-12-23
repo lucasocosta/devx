@@ -10,7 +10,7 @@ export declare function getArrayEnumOptions(field: ElicitationSchemaField): Arra
 export declare function normalizeElicitationSchema(rawSchema: ElicitationSchema | undefined, redact?: (value: string) => string): ElicitationSchema;
 export type ElicitationValidationResult = {
     ok: true;
-    action: "decline" | "cancel";
+    action: "decline" | "cancel" | "defer";
 } | {
     ok: true;
     action: "accept";

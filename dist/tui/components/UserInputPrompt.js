@@ -51,6 +51,10 @@ export const UserInputPrompt = ({ request, modalInput, onResolve, }) => {
             onResolveRef.current({ answer: "", wasFreeform: true, cancelled: true });
             return;
         }
+        if (key.ctrl && input.toLowerCase() === "b") {
+            onResolveRef.current({ answer: "", wasFreeform: false, deferred: true });
+            return;
+        }
         if (key.pageUp || key.pageDown) {
             setOffset(value => Math.max(0, Math.min(maxOffset, value + (key.pageDown ? questionRows : -questionRows))));
             return;
@@ -111,6 +115,10 @@ export const UserInputPrompt = ({ request, modalInput, onResolve, }) => {
             onResolveRef.current({ answer: "", wasFreeform: true, cancelled: true });
             return;
         }
+        if (input.toLowerCase() === "b") {
+            onResolveRef.current({ answer: "", wasFreeform: false, deferred: true });
+            return;
+        }
         if (/^[1-9]$/.test(input)) {
             const idx = Number(input) - 1;
             if (idx < currentChoices.length) {
@@ -136,13 +144,13 @@ export const UserInputPrompt = ({ request, modalInput, onResolve, }) => {
         }
     }, [isPaste, maxOffset, questionRows]);
     useModalInput(handleInput, modalInput);
-    return (_jsx(Box, { flexDirection: "column", marginTop: 1, children: _jsxs(Box, { flexDirection: "column", borderStyle: "round", borderColor: "magenta", paddingX: 2, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, children: [_jsxs(Text, { bold: true, color: "magenta", wrap: "truncate", children: ["PERGUNTA DO AGENTE \u00B7 ", request.stageTitle, " (", request.agentId, ")"] }), _jsx(Box, { flexShrink: 0, children: _jsx(Text, { dimColor: true, children: maxOffset ? `PgUp/PgDn ${firstLine + 1}–${firstLine + questionRows}/${questionLines.length}` : "ask_user" }) })] }), _jsx(Box, { flexDirection: "column", marginY: 1, children: questionLines.slice(firstLine, firstLine + questionRows).map((line, idx) => (_jsx(Text, { color: "white", bold: idx === 0, wrap: "truncate", children: line || " " }, `q-line-${idx}`))) }), freeformMode ? (_jsxs(_Fragment, { children: [_jsx(Text, { color: "cyan", children: "\u25B8 Digite sua resposta:" }), _jsxs(Text, { wrap: "truncate-start", children: ["\u276F ", draft.replace(/[\r\n]/g, " "), "\u258C"] }), _jsx(Text, { dimColor: true, children: hasChoices ? "Enter envia · Esc volta às opções" : "Enter envia · Esc cancela" })] })) : (_jsxs(Box, { flexDirection: "column", children: [choices.map((choice, idx) => {
+    return (_jsx(Box, { flexDirection: "column", marginTop: 1, children: _jsxs(Box, { flexDirection: "column", borderStyle: "round", borderColor: "magenta", paddingX: 2, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, children: [_jsxs(Text, { bold: true, color: "magenta", wrap: "truncate", children: ["PERGUNTA DO AGENTE \u00B7 ", request.stageTitle, " (", request.agentId, ")"] }), _jsx(Box, { flexShrink: 0, children: _jsx(Text, { dimColor: true, children: maxOffset ? `PgUp/PgDn ${firstLine + 1}–${firstLine + questionRows}/${questionLines.length}` : "ask_user" }) })] }), _jsx(Box, { flexDirection: "column", marginY: 1, children: questionLines.slice(firstLine, firstLine + questionRows).map((line, idx) => (_jsx(Text, { color: "white", bold: idx === 0, wrap: "truncate", children: line || " " }, `q-line-${idx}`))) }), freeformMode ? (_jsxs(_Fragment, { children: [_jsx(Text, { color: "cyan", children: "\u25B8 Digite sua resposta:" }), _jsxs(Text, { wrap: "truncate-start", children: ["\u276F ", draft.replace(/[\r\n]/g, " "), "\u258C"] }), _jsx(Text, { dimColor: true, children: hasChoices ? "Enter envia · Ctrl+B adiar · Esc volta" : "Enter envia · Ctrl+B adiar · Esc cancela" })] })) : (_jsxs(Box, { flexDirection: "column", children: [choices.map((choice, idx) => {
                             if (idx < firstChoice || idx >= firstChoice + visibleOptions)
                                 return null;
                             const selected = idx === selectedIndex;
                             return (_jsx(Text, { wrap: "truncate", children: _jsx(Text, { color: selected ? "black" : "cyan", backgroundColor: selected ? "magenta" : undefined, bold: selected, children: selected ? ` ❯ ${idx + 1}. ${choice} ` : `   ${idx + 1}. ${choice}` }) }, `choice-${idx}`));
                         }), allowFreeform && choices.length < firstChoice + visibleOptions ? (_jsx(Text, { wrap: "truncate", children: _jsx(Text, { color: selectedIndex === optionCount - 1 ? "black" : "yellow", backgroundColor: selectedIndex === optionCount - 1 ? "magenta" : undefined, bold: selectedIndex === optionCount - 1, children: selectedIndex === optionCount - 1
                                     ? ` ❯ ${choices.length + 1}. Outra resposta (digitar)... `
-                                    : `   ${choices.length + 1}. Outra resposta (digitar)...` }) })) : null, _jsx(Box, { marginTop: 1, children: _jsxs(Text, { dimColor: true, children: ["[\u2191/\u2193] escolher \u00B7 [Enter / 1-", Math.min(9, optionCount), "] confirmar \u00B7 [Esc] cancelar"] }) })] }))] }) }));
+                                    : `   ${choices.length + 1}. Outra resposta (digitar)...` }) })) : null, _jsx(Box, { marginTop: 1, children: _jsxs(Text, { dimColor: true, children: ["[\u2191/\u2193] escolher \u00B7 [Enter/1-", Math.min(9, optionCount), "] ok \u00B7 [b] adiar \u00B7 [Esc] cancelar"] }) })] }))] }) }));
 };
 //# sourceMappingURL=UserInputPrompt.js.map

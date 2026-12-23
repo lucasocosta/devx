@@ -408,7 +408,9 @@ export function buildCopilotSessionOptions(request, options = {}) {
             const checked = validateElicitationResponse(normalizeElicitationSchema(context.requestedSchema), res);
             if (!checked.ok)
                 throw new Error(checked.error);
-            return checked.action === "accept" ? { action: checked.action, content: checked.content } : { action: checked.action };
+            return checked.action === "accept"
+                ? { action: checked.action, content: checked.content }
+                : { action: checked.action === "defer" ? "cancel" : checked.action };
         };
     }
     let sdkShellAuthHandler;
@@ -865,6 +867,10 @@ export class CopilotSdkRuntime {
                         interrupted,
                     ]);
                     signal.throwIfAborted();
+                    if (answer.deferred) {
+                        inputFailure = "deferred";
+                        throw new Error("Pergunta ao usuário adiada para resposta posterior.");
+                    }
                     if (answer.cancelled) {
                         inputFailure = "cancelled";
                         throw new Error("Pergunta ao usuário cancelada.");
@@ -908,6 +914,10 @@ export class CopilotSdkRuntime {
                         interrupted,
                     ]);
                     signal.throwIfAborted();
+                    if (answer.action === "defer") {
+                        inputFailure = "deferred";
+                        throw new Error("Formulário adiado para preenchimento posterior.");
+                    }
                     return answer;
                 }
                 catch (error) {

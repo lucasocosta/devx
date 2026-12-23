@@ -260,7 +260,7 @@ export class RecordReplayRuntime implements AgentRuntime {
         const wrappedOnUserInput = request.onUserInputRequest
           ? async (userReq: RuntimeUserInputRequest) => {
               const answer = await request.onUserInputRequest!(userReq);
-              if (!answer.cancelled) {
+              if (!answer.cancelled && (!answer.deferred || answer.record)) {
                 const record: UserInputRecord = answer.record ?? {
                   id: userReq.requestId ?? `${request.stageId}-q${capturedUserInputs.length + 1}`,
                   timestamp: new Date().toISOString(),
@@ -452,6 +452,7 @@ export class RecordReplayRuntime implements AgentRuntime {
       const hasV3Features = this.recordedInteractions.some(
         (i) =>
           (i.response.userInputs?.length ?? 0) > 0 ||
+          i.response.userInputFailure === "deferred" ||
           (i.attachments?.length ?? 0) > 0 ||
           (i.response.sessionMode && i.response.sessionMode !== "fresh") ||
           i.events.some((e) => e.type === "user_input.resolved"),

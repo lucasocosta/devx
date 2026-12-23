@@ -161,7 +161,7 @@ it("não exclui sessões cuja worktree ainda existe e indica como resolvê-las",
 
   const json = JSON.parse((await cli("history", "prune", "--cwd", repo, "--json")).text);
   expect({ ...json, removed: json.removed.sort() }).toEqual({
-    removed: [removed.runId, discarded.runId].sort(), keptWorktrees: [pending.runId],
+    removed: [removed.runId, discarded.runId].sort(), keptWorktrees: [pending.runId], keptBlocked: [],
     remaining: (await new SessionStore().list({ all: true })).length,
   });
   expect((await cli("history", "prune", "--cwd", repo)).text).toMatch(

@@ -55,6 +55,8 @@ function stageStatusBadge(status: StageRunRecord["status"], spinnerFrame: string
       return { icon: spinnerFrame, color: "cyan", label: statusLabels.running ?? "executando" };
     case "awaiting_approval":
       return { icon: "?", color: "yellow", label: statusLabels.awaiting_approval ?? "aguardando aprovação" };
+    case "blocked":
+      return { icon: "⊘", color: "yellow", label: statusLabels.blocked ?? "bloqueado" };
     case "failed":
       return { icon: "✗", color: "red", label: statusLabels.failed ?? "falhou" };
     case "skipped":

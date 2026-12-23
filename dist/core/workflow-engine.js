@@ -24,6 +24,24 @@ import { discoverProjectContext } from "./project-context.js";
 import { describeReviews, normalizeWorkingDirectory } from "./session-store.js";
 const DEFER_VALIDATION = "Não consigo validar agora";
 const REJECT_VALIDATION = "Não, encontrei um problema";
+function stripAttemptNumbers(callPath) {
+    return callPath.replace(/#\d+(?=\/|$)/g, "");
+}
+function extractBlockerDetails(output, defaultReason, verdictField = "VERDICT", redact = redactSecrets) {
+    const lines = stripNonDirectiveLines(output);
+    const escapedField = verdictField.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const directivePattern = new RegExp(`^(?:#|[*_]*(?:STATUS|${escapedField}|MOTIVO|A[CÇ][AÃ]O|DESBLOQUEIO)\\b)`, "i");
+    const rawReason = lines.findLast((line) => /^MOTIVO:\s*\S/i.test(line))?.replace(/^MOTIVO:\s*/i, "").trim() ??
+        lines.find((line) => !directivePattern.test(line))?.trim() ??
+        defaultReason;
+    const rawAction = lines
+        .findLast((line) => /^(?:A[CÇ][AÃ]O|DESBLOQUEIO):\s*\S/i.test(line))
+        ?.replace(/^(?:A[CÇ][AÃ]O|DESBLOQUEIO):\s*/i, "")
+        .trim();
+    const reason = redact(rawReason).slice(0, 500) || defaultReason;
+    const actionRequired = rawAction ? redact(rawAction).slice(0, 500) : undefined;
+    return { reason, ...(actionRequired ? { actionRequired } : {}) };
+}
 // Check freshness without deleting pre-existing workspace files or rejected drafts.
 async function fileVersion(file) {
     try {
@@ -970,9 +988,19 @@ export class WorkflowEngine {
                 },
             });
             state.status = rootResult.status;
+            if (rootResult.status === "blocked" && rootResult.blocker) {
+                state.blocker = rootResult.blocker;
+            }
             if (state.status !== "completed") {
                 discardSessionGroups();
-                state.stopReason = rootResult.error || (state.status === "aborted" ? "Execução interrompida." : "Execução sem conclusão.");
+                state.stopReason =
+                    rootResult.blocker?.reason ||
+                        rootResult.error ||
+                        (state.status === "blocked"
+                            ? "Execução bloqueada aguardando desbloqueio."
+                            : state.status === "aborted"
+                                ? "Execução interrompida."
+                                : "Execução sem conclusão.");
             }
             // Finalização explícita da worktree apenas quando o workflow concluir com sucesso.
             // Em falha, aborto ou exceção, a worktree permanece intacta ("active") para inspeção ou `devx resume`.
@@ -1131,7 +1159,7 @@ export class WorkflowEngine {
                 issueId: options.issueId,
                 workflowId: workflow.id,
                 summary: buildRunSummary(state),
-                status: state.status === "completed" || state.status === "failed" || state.status === "aborted"
+                status: state.status === "completed" || state.status === "blocked" || state.status === "failed" || state.status === "aborted"
                     ? state.status
                     : "failed",
                 artifacts: state.artifacts,
@@ -1215,6 +1243,7 @@ export class WorkflowEngine {
         let startCursor = frame.startCursor;
         let cursor = 0;
         let frameStatus = "running";
+        let frameBlocker;
         let lastStageOutput = "";
         let lastStageError;
         const frameArtifactsDir = shared.artifactsDir && frame.frameArtifactsSubdir
@@ -1470,7 +1499,15 @@ export class WorkflowEngine {
                     let optionalAction = "run";
                     let skipReason = "Etapa opcional pulada pelo usuário.";
                     let abortFeedback;
-                    if (isRoot && options.fromStage === stage.id && !options.automaticResume) {
+                    const currentOptionalPath = stripAttemptNumbers(isRoot ? stage.id : `${frame.callPathPrefix}/${stage.id}`);
+                    const normalizedBlockedPath = options.resumeBlockedCallPath
+                        ? stripAttemptNumbers(options.resumeBlockedCallPath)
+                        : undefined;
+                    const isResumingBlockedOptional = Boolean((isRoot && options.resumeBlockedStageId === stage.id) ||
+                        (normalizedBlockedPath &&
+                            (normalizedBlockedPath === currentOptionalPath ||
+                                normalizedBlockedPath.startsWith(`${currentOptionalPath}/`))));
+                    if ((isRoot && options.fromStage === stage.id && !options.automaticResume) || isResumingBlockedOptional) {
                         optionalAction = "run";
                     }
                     else if (isRoot && options.includeOptionalStages?.includes(stage.id)) {
@@ -2054,6 +2091,9 @@ export class WorkflowEngine {
                     childReview = describeReviews(reviews.filter(review => isInnerReview(review, stage.id, itemId)));
                 };
                 let childAborted = false;
+                let childBlocked = false;
+                let childBlocker;
+                let deferredUserInput;
                 let scriptTruncated = false;
                 let stageDeliveredInputs;
                 let stageForEachProgress;
@@ -2244,6 +2284,7 @@ export class WorkflowEngine {
                             let reusedCount = 0;
                             let failedItemError;
                             let failedItemId;
+                            let blockedItemId;
                             const itemStepBudget = stage.max_item_steps ?? 10;
                             shared.activeStack.push(childIdentity);
                             try {
@@ -2291,6 +2332,17 @@ export class WorkflowEngine {
                                     const itemStatuses = {};
                                     for (const cs of childEntry.workflow.stages)
                                         itemStatuses[cs.id] = "pending";
+                                    const blockedItemTarget = options.resumeBlockedItemId &&
+                                        attempt === 1 &&
+                                        (!options.resumeBlockedCallPath ||
+                                            stripAttemptNumbers(options.resumeBlockedCallPath).startsWith(`${stripAttemptNumbers(parentKey)}/item[${options.resumeBlockedItemId}]/`))
+                                        ? options.resumeBlockedItemId
+                                        : undefined;
+                                    const itemFeedback = blockedItemTarget
+                                        ? item.id === blockedItemTarget
+                                            ? ownFeedback
+                                            : undefined
+                                        : ownFeedback;
                                     const itemResult = await this.executeWorkflowFrame(shared, {
                                         workflow: childEntry.workflow,
                                         workflowEntry: childEntry,
@@ -2302,7 +2354,7 @@ export class WorkflowEngine {
                                         artifacts: itemArtifacts,
                                         artifactRecords: itemArtifactRecords,
                                         preloadedCount: 0,
-                                        feedback: ownFeedback,
+                                        feedback: itemFeedback,
                                         ...childReviews(item.id),
                                         skipInternalGates: skipInternalGates || stage.gates === "skip",
                                         callPathPrefix: `${parentKey}/item[${item.id}]/${childEntry.workflow.id}`,
@@ -2315,6 +2367,22 @@ export class WorkflowEngine {
                                     if (itemResult.terminalFailure)
                                         terminalFailure = true;
                                     noteChildReview(item.id);
+                                    if (itemResult.status === "blocked") {
+                                        childBlocked = true;
+                                        blockedItemId = item.id;
+                                        childBlocker = itemResult.blocker
+                                            ? { ...itemResult.blocker, itemId: itemResult.blocker.itemId ?? item.id }
+                                            : {
+                                                stageId: stage.id,
+                                                callPath: `${parentKey}/item[${item.id}]/${childEntry.workflow.id}`,
+                                                itemId: item.id,
+                                                source: "verdict",
+                                                reason: redactSecrets(itemResult.error ?? `Sub-workflow "${childId}" bloqueado no item "${item.id}".`).slice(0, 500),
+                                                createdAt: new Date().toISOString(),
+                                            };
+                                        failedItemError = childBlocker.reason;
+                                        break;
+                                    }
                                     if (itemResult.status === "aborted") {
                                         childAborted = true;
                                         failedItemId = item.id;
@@ -2370,7 +2438,7 @@ export class WorkflowEngine {
                                 total: orderedItems.length,
                                 completed: completedById.size,
                                 reused: reusedCount,
-                                ...(failedItemId ? { failedItemId } : {}),
+                                ...(blockedItemId ? { blockedItemId } : failedItemId ? { failedItemId } : {}),
                             };
                             if (failedItemError) {
                                 runtimeResponse = {
@@ -2477,7 +2545,23 @@ export class WorkflowEngine {
                         }
                         terminalFailure = childFrameResult.terminalFailure;
                         noteChildReview();
-                        if (childFrameResult.status === "aborted") {
+                        if (childFrameResult.status === "blocked") {
+                            childBlocked = true;
+                            childBlocker = childFrameResult.blocker ?? {
+                                stageId: stage.id,
+                                callPath: `${parentKey}/${childEntry.workflow.id}`,
+                                source: "verdict",
+                                reason: redactSecrets(childFrameResult.error ?? `Sub-workflow "${childId}" bloqueado.`).slice(0, 500),
+                                createdAt: new Date().toISOString(),
+                            };
+                            runtimeResponse = {
+                                status: "failed",
+                                output: childFrameResult.output,
+                                invokedSkills: [],
+                                error: childBlocker.reason,
+                            };
+                        }
+                        else if (childFrameResult.status === "aborted") {
                             childAborted = true;
                             runtimeResponse = {
                                 status: "failed",
@@ -2898,9 +2982,11 @@ export class WorkflowEngine {
                                 finally {
                                     this.activeAgentRunCount = Math.max(0, this.activeAgentRunCount - 1);
                                 }
-                                let bStatus = groupController.signal.aborted && branchRes.status !== "passed"
-                                    ? "aborted"
-                                    : branchRes.status;
+                                let bStatus = branchRes.userInputFailure === "deferred"
+                                    ? "blocked"
+                                    : groupController.signal.aborted && branchRes.status !== "passed"
+                                        ? "aborted"
+                                        : branchRes.status;
                                 let bError = branchRes.error;
                                 if (bStatus === "passed") {
                                     const missingSec = findMissingRequiredSections(branchRes.output, branchOut.required_sections);
@@ -3029,8 +3115,38 @@ export class WorkflowEngine {
                         };
                     }
                     else {
+                        const blockedBranch = branchOutcomes.find((b) => b.status === "blocked");
                         const failedBranches = branchOutcomes.filter((b) => b.status !== "passed");
-                        if (failedBranches.length > 0) {
+                        if (blockedBranch) {
+                            if (checkpointSandbox && stageBeforeCommit) {
+                                await checkpointSandbox.restoreCheckpoint(sandboxCtx, stageBeforeCommit);
+                                if (sandboxCtx.worktree)
+                                    rootState.worktree = structuredClone(sandboxCtx.worktree);
+                                this.emit({
+                                    type: "worktree.reverted",
+                                    timestamp: new Date().toISOString(),
+                                    ...stageScope,
+                                    stageId: stage.id,
+                                    targetCommit: stageBeforeCommit,
+                                    reason: "Bloco paralelo bloqueado — revertido ao checkpoint anterior",
+                                });
+                            }
+                            childBlocked = true;
+                            childBlocker = {
+                                stageId: stage.id,
+                                callPath: `${parentKey}/${blockedBranch.id}#1`,
+                                source: "user_input",
+                                reason: redactSecrets(blockedBranch.error ?? `Branch "${blockedBranch.id}" bloqueado aguardando entrada.`).slice(0, 500),
+                                createdAt: new Date().toISOString(),
+                            };
+                            runtimeResponse = {
+                                status: "failed",
+                                output: "",
+                                invokedSkills: [],
+                                error: childBlocker.reason,
+                            };
+                        }
+                        else if (failedBranches.length > 0) {
                             const details = failedBranches
                                 .map((b) => `${b.id}: ${b.error ?? b.status}`)
                                 .join(" | ");
@@ -3294,6 +3410,39 @@ export class WorkflowEngine {
                                 const response = await options.userInputHandler(userRequest, signal);
                                 signal?.throwIfAborted();
                                 options.signal?.throwIfAborted();
+                                if (response.deferred) {
+                                    const record = {
+                                        id: reqId,
+                                        timestamp: new Date().toISOString(),
+                                        workflowId: workflow.id,
+                                        stageId: stage.id,
+                                        attempt,
+                                        ...stageScope,
+                                        question: userRequest.question,
+                                        ...(userRequest.choices ? { choices: userRequest.choices } : {}),
+                                        answer: "(pergunta adiada para resposta posterior)",
+                                        wasFreeform: false,
+                                        mode: "legacy",
+                                        action: "defer",
+                                    };
+                                    stageUserInputs.push(record);
+                                    rootState.userInputs ??= [];
+                                    rootState.userInputs.push(record);
+                                    this.emit({
+                                        type: "user_input.resolved",
+                                        timestamp: record.timestamp,
+                                        ...stageScope,
+                                        stageId: stage.id,
+                                        record,
+                                    });
+                                    await this.activeRecorder?.flush(true);
+                                    signal?.throwIfAborted();
+                                    deferredUserInput = {
+                                        question: userRequest.question,
+                                        actionRequired: "Forneça a resposta ao retomar a sessão com `devx resume <runId> --feedback \"...\"`.",
+                                    };
+                                    return { answer: record.answer, wasFreeform: false, deferred: true, record };
+                                }
                                 if (response.cancelled) {
                                     return response;
                                 }
@@ -3330,7 +3479,11 @@ export class WorkflowEngine {
                                 await this.activeRecorder?.flush(true);
                                 signal?.throwIfAborted();
                                 if (isTester && cleanAnswer === DEFER_VALIDATION) {
-                                    return { answer: cleanAnswer, wasFreeform: response.wasFreeform, cancelled: true, record };
+                                    deferredUserInput = {
+                                        question: `Validação manual adiada: ${userRequest.question}`,
+                                        actionRequired: "Retome a verificação quando puder confirmar o resultado.",
+                                    };
+                                    return { answer: cleanAnswer, wasFreeform: response.wasFreeform, deferred: true, record };
                                 }
                                 return {
                                     answer: cleanAnswer,
@@ -3414,6 +3567,12 @@ export class WorkflowEngine {
                                     rootState.userInputs.push(record);
                                     for (const listener of this.listeners)
                                         listener(event);
+                                    if (validation.action === "defer") {
+                                        deferredUserInput = {
+                                            question: elicitationRequest.message,
+                                            actionRequired: "Retome a sessão quando tiver os dados solicitados pelo formulário.",
+                                        };
+                                    }
                                     return {
                                         action: validation.action,
                                         ...(validation.action === "accept" ? { content: validation.content } : {}),
@@ -3713,7 +3872,7 @@ export class WorkflowEngine {
                                 }
                             }
                             if (isTester && stageUserInputs.some(input => input.answer === DEFER_VALIDATION)) {
-                                runtimeResponse.userInputFailure = "cancelled";
+                                runtimeResponse.userInputFailure = "deferred";
                                 runtimeResponse.error = "Validação manual adiada. Retome a verificação quando puder confirmar o resultado.";
                             }
                             else if (isTester && !runtimeResponse.userInputFailure &&
@@ -3736,10 +3895,96 @@ export class WorkflowEngine {
                 }
                 if (runtimeResponse.userInputFailure === "cancelled")
                     childAborted = true;
+                if (runtimeResponse.userInputFailure === "deferred")
+                    childBlocked = true;
                 if (runtimeResponse.userInputFailure)
                     terminalFailure = true;
-                if (!childAborted)
+                if (!childAborted && !childBlocked)
                     options.signal?.throwIfAborted();
+                const finishBlocked = async (blockerInput, verdictMeta) => {
+                    const diagnosticPaths = new Set(blockerInput.diagnosticPaths ?? []);
+                    const baseCopy = this.draftCopyPath(shared, frame);
+                    await publishedFiles.discard((key, file) => {
+                        const copy = baseCopy(key, file);
+                        if (copy)
+                            diagnosticPaths.add(formatRelativeArtifactPath(copy, sandboxCtx.workingDirectory));
+                        return copy;
+                    });
+                    for (const { output, absolutePath, relativePath } of resolvedOutputs) {
+                        if (output.mode !== "file" || !absolutePath || !relativePath || publishedFiles.isPublished(absolutePath))
+                            continue;
+                        const currentVer = await fileVersion(absolutePath);
+                        if (currentVer && (!previousFiles.has(absolutePath) || previousFiles.get(absolutePath) !== currentVer)) {
+                            diagnosticPaths.add(relativePath);
+                        }
+                    }
+                    const redactBlockerText = (text) => redactSecrets(shared.secrets.redact(text));
+                    const blocker = {
+                        ...blockerInput,
+                        reason: redactBlockerText(blockerInput.reason).slice(0, 500),
+                        ...(blockerInput.actionRequired
+                            ? { actionRequired: redactBlockerText(blockerInput.actionRequired).slice(0, 500) }
+                            : {}),
+                        ...(diagnosticPaths.size > 0 ? { diagnosticPaths: Array.from(diagnosticPaths) } : {}),
+                        createdAt: blockerInput.createdAt ?? new Date().toISOString(),
+                    };
+                    const durationMs = Date.now() - stageStartMs;
+                    stageStatuses[stage.id] = "blocked";
+                    const blockedResult = {
+                        stageId: stage.id,
+                        stageKind: stage.kind,
+                        agentId: stageAgentLabel,
+                        ...(stage.kind === "workflow" ? { childWorkflowId: stage.workflow } : {}),
+                        ...stageScope,
+                        status: "blocked",
+                        output: redactBlockerText(runtimeResponse.output),
+                        attempt,
+                        loadedAgents: stageLoadedAgents,
+                        loadedSkills: stageLoadedSkills,
+                        invokedSkills: runtimeResponse.invokedSkills,
+                        durationMs,
+                        ...(verdictMeta ? { verdict: verdictMeta.verdict, verdictTarget: verdictMeta.target } : {}),
+                        ...(stageUserInputs.length > 0 ? { userInputs: stageUserInputs } : {}),
+                        ...(stageDeliveredInputs && stageDeliveredInputs.length > 0 ? { deliveredInputs: stageDeliveredInputs } : {}),
+                        ...(stageForEachProgress ? { forEachProgress: stageForEachProgress } : {}),
+                        ...(stageParallelBranches ? { parallelBranches: stageParallelBranches } : {}),
+                        ...(runtimeResponse.changePreview ? { changePreview: runtimeResponse.changePreview } : {}),
+                        blocker,
+                        error: blocker.reason,
+                    };
+                    stageResults.push(blockedResult);
+                    this.emit({
+                        type: "stage.completed",
+                        timestamp: new Date().toISOString(),
+                        ...stageScope,
+                        result: blockedResult,
+                        ...keepBatchFeedback(),
+                    });
+                    frameStatus = "blocked";
+                    frameBlocker = blocker;
+                    lastStageOutput = runtimeResponse.output;
+                    lastStageError = blocker.reason;
+                };
+                // Propagate blocked state from child workflow / for_each / parallel / deferred user input without retrying or publishing.
+                if (childBlocked) {
+                    const lastDeferredInput = stageUserInputs.findLast((i) => i.action === "defer" || i.answer === DEFER_VALIDATION);
+                    const fallbackReason = deferredUserInput?.question ??
+                        lastDeferredInput?.question ??
+                        runtimeResponse.error ??
+                        `A etapa "${stage.id}" foi bloqueada aguardando resposta externa.`;
+                    const blocker = childBlocker ?? {
+                        stageId: stage.id,
+                        callPath: stageScope.callPath ?? stage.id,
+                        source: "user_input",
+                        reason: redactSecrets(fallbackReason).slice(0, 500),
+                        ...(deferredUserInput?.actionRequired
+                            ? { actionRequired: redactSecrets(deferredUserInput.actionRequired).slice(0, 500) }
+                            : {}),
+                        createdAt: new Date().toISOString(),
+                    };
+                    await finishBlocked(blocker);
+                    break;
+                }
                 // If a child sub-workflow was aborted by the developer, propagate abort immediately without retrying.
                 if (childAborted) {
                     const durationMs = Date.now() - stageStartMs;
@@ -3784,6 +4029,24 @@ export class WorkflowEngine {
                 // State publication + artifact.saved happens only after approval (or immediately when gate="none").
                 let effectiveStatus = runtimeResponse.status;
                 let effectiveError = runtimeResponse.error;
+                // Veredito que aponta para "block" encerra ANTES de validar outputs obrigatórios, hooks `after`, gate e publicação.
+                if (effectiveStatus === "passed" && stage.on && !(stage.kind === "script" && scriptTruncated)) {
+                    const preVerdict = extractStageVerdict(runtimeResponse.output, stageVerdictField, stageVerdictKeys);
+                    if (preVerdict?.matched && stage.on[preVerdict.matched].trim() === "block") {
+                        const defaultReason = `A etapa "${stage.id}" bloqueou com veredito "${preVerdict.matched}" (${stageVerdictField}: ${preVerdict.matched} -> block).`;
+                        const details = extractBlockerDetails(runtimeResponse.output, defaultReason, stageVerdictField, (text) => redactSecrets(shared.secrets.redact(text)));
+                        await finishBlocked({
+                            stageId: stage.id,
+                            callPath: stageScope.callPath ?? stage.id,
+                            ...(frame.itemId ? { itemId: frame.itemId } : {}),
+                            source: "verdict",
+                            verdict: preVerdict.matched,
+                            reason: details.reason,
+                            ...(details.actionRequired ? { actionRequired: details.actionRequired } : {}),
+                        }, { verdict: preVerdict.matched, target: "block" });
+                        break;
+                    }
+                }
                 const producedArtifacts = [];
                 const pendingPublish = [];
                 const keysToClearOnPublish = [];
@@ -3955,6 +4218,7 @@ export class WorkflowEngine {
                 const refreshCandidates = async (origin) => {
                     const errors = [];
                     let changed = false;
+                    let editedToBlock = false;
                     for (const { output, absolutePath, relativePath } of resolvedOutputs) {
                         if (!absolutePath || !omittedFiles.has(output.key))
                             continue;
@@ -3972,7 +4236,19 @@ export class WorkflowEngine {
                         const updated = await readArtifactFileIfExists(inspectPath, sandboxCtx.workingDirectory);
                         const output = stageOutputsToResolve.find(out => out.key === item.key);
                         const missing = findMissingRequiredSections(updated ?? "", output?.required_sections ?? []);
-                        if (!updated?.trim() || missing.length) {
+                        const canCarryVerdict = item.source === "stage-capture" || (stage.kind === "agent" && producedArtifacts.length === 1);
+                        const blockVerdictInEdit = origin === "aprovação" &&
+                            Boolean(stage.on) &&
+                            canCarryVerdict &&
+                            Boolean(updated?.trim()) &&
+                            (() => {
+                                const extracted = extractStageVerdict(updated, stageVerdictField, stageVerdictKeys);
+                                return Boolean(extracted?.matched && stage.on[extracted.matched].trim() === "block");
+                            })();
+                        if (blockVerdictInEdit) {
+                            editedToBlock = true;
+                        }
+                        if (!updated?.trim() || (missing.length && !blockVerdictInEdit)) {
                             if (updated?.trim() || output?.required !== false) {
                                 const reason = updated?.trim() ? `faltam as seções ${missing.join(", ")}` : "arquivo ausente ou vazio";
                                 errors.push(`Artefato "${item.key}" após ${origin}: ${reason} (${inspectRel}).`);
@@ -3994,7 +4270,7 @@ export class WorkflowEngine {
                         const markerEdited = marker !== undefined ? marker !== verdictMarker(item.content)
                             : [...possibleVerdicts(updated, stageVerdictField)].some(value => !known.has(value));
                         item.content = updated;
-                        if (item.source === "stage-capture" || (stage.kind === "agent" && producedArtifacts.length === 1)) {
+                        if (canCarryVerdict) {
                             runtimeResponse.output = updated;
                             if (item.source === "stage-capture" || markerEdited)
                                 verdictText = updated;
@@ -4007,7 +4283,7 @@ export class WorkflowEngine {
                             return `## Branch ${branch.id} (${key})\n\n${value.trim()}`;
                         }).join("\n\n");
                     }
-                    return { changed, error: errors.join(" ") };
+                    return { changed, error: editedToBlock ? "" : errors.join(" ") };
                 };
                 let resolvedVerdict;
                 let resolvedVerdictTarget;
@@ -4164,6 +4440,7 @@ export class WorkflowEngine {
                 if (!formatError)
                     correctingFormat.delete(stage.id);
                 // Handle Human-in-the-loop (HITL) approval gate BEFORE publishing artifacts into shared state
+                let blockedAfterGateEdit = false;
                 const shouldOpenGate = effectiveStatus === "passed" && (stage.gate === "approval" || resolvedVerdictTarget === "gate");
                 if (shouldOpenGate) {
                     if (!stage.gate_allow_skip && (options.autoApprove || !options.approvalHandler)) {
@@ -4255,9 +4532,12 @@ export class WorkflowEngine {
                                     else {
                                         stageResult.verdict = resolvedVerdict;
                                         stageResult.verdictTarget = resolvedVerdictTarget;
+                                        if (resolvedVerdictTarget === "block") {
+                                            blockedAfterGateEdit = true;
+                                        }
                                     }
                                 }
-                                if (effectiveStatus === "passed" && refreshed.changed && stage.after.length > 0) {
+                                if (!blockedAfterGateEdit && effectiveStatus === "passed" && refreshed.changed && stage.after.length > 0) {
                                     const recheck = await runHooks("after", stage.after, () => ({
                                         ...buildAfterHookContext(),
                                         suffix: "post-gate",
@@ -4405,6 +4685,24 @@ export class WorkflowEngine {
                             continue;
                         }
                     }
+                }
+                if (blockedAfterGateEdit && resolvedVerdict) {
+                    const defaultReason = `A etapa "${stage.id}" bloqueou com veredito "${resolvedVerdict}" (${stageVerdictField}: ${resolvedVerdict} -> block).`;
+                    const details = extractBlockerDetails(runtimeResponse.output, defaultReason, stageVerdictField, (text) => redactSecrets(shared.secrets.redact(text)));
+                    const gateDiagnostics = producedArtifacts
+                        .filter((ref) => ref.path && !publishedFiles.isPublished(ref.path))
+                        .map((ref) => ref.relativePath ?? formatRelativeArtifactPath(ref.path, sandboxCtx.workingDirectory));
+                    await finishBlocked({
+                        stageId: stage.id,
+                        callPath: stageScope.callPath ?? stage.id,
+                        ...(frame.itemId ? { itemId: frame.itemId } : {}),
+                        source: "verdict",
+                        verdict: resolvedVerdict,
+                        reason: details.reason,
+                        ...(details.actionRequired ? { actionRequired: details.actionRequired } : {}),
+                        ...(gateDiagnostics.length > 0 ? { diagnosticPaths: gateDiagnostics } : {}),
+                    }, { verdict: resolvedVerdict, target: "block" });
+                    break;
                 }
                 if (stage.kind === "parallel" && effectiveStatus === "passed") {
                     try {
@@ -4737,6 +5035,7 @@ export class WorkflowEngine {
             terminalFailure,
             output: lastStageOutput,
             error: lastStageError,
+            ...(frameBlocker ? { blocker: frameBlocker } : {}),
             producedKeys,
             artifacts,
             artifactRecords,
@@ -4817,6 +5116,9 @@ function buildRunSummary(state) {
         `Situação: ${statusLabels[state.status]}`,
         `Etapas executadas: ${state.stageResults.length}`,
     ];
+    if (state.blocker) {
+        lines.push(`Bloqueio: ${state.blocker.reason}`);
+    }
     return lines.join("\n");
 }
 //# sourceMappingURL=workflow-engine.js.map

@@ -782,6 +782,13 @@ export const WorkflowDefinitionSchema = z
     const stageIds = new Set<string>();
     for (let i = 0; i < workflow.stages.length; i++) {
       const stage = workflow.stages[i]!;
+      if (RESERVED_TRANSITION_TARGETS.has(stage.id)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["stages", i, "id"],
+          message: `ID de etapa reservado "${stage.id}". Escolha outro ID que não colida com os destinos de [stages.on] (next, gate, block, fail, complete).`,
+        });
+      }
       if (stageIds.has(stage.id)) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -890,7 +897,7 @@ export const WorkflowDefinitionSchema = z
             ctx.addIssue({
               code: z.ZodIssueCode.custom,
               path: ["stages", i, "on", verdictKey],
-              message: `O veredito "${verdictKey}" da etapa "${stage.id}" indica destino desconhecido "${target}". Use "next", "gate", "fail", "complete" ou o ID de uma etapa.`,
+              message: `O veredito "${verdictKey}" da etapa "${stage.id}" indica destino desconhecido "${target}". Use "next", "gate", "block", "fail", "complete" ou o ID de uma etapa.`,
             });
             continue;
           }

@@ -10,6 +10,7 @@ import { runHarnessTui } from "./tui/run-tui.js";
 import { isHangupIgnored } from "./core/hangup.js";
 const VALID_STATUS_FILTERS = new Set([
     "completed",
+    "blocked",
     "failed",
     "aborted",
     "running",
@@ -139,10 +140,13 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
         else if (token === "--older-than") {
             result.olderThanDays = parseNonNegativeIntFlag(token, valueFor(), 0);
         }
+        else if (token === "--include-blocked") {
+            result.includeBlocked = true;
+        }
         else if (token === "--status") {
             const value = valueFor();
             if (!VALID_STATUS_FILTERS.has(value)) {
-                throw new Error(`Valor inválido para --status: "${value}". Use completed, failed, aborted, running ou awaiting_approval.`);
+                throw new Error(`Valor inválido para --status: "${value}". Use completed, blocked, failed, aborted, running ou awaiting_approval.`);
             }
             result.statusFilter = value;
         }
@@ -174,6 +178,9 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
             result.fromStage = valueFor();
             if (!/^[a-z0-9-]+$/.test(result.fromStage))
                 throw new Error("ID inválido para --from-stage.");
+        }
+        else if (token === "--feedback") {
+            result.feedback = valueFor();
         }
         else if (token === "--run-optional") {
             const stageId = valueFor();
@@ -288,7 +295,7 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
                 allowed.add(flag);
         }
         else if (action === "prune" || action === "clear") {
-            for (const flag of ["--all", "--keep", "--older-than"])
+            for (const flag of ["--all", "--keep", "--older-than", "--include-blocked"])
                 allowed.add(flag);
         }
         else {
@@ -346,6 +353,9 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
             "--permissions", "--allow-all", "--sandbox", "--worktree", "--worktree-finalize", "--track-changes",
             "--no-project-context", "--record", "--replay"])
             allowed.add(flag);
+        if (command === "resume" || (history && action === "resume")) {
+            allowed.add("--feedback");
+        }
     }
     for (const flag of flags) {
         if (!allowed.has(flag)) {
@@ -463,6 +473,7 @@ Opções:
   -a, --artifact <chave>=<caminho>     Pré-carrega artefato existente (repetível; ex: -a spec=spec.md)
       --attach <especificação>         Anexa arquivo, diretório, imagem ou trecho (caminho[:inicio-fim]; repetível)
       --from-stage <etapa>             Inicia o workflow diretamente a partir desta etapa
+      --feedback <texto>               Em \`devx resume\`, entrega resposta/decisão de desbloqueio à etapa retomada
       --run-optional <etapa>           Executa etapa opcional da raiz sem pré-gate (repetível)
       --skip-optional <etapa>          Pula etapa opcional da raiz (repetível)
                                        Em run, tui e resume. -y usa optional_default (padrão: skip).
@@ -481,10 +492,11 @@ Opções:
       --all                            No histórico/métricas, inclui todos os projetos
   -n, --limit <n>                      Limita a quantidade de sessões listadas (padrão: 20)
       --days <n>                       Filtra sessões dos últimos N dias
-      --status <status>                Filtra por status (completed, failed, aborted, running, awaiting_approval)
+      --status <status>                Filtra por status (completed, blocked, failed, aborted, running, awaiting_approval)
       --real-only                      Oculta execuções simuladas (--mock / --replay) na listagem
       --include-simulated              Inclui execuções simuladas nas métricas de gastos
       --keep <n> / --older-than <dias> Critérios de limpeza em \`devx history prune\`
+      --include-blocked                Em \`devx history prune\`, também remove sessões bloqueadas
       --json                           Saída estruturada em JSON (histórico e doctor)
       --dry-run                        Em \`devx history migrate\`, verifica a conversão sem gravar
       --record <cassette.jsonl>        Grava eventos do Copilot SDK em JSON Lines para replay offline
@@ -703,7 +715,7 @@ export function createApprovalPrompt(onInterrupt) {
             try {
                 print(`\n=== Formulário do agente: ${request.stageTitle} (${request.agentId}) ===`);
                 print(request.message);
-                print('(Digite "cancel" para cancelar ou "decline" para recusar o formulário)');
+                print('(Digite "defer"/"adiar" para bloquear e responder depois, "decline" para recusar ou "cancel" para cancelar)');
                 const requiredSet = new Set(request.requestedSchema.required ?? []);
                 const content = {};
                 for (const [key, field] of Object.entries(request.requestedSchema.properties)) {
@@ -736,6 +748,9 @@ export function createApprovalPrompt(onInterrupt) {
                             throw new Error("Formulário interrompido por fim da entrada ou Ctrl+C.");
                         }
                         const lower = raw.toLowerCase();
+                        if (lower === "defer" || lower === "adiar" || lower === "bloquear") {
+                            return { action: "defer" };
+                        }
                         if (lower === "cancel" || lower === "cancelar") {
                             return { action: "cancel" };
                         }
@@ -1011,18 +1026,23 @@ export function createApprovalPrompt(onInterrupt) {
         if (choices.length > 0) {
             choices.forEach((choice, idx) => print(`  ${idx + 1}. ${choice}`));
         }
+        print('(Digite "adiar" para pausar como bloqueado e responder depois)');
         while (true) {
             const promptLabel = choices.length > 0
                 ? (request.allowFreeform
-                    ? `Escolha (1-${choices.length}) ou digite sua resposta: `
-                    : `Escolha uma opção (1-${choices.length}): `)
-                : "Sua resposta: ";
+                    ? `Escolha (1-${choices.length}), digite sua resposta ou "adiar": `
+                    : `Escolha uma opção (1-${choices.length}) ou "adiar": `)
+                : 'Sua resposta (ou "adiar"): ';
             const raw = await read(promptLabel);
             if (raw === undefined) {
                 return { answer: "", wasFreeform: true, cancelled: true };
             }
             if (!raw)
                 continue;
+            const lower = raw.toLowerCase();
+            if ((lower === "adiar" || lower === "defer" || lower === "bloquear") && !choices.includes(raw)) {
+                return { answer: "", wasFreeform: false, deferred: true };
+            }
             if (choices.length > 0 && /^\d+$/.test(raw)) {
                 const idx = Number(raw) - 1;
                 if (idx >= 0 && idx < choices.length) {
@@ -1243,7 +1263,7 @@ export async function runCli(argv) {
         }
         if (action === "prune" || action === "clear") {
             if (sub.length > 1) {
-                printError("Uso: devx history prune [--keep <n>] [--older-than <dias>] [--all]");
+                printError("Uso: devx history prune [--keep <n>] [--older-than <dias>] [--include-blocked] [--all]");
                 return 1;
             }
             const res = await sessionStore.prune({
@@ -1251,11 +1271,13 @@ export async function runCli(argv) {
                 all: parsed.all,
                 keep: parsed.keep,
                 olderThanDays: parsed.olderThanDays,
+                includeBlocked: parsed.includeBlocked,
             });
             if (parsed.json) {
                 console.log(JSON.stringify({
                     removed: res.removed.map((r) => r.runId),
                     keptWorktrees: res.keptWorktrees.map((r) => r.runId),
+                    keptBlocked: res.keptBlocked.map((r) => r.runId),
                     remaining: res.remaining,
                 }, null, 2));
             }
@@ -1263,6 +1285,9 @@ export async function runCli(argv) {
                 print(`✓ ${res.removed.length} ${res.removed.length === 1 ? "sessão removida" : "sessões removidas"} (${scopeLabel}). Restam ${res.remaining} no histórico.`);
                 if (res.keptWorktrees.length) {
                     print(`${res.keptWorktrees.length} ${res.keptWorktrees.length === 1 ? "sessão mantida" : "sessões mantidas"} por ainda ter worktree ou alterações na branch: ${res.keptWorktrees.map((r) => r.runId).join(", ")}. Execute \`devx worktree apply <runId>\` ou \`devx worktree discard <runId>\`.`);
+                }
+                if (res.keptBlocked.length) {
+                    print(`${res.keptBlocked.length} ${res.keptBlocked.length === 1 ? "sessão bloqueada mantida" : "sessões bloqueadas mantidas"} aguardando desbloqueio: ${res.keptBlocked.map((r) => r.runId).join(", ")}. Use \`--include-blocked\` ou \`devx history delete <runId>\` para remover.`);
                 }
             }
             return 0;
@@ -1552,6 +1577,7 @@ export async function runCli(argv) {
             fromStage: parsed.fromStage,
             workingDirectory: parsed.explicitCwd ? parsed.cwd : undefined,
             overrideKeys: Object.keys(parsed.initialArtifacts ?? {}),
+            feedback: parsed.feedback,
         });
         if (!statSync(plan.workingDirectory, { throwIfNoEntry: false })?.isDirectory()) {
             printError(`Diretório do projeto da sessão não encontrado: "${plan.workingDirectory}". Informe --cwd <dir> se o repositório foi movido.`);
@@ -1574,7 +1600,13 @@ export async function runCli(argv) {
                 initialForEachCheckpoints: plan.initialForEachCheckpoints,
                 initialUsageKeys: plan.initialUsageKeys,
                 initialReusableSessions: plan.initialReusableSessions,
+                resumeBlockedStageId: plan.resumeBlockedStageId,
+                resumeBlockedCallPath: plan.resumeBlockedCallPath,
+                resumeBlockedItemId: plan.resumeBlockedItemId,
             };
+        }
+        else if (plan.initialFeedback) {
+            resumeContext = { initialFeedback: plan.initialFeedback };
         }
         effectiveInitialArtifacts = {
             ...plan.initialArtifacts,
@@ -1991,7 +2023,20 @@ export async function runCli(argv) {
                     break;
                 case "workflow.completed":
                     print(`[fim] workflow ${statusLabels[event.state.status]} (${event.state.runId})`);
-                    if (event.state.stopReason) {
+                    if (event.state.status === "blocked") {
+                        const reason = event.state.blocker?.reason ?? event.state.stopReason ?? "Aguardando desbloqueio.";
+                        printError(`[bloqueado] ${reason}`);
+                        if (event.state.blocker?.actionRequired) {
+                            print(`[desbloqueio] ${event.state.blocker.actionRequired}`);
+                        }
+                        if (event.state.blocker?.diagnosticPaths?.length) {
+                            print(`[diagnóstico] ${event.state.blocker.diagnosticPaths.join(", ")}`);
+                        }
+                        if (!interruption.signal.aborted) {
+                            print(`[retomada] devx resume ${event.state.runId} --feedback "<decisão>"`);
+                        }
+                    }
+                    else if (event.state.stopReason) {
                         printError(`[parada] ${event.state.stopReason}`);
                         if (!interruption.signal.aborted)
                             print(`[retomada] devx resume ${event.state.runId} · novas tentativas`);
