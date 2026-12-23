@@ -114,6 +114,26 @@ it("no Windows, divide credenciais grandes com um só processo auxiliar por oper
   await expect(openVault("servico", "conta", { library: file, platform: "linux" }).setPassword(grant)).rejects.toThrow("recusou");
 });
 
+it("no Windows, só a falta de uma parte conta como falta de credencial, e a leitura espera uma troca em curso", async () => {
+  const { root, file } = await library(`
+    const index = "parts:00000000-0000-0000-0000-000000000000:1";
+    let first;
+    exports.Entry = class {
+      constructor(service, account) { this.account = account; }
+      getPassword() {
+        first ??= Date.now();
+        // Não é texto: um erro que o devx não previu.
+        if (fs.existsSync(root + "/estranho")) return this.account === "conta" ? index : { toString: null, valueOf: null };
+        if (this.account !== "conta") return null;
+        return Date.now() - first >= 40 ? "nova" : index;
+      }
+    };`);
+  const vault = openVault("servico", "conta", { library: file, platform: "win32" });
+  expect(await vault.getPassword()).toBe("nova");
+  await writeFile(path.join(root, "estranho"), "");
+  await expect(vault.getPassword()).rejects.toThrow(TypeError);
+});
+
 it("um cofre que bloqueia a própria thread não trava o devx, respeita o limite e o cancelamento", async () => {
   const { root, file } = await library(`
     exports.Entry = class {
@@ -196,34 +216,46 @@ async function saveWith(fake: string, library: string, platform: string = proces
   return `${output.trim()} ${code}`;
 }
 
-/** O primeiro auxiliar termina como no Windows quando um Ctrl+C o encerra. */
-const interrupted = `const helper = spawn(...args);
-  if (births === 1) {
+/** Os primeiros auxiliares terminam como no Windows quando um Ctrl+C os encerra. */
+const interrupted = (times: number) => `const helper = spawn(...args);
+  if (births <= ${times}) {
     const { emit } = helper;
     helper.emit = (name, ...rest) => emit.call(helper, name, ...(name === "exit" ? [0xc000013a, null] : rest));
     helper.kill("SIGKILL");
   }
   return helper;`;
 
-it.each([
+const signaled = (times: number) =>
+  `const helper = spawn(...args); if (births <= ${times}) helper.kill("SIGINT"); return helper;`;
+const systems: [string, (times: number) => string, string][] = [
   // No Windows, o sinal não aparece no fim do processo, só o código.
-  ...(process.platform === "win32" ? [] : [["Linux e macOS",
-    `const helper = spawn(...args); if (births === 1) helper.kill("SIGINT"); return helper;`, "linux"]]),
+  ...(process.platform === "win32" ? [] : [["Linux e macOS", signaled, "linux"] as [string, typeof signaled, string]]),
   ["Windows", interrupted, "win32"],
-])("um Ctrl+C no instante em que o processo auxiliar nasce não perde a gravação (%s)", async (_system, fake, platform) => {
+];
+
+it.each(systems)("um Ctrl+C no instante em que o processo auxiliar nasce não perde a gravação (%s)", async (_system, fake, platform) => {
   const { root, file } = await library(`
     exports.Entry = class {
       getPassword() { return null; }
       setPassword(value) { fs.appendFileSync(root + "/gravado", value); }
     };`);
-  expect(await saveWith(fake, file, platform)).toBe("gravou 2 0");
+  expect(await saveWith(fake(1), file, platform)).toBe("gravou 2 0");
   expect(await readFile(path.join(root, "gravado"), "utf8")).toBe("novo");
+  // Nem vários seguidos.
+  expect(await saveWith(fake(12), file, platform)).toBe("gravou 13 0");
+  expect(await readFile(path.join(root, "gravado"), "utf8")).toBe("novonovo");
+}, 30_000);
+
+it.each(systems)("um Ctrl+C que não cessa não cria processos auxiliares sem limite (%s)", async (_system, fake, platform) => {
+  const [, message, births] = /^(.*) (\d+) 0$/.exec(await saveWith(fake(Infinity), "nenhuma", platform))!;
+  expect(message).toBe("O acesso ao cofre foi interrompido.");
+  expect(Number(births)).toBeLessThan(50);
 }, 20_000);
 
 it("não derruba o devx quando o sistema não consegue criar o processo auxiliar", async () => {
   const refuse = `throw new Error("spawn ENOMEM");`;
   expect(await saveWith(refuse, "nenhuma")).toBe("spawn ENOMEM 1 0");
-  expect(await saveWith(`if (births > 1) ${refuse} ${interrupted}`, "nenhuma")).toBe("spawn ENOMEM 2 0");
+  expect(await saveWith(`if (births > 1) ${refuse} ${interrupted(1)}`, "nenhuma")).toBe("spawn ENOMEM 2 0");
 }, 20_000);
 
 it.runIf(process.platform !== "win32")("Ctrl+C do terminal não interrompe uma gravação que o devx decidiu concluir", async () => {

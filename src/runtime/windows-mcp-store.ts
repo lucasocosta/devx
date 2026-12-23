@@ -6,6 +6,9 @@ type Entry = Pick<AsyncEntry, "getPassword" | "setPassword" | "deleteCredential"
 // WinCred allows 2560 bytes per entry. setPassword encodes each JS code unit as UTF-16.
 const LIMIT = 1280;
 
+/** Existe o índice, mas falta uma das partes. */
+export class IncompleteCredentialError extends Error {}
+
 export function windowsMcpStore(entry: (suffix: string) => Entry): Entry {
   const root = entry("");
   function parts(value: string | null) {
@@ -26,7 +29,7 @@ export function windowsMcpStore(entry: (suffix: string) => Entry): Entry {
       let encoded = "";
       for (const item of items) {
         const chunk = await item.getPassword();
-        if (!chunk) throw new Error("Credencial MCP incompleta.");
+        if (!chunk) throw new IncompleteCredentialError("Credencial MCP incompleta.");
         encoded += chunk;
       }
       return Buffer.from(encoded, "base64").toString("utf8");

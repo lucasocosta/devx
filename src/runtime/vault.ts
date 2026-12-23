@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createRequire } from "node:module";
-import { windowsMcpStore } from "./windows-mcp-store.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { IncompleteCredentialError, windowsMcpStore } from "./windows-mcp-store.js";
 
 /** Inclui o tempo para a pessoa desbloquear o cofre. */
 const VAULT_TIMEOUT_MS = 60_000;
@@ -43,6 +44,15 @@ export type VaultOptions = { library?: string; timeoutMs?: number; platform?: No
 
 /** Código de saída de um processo encerrado por Ctrl+C no Windows (STATUS_CONTROL_C_EXIT). */
 const WINDOWS_CTRL_C = 0xc000013a;
+/**
+ * Vezes em que um auxiliar morto por Ctrl+C ao nascer é refeito, com pausa crescente a cada RESTART_BURST. As
+ * outras são imediatas: logo depois de um sinal é quando há mais tempo até o próximo.
+ */
+const MAX_RESTARTS = 40;
+const RESTART_BURST = 5;
+const RESTART_PAUSE_MS = 2;
+/** Pausa entre as leituras de uma credencial em troca por outro processo. */
+const REREAD_PAUSE_MS = 50;
 
 class VaultRefusal extends Error {}
 
@@ -62,11 +72,14 @@ function withHelper<T>(
     const pending = new Map<number, { request: Request; resolve: (value: unknown) => void; reject: (reason: unknown) => void }>();
     let ended: { reason: unknown } | undefined;
     let requests = 0;
+    let restarts = 0;
+    let restart: NodeJS.Timeout | undefined;
     let child: ChildProcess | undefined;
     const settle = (reason: unknown, finish: () => void) => {
       if (ended) return;
       ended = { reason };
       clearTimeout(timer);
+      clearTimeout(restart);
       signal?.removeEventListener("abort", abort);
       child?.kill("SIGKILL");
       if (child?.connected) child.disconnect();
@@ -99,8 +112,10 @@ function withHelper<T>(
       child.on("error", fail);
       child.once("exit", (code, killedBy) => {
         // O auxiliar ignora o Ctrl+C desde que começa: morrer por ele é ter nascido durante um, sem executar nada.
-        if ((killedBy === "SIGINT" || code === WINDOWS_CTRL_C) && !ended) launch();
-        else fail(new Error("O acesso ao cofre foi interrompido."));
+        if ((killedBy === "SIGINT" || code === WINDOWS_CTRL_C) && !ended && restarts < MAX_RESTARTS) {
+          if (++restarts % RESTART_BURST) launch();
+          else restart = setTimeout(launch, restarts * RESTART_PAUSE_MS);
+        } else fail(new Error("O acesso ao cofre foi interrompido."));
       });
       child.on("message", ({ id, value, failed }: Reply) => {
         mute = false;
@@ -143,12 +158,13 @@ export function openVault(service: string, account: string, options: VaultOption
     getPassword: (signal?: AbortSignal) => run(signal, async (store) => {
       if (!split) return store.getPassword();
       for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt) await delay(REREAD_PAUSE_MS);
         try {
           return await store.getPassword();
         } catch (error) {
-          // Uma recusa é erro: tratá-la como falta de credencial esconderia um cofre indisponível.
-          if (error instanceof VaultRefusal) throw error;
-          // Falta uma parte: outro processo pode ter trocado a credencial entre a leitura do índice e a das partes.
+          // Qualquer outro erro, tratado como falta de credencial, esconderia um cofre indisponível.
+          if (!(error instanceof IncompleteCredentialError)) throw error;
+          // Outro processo pode ter trocado a credencial entre a leitura do índice e a das partes.
         }
       }
       // Um logout interrompido deixou só o índice. O próximo login grava outra e remove as partes restantes.
