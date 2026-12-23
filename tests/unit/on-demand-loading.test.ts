@@ -205,6 +205,107 @@ it("lê cada skill pelo nome anunciado, mesmo diferente da pasta, e só as permi
   }
 });
 
+it("propaga argumentHint, userInvocable e disableModelInvocation e garante frontmatter canônico compatível com o SDK", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "devx-skills-meta-"));
+  try {
+    // 1. Skill com todos os campos do SkillProviderDescriptor, campos extras futuros, descrição multiline e nome != pasta
+    await mkdir(path.join(dir, "pasta-issue"));
+    await writeFile(
+      path.join(dir, "pasta-issue", "SKILL.md"),
+      [
+        "---",
+        "name: jira-issue",
+        "description: >",
+        "  Analisa e resume issues do Jira",
+        "  com foco em critérios de aceite.",
+        'argument-hint: "<chave-da-issue>"',
+        "user-invocable: false",
+        "disable-model-invocation: true",
+        "allowed-tools:",
+        "  - view",
+        "  - grep",
+        "future-sdk-field: valor-desconhecido",
+        "license: MIT",
+        "---",
+        "---",
+        "# Instruções da skill",
+        "Use os dados da issue.",
+      ].join("\n"),
+    );
+
+    // 2. Skill com frontmatter > 2 KB (acima do antigo limite fixo de 2048 bytes)
+    await mkdir(path.join(dir, "grande"));
+    const longPadding = "x".repeat(3000);
+    await writeFile(
+      path.join(dir, "grande", "SKILL.md"),
+      [
+        "---",
+        "name: skill-grande",
+        `notes: "${longPadding}"`,
+        "description: Descrição depois de 3KB",
+        'argument-hint: "[alvo]"',
+        "---",
+        "Corpo grande.",
+      ].join("\n"),
+    );
+
+    // 3. Colisão de nome ignorando caixa: a segunda cai para o nome da pasta e o readSkill alinha o name:
+    await mkdir(path.join(dir, "colisao-a"));
+    await writeFile(path.join(dir, "colisao-a", "SKILL.md"), "---\nname: MesmoNome\ndescription: Primeira\n---\nA\n");
+    await mkdir(path.join(dir, "colisao-b"));
+    await writeFile(path.join(dir, "colisao-b", "SKILL.md"), "---\nname: mesmonome\ndescription: Segunda\n---\nB\n");
+
+    const registry = new SkillRegistry([dir]);
+    const provider = registry.createScopedCopilotSkillProvider({
+      stageId: "s",
+      allowedSkillIds: ["pasta-issue", "grande", "colisao-a", "colisao-b"],
+    });
+    const signal = { signal: new AbortController().signal };
+
+    const listed = await provider.listSkills(signal);
+    const byName = new Map(listed.map((d) => [d.name, d]));
+
+    expect(byName.get("jira-issue")).toMatchObject({
+      name: "jira-issue",
+      description: "Analisa e resume issues do Jira com foco em critérios de aceite.",
+      argumentHint: "<chave-da-issue>",
+      userInvocable: false,
+      disableModelInvocation: true,
+      directory: path.join(dir, "pasta-issue"),
+    });
+    expect(byName.get("skill-grande")).toMatchObject({
+      name: "skill-grande",
+      description: "Descrição depois de 3KB",
+      argumentHint: "[alvo]",
+    });
+    expect(byName.has("MesmoNome")).toBe(true);
+    expect(byName.has("colisao-b")).toBe(true);
+
+    // readSkill emite frontmatter canônico idêntico ao descritor + allowed-tools, sem campos extras/futuros
+    const issueMd = await provider.readSkill("jira-issue", signal);
+    expect(issueMd).toContain('name: "jira-issue"');
+    expect(issueMd).toContain('description: "Analisa e resume issues do Jira com foco em critérios de aceite."');
+    expect(issueMd).toContain("user-invocable: false");
+    expect(issueMd).toContain("disable-model-invocation: true");
+    expect(issueMd).toContain('argument-hint: "<chave-da-issue>"');
+    expect(issueMd).toContain('allowed-tools: ["view", "grep"]');
+    expect(issueMd).not.toContain("future-sdk-field");
+    expect(issueMd).not.toContain("license:");
+    expect(issueMd).toContain("---\n# Instruções da skill");
+
+    // Na colisão, o frontmatter de readSkill usa o nome anunciado ("colisao-b"), nunca o nome conflitante ("mesmonome")
+    const collidedMd = await provider.readSkill("colisao-b", signal);
+    expect(collidedMd).toContain('name: "colisao-b"');
+    expect(collidedMd).not.toContain('name: "mesmonome"');
+    expect(collidedMd).toContain("\nB\n");
+
+    // Lookup case-insensitive pelo nome anunciado funciona
+    expect(await provider.readSkill("mesmonome", signal)).toContain('name: "MesmoNome"');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 describe("Agnosticismo de stack e rigor de verificação nos ativos embutidos", () => {
   it("nenhum workflow embutido exige typescript-engineering como skill obrigatória", async () => {
     const dirs = resolveDefaultDirectories(REPO_ROOT);

@@ -15,8 +15,9 @@ parentPort.on("message", ({ id, account, method, args }) => {
     const { Entry } = require(workerData.library);
     const entry = new Entry(workerData.service, account);
     parentPort.postMessage({ id, value: entry[method](...args) });
-  } catch {
-    parentPort.postMessage({ id, failed: true });
+  } catch (error) {
+    const code = error && typeof error.code === "string" && /^[A-Z0-9_]{2,40}$/i.test(error.code) ? error.code : undefined;
+    parentPort.postMessage({ id, failed: true, ...(code ? { code } : {}) });
   }
 });`;
 
@@ -38,7 +39,7 @@ process.once("message", (workerData) => {
 
 type Method = "getPassword" | "setPassword" | "deleteCredential";
 type Request = { id: number; account: string; method: Method; args: string[] };
-type Reply = { id: number; value?: unknown; failed?: boolean };
+type Reply = { id: number; value?: unknown; failed?: boolean; code?: string };
 type Entry = ReturnType<typeof windowsMcpStore>;
 export type VaultOptions = { library?: string; timeoutMs?: number; platform?: NodeJS.Platform };
 
@@ -117,11 +118,11 @@ function withHelper<T>(
           else restart = setTimeout(launch, restarts * RESTART_PAUSE_MS);
         } else fail(new Error("O acesso ao cofre foi interrompido."));
       });
-      child.on("message", ({ id, value, failed }: Reply) => {
+      child.on("message", ({ id, value, failed, code }: Reply) => {
         mute = false;
         const request = pending.get(id);
         pending.delete(id);
-        if (failed) request?.reject(new VaultRefusal("O cofre recusou a operação."));
+        if (failed) request?.reject(Object.assign(new VaultRefusal("O cofre recusou a operação."), code ? { code } : {}));
         else request?.resolve(value);
       });
       send({ library, service });

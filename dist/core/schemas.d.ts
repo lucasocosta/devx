@@ -735,6 +735,9 @@ export declare const SkillMetadataSchema: z.ZodObject<{
     description: z.ZodString;
     tags: z.ZodDefault<z.ZodArray<z.ZodString>>;
     allowed_tools: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    argument_hint: z.ZodOptional<z.ZodString>;
+    user_invocable: z.ZodOptional<z.ZodBoolean>;
+    disable_model_invocation: z.ZodOptional<z.ZodBoolean>;
 }, z.core.$strip>;
 export type SkillMetadata = z.infer<typeof SkillMetadataSchema>;
 export interface LoadedSkill {

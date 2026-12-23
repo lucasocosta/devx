@@ -54,12 +54,19 @@ export declare class SkillRegistry {
         onLoaded?: (event: LoadedResourceEvent) => void;
     }): Promise<LoadedSkill>;
     /**
+     * Computes the unique (case-insensitive) announced name for each skill folder ID
+     * within a stage's allowed skill set. Uses the frontmatter `name` unless it collides
+     * with another allowed folder ID or an earlier announced name.
+     */
+    resolveAnnouncedSkillNames(allowedSkillIds: readonly string[]): Promise<Map<string, string>>;
+    /**
      * Builds a Microsoft Copilot SDK 2.0 SkillProvider scoped strictly to the skills
      * allowed for a specific workflow stage.
      *
      * - `listSkills()` returns lightweight descriptors without loading full skill bodies.
-     * - `readSkill(name)` loads the full SKILL.md on demand when the agent/model invokes it.
-     *   It accepts the announced name, which may differ from the folder, or the folder ID.
+     * - `readSkill(name)` loads the full SKILL.md on demand when the agent/model invokes it,
+     *   accepting either the announced name (case-insensitive) or the folder ID, and renders
+     *   canonical frontmatter guaranteed to match the catalog descriptor.
      */
     createScopedCopilotSkillProvider(options: {
         stageId: string;

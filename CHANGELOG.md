@@ -3,6 +3,14 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [2.0.1] - 2026-12-23
+
+### Corrigido
+
+- **Compatibilidade de skills com o Copilot SDK 2.0.14:** o `SkillProvider` agora propaga `argument-hint`, `user-invocable` e `disable-model-invocation` no catálogo (`listSkills()`), suporta frontmatter maior que 2 KB e descrições YAML multiline (`>`/`|`), garante unicidade de nomes ignorando caixa e alinha skills de agentes e subagentes quando o nome da pasta difere do `name` no frontmatter.
+- **Proteção genérica contra divergência de frontmatter:** `readSkill()` passa a emitir um frontmatter canônico derivado exatamente do descritor anunciado em `listSkills()` (preservando `allowed-tools`), evitando rejeições por contradição mesmo quando uma skill declara campos extras ou futuros não mapeados pelo SDK.
+- **Diagnóstico de erro ao salvar credencial MCP:** falhas ao gravar no cofre do sistema agora incluem o código ou categoria segura do erro (sem expor segredos) em vez de ocultar o motivo.
+
 ## [2.0.0] - 2026-12-23
 
 ### Alterado

@@ -185,8 +185,16 @@ export async function authorize(id: string, url: URL, options: Options = {}): Pr
     limit.throwIfAborted();
     return JSON.parse((await interruptible(limit, store.getPassword(limit))) ?? "{}");
   };
-  const unsaved = () => {
-    throw new LoginError("O MCP aceitou o login, mas o devx não conseguiu salvar a credencial no cofre do sistema.");
+  const unsaved = (error?: unknown) => {
+    const rawCode = (error as NodeJS.ErrnoException | undefined)?.code;
+    const code = typeof rawCode === "string" && /^[A-Z0-9_]{2,40}$/i.test(rawCode) ? rawCode : undefined;
+    const detail = code ??
+      (error instanceof Error && /tempo|interrompido|recusou|muito grande|incompleta/i.test(error.message)
+        ? error.message.replace(/\.$/, "")
+        : undefined);
+    throw new LoginError(
+      `O MCP aceitou o login, mas o devx não conseguiu salvar a credencial no cofre do sistema${detail ? ` (${detail})` : ""}.`,
+    );
   };
   const save = async (value: Grant) => {
     await interruptible(commit.signal, store.setPassword(JSON.stringify(value), commit.signal)).catch(unsaved);

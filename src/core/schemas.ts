@@ -942,10 +942,13 @@ export const WorkflowDefinitionSchema = z
 export type WorkflowDefinition = z.infer<typeof WorkflowDefinitionSchema>;
 
 export const SkillMetadataSchema = z.object({
-  name: z.string().min(1).regex(/^[a-z0-9-]+$/, "O nome da skill deve usar kebab-case"),
-  description: z.string().min(1),
+  name: z.string().trim().min(1),
+  description: z.string().trim().min(1),
   tags: z.array(z.string()).default([]),
   allowed_tools: z.array(z.string()).optional(),
+  argument_hint: z.string().trim().min(1).optional(),
+  user_invocable: z.boolean().optional(),
+  disable_model_invocation: z.boolean().optional(),
 });
 
 export type SkillMetadata = z.infer<typeof SkillMetadataSchema>;

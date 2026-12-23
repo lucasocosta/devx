@@ -3262,9 +3262,21 @@ export class WorkflowEngine {
                 const branchAllowedSkillIds = Array.from(
                   new Set([...branchRequiredSkillIds, ...branch.optional_skills]),
                 );
+                const branchAnnouncedNames = branchRequiredSkills.length
+                  ? await scopedSkillRegistry.resolveAnnouncedSkillNames(branchAllowedSkillIds)
+                  : undefined;
+                const alignedBranchRequiredSkills = branchAnnouncedNames
+                  ? branchRequiredSkills.map((skill) => {
+                      const announced = branchAnnouncedNames.get(path.basename(skill.directory));
+                      return announced && announced !== skill.metadata.name
+                        ? { ...skill, metadata: { ...skill.metadata, name: announced } }
+                        : skill;
+                    })
+                  : branchRequiredSkills;
                 const branchSkillProvider = scopedSkillRegistry.createScopedCopilotSkillProvider({
                   stageId: stage.id,
                   allowedSkillIds: branchAllowedSkillIds,
+                  requiredSkills: branchRequiredSkills,
                   onLoaded: branchLoaded,
                 });
 
@@ -3328,7 +3340,7 @@ export class WorkflowEngine {
                     ...(options.infiniteSessions ? { infiniteSessions: options.infiniteSessions } : {}),
                     agent: { ...branchAgent, reasoning_effort: branchEffort },
                     subagents: [],
-                    requiredSkills: branchRequiredSkills,
+                    requiredSkills: alignedBranchRequiredSkills,
                     optionalSkillIds: branch.optional_skills,
                     skillProvider: branchSkillProvider,
                     projectContext: shared.projectContext,
@@ -3638,6 +3650,24 @@ export class WorkflowEngine {
               ...loadedSubagents.flatMap((sub) => sub.default_skills),
             ]),
           );
+
+          const announcedSkillNames = requiredSkills.length > 0 || loadedSubagents.some((sub) => sub.default_skills.length > 0)
+            ? await scopedSkillRegistry.resolveAnnouncedSkillNames(allowedSkillIds)
+            : undefined;
+          const runtimeRequiredSkills = announcedSkillNames
+            ? requiredSkills.map((skill) => {
+                const announced = announcedSkillNames.get(path.basename(skill.directory));
+                return announced && announced !== skill.metadata.name
+                  ? { ...skill, metadata: { ...skill.metadata, name: announced } }
+                  : skill;
+              })
+            : requiredSkills;
+          const runtimeSubagents = announcedSkillNames
+            ? loadedSubagents.map((sub) => ({
+                ...sub,
+                default_skills: sub.default_skills.map((id) => announcedSkillNames.get(id) ?? id),
+              }))
+            : loadedSubagents;
 
           const skillProvider = scopedSkillRegistry.createScopedCopilotSkillProvider({
             stageId: stage.id,
@@ -4156,8 +4186,8 @@ export class WorkflowEngine {
                 agent: { ...primaryAgent, reasoning_effort: reasoningEffort,
                   ...(stage.read_only ? { tools: (primaryAgent.tools ?? ["view", "grep", "glob"]).filter(tool => ["view", "grep", "glob"].includes(tool)) } : {}),
                 },
-                subagents: loadedSubagents,
-                requiredSkills,
+                subagents: runtimeSubagents,
+                requiredSkills: runtimeRequiredSkills,
                 optionalSkillIds: stage.read_only ? [] : stage.optional_skills,
                 skillProvider,
                 customTools: loadedCustomTools.length > 0 ? loadedCustomTools : undefined,

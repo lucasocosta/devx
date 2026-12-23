@@ -13,8 +13,9 @@ parentPort.on("message", ({ id, account, method, args }) => {
     const { Entry } = require(workerData.library);
     const entry = new Entry(workerData.service, account);
     parentPort.postMessage({ id, value: entry[method](...args) });
-  } catch {
-    parentPort.postMessage({ id, failed: true });
+  } catch (error) {
+    const code = error && typeof error.code === "string" && /^[A-Z0-9_]{2,40}$/i.test(error.code) ? error.code : undefined;
+    parentPort.postMessage({ id, failed: true, ...(code ? { code } : {}) });
   }
 });`;
 /**
@@ -110,12 +111,12 @@ function withHelper(service, signal, options, operation) {
                 else
                     fail(new Error("O acesso ao cofre foi interrompido."));
             });
-            child.on("message", ({ id, value, failed }) => {
+            child.on("message", ({ id, value, failed, code }) => {
                 mute = false;
                 const request = pending.get(id);
                 pending.delete(id);
                 if (failed)
-                    request?.reject(new VaultRefusal("O cofre recusou a operação."));
+                    request?.reject(Object.assign(new VaultRefusal("O cofre recusou a operação."), code ? { code } : {}));
                 else
                     request?.resolve(value);
             });

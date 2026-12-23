@@ -107,9 +107,15 @@ it("autentica MCP com PKCE, rejeita state errado, reutiliza e renova a credencia
       "cancelado",
     );
     expect(secret).toBeNull();
-    const full = { ...store, setPassword: () => Promise.reject(new Error("cofre cheio")) };
+    const full = {
+      ...store,
+      setPassword: () => Promise.reject(Object.assign(new Error("segredo-privado"), { code: "EACCES" })),
+    };
     await expect(authorize("demo", endpoint, { store: full, browser, prompt: async () => true })).rejects.toThrow(
-      "aceitou o login, mas o devx não conseguiu salvar",
+      /aceitou o login, mas o devx não conseguiu salvar.*\(EACCES\)/,
+    );
+    await expect(authorize("demo", endpoint, { store: full, browser, prompt: async () => true })).rejects.not.toThrow(
+      "segredo-privado",
     );
     logins = 0;
     expect(await authorize("demo", endpoint, { store, browser, prompt: async () => true })).toBe("first");

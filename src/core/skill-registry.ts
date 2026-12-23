@@ -70,25 +70,101 @@ export function parseSkillMarkdown(rawContent: string, fallbackName: string): Sk
           .filter(Boolean)
       : [];
 
+  const rawArgumentHint =
+    parsedMap["argument-hint"] ?? parsedMap["argument_hint"] ?? parsedMap["argumentHint"];
+  const argumentHint =
+    typeof rawArgumentHint === "string" && rawArgumentHint.trim()
+      ? rawArgumentHint.trim()
+      : undefined;
+
+  const userInvocable = parseFrontmatterBoolean(
+    parsedMap["user-invocable"] ?? parsedMap["user_invocable"] ?? parsedMap["userInvocable"],
+  );
+  const disableModelInvocation = parseFrontmatterBoolean(
+    parsedMap["disable-model-invocation"] ??
+      parsedMap["disable_model_invocation"] ??
+      parsedMap["disableModelInvocation"],
+  );
+
+  const rawName = parsedMap["name"];
+  const rawDescription = parsedMap["description"];
   const metadata = SkillMetadataSchema.parse({
-    name: typeof parsedMap["name"] === "string" ? parsedMap["name"] : fallbackName,
+    name: typeof rawName === "string" && rawName.trim() ? rawName.trim() : fallbackName,
     description:
-      typeof parsedMap["description"] === "string"
-        ? parsedMap["description"]
+      typeof rawDescription === "string" && rawDescription.trim()
+        ? rawDescription.trim()
         : `Skill ${fallbackName}`,
     tags,
     allowed_tools: allowedTools,
+    argument_hint: argumentHint,
+    user_invocable: userInvocable,
+    disable_model_invocation: disableModelInvocation,
   });
 
   return { metadata, body };
 }
 
+function parseFrontmatterBoolean(value: string | string[] | undefined): boolean | undefined {
+  if (typeof value !== "string") return undefined;
+  const lower = value.trim().toLowerCase();
+  if (lower === "true") return true;
+  if (lower === "false") return false;
+  return undefined;
+}
+
 function parseSimpleYamlFrontmatter(lines: string[]): Record<string, string | string[]> {
   const result: Record<string, string | string[]> = {};
   let currentArrayKey: string | null = null;
+  let blockScalar: { key: string; style: ">" | "|"; chomp: "-" | "+" | ""; baseIndent: number | null; lines: string[] } | null = null;
+  let foldedScalarKey: string | null = null;
+
+  const flushBlockScalar = () => {
+    if (!blockScalar) return;
+    const { key, style, chomp, lines: rawLines } = blockScalar;
+    let end = rawLines.length;
+    while (end > 0 && rawLines[end - 1] === "") end -= 1;
+    const trimmed = chomp === "+" ? rawLines : rawLines.slice(0, end);
+    let text: string;
+    if (style === "|") {
+      text = trimmed.join("\n");
+    } else {
+      const parts: string[] = [];
+      let paragraph: string[] = [];
+      for (const item of trimmed) {
+        if (item === "") {
+          if (paragraph.length) {
+            parts.push(paragraph.join(" "));
+            paragraph = [];
+          }
+          parts.push("");
+        } else {
+          paragraph.push(item);
+        }
+      }
+      if (paragraph.length) parts.push(paragraph.join(" "));
+      text = parts.join("\n");
+    }
+    result[key] = text.trim();
+    blockScalar = null;
+  };
 
   for (const rawLine of lines) {
+    const indent = rawLine.length - rawLine.trimStart().length;
     const line = rawLine.trim();
+
+    if (blockScalar) {
+      if (!line) {
+        blockScalar.lines.push("");
+        continue;
+      }
+      if (indent > 0 && (blockScalar.baseIndent === null || indent >= blockScalar.baseIndent)) {
+        blockScalar.baseIndent ??= indent;
+        blockScalar.lines.push(rawLine.slice(blockScalar.baseIndent));
+        continue;
+      }
+      flushBlockScalar();
+    }
+
     if (!line || line.startsWith("#")) continue;
 
     if (line.startsWith("- ") && currentArrayKey) {
@@ -102,12 +178,18 @@ function parseSimpleYamlFrontmatter(lines: string[]): Record<string, string | st
       continue;
     }
 
+    if (indent > 0 && foldedScalarKey && typeof result[foldedScalarKey] === "string") {
+      result[foldedScalarKey] = `${result[foldedScalarKey]} ${line}`.trim();
+      continue;
+    }
+
     const colonIdx = line.indexOf(":");
     if (colonIdx === -1) continue;
 
     const key = line.slice(0, colonIdx).trim();
     const rawVal = line.slice(colonIdx + 1).trim();
 
+    foldedScalarKey = null;
     if (rawVal === "") {
       currentArrayKey = key;
       result[key] = [];
@@ -115,6 +197,18 @@ function parseSimpleYamlFrontmatter(lines: string[]): Record<string, string | st
     }
 
     currentArrayKey = null;
+
+    const blockMatch = /^([>|])([-+])?$/.exec(rawVal);
+    if (blockMatch) {
+      blockScalar = {
+        key,
+        style: blockMatch[1] as ">" | "|",
+        chomp: (blockMatch[2] as "-" | "+" | undefined) ?? "",
+        baseIndent: null,
+        lines: [],
+      };
+      continue;
+    }
 
     if (rawVal.startsWith("[") && rawVal.endsWith("]")) {
       const inner = rawVal.slice(1, -1).trim();
@@ -126,40 +220,66 @@ function parseSimpleYamlFrontmatter(lines: string[]): Record<string, string | st
         : [];
     } else {
       result[key] = stripQuotes(rawVal);
+      if (!rawVal.startsWith('"') && !rawVal.startsWith("'")) {
+        foldedScalarKey = key;
+      }
     }
   }
 
+  flushBlockScalar();
   return result;
 }
 
 function stripQuotes(value: string): string {
-  if (
-    (value.startsWith('"') && value.endsWith('"')) ||
-    (value.startsWith("'") && value.endsWith("'"))
-  ) {
+  if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (typeof parsed === "string") return parsed;
+    } catch {
+      // Fallback to raw slice for non-JSON double-quoted YAML escapes.
+    }
     return value.slice(1, -1);
+  }
+  if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) {
+    return value.slice(1, -1).replaceAll("''", "'");
   }
   return value;
 }
 
+const FRONTMATTER_INITIAL_BYTES = 2048;
+const FRONTMATTER_MAX_BYTES = 65_536;
+
 /**
- * Reads only the frontmatter header (up to 2KB) to build a lightweight descriptor
- * without reading the full SKILL.md body into memory.
+ * Reads only the frontmatter header (starting at 2KB and growing up to 64KB if needed)
+ * to build a lightweight descriptor without reading the full SKILL.md body into memory.
  */
 async function readFrontmatterOnly(filePath: string, fallbackName: string): Promise<SkillMetadata> {
   const handle = await open(filePath, "r");
   try {
-    const buffer = Buffer.alloc(2048);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    const head = buffer.subarray(0, bytesRead).toString("utf8").replace(/\r\n/g, "\n");
-    const lines = head.split("\n");
-    if (lines[0]?.trim() === "---") {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let chunkSize = FRONTMATTER_INITIAL_BYTES;
+    let head = "";
+
+    while (totalBytes < FRONTMATTER_MAX_BYTES) {
+      const toRead = Math.min(chunkSize, FRONTMATTER_MAX_BYTES - totalBytes);
+      const buffer = Buffer.alloc(toRead);
+      const { bytesRead } = await handle.read(buffer, 0, toRead, totalBytes);
+      if (bytesRead === 0) break;
+      chunks.push(buffer.subarray(0, bytesRead));
+      totalBytes += bytesRead;
+      head = Buffer.concat(chunks, totalBytes).toString("utf8").replace(/\r\n/g, "\n");
+      const lines = head.split("\n");
+      if (lines[0]?.trim() !== "---") break;
       const closingIdx = lines.slice(1).findIndex((l) => l.trim() === "---");
       if (closingIdx !== -1) {
         const snippet = lines.slice(0, closingIdx + 2).join("\n");
         return parseSkillMarkdown(snippet, fallbackName).metadata;
       }
+      chunkSize = Math.min(chunkSize * 2, 16_384);
     }
+
+    const lines = head.split("\n");
     const heading = lines.find((line) => line.startsWith("# "))?.slice(2).trim();
     return SkillMetadataSchema.parse({
       name: fallbackName,
@@ -169,6 +289,55 @@ async function readFrontmatterOnly(filePath: string, fallbackName: string): Prom
   } finally {
     await handle.close();
   }
+}
+
+/**
+ * Builds a SkillProviderDescriptor directly from parsed skill metadata and its announced name.
+ */
+function buildSkillProviderDescriptor(
+  name: string,
+  meta: SkillMetadata,
+  directory: string,
+): SkillProviderDescriptor {
+  return {
+    name,
+    description: meta.description,
+    ...(meta.user_invocable !== undefined ? { userInvocable: meta.user_invocable } : {}),
+    ...(meta.disable_model_invocation !== undefined ? { disableModelInvocation: meta.disable_model_invocation } : {}),
+    ...(meta.argument_hint !== undefined ? { argumentHint: meta.argument_hint } : {}),
+    directory,
+  };
+}
+
+/**
+ * Renders canonical SKILL.md markdown for Copilot SDK `SkillProvider.readSkill()`.
+ *
+ * The SDK validates every frontmatter field returned by `readSkill()` against the catalog
+ * descriptor returned by `listSkills()`, while `allowed-tools` is only accepted in frontmatter.
+ * Emitting only the exact descriptor fields (plus `allowed-tools`) guarantees there can never
+ * be a contradiction — including when folder names differ from frontmatter `name`, when YAML
+ * formatting differs, or when external skills declare extra/future frontmatter fields.
+ */
+function renderSkillForProvider(descriptor: SkillProviderDescriptor, skill: LoadedSkill): string {
+  const lines = [
+    "---",
+    `name: ${JSON.stringify(descriptor.name)}`,
+    `description: ${JSON.stringify(descriptor.description)}`,
+  ];
+  if (descriptor.userInvocable !== undefined) {
+    lines.push(`user-invocable: ${descriptor.userInvocable}`);
+  }
+  if (descriptor.disableModelInvocation !== undefined) {
+    lines.push(`disable-model-invocation: ${descriptor.disableModelInvocation}`);
+  }
+  if (descriptor.argumentHint !== undefined) {
+    lines.push(`argument-hint: ${JSON.stringify(descriptor.argumentHint)}`);
+  }
+  if (skill.metadata.allowed_tools?.length) {
+    lines.push(`allowed-tools: [${skill.metadata.allowed_tools.map((tool) => JSON.stringify(tool)).join(", ")}]`);
+  }
+  lines.push("---", "");
+  return `${lines.join("\n")}${skill.body}\n`;
 }
 
 export class SkillRegistry {
@@ -343,12 +512,36 @@ export class SkillRegistry {
   }
 
   /**
+   * Computes the unique (case-insensitive) announced name for each skill folder ID
+   * within a stage's allowed skill set. Uses the frontmatter `name` unless it collides
+   * with another allowed folder ID or an earlier announced name.
+   */
+  async resolveAnnouncedSkillNames(allowedSkillIds: readonly string[]): Promise<Map<string, string>> {
+    await this.ensureDiscovered();
+    const ids = [...new Set(allowedSkillIds)].filter((item) => this.index.has(item));
+    const allowedLower = new Set(ids.map((item) => item.toLowerCase()));
+    const byId = new Map<string, string>();
+    const usedLower = new Set<string>();
+    for (const id of ids) {
+      const meta = await this.getDescriptor(id).catch(() => undefined);
+      if (!meta) continue;
+      const nameLower = meta.name.toLowerCase();
+      const collidesOtherFolder = allowedLower.has(nameLower) && nameLower !== id.toLowerCase();
+      const chosen = collidesOtherFolder || usedLower.has(nameLower) ? id : meta.name;
+      usedLower.add(chosen.toLowerCase());
+      byId.set(id, chosen);
+    }
+    return byId;
+  }
+
+  /**
    * Builds a Microsoft Copilot SDK 2.0 SkillProvider scoped strictly to the skills
    * allowed for a specific workflow stage.
    *
    * - `listSkills()` returns lightweight descriptors without loading full skill bodies.
-   * - `readSkill(name)` loads the full SKILL.md on demand when the agent/model invokes it.
-   *   It accepts the announced name, which may differ from the folder, or the folder ID.
+   * - `readSkill(name)` loads the full SKILL.md on demand when the agent/model invokes it,
+   *   accepting either the announced name (case-insensitive) or the folder ID, and renders
+   *   canonical frontmatter guaranteed to match the catalog descriptor.
    */
   createScopedCopilotSkillProvider(options: {
     stageId: string;
@@ -356,62 +549,72 @@ export class SkillRegistry {
     requiredSkills?: readonly LoadedSkill[];
     onLoaded?: (event: LoadedResourceEvent) => void;
   }): SkillProvider {
-    const allowedSet = new Set(options.allowedSkillIds);
-    const reads = new Map<string, Promise<string>>();
+    const allowedIds = [...new Set(options.allowedSkillIds)];
+    const allowedSet = new Set(allowedIds);
+    const allowedLower = new Set(allowedIds.map((item) => item.toLowerCase()));
+    const reads = new Map<string, Promise<LoadedSkill>>();
     for (const skill of options.requiredSkills ?? []) {
-      reads.set(path.basename(skill.directory), Promise.resolve(skill.rawContent));
+      reads.set(path.basename(skill.directory), Promise.resolve(skill));
     }
 
-    // Nome anunciado -> pasta. A pasta é usada se o nome do frontmatter já identificar outra skill da etapa.
-    const announce = async (ids: string[]): Promise<Map<string, string>> => {
-      const names = new Map<string, string>();
+    // Nome anunciado -> pasta. Garante unicidade ignorando caixa (contrato do Copilot SDK).
+    const announce = async (ids: string[]): Promise<Array<{ name: string; id: string; meta: SkillMetadata }>> => {
+      const announced: Array<{ name: string; id: string; meta: SkillMetadata }> = [];
+      const usedLower = new Set<string>();
       for (const id of ids) {
-        const { name } = await this.getDescriptor(id);
-        names.set(allowedSet.has(name) || names.has(name) ? id : name, id);
+        const meta = await this.getDescriptor(id);
+        const nameLower = meta.name.toLowerCase();
+        const collidesOtherFolder = allowedLower.has(nameLower) && nameLower !== id.toLowerCase();
+        const chosen = collidesOtherFolder || usedLower.has(nameLower) ? id : meta.name;
+        usedLower.add(chosen.toLowerCase());
+        announced.push({ name: chosen, id, meta });
       }
-      return names;
+      return announced;
     };
-    const resolveId = async (name: string): Promise<string | undefined> => {
-      if (allowedSet.has(name)) return this.index.has(name) ? name : undefined;
+
+    const resolveTarget = async (requested: string): Promise<{ name: string; id: string } | undefined> => {
       const readable: string[] = [];
       for (const id of allowedSet) {
         // Uma skill ilegível não impede a leitura das outras.
         if (this.index.has(id) && await this.getDescriptor(id).catch(() => undefined)) readable.push(id);
       }
-      return (await announce(readable)).get(name);
+      const announced = await announce(readable);
+      const requestedLower = requested.toLowerCase();
+      const byAnnounced = announced.find((item) => item.name.toLowerCase() === requestedLower);
+      if (byAnnounced) return { name: byAnnounced.name, id: byAnnounced.id };
+      if (allowedSet.has(requested) && this.index.has(requested)) {
+        const byFolder = announced.find((item) => item.id === requested);
+        return { name: byFolder?.name ?? requested, id: requested };
+      }
+      return undefined;
     };
 
     return {
       listSkills: async (): Promise<SkillProviderDescriptor[]> => {
         await this.ensureDiscovered();
-        const descriptors: SkillProviderDescriptor[] = [];
-        for (const [name, id] of await announce([...allowedSet].filter((item) => this.index.has(item)))) {
-          const meta = await this.getDescriptor(id);
-          descriptors.push({
-            name,
-            description: meta.description,
-            directory: this.index.get(id)!.directory,
-          });
-        }
-        return descriptors;
+        const announced = await announce(allowedIds.filter((item) => this.index.has(item)));
+        return announced.map(({ name, id, meta }) =>
+          buildSkillProviderDescriptor(name, meta, this.index.get(id)!.directory));
       },
       readSkill: async (name: string): Promise<string | null> => {
         await this.ensureDiscovered();
-        const id = await resolveId(name);
-        if (!id) return null;
-        let read = reads.get(id);
+        const target = await resolveTarget(name);
+        if (!target) return null;
+        let read = reads.get(target.id);
         if (!read) {
-          read = this.loadSkill(id, {
+          read = this.loadSkill(target.id, {
             stageId: options.stageId,
             trigger: "runtime-on-demand",
             onLoaded: options.onLoaded,
-          }).then((skill) => skill.rawContent).catch((error) => {
-            reads.delete(id);
+          }).catch((error) => {
+            reads.delete(target.id);
             throw error;
           });
-          reads.set(id, read);
+          reads.set(target.id, read);
         }
-        return read;
+        const skill = await read;
+        const descriptor = buildSkillProviderDescriptor(target.name, skill.metadata, skill.directory);
+        return renderSkillForProvider(descriptor, skill);
       },
     };
   }
