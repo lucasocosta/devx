@@ -212,6 +212,42 @@ describe("migração do histórico JSON para JSON Lines", () => {
   });
 });
 
+describe("índice depois da conversão", () => {
+  const usual = async (count: number) => {
+    const store = new SessionStore({ homeDir: home });
+    for (let i = 0; i < count; i++) await writeLegacy(session(`run-i${i}`, { status: "running" }));
+    while (await store.list({ all: true }) && (await files()).some((name) => name.endsWith(".json")));
+    return store;
+  };
+  /** Uma versão antiga ainda aberta termina a execução e deixa uma worktree com alterações. */
+  const finish = async (runId: string) => {
+    const worktreePath = path.join(home, `wt-${runId}`);
+    await mkdir(worktreePath);
+    await writeLegacy(session(runId, { status: "completed", durationMs: 9, worktree: {
+      enabled: true, originalRoot: home, worktreePath, branch: `devx/${runId}`, baseCommit: "a", headCommit: "a", status: "kept", checkpoints: [],
+    } }));
+  };
+
+  it.each([1, 55])("mostra o estado convertido e preserva a worktree na limpeza (%i sessões)", async (count) => {
+    const store = await usual(count);
+    for (let i = 0; i < count; i++) await finish(`run-i${i}`);
+    expect((await store.migrateLegacy()).migrated).toHaveLength(count);
+    expect(await store.list({ all: true, status: "completed" })).toHaveLength(count);
+    const pruned = await store.prune({ all: true });
+    expect(pruned.removed).toEqual([]);
+    expect(pruned.keptWorktrees).toHaveLength(count);
+  });
+
+  it("não reaproveita o índice se a conversão automática para antes de publicá-lo", async () => {
+    const store = await usual(3);
+    await finish("run-i1");
+    // A exclusão converte os registros pendentes e falha sem gravar o índice.
+    await expect(store.delete("run-inexistente")).rejects.toThrow(/não encontrada/);
+    expect(await files()).not.toContain("run-i1.json");
+    expect((await store.prune({ all: true })).keptWorktrees.map((s) => s.runId)).toEqual(["run-i1"]);
+  });
+});
+
 describe("queda em qualquer operação de disco", () => {
   const ids = ["run-a1", "run-b2", "run-c3"];
   // Criada durante o teste, quando `home` já existe.

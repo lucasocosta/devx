@@ -2111,6 +2111,7 @@ export class SessionStore {
 
   private async migrateLegacyUnsafe(dryRun = false): Promise<SessionMigrationReport> {
     const report: SessionMigrationReport = { dryRun, migrated: [], failed: [] };
+    let marked = false;
     for (const id of (await this.sessionIdsOnDisk()).legacy) {
       // O restante continua legível e será convertido no próximo lote.
       if (!dryRun && report.migrated.length >= MIGRATION_BATCH) break;
@@ -2121,6 +2122,9 @@ export class SessionStore {
         const content = encodeJsonl(source.record, SESSION_JSONL);
         if (!sameJsonDocument(decodeJsonl(content, SESSION_JSONL), source.record)) throw new Error("Conversão divergente.");
         if (!dryRun) {
+          // O índice pode já ter um resumo antigo deste ID. Sem a marca, ele continuaria valendo.
+          if (!marked) await this.atomicWrite(path.join(this.sessionsDir, ".index-dirty"), id);
+          marked = true;
           // O flush evita remover o original antes de a cópia chegar ao disco.
           if (source.legacy) await this.atomicWrite(this.sessionFilePath(id), content, true);
           const written = decodeJsonl(await this.readHistoryFile(this.sessionFilePath(id)), SESSION_JSONL);
