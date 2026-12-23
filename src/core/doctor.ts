@@ -881,6 +881,7 @@ export async function runDoctor(deps: RunDoctorDependencies): Promise<DoctorRepo
       const legacy = await deps.sessionStore.migrateLegacy({ dryRun: true });
       const unreadable = await deps.sessionStore.listUnreadable();
       if (legacy.failed.length && !unreadable.length) throw new Error("Registros legados inválidos.");
+      const conflicts = await deps.sessionStore.listConflicts();
       const sessions = legacy.migrated.length || unreadable.length ? 0 : await deps.sessionStore.inspectIndex(cwd);
       checks.push(unreadable.length ? {
         category: "sessions",
@@ -898,6 +899,7 @@ export async function runDoctor(deps: RunDoctorDependencies): Promise<DoctorRepo
         message: legacy.migrated.length
           ? `${legacy.migrated.length} sessão(ões) em JSON serão convertidas para JSON Lines no próximo uso do histórico ou com \`devx history migrate\` em ${deps.sessionStore.sessionsDir}`
           : `${sessions} sessão(ões) registrada(s) para este projeto em ${deps.sessionStore.sessionsDir}`,
+        ...(conflicts.length ? { details: conflicts.map((name) => `Cópia divergente preservada: ${name}`) } : {}),
       });
     } catch {
       checks.push({

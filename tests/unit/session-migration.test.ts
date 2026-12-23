@@ -6,9 +6,11 @@ import { runCli } from "../../src/cli.js";
 import {
   MockAgentRuntime,
   RecordReplayRuntime,
+  SESSION_JSONL,
   SessionStore,
   createEmptyUsageMetrics,
   createHarness,
+  encodeJsonl,
   migrateCassette,
   parseCassette,
   runDoctor,
@@ -88,7 +90,7 @@ function session(runId: string, overrides: Partial<SessionRecord> = {}): Session
   };
 }
 
-/** Mesmo formato gravado pela v1.1.0. */
+/** Mesmo formato gravado até a v1.2.1. */
 const writeLegacy = (record: SessionRecord) =>
   writeFile(path.join(dir, `${record.runId}.json`), `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
 const files = async () => (await readdir(dir)).sort();
@@ -145,19 +147,19 @@ describe("migração do histórico JSON para JSON Lines", () => {
 
   it("lê uma sessão legada pelo ID mesmo sem converter e considera o arquivo mais recente se houver dois", async () => {
     const store = new SessionStore({ homeDir: home });
-    await writeLegacy(session("run-a1"));
-    expect((await store.get("run-a1"))?.status).toBe("failed");
+    await writeLegacy(session("run-a1", { status: "running" }));
+    expect((await store.get("run-a1"))?.status).toBe("running");
     expect(await files()).toEqual(["run-a1.json"]);
     await store.migrateLegacy();
 
-    // Uma v1.1.0 ainda aberta grava o fim da execução depois da conversão.
+    // Uma v1.2.1 ainda aberta grava o fim da execução depois da conversão.
     await writeLegacy(session("run-a1", { status: "completed" }));
     await utimes(path.join(dir, "run-a1.json"), new Date(), new Date(Date.now() + 5_000));
     expect((await store.list({ all: true }))[0]?.status).toBe("completed");
     expect((await store.get("run-a1"))?.status).toBe("completed");
 
     // Resto de uma conversão interrompida: a cópia nova prevalece.
-    await writeLegacy(session("run-a1", { status: "aborted" }));
+    await writeLegacy(session("run-a1", { status: "running" }));
     await utimes(path.join(dir, "run-a1.json"), new Date(0), new Date(0));
     expect((await store.list({ all: true }))[0]?.status).toBe("completed");
     expect(await files()).toEqual(["index.jsonl", "run-a1.jsonl"]);
@@ -209,6 +211,162 @@ describe("migração do histórico JSON para JSON Lines", () => {
     expect(await files()).toEqual(["run-a1.json"]);
     await writeFile(path.join(dir, "run-ruim.json"), "{");
     expect((await check())?.status).toBe("warn");
+  });
+});
+
+describe("os dois formatos da mesma sessão", () => {
+  const json = () => path.join(dir, "run-a1.json");
+  const jsonl = () => path.join(dir, "run-a1.jsonl");
+  const worktree = (status: "active" | "applied"): SessionRecord["worktree"] => ({
+    enabled: true, originalRoot: home, worktreePath: path.join(home, "wt"), branch: "devx/a1",
+    baseCommit: "a", headCommit: "a", status, checkpoints: [],
+  });
+  /** Grava os dois arquivos, com o legado uma hora mais antigo ou mais recente. */
+  const both = async (current: string | SessionRecord, legacy: string | SessionRecord, newer: "json" | "jsonl") => {
+    await writeFile(jsonl(), typeof current === "string" ? current : encodeJsonl(current, SESSION_JSONL));
+    await writeFile(json(), typeof legacy === "string" ? legacy : JSON.stringify(legacy));
+    const date = new Date(Date.now() + (newer === "json" ? 3_600_000 : -3_600_000));
+    await utimes(json(), date, date);
+  };
+  const conflicts = async () => (await files()).filter((name) => name.endsWith(".conflict"));
+
+  it.each([
+    ["divergente e mais antigo", "jsonl", () => session("run-a1", { status: "aborted" }), "jsonl", "json"],
+    ["divergente e mais recente", "json", () => session("run-a1", { status: "aborted" }), "json", "jsonl"],
+    ["divergente só em um artefato", "jsonl", () => session("run-a1", { artifacts: { plan: "outro" } }), "jsonl", "json"],
+    ["truncado e mais antigo", "jsonl", () => "SEGREDO {", "jsonl", "json"],
+    ["truncado e mais recente", "json", () => "SEGREDO {", "jsonl", "json"],
+    ["de outra sessão", "json", () => session("run-outra"), "jsonl", "json"],
+  ] as const)("preserva um .json %s em vez de apagá-lo", async (_, newer, legacyOf, winner, loser) => {
+    const legacy = legacyOf();
+    const current = session("run-a1");
+    await both(current, legacy, newer);
+    const before = { json: await readFile(json(), "utf8"), jsonl: await readFile(jsonl(), "utf8") };
+    const expected = winner === "json" ? legacy : current;
+    const store = new SessionStore({ homeDir: home });
+    // A consulta sem conversão já segue a mesma regra.
+    expect(withoutResume((await store.get("run-a1"))!)).toEqual(expected);
+    const names = await files();
+    expect(await store.migrateLegacy({ dryRun: true })).toEqual({ dryRun: true, migrated: ["run-a1"], failed: [], conflicts: [{ file: `run-a1.${loser}` }] });
+    expect(await files()).toEqual(names);
+
+    const report = await store.migrateLegacy();
+    const [kept] = await conflicts();
+    expect(report).toEqual({ dryRun: false, migrated: ["run-a1"], failed: [], conflicts: [{ file: `run-a1.${loser}`, keptAs: kept }] });
+    expect(await readFile(path.join(dir, kept!), "utf8")).toBe(before[loser]);
+    expect(withoutResume((await store.get("run-a1"))!)).toEqual(expected);
+    expect((await store.list({ all: true })).map((s) => s.status)).toEqual([(expected as SessionRecord).status]);
+    expect(await files()).toEqual(["index.jsonl", "run-a1.jsonl", kept].sort());
+
+    // O doctor lista a cópia sem aviso, e nada volta a ser relatado como pendente.
+    const harness = createHarness({ homeDir: home, workingDirectory: home, mock: true });
+    const check = (await runDoctor({ ...harness, workingDirectory: home, mock: true })).checks.find((c) => c.id === "sessions.store");
+    expect(check).toMatchObject({ status: "ok", details: [expect.stringContaining(kept!)] });
+    expect(await store.migrateLegacy()).toEqual({ dryRun: false, migrated: [], failed: [] });
+    // Excluir a sessão também exclui a cópia.
+    await store.delete("run-a1");
+    expect(await files()).toEqual(["index.jsonl"]);
+  });
+
+  it.each([
+    ["uma cópia idêntica", () => session("run-a1"), () => session("run-a1")],
+    ["a execução ainda em andamento", () => session("run-a1", { status: "completed", finishedAt: "2026-12-18T10:01:00.000Z", durationMs: 60_000 }),
+      () => session("run-a1", { status: "running", stageRuns: [], timeline: [], artifacts: {}, artifactRecords: {}, decisions: [] })],
+    ["a worktree ainda não aplicada", () => session("run-a1", { worktree: worktree("applied") }), () => session("run-a1", { worktree: worktree("active") })],
+  ] as const)("o estado mais avançado vale sobre %s, qualquer que seja a data e o formato", async (_, next, past) => {
+    for (const newer of ["json", "jsonl"] as const) for (const [current, legacy] of [[next(), past()], [past(), next()]] as const) {
+      await rm(path.join(dir, "index.jsonl"), { force: true });
+      await both(current, legacy, newer);
+      const store = new SessionStore({ homeDir: home });
+      expect(withoutResume((await store.get("run-a1"))!)).toEqual(next());
+      expect((await store.list({ all: true }))[0]).toMatchObject({ status: next().status });
+      expect(withoutResume((await store.get("run-a1"))!)).toEqual(next());
+      expect(await files()).toEqual(["index.jsonl", "run-a1.jsonl"]);
+    }
+  });
+
+  it("nenhum estado gravado durante uma execução é tratado como conflito", async () => {
+    const snapshots: SessionRecord[] = [];
+    const store = new SessionStore({ homeDir: home });
+    const create = store.createRecorder.bind(store);
+    vi.spyOn(store, "createRecorder").mockImplementation((meta) => {
+      const recorder = create(meta);
+      const onEvent = recorder.onEvent.bind(recorder);
+      // Mais estados do que os gravados, pois eventos próximos vão na mesma gravação.
+      recorder.onEvent = (event) => {
+        onEvent(event);
+        const { buildSnapshot } = recorder as unknown as { buildSnapshot(): SessionRecord };
+        snapshots.push(JSON.parse(JSON.stringify(buildSnapshot.call(recorder))));
+      };
+      return recorder;
+    });
+    const harness = createHarness({ homeDir: home, workingDirectory: home, sessionStore: store, runtime: new MockAgentRuntime({ defaultDelayMs: 0 }) });
+    await harness.engine.run({ task: "Corrigir", workingDirectory: home, workflowId: "quick-fix", autoApprove: true });
+    expect(snapshots.length).toBeGreaterThan(20);
+    const final = JSON.parse(JSON.stringify(await store.get(snapshots[0]!.runId))) as SessionRecord;
+    const file = (ext: string) => path.join(dir, `${final.runId}.${ext}`);
+    for (const past of snapshots) {
+      await writeFile(file("jsonl"), encodeJsonl(final, SESSION_JSONL));
+      await writeFile(file("json"), JSON.stringify(past));
+      expect(await store.migrateLegacy()).toEqual({ dryRun: false, migrated: [final.runId], failed: [] });
+      expect(await store.get(final.runId)).toMatchObject({ status: final.status, finishedAt: final.finishedAt });
+    }
+  });
+
+  it("aceita um .json válido se o .jsonl estiver truncado, sem descartar o truncado", async () => {
+    await both(encodeJsonl(session("run-a1"), SESSION_JSONL).slice(0, -30), session("run-a1"), "jsonl");
+    const store = new SessionStore({ homeDir: home });
+    expect(await store.list({ all: true })).toHaveLength(1);
+    expect(await store.listUnreadable()).toEqual([]);
+    expect(await conflicts()).toHaveLength(1);
+  });
+
+  it("não mexe em nenhum dos dois se ambos forem inválidos ou se o .json não puder ser lido", async () => {
+    const store = new SessionStore({ homeDir: home });
+    await both("{", "[", "jsonl");
+    expect((await store.migrateLegacy()).failed).toMatchObject([{ file: "run-a1.json" }]);
+    expect(await store.listUnreadable()).toEqual(["run-a1"]);
+
+    await both(session("run-a1"), session("run-a1", { status: "aborted" }), "jsonl");
+    race.open = async () => { throw Object.assign(new Error("EIO"), { code: "EIO" }); };
+    expect((await store.migrateLegacy()).failed).toMatchObject([{ file: "run-a1.json" }]);
+    race.open = undefined;
+    expect(JSON.parse(await readFile(json(), "utf8")).status).toBe("aborted");
+    expect(await conflicts()).toEqual([]);
+  });
+
+  it("gravar a sessão não apaga um .json que não pôde ser convertido nem o que ficou para outro lote", async () => {
+    const store = new SessionStore({ homeDir: home });
+    await writeFile(json(), "SEGREDO {");
+    await store.save(session("run-a1", { status: "completed" }));
+    const [kept] = await conflicts();
+    expect(await readFile(path.join(dir, kept!), "utf8")).toBe("SEGREDO {");
+    await store.delete("run-a1");
+
+    for (let i = 0; i < 55; i++) await writeLegacy(session(`run-z${i}`));
+    for (let i = 0; i < 55; i++) await store.save(session(`run-z${i}`, { status: "completed" }));
+    expect(await files()).toHaveLength(56);
+    expect(await store.list({ all: true, status: "completed" })).toHaveLength(55);
+  });
+
+  it("uma queda ao preservar a cópia divergente não perde nenhuma das duas", async () => {
+    for (let at = 1; ; at++) {
+      await rm(dir, { recursive: true, force: true });
+      await mkdir(dir, { recursive: true });
+      await both(session("run-a1"), session("run-a1", { status: "aborted" }), "json");
+      crash.count = 0;
+      crash.at = at;
+      await new SessionStore({ homeDir: home }).migrateLegacy().catch(() => {});
+      const finished = crash.count < at;
+      crash.at = Infinity;
+      await rm(path.join(dir, ".sessions.lock"), { force: true });
+      const store = new SessionStore({ homeDir: home });
+      expect((await store.list({ all: true })).map((s) => s.status), `ponto ${at}`).toEqual(["aborted"]);
+      const kept = await conflicts();
+      expect(kept, `ponto ${at}`).toHaveLength(1);
+      expect(await readFile(path.join(dir, kept[0]!), "utf8")).toBe(encodeJsonl(session("run-a1"), SESSION_JSONL));
+      if (finished) break;
+    }
   });
 });
 
@@ -337,6 +495,11 @@ it("devx history migrate verifica, converte sessões e cassettes e sinaliza falh
   const done = await cli("--json");
   expect(JSON.parse(done.text)).toEqual({ dryRun: false, migrated: ["run-a1"], failed: [] });
   expect(await cli()).toEqual({ code: 0, text: "Nenhuma sessão em JSON para converter." });
+
+  await writeLegacy(session("run-a1", { status: "aborted" }));
+  const conflict = JSON.parse((await cli("--json", "--dry-run")).text);
+  expect(conflict).toMatchObject({ dryRun: true, migrated: ["run-a1"], failed: [], conflicts: [{ file: expect.stringContaining("run-a1.json") }] });
+  expect(await cli()).toMatchObject({ code: 0, text: expect.stringMatching(/foi preservado como run-a1\.jsonl?\..+\.conflict/) });
 
   const cassette = path.join(home, "c.json");
   await writeFile(cassette, JSON.stringify({ version: 1, recordedAt: "", interactions: [] }));
