@@ -1,7 +1,8 @@
 import { assertLockHeld, LockLostError, withFileLock } from "../core/file-lock.js";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink } from "node:fs/promises";
+import { constants, type Stats } from "node:fs";
+import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -375,10 +376,9 @@ async function detachNestedRepositories(wt: SessionWorktreeState, tree: string):
   const restore = async () => {
     // Uma reversão a um checkpoint criado nesse meio-tempo não pode apagar o .git, devolvido agora ou na próxima aplicação.
     for (const checkpoint of wt.checkpoints.slice(checkpoints)) checkpoint.nestedGitDirs = [...new Set([...checkpoint.nestedGitDirs ?? [], ...names])];
-    for (const name of [...moved].reverse()) {
-      await restoreNestedGit(wt, name);
-      moved.pop();
-    }
+    const failed: string[] = [];
+    for (const name of moved.splice(0).reverse()) await restoreNestedGit(wt, name).catch((error: Error) => { failed.push(error.message); });
+    if (failed.length) throw new Error(failed.join(" "));
   };
   try {
     for (const name of names) {
@@ -404,9 +404,18 @@ async function detachNestedRepositories(wt: SessionWorktreeState, tree: string):
     }
     return { tree: result, restore };
   } catch (error) {
-    await restore();
+    await restore().catch((failure: Error) => { throw joinFailures(error, failure.message); });
     throw error;
   }
+}
+
+/** Acrescenta à falha original o que não pôde ser desfeito depois dela. */
+function joinFailures(error: unknown, ...details: Array<string | undefined>): Error {
+  const original = error instanceof Error ? error : new Error(String(error));
+  const extra = details.filter(detail => detail && !original.message.includes(detail));
+  if (!extra.length) return original;
+  const message = original.message.trim();
+  return new Error([/[.!?]$/.test(message) ? message : message + ".", ...extra].join(" "), { cause: error });
 }
 
 async function inspectPath(file: string) {
@@ -428,14 +437,19 @@ async function moveDirectory(from: string, to: string): Promise<void> {
   }
 }
 
-// Um pai que é link ou arquivo não leva ao caminho dentro do repositório: o destino conta como ausente.
-async function inspectTarget(root: string, name: string) {
+// Um pai que é link ou arquivo não leva ao caminho dentro do repositório.
+async function hasPlainParents(root: string, name: string): Promise<boolean> {
   let current = root;
   for (const part of name.split("/").slice(0, -1)) {
     current = path.join(current, part);
-    if (!(await inspectPath(current))?.isDirectory()) return undefined;
+    if (!(await inspectPath(current))?.isDirectory()) return false;
   }
-  return inspectPath(path.join(root, name));
+  return true;
+}
+
+// Com um pai assim, o destino conta como ausente.
+async function inspectTarget(root: string, name: string) {
+  return await hasPlainParents(root, name) ? inspectPath(path.join(root, name)) : undefined;
 }
 
 // O patch só pode trocar uma pasta por um arquivo se excluir tudo o que há nela.
@@ -448,41 +462,157 @@ async function isEmptiedByPatch(root: string, name: string, deleted: Set<string>
   return entries.length > 0;
 }
 
-// Falhas de escrita podem ocorrer mesmo após --check. Guarde apenas os destinos do patch.
-async function protectPatchTargets<T>(wt: SessionWorktreeState, operation: () => Promise<T>): Promise<T> {
-  const root = wt.originalRoot;
-  const status = (await runGit([...diffArgs, "--no-renames", "--name-status", "-z", wt.baseCommit, wt.headCommit, "--"], wt.worktreePath)).stdout.split("\0");
-  const deleted = new Set<string>();
-  const names: string[] = [];
-  for (let i = 0; i + 1 < status.length; i += 2) {
-    names.push(status[i + 1]!);
-    if (status[i] === "D") deleted.add(status[i + 1]!);
+interface PatchTarget {
+  name: string;
+  file: string;
+  /** Modo e conteúdo que o patch grava; sem eles, o patch exclui o arquivo. */
+  mode?: string;
+  oid?: string;
+  /** Arquivo ou link que existia antes do patch, copiado em `backup`. */
+  original?: Stats;
+  backup: string;
+}
+
+const readTarget = async (file: string, info: Stats) => info.isSymbolicLink() ? Buffer.from(await readlink(file)) : readFile(file);
+
+async function isOriginal(target: PatchTarget, current: Stats): Promise<boolean> {
+  const { original, file, backup } = target;
+  if (!original) return false;
+  if (current.ino === original.ino && current.ctimeMs === original.ctimeMs) return true;
+  if (current.isFile() !== original.isFile() || current.isSymbolicLink() !== original.isSymbolicLink()) return false;
+  const [now, before] = await Promise.all([readTarget(file, current), lstat(backup).then(info => readTarget(backup, info))]);
+  return now.equals(before);
+}
+
+/**
+ * Só o que o patch gravou pode ser desfeito: qualquer outro conteúdo é uma edição feita durante a aplicação.
+ * O Git pode gravar conforme os atributos e filtros do projeto, e uma falha dele pode deixar um arquivo pela metade.
+ */
+async function isFromPatch(wt: SessionWorktreeState, { name, file, mode, oid }: PatchTarget, current: Stats, partial: boolean): Promise<boolean> {
+  if (!oid || (current.isSymbolicLink() ? mode !== "120000" : !current.isFile())) return false;
+  const plain = (content: Buffer) => content.toString("latin1").replaceAll("\r\n", "\n");
+  const content = plain(await readTarget(file, current));
+  for (const args of [["blob", oid], ["--filters", `${wt.headCommit}:${name}`]]) {
+    const written = await execFileAsync("git", [...gitDefaults, "cat-file", ...args],
+      { cwd: wt.originalRoot, env: buildCleanGitEnv(), encoding: "buffer", maxBuffer: Infinity }).then(({ stdout }) => plain(stdout), () => undefined);
+    if (written !== undefined && (partial ? written.startsWith(content) : written === content)) return true;
   }
-  names.sort(); // "a" vem antes de "a/b".
+  return false;
+}
+
+async function isUntouched(root: string, targets: PatchTarget[]): Promise<boolean> {
+  for (const target of targets) {
+    const current = await inspectTarget(root, target.name);
+    if (target.original ? !current || !await isOriginal(target, current) : current && !current.isDirectory()) return false;
+  }
+  return true;
+}
+
+/** Desfaz o patch arquivo por arquivo. Uma falha não impede os demais, mas perder a trava interrompe tudo. */
+async function undoPatch(
+  wt: SessionWorktreeState,
+  { targets, oldDirs, newDirs }: { targets: PatchTarget[]; oldDirs: Map<string, number>; newDirs: Set<string> },
+  partial: boolean,
+): Promise<{ failed: string[]; edited: string[]; lost?: LockLostError }> {
+  const root = wt.originalRoot;
+  const failed: string[] = [];
+  const edited: string[] = [];
+  let lost: LockLostError | undefined;
+  const step = async (name: string, change: () => Promise<void>) => {
+    if (lost) return;
+    try {
+      // O novo dono da trava pode já ter gravado o mesmo patch e removido a worktree.
+      await assertLockHeld();
+      await change();
+    } catch (error) {
+      if (error instanceof LockLostError) lost = error;
+      else failed.push(`${displayPath(name)} (${(error as NodeJS.ErrnoException).code ?? sanitizeTerminalDiffText((error as Error).message)})`);
+    }
+  };
+  // Tire tudo o que o patch criou antes de restaurar: um arquivo pode estar no lugar de uma pasta, e vice-versa.
+  const missing: PatchTarget[] = [];
+  for (const target of targets) {
+    await step(target.name, async () => {
+      const { name, file, original } = target;
+      const current = await inspectTarget(root, name);
+      if (current && await isOriginal(target, current)) {
+        if (current.isFile() && current.mode !== original!.mode) await chmod(file, original!.mode);
+        return;
+      }
+      if (current && !current.isDirectory()) {
+        if (!await isFromPatch(wt, target, current, partial)) {
+          edited.push(name);
+          return;
+        }
+        await unlink(file);
+      }
+      if (original) missing.push(target);
+    });
+  }
+  // Uma pasta que falte, ou que não possa sair, aparece como falha dos arquivos dela.
+  for (const folder of [...newDirs].reverse()) {
+    if (!lost && await hasPlainParents(root, folder).catch(() => false)) await rmdir(path.join(root, folder)).catch(() => {});
+  }
+  for (const folder of oldDirs.keys()) {
+    if (!lost && await hasPlainParents(root, folder).catch(() => false)) await mkdir(path.join(root, folder), { mode: 0o700 }).catch(() => {});
+  }
+  for (const { name, file, original, backup } of missing) {
+    await step(name, async () => {
+      if (!await hasPlainParents(root, name)) throw new Error("a pasta não existe mais ou é um link");
+      if (original!.isSymbolicLink()) return symlink(await readlink(backup).catch(() => readFile(backup, "utf8")), file);
+      await copyFile(backup, file, constants.COPYFILE_EXCL);
+      await chmod(file, original!.mode);
+    });
+  }
+  // O Git também pode ter removido e recriado uma pasta, com outras permissões.
+  for (const [folder, mode] of [...oldDirs].reverse()) {
+    await step(folder, async () => {
+      const info = await inspectTarget(root, folder);
+      if (info?.isDirectory() && info.mode !== mode) await chmod(path.join(root, folder), mode);
+    });
+  }
+  return { failed, edited, lost };
+}
+
+/**
+ * Falhas de escrita podem ocorrer mesmo após --check. Guarde apenas os destinos do patch, e só apague as
+ * cópias quando nada mais depender delas. `operation` chama `written` quando o Git termina de gravar.
+ */
+async function protectPatchTargets<T>(wt: SessionWorktreeState, operation: (written: () => void) => Promise<T>): Promise<T> {
+  const root = wt.originalRoot;
+  const status = (await runGit([...diffArgs, "--no-renames", "--raw", "--no-abbrev", "-z", wt.baseCommit, wt.headCommit, "--"], wt.worktreePath)).stdout.split("\0");
+  const deleted = new Set<string>();
+  const changes: Array<{ name: string; mode?: string; oid?: string }> = [];
+  for (let i = 0; i + 1 < status.length; i += 2) {
+    const name = status[i + 1]!;
+    const [, mode, , oid, kind] = status[i]!.split(" ");
+    if (kind === "D") deleted.add(name);
+    changes.push(kind === "D" ? { name } : { name, mode, oid });
+  }
+  changes.sort((a, b) => a.name < b.name ? -1 : 1); // "a" vem antes de "a/b".
   const dir = await mkdtemp(path.join(os.tmpdir(), "devx-apply-"));
-  const undo: Array<() => Promise<void>> = [];
-  const restore: Array<() => Promise<void>> = [];
+  const targets: PatchTarget[] = [];
   const oldDirs = new Map<string, number>();
   const newDirs = new Set<string>();
+  let disposable = true;
   try {
-    for (const name of names) {
+    for (const change of changes) {
+      const { name } = change;
       const file = path.resolve(root, name);
       if (!isPathStrictlyInside(root, file) || name.includes("\ufffd") || name.split("/").some(part => part.toLowerCase() === ".git")) {
         throw new Error("Caminho do patch inválido.");
       }
-      let parent = root;
+      let parent = "";
       let missing = false;
       for (const part of name.split("/").slice(0, -1)) {
-        parent = path.join(parent, part);
-        const info = missing ? undefined : await inspectPath(parent);
+        parent = parent ? `${parent}/${part}` : part;
+        const info = missing ? undefined : await inspectPath(path.join(root, parent));
         if (info?.isDirectory()) {
           oldDirs.set(parent, info.mode);
           continue;
         }
         // O patch exclui o arquivo ou link e cria uma pasta no lugar.
-        if (info && !deleted.has(path.relative(root, parent).split(path.sep).join("/"))) {
-          throw new Error("Diretório do patch redirecionado ou inválido.");
-        }
+        if (info && !deleted.has(parent)) throw new Error("Diretório do patch redirecionado ou inválido.");
         missing = true;
         newDirs.add(parent);
       }
@@ -491,45 +621,42 @@ async function protectPatchTargets<T>(wt: SessionWorktreeState, operation: () =>
         if (deleted.has(name) || !await isEmptiedByPatch(root, name, deleted)) {
           throw new Error(`Destino do patch incompatível: a pasta "${displayPath(name)}" tem conteúdo que a worktree não exclui, como arquivos ignorados pelo Git. Mova-o e tente novamente.`);
         }
-        oldDirs.set(file, info.mode);
+        oldDirs.set(name, info.mode);
       } else if (info && !info.isFile() && !info.isSymbolicLink()) {
         throw new Error("Destino do patch incompatível.");
       }
       const original = info?.isDirectory() ? undefined : info;
-      const backup = path.join(dir, String(undo.length));
+      const backup = path.join(dir, name);
+      if (original) await mkdir(path.dirname(backup), { recursive: true });
       if (original?.isFile()) await copyFile(file, backup);
-      const link = original?.isSymbolicLink() ? await readlink(file) : undefined;
-      undo.push(async () => {
-        const current = await inspectTarget(root, name);
-        if (current && original && current.ino === original.ino && current.ctimeMs === original.ctimeMs) return;
-        if (current && !current.isDirectory()) await unlink(file);
-        if (original) restore.push(async () => {
-          if (link !== undefined) return symlink(link, file);
-          await copyFile(backup, file);
-          await chmod(file, original.mode);
-        });
-      });
+      if (original?.isSymbolicLink()) {
+        const link = await readlink(file);
+        // Sem permissão para criar links no Windows, guarde o destino como texto, como faz o Git.
+        await symlink(link, backup).catch(() => writeFile(backup, link));
+      }
+      targets.push({ ...change, file, original, backup });
     }
+    let partial = true;
     try {
-      return await operation();
+      return await operation(() => { partial = false; });
     } catch (error) {
-      // O novo dono da trava pode já ter gravado o mesmo patch e removido a worktree.
-      await assertLockHeld();
-      // Tire tudo o que o patch criou antes de restaurar: um arquivo pode estar no lugar de uma pasta, e vice-versa.
-      for (const remove of undo) await remove();
-      for (const folder of [...newDirs].reverse()) await rmdir(folder).catch(() => {});
-      for (const folder of oldDirs.keys()) {
-        if (!await inspectPath(folder)) await mkdir(folder, { mode: 0o700 });
+      disposable = false;
+      const { failed, edited, lost } = await undoPatch(wt, { targets, oldDirs, newDirs }, partial);
+      if (!failed.length && !edited.length && (!lost || await isUntouched(root, targets).catch(() => false))) {
+        disposable = true;
+        throw joinFailures(error, lost?.message);
       }
-      for (const recreate of restore) await recreate();
-      // O Git também pode ter removido e recriado uma pasta, com outras permissões.
-      for (const [folder, mode] of [...oldDirs].reverse()) {
-        if ((await inspectPath(folder))?.mode !== mode) await chmod(folder, mode);
-      }
-      throw error;
+      const details = [lost?.message];
+      if (failed.length) details.push(`Não foi possível desfazer: ${failed.slice(0, 10).join(", ")}${failed.length > 10 ? ` e mais ${failed.length - 10}` : ""}.`);
+      if (edited.length) details.push(`Estes arquivos mudaram durante a aplicação e ficaram como estão: ${listPaths(edited)}.`);
+      details.push(`A versão anterior dos arquivos do patch foi preservada em ${dir}, com os mesmos caminhos do projeto. ` +
+        "Compare-a com o projeto, copie de lá o que faltar e só então apague essa pasta. " +
+        "Com o projeto sem alterações pendentes, repita `devx worktree apply <runId>`.");
+      throw joinFailures(error, ...details);
     }
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    // Um resto na pasta temporária não muda o resultado da operação.
+    if (disposable) await rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
   }
 }
 
@@ -1290,7 +1417,7 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     try {
       result = await this.applyTree(context, wt, nested.tree);
     } catch (error) {
-      await nested.restore();
+      await nested.restore().catch((failure: Error) => { throw joinFailures(error, failure.message); });
       throw error;
     }
     if (result.applied) return result;
@@ -1341,13 +1468,14 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     let conflicts: string[] | undefined;
     let lost: LockLostError | undefined;
     try {
-      await protectPatchTargets(wt, async () => {
+      await protectPatchTargets(wt, async (written) => {
         await assertLockHeld();
         const result = await applyPatch(wt.originalRoot, patch, false);
         if (result.code !== 0) {
           conflicts = parseApplyConflicts(result.stderr);
           throw new Error("O Git não conseguiu gravar o patch.");
         }
+        written();
         try {
           await this.removeWorktreeAndBranch(wt, { deleteBranch: true });
         } catch (error) {
@@ -1461,11 +1589,17 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
       try {
         await runGit([gitDir, "worktree", "remove", "--force", "--", wt.worktreePath], parent);
       } catch (error) {
-        if (tip) await runGit([gitDir, "update-ref", ref, tip], parent);
+        if (tip) {
+          await runGit([gitDir, "update-ref", ref, tip], parent).catch((failure: Error) => {
+            throw joinFailures(error, `A branch da worktree não foi recriada: ${failure.message.trim()}. Recrie-a com \`git branch ${wt.branch} ${tip}\` e tente novamente.`);
+          });
+        }
         throw error;
       }
     } catch (error) {
-      await moveDirectory(trash, wt.worktreePath);
+      await moveDirectory(trash, wt.worktreePath).catch((failure: Error) => {
+        throw joinFailures(error, `A worktree não voltou ao lugar e está em ${trash}: ${failure.message}. Mova essa pasta para ${wt.worktreePath} e tente novamente.`);
+      });
       throw error;
     }
     if (options.deleteBranch) await runGit([gitDir, "config", "--local", "--remove-section", "branch." + wt.branch], parent).catch(() => {});
