@@ -278,8 +278,12 @@ it.each([
   { name: "mantém o veredito se o marcador do arquivo for removido", file: "R\nVERDICT: pass\n", edited: "R2\n", verdict: "pass", next: "fim" },
   { name: "adota o veredito alterado no arquivo", file: "R\nVERDICT: pass\n", edited: "R\nVERDICT: patch\n", verdict: "patch", next: "corrigir" },
   { name: "adota o veredito acrescentado ao arquivo", file: "R\n", edited: "R\nVERDICT: patch\n", verdict: "patch", next: "corrigir" },
-  { name: "recusa um veredito inválido no arquivo", file: "R\n", edited: "R\nVERDICT: talvez\n", verdict: undefined, next: undefined },
-])("edição no gate de relatório mode=file: $name", async ({ file, edited, verdict, next }) => {
+  { name: "mantém o veredito se a citação acima do marcador não o altera", file: "R\nVERDICT: pass\n", edited: "> R\nVERDICT: pass\n", verdict: "pass", next: "fim" },
+  { name: "mantém o veredito se a dúvida já estava no arquivo", file: "> R\nVERDICT: patch\n", edited: "R2\n\n> R\nVERDICT: patch\n", verdict: "pass", next: "fim" },
+  { name: "recusa um veredito inválido no arquivo", file: "R\n", edited: "R\nVERDICT: talvez\n", verdict: undefined, next: undefined, error: 'Veredito inválido "talvez"' },
+  { name: "não ignora um veredito alterado logo abaixo de uma citação", file: "R\nVERDICT: pass\n", edited: "> R\nVERDICT: patch\n", verdict: undefined, next: undefined, error: "Veredito ausente" },
+  { name: "não ignora vereditos que se contradizem", file: "R\n", edited: "VERDICT: pass\n\n> R\nVERDICT: patch\n", verdict: undefined, next: undefined, error: "Veredito ausente" },
+])("edição no gate de relatório mode=file: $name", async ({ file, edited, verdict, next, error }: { file: string; edited: string; verdict?: string; next?: string; error?: string }) => {
   const { engine, runtime, scripts, workingDirectory } = await setup({ p: report().replace("max_attempts = 1", 'max_attempts = 1\ngate = "approval"') });
   const target = path.join(workingDirectory, "rep.md");
   scripts.review = async () => { await writeFile(target, file); return { output: "Relatório pronto.\nVERDICT: pass" }; };
@@ -290,11 +294,11 @@ it.each([
   expect(state.stageResults[0]?.verdict).toBe(verdict);
   expect(runtime.calls[1]?.stageId).toBe(next);
   if (verdict) expect(state.artifacts.rep).toBe(edited);
-  else expect(state.stopReason).toContain('Veredito inválido "talvez"');
+  else expect(state.stopReason).toContain(error);
 });
 
 it("hook after que reformata o relatório mode=file não perde o veredito, mas não pode alterá-lo", async () => {
-  for (const [formatted, status] of [["# R", "completed"], ["# R\nVERDICT: patch", "failed"]] as const) {
+  for (const [formatted, status, error] of [["# R", "completed", ""], ["# R\nVERDICT: patch", "failed", "alterou o veredito"], ["> R\nVERDICT: patch", "failed", "Veredito ausente"]] as const) {
     const { engine, scripts, workingDirectory } = await setup(
       { p: report('[[stages.after]]\nname = "fmt"\ncommand = ["fmt"]') },
       root => ({ scriptExecutor: new MockScriptExecutor({ fmt: async () => {
@@ -307,7 +311,7 @@ it("hook after que reformata o relatório mode=file não perde o veredito, mas n
     };
     const state = await engine.run({ workingDirectory, task: "t", workflowId: "p", autoApprove: true });
     expect(state.status).toBe(status);
-    if (status === "failed") expect(state.stopReason).toContain("alterou o veredito");
+    if (status === "failed") expect(state.stopReason).toContain(error);
     else expect(state.stageResults[0]?.verdict).toBe("pass");
   }
 });

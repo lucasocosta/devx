@@ -31,6 +31,7 @@ import {
   extractLegacyStatus,
   stripNonDirectiveLines,
   extractStageVerdict,
+  possibleVerdicts,
 } from "./verdict.js";
 import {
   aggregateForEachOutputs,
@@ -4443,7 +4444,10 @@ export class WorkflowEngine {
             }
             changed ||= item.content !== updated;
             const marker = verdictMarker(updated);
-            const markerEdited = marker !== undefined && marker !== verdictMarker(item.content);
+            const known = possibleVerdicts(item.content, stageVerdictField).add(verdictMarker(verdictText) ?? "");
+            // Um marcador novo em trecho ambíguo não é aceito, mas também não pode ser ignorado.
+            const markerEdited = marker !== undefined ? marker !== verdictMarker(item.content)
+              : [...possibleVerdicts(updated, stageVerdictField)].some(value => !known.has(value));
             item.content = updated;
             if (item.source === "stage-capture" || (stage.kind === "agent" && producedArtifacts.length === 1)) {
               runtimeResponse.output = updated;

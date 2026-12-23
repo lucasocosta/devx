@@ -78,6 +78,29 @@ export interface ExtractedVerdict {
   matched?: string;
 }
 
+/** Lê o último marcador `<FIELD>: <valor>` de uma das leituras do texto. */
+function markerReader(field: string): (lines: string[]) => string | undefined {
+  const escapedField = escapeRegExp(field.trim());
+  const pattern = new RegExp(
+    `^(?:\\*\\*|__)?${escapedField}(?:\\*\\*|__)?\\s*:\\s*(?:(\\*\\*|__))?([a-zA-Z0-9][a-zA-Z0-9_-]*?)\\1$`,
+    "i",
+  );
+  return (lines) => {
+    let raw: string | undefined;
+    for (const line of directiveLines(lines)) {
+      const match = unwrapSimpleMarkdown(line).match(pattern);
+      if (match) raw = match[2]!;
+    }
+    return raw;
+  };
+}
+
+/** Marcadores de todas as leituras do texto, em minúsculas, mesmo quando elas divergem e nenhum é aceito. */
+export function possibleVerdicts(text: string, field = "VERDICT"): Set<string> {
+  const markers = fenceReadings(text).flatMap(({ unquoted, lines }) => [unquoted, lines]).map(markerReader(field));
+  return new Set(markers.flatMap(marker => marker?.toLowerCase() ?? []));
+}
+
 /**
  * Extrai o último marcador `<FIELD>: <valor>` em linha própria fora de blocos de
  * código cercados e citações Markdown. Quando `allowedValues` é informado, resolve
@@ -92,19 +115,7 @@ export function extractStageVerdict(
   field = "VERDICT",
   allowedValues?: readonly string[],
 ): ExtractedVerdict | undefined {
-  const escapedField = escapeRegExp(field.trim());
-  const pattern = new RegExp(
-    `^(?:\\*\\*|__)?${escapedField}(?:\\*\\*|__)?\\s*:\\s*(?:(\\*\\*|__))?([a-zA-Z0-9][a-zA-Z0-9_-]*?)\\1$`,
-    "i",
-  );
-  const lastMarker = (lines: string[]) => {
-    let raw: string | undefined;
-    for (const line of directiveLines(lines)) {
-      const match = unwrapSimpleMarkdown(line).match(pattern);
-      if (match) raw = match[2]!;
-    }
-    return raw;
-  };
+  const lastMarker = markerReader(field);
   const [strict, ...others] = fenceReadings(text);
   // Um fechamento sem o recuo do item abriria outro bloco até o fim e esconderia o veredito.
   const closed = strict!.open ? others.find(({ open }) => !open) : undefined;
