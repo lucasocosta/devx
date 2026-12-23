@@ -11,6 +11,8 @@ const LOCK_STALE_MS = 60_000;
 const LOCK_RENEW_MS = 15_000;
 /** O primeiro da fila consulta a trava sem folga: versões até a 1.2.1 não conhecem a fila e a retomam em seguida. */
 const FIRST_POLL_MS = 2;
+/** Depois de LOCK_WAIT_MS, só espera quem pediu um prazo maior: o dono demora, e a pressa só gastaria CPU. */
+const LONG_WAIT_POLL_MS = 50;
 /** Quem está mais atrás consulta menos: com muitos processos, só as consultas já ocupariam a máquina. */
 const QUEUE_POLL_MS = 5;
 const QUEUE_POLL_MAX_MS = 100;
@@ -282,9 +284,15 @@ export async function assertLockHeld(lockPath?: string): Promise<void> {
   }
 }
 
-export async function withFileLock<T>(lockPath: string, label: string, operation: () => Promise<T>): Promise<T> {
+/** `signal` só cancela a espera: depois de obtida a trava, é a operação que trata o cancelamento. */
+export async function withFileLock<T>(
+  lockPath: string, label: string, operation: () => Promise<T>,
+  { signal, waitMs = LOCK_WAIT_MS }: { signal?: AbortSignal; waitMs?: number } = {},
+): Promise<T> {
   await mkdir(path.dirname(lockPath), { recursive: true, mode: 0o700 });
-  const deadline = Date.now() + LOCK_WAIT_MS;
+  const deadline = Date.now() + waitMs;
+  const longWait = Date.now() + LOCK_WAIT_MS;
+  let busyUntil = longWait;
   const token = randomUUID();
   const owner = JSON.stringify({
     pid: process.pid, host: os.hostname(), ns: PID_SPACE, start: processStat(process.pid).start,
@@ -294,6 +302,7 @@ export async function withFileLock<T>(lockPath: string, label: string, operation
   let inspectAt = 0;
   try {
     while (true) {
+      signal?.throwIfAborted();
       await queue.enter();
       const ahead = await queue.ahead();
       if (!ahead) {
@@ -301,8 +310,9 @@ export async function withFileLock<T>(lockPath: string, label: string, operation
           await claim(lockPath, owner, queue.ticket);
           break;
         } catch (err) {
-          const transient = process.platform === "win32" && isBusy(err) && Date.now() < deadline;
-          if (errorCode(err) !== "EEXIST" && !transient) throw err;
+          const transient = process.platform === "win32" && isBusy(err) && Date.now() < Math.min(busyUntil, deadline);
+          if (errorCode(err) === "EEXIST") busyUntil = Date.now() + LOCK_WAIT_MS;
+          else if (!transient) throw err;
         }
         if (performance.now() >= inspectAt) {
           inspectAt = performance.now() + INSPECT_MS;
@@ -327,7 +337,8 @@ export async function withFileLock<T>(lockPath: string, label: string, operation
           `Outra operação de ${label} já está em andamento (trava em ${lockPath}). Tente novamente.`,
         );
       }
-      await new Promise((r) => setTimeout(r, ahead ? Math.min(ahead * QUEUE_POLL_MS, QUEUE_POLL_MAX_MS) : FIRST_POLL_MS));
+      const poll = Date.now() < longWait ? FIRST_POLL_MS : LONG_WAIT_POLL_MS;
+      await new Promise((r) => setTimeout(r, ahead ? Math.min(ahead * QUEUE_POLL_MS, QUEUE_POLL_MAX_MS) : poll));
     }
   } finally {
     await queue.leave();

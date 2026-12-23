@@ -1,23 +1,52 @@
+import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { once } from "node:events";
+import { getEventListeners, once } from "node:events";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { withFileLock } from "../../src/core/file-lock.js";
 import { authorize } from "../../src/runtime/mcp-oauth.js";
 
+// O sistema recusa criar os próximos `times` arquivos de trava ou, com `readOnly`, qualquer um.
+const failure = vi.hoisted(() => ({ code: "", times: 0, readOnly: false }));
+vi.mock("node:fs/promises", async (original) => {
+  const fs = await original<typeof import("node:fs/promises")>();
+  const failing = <A extends unknown[], R>(real: (...args: A) => Promise<R>, target: number) => async (...args: A) => {
+    // Em um disco somente leitura, o Node informa ENOENT na criação recursiva de pastas.
+    if (failure.readOnly) {
+      const code = (real as unknown) === fs.mkdir ? "ENOENT" : "EROFS";
+      throw Object.assign(new Error(`${code}: simulado`), { code });
+    }
+    if (failure.times > 0 && /mcp-\w+\.lock/.test(String(args[target]))) {
+      failure.times--;
+      throw Object.assign(new Error(`${failure.code}: simulado`), { code: failure.code });
+    }
+    return real(...args);
+  };
+  const mocked = {
+    ...fs, link: failing(fs.link, 1), open: failing(fs.open, 0), writeFile: failing(fs.writeFile, 0),
+    mkdir: failing(fs.mkdir as (...args: unknown[]) => Promise<unknown>, 0),
+  };
+  return { ...mocked, default: mocked };
+});
+
 const locks = path.join(os.homedir(), ".devx", "locks");
-afterEach(() => rm(path.join(os.homedir(), ".devx"), { recursive: true, force: true }));
+const lockOf = (endpoint: URL) =>
+  path.join(locks, `mcp-${createHash("sha256").update(JSON.stringify(["demo", endpoint.href])).digest("hex")}.lock`);
+afterEach(async () => {
+  Object.assign(failure, { times: 0, readOnly: false });
+  await rm(path.join(os.homedir(), ".devx"), { recursive: true, force: true });
+});
 
 /** Servidor que exige o endereço de retorno exato, o cliente certo e usa cada token de renovação uma vez. */
-async function strictServer(hooks: { unauthorized?: () => Promise<void>; refresh?: () => Promise<void> } = {}) {
+async function strictServer(hooks: Partial<Record<"unauthorized" | "refresh" | "discovery", () => Promise<void>>> = {}) {
   const clients = new Map<string, string[]>();
   const codes = new Map<string, { client: string; redirect: string; challenge: string }>();
   const refreshTokens = new Map<string, string>();
   const refreshedBy: string[] = [];
-  const state = { access: "", reused: 0, refreshedBy, clients, refreshTokens };
+  const state = { access: "", reused: 0, refreshedBy, clients, refreshTokens, issue: (client: string) => issue(client) };
   const issue = (client: string) => {
     const refresh = randomUUID();
     refreshTokens.clear();
@@ -45,12 +74,14 @@ async function strictServer(hooks: { unauthorized?: () => Promise<void>; refresh
         protocolVersion: rpc.params.protocolVersion, capabilities: {}, serverInfo: { name: "test", version: "1" },
       } });
     }
-    if (url.pathname === "/.well-known/oauth-authorization-server")
+    if (url.pathname === "/.well-known/oauth-authorization-server") {
+      await hooks.discovery?.();
       return json({
         issuer: base, authorization_endpoint: `${base}/login`, token_endpoint: `${base}/token`,
         registration_endpoint: `${base}/register`, response_types_supported: ["code"],
         code_challenge_methods_supported: ["S256"],
       });
+    }
     if (url.pathname === "/register") {
       const id = `cliente-${clients.size + 1}`;
       clients.set(id, JSON.parse(data).redirect_uris);
@@ -199,12 +230,13 @@ it("a trava pode ser cancelada e não é mantida enquanto a pessoa está no nave
     },
   });
   expire(server);
-  const key = createHash("sha256").update(JSON.stringify(["demo", server.endpoint.href])).digest("hex");
-  await withFileLock(path.join(locks, `mcp-${key}.lock`), "teste", async () => {
+  await withFileLock(lockOf(server.endpoint), "teste", async () => {
     const controller = new AbortController();
     const pending = authorize("demo", server.endpoint, { store, signal: controller.signal });
     setTimeout(() => controller.abort(), 200);
     await expect(pending).rejects.toThrow("Login MCP cancelado.");
+    // Quem desistiu não fica na fila.
+    expect(await readdir(locks)).toHaveLength(1);
   });
   expect(server.state.refreshedBy).toEqual([]);
   expect(await authorize("demo", server.endpoint, { store })).toBe(server.state.access);
@@ -251,4 +283,142 @@ it("cancelar durante a troca do token de renovação não perde a credencial nem
     .rejects.toThrow("Login MCP cancelado.");
   expect(Date.now() - started).toBeLessThan(4_000);
   expect(await readdir(locks)).toEqual([]);
+});
+
+/** Servidor com uma credencial vencida no cofre. */
+async function expired(hooks: Parameters<typeof strictServer>[0] = {}) {
+  const active: typeof hooks = {};
+  const server = await strictServer({
+    refresh: async () => active.refresh?.(),
+    discovery: async () => active.discovery?.(),
+  });
+  const store = memoryStore();
+  await authorize("demo", server.endpoint, { store, browser, prompt: async () => true });
+  expire(server);
+  Object.assign(active, hooks);
+  return { server, store, lock: lockOf(server.endpoint), renew: () => authorize("demo", server.endpoint, { store }) };
+}
+
+it("não renova sem trava quando o sistema falha ao criá-la, e insiste se a falha for passageira", async () => {
+  const locked = vi.fn();
+  const { server, store, lock, renew } = await expired({
+    refresh: async () => { locked((await readdir(locks)).includes(path.basename(lock))); },
+  });
+  const before = store.secret;
+  Object.assign(failure, { code: "ENOSPC", times: Infinity });
+  await expect(renew()).rejects.toThrow("(ENOSPC)");
+  expect(locked).not.toHaveBeenCalled();
+  expect(store.secret).toBe(before);
+
+  // No Windows, EPERM também é uma trava em exclusão: só vale se nenhum arquivo puder ser criado ali.
+  for (const code of ["EMFILE", "EIO", "EPERM"]) {
+    // A senha da fila e a trava.
+    Object.assign(failure, { code, times: 2 });
+    expect(await renew()).toBe(server.state.access);
+    expect(failure.times).toBe(0);
+    expect(locked).toHaveBeenLastCalledWith(true);
+    expire(server);
+  }
+  expect(server.state.refreshedBy).toHaveLength(3);
+});
+
+it("uma trava inválida falha na hora, sem renovar", async () => {
+  const { server, lock, renew } = await expired();
+  await mkdir(lock);
+  await expect(renew()).rejects.toThrow(/trava da credencial MCP em .*inválida/);
+  expect(server.state.refreshedBy).toEqual([]);
+});
+
+it("espera na fila da trava e não se detém por um PID de outro contêiner", async () => {
+  const order: string[] = [];
+  const { lock, renew } = await expired({ refresh: async () => { order.push("renovação"); } });
+  let later: Promise<unknown> | undefined;
+  let renewal: Promise<unknown> | undefined;
+  await withFileLock(lock, "teste", async () => {
+    renewal = renew();
+    await vi.waitFor(async () => expect(await readdir(`${lock}.queue`)).toHaveLength(1), 5_000);
+    later = withFileLock(lock, "teste", async () => { order.push("quem chegou depois"); });
+    await vi.waitFor(async () => expect(await readdir(`${lock}.queue`)).toHaveLength(2), 5_000);
+  });
+  await Promise.all([renewal, later]);
+  expect(order).toEqual(["renovação", "quem chegou depois"]);
+
+  const foreign = await expired();
+  await writeFile(foreign.lock, JSON.stringify({ pid: process.pid, host: os.hostname(), ns: "outro contêiner" }));
+  await utimes(foreign.lock, 1, 1);
+  const started = Date.now();
+  expect(await foreign.renew()).toBe(foreign.server.state.access);
+  expect(Date.now() - started).toBeLessThan(5_000);
+});
+
+const deadPid = spawnSync(process.execPath, ["-e", ""]).pid;
+/** Outro processo assumiu a trava enquanto este estava suspenso, e foi encerrado depois de `action`. */
+const takeover = async (lock: string, action: () => void) => {
+  await writeFile(lock, JSON.stringify({ pid: deadPid }));
+  action();
+};
+
+it.each([
+  ["salva a credencial renovada se o cofre não mudou", "igual"],
+  ["não refaz a credencial apagada por um logout", "logout"],
+  ["não substitui uma credencial mais nova", "login"],
+])("ao perder a trava durante a renovação, %s", async (_title, change) => {
+  let action = () => {};
+  const { server, store, lock, renew } = await expired({ refresh: () => takeover(lock, action) });
+  if (change === "logout") action = () => { store.secret = null; };
+  const newer = "credencial de outro login";
+  if (change === "login") action = () => { store.secret = JSON.stringify({ tokens: { access_token: newer, token_type: "Bearer" } }); };
+  const saved = vi.spyOn(store, "setPassword");
+  if (change === "igual") {
+    expect(await renew()).toBe(server.state.access);
+    expect(JSON.parse(store.secret!).tokens.access_token).toBe(server.state.access);
+    expect(saved).toHaveBeenCalledTimes(1);
+  } else {
+    await expect(renew()).rejects.toThrow("devx mcp login demo");
+    expect(saved).not.toHaveBeenCalled();
+    if (change === "logout") expect(store.secret).toBeNull();
+    else expect(store.secret).toContain(newer);
+  }
+  expect(await readdir(locks)).toEqual([]);
+});
+
+it("ao perder a trava antes do pedido, não usa o token de renovação que outro processo já trocou", async () => {
+  const { server, store, renew, lock } = await expired({
+    discovery: async () => {
+      if (JSON.parse(store.secret!).outro) return;
+      await takeover(lock, () => {
+        const grant = JSON.parse(store.secret!);
+        store.secret = JSON.stringify({ ...grant, outro: true, tokens: server.state.issue(grant.client.client_id) });
+      });
+    },
+  });
+  expect(await renew()).toBe(server.state.access);
+  expect(server.state.reused).toBe(0);
+  expect(server.state.refreshedBy).toEqual([]);
+});
+
+it.each(["um arquivo no lugar da pasta", "um disco somente leitura"])("com %s, renova sem trava, mas não refaz a credencial apagada", async (kind) => {
+  let logout = false;
+  const { server, store, renew } = await expired({ refresh: async () => { if (logout) store.secret = null; } });
+  await rm(kind.includes("arquivo") ? locks : path.dirname(locks), { recursive: true });
+  if (kind.includes("arquivo")) await writeFile(locks, "não é uma pasta");
+  else failure.readOnly = true;
+  expect(await renew()).toBe(server.state.access);
+  expect(JSON.parse(store.secret!).tokens.access_token).toBe(server.state.access);
+  expire(server);
+  logout = true;
+  await expect(renew()).rejects.toThrow("devx mcp login demo");
+  expect(store.secret).toBeNull();
+});
+
+it("nada fica preso ao cancelamento depois que o cofre responde", async () => {
+  const { server, store } = await expired();
+  let limit: AbortSignal | undefined;
+  const setPassword = (value: string, signal?: AbortSignal) => {
+    limit = signal;
+    return store.setPassword(value);
+  };
+  await authorize("demo", server.endpoint, { store: { ...store, getPassword: store.getPassword, setPassword } });
+  expect(limit?.aborted).toBe(false);
+  expect(getEventListeners(limit!, "abort")).toEqual([]);
 });

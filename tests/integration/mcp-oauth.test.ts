@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { once } from "node:events";
+import { getEventListeners, once } from "node:events";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -133,7 +133,11 @@ it("lista sem divulgar segredos e remove somente a credencial MCP selecionada", 
     },
   });
   const log = vi.spyOn(console, "log").mockImplementation(() => {});
-  const remove = vi.fn(async () => true);
+  let limit: AbortSignal | undefined;
+  const remove = vi.fn(async (signal?: AbortSignal) => {
+    limit = signal;
+    return true;
+  });
   vi.doMock("../../src/runtime/vault.js", () => ({ openVault: () => ({ deleteCredential: remove }) }));
   try {
     await mcpCommand(registry, ["list"]);
@@ -142,6 +146,16 @@ it("lista sem divulgar segredos e remove somente a credencial MCP selecionada", 
     await expect(mcpCommand(registry, ["login", "manual"])).rejects.toThrow("headers");
     await mcpCommand(registry, ["logout", "jira"]);
     expect(remove).toHaveBeenCalledTimes(1);
+    // O prazo do logout também vale para o cofre, e nada fica preso a ele depois.
+    expect(limit?.aborted).toBe(false);
+    expect(getEventListeners(limit!, "abort")).toEqual([]);
+
+    const lock = path.join(os.homedir(), ".devx", "locks",
+      `mcp-${createHash("sha256").update(JSON.stringify(["jira", "https://example.org/mcp?key=private"])).digest("hex")}.lock`);
+    await mkdir(lock, { recursive: true });
+    await expect(mcpCommand(registry, ["logout", "jira"])).rejects.toThrow(/trava da credencial MCP em .*inválida/);
+    expect(remove).toHaveBeenCalledTimes(1);
+    await rm(lock, { recursive: true });
   } finally {
     log.mockRestore();
     vi.doUnmock("../../src/runtime/vault.js");
