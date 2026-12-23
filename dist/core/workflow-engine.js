@@ -906,7 +906,7 @@ export class WorkflowEngine {
                 await recorder?.flush(required).catch(cause => {
                     const files = drafts.map(({ file }) => `"${formatRelativeArtifactPath(file, sandboxCtx.workingDirectory)}"`).join(", ");
                     throw new Error(`Não foi possível gravar o histórico antes de refazer ${files}. O conteúdo aprovado foi mantido. ` +
-                        "Verifique o espaço em disco e retome a execução.", { cause });
+                        `Verifique o espaço em disco e continue com devx resume ${runId}.`, { cause });
                 });
             });
             // Uma retomada só carrega os artefatos das etapas anteriores à inicial. Os que ela vai refazer

@@ -190,7 +190,7 @@ Registros JSON da v1.2.1 ou anterior são convertidos sob a trava do histórico,
 
 Os dois formatos da mesma sessão só coexistem após uma conversão interrompida, se uma versão antiga do devx gravou depois da conversão ou se uma cópia foi restaurada. O devx lê e valida os dois arquivos:
 
-- Se forem iguais, ou se um for um estado anterior do outro, vale o estado mais avançado, qualquer que seja a data dos arquivos, e o outro é removido.
+- Se forem iguais, ou se um for um estado anterior do outro, vale o estado mais avançado, qualquer que seja a data dos arquivos, e o outro é removido. Entre dois momentos da mesma etapa em andamento, vale o mais recente.
 - Se um deles for inválido, vale o válido. Se os dois se contradisserem, vale o de data mais recente. Nesses casos, o outro é preservado como `<arquivo>.<uuid>.conflict`, fora do histórico. `history migrate` informa o nome, em `conflicts` com `--json`, e `devx doctor` lista essas cópias. `history delete` e `history prune` as excluem junto com a sessão.
 - Se um deles não puder ser lido por falha de acesso ou de disco, ou se os dois forem inválidos, nada muda, e o `devx doctor` mostra o ID.
 

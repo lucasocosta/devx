@@ -518,7 +518,7 @@ for (const mode of ["capture", "file"] as const) {
         disk.full = true;
       }
       return reply();
-    } })).rejects.toThrow(/histórico antes de refazer "docs\/spec\.md".*foi mantido/);
+    } })).rejects.toThrow(/histórico antes de refazer "docs\/spec\.md".*foi mantido.*devx resume run-\w+/);
     expect(seen).toEqual(["spec:undefined", "plan:v1"]);
     expect(await read()).toBe("v1");
     expect(await drafts()).toEqual([]);

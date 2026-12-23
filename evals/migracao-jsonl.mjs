@@ -29,6 +29,9 @@ const cli = (version, args) => new Promise((done) => {
     cwd: project, env: { ...process.env, HOME: home, USERPROFILE: home }, stdio: ["ignore", "pipe", "pipe"],
   });
   let stdout = "", stderr = "";
+  // Sem isto, um caractere acentuado dividido entre dois blocos da saída seria lido errado.
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
   child.stdout.on("data", (chunk) => { stdout += chunk; });
   child.stderr.on("data", (chunk) => { stderr += chunk; });
   child.on("close", (code) => done({ code, stdout, stderr }));

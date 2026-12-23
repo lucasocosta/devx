@@ -422,7 +422,9 @@ function isEarlierState(past, next) {
     return isPrefix(past.timeline, next.timeline) && isPrefix(past.decisions, next.decisions) &&
         isPrefix(past.interventions, next.interventions) && isPrefix(past.userInputs, next.userInputs) &&
         isPrefix(past.permissionDecisions, next.permissionDecisions) &&
-        Object.keys(past.artifacts).every((key) => Object.hasOwn(next.artifacts, key)) && past.stageRuns.length <= next.stageRuns.length &&
+        // Um artefato só some quando o trabalho volta a uma etapa anterior, e então a execução avançou.
+        (next.timeline.length > past.timeline.length || next.pendingJump !== undefined ||
+            Object.keys(past.artifacts).every((key) => Object.hasOwn(next.artifacts, key))) && past.stageRuns.length <= next.stageRuns.length &&
         past.stageRuns.every((run, index) => {
             const later = next.stageRuns[index];
             return run.key === later.key && run.startedAt === later.startedAt &&
@@ -1605,7 +1607,11 @@ export class SessionStore {
         const superseded = isEarlierState(json.record, jsonl.record);
         if (superseded !== isEarlierState(jsonl.record, json.record))
             return superseded ? current : legacy;
-        return files.json > files.jsonl ? { ...legacy, conflict: "jsonl" } : { ...current, conflict: "json" };
+        const newer = files.json > files.jsonl;
+        // Dois momentos da mesma etapa em andamento não se contradizem.
+        if (superseded)
+            return newer ? legacy : current;
+        return newer ? { ...legacy, conflict: "jsonl" } : { ...current, conflict: "json" };
     }
     /** IDs presentes no disco, em qualquer formato. */
     async sessionIdsOnDisk() {

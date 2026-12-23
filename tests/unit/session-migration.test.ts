@@ -291,7 +291,30 @@ describe("os dois formatos da mesma sessão", () => {
     }
   });
 
-  it("nenhum estado gravado durante uma execução é tratado como conflito", async () => {
+  it.each(["quick-fix", "volta"])("nenhum estado gravado durante uma execução é tratado como conflito (%s)", async (workflowId) => {
+    await mkdir(path.join(home, ".devx", "workflows"), { recursive: true });
+    // O veredito devolve o trabalho à primeira etapa, o que descarta os artefatos já feitos.
+    await writeFile(path.join(home, ".devx", "workflows", "volta.toml"), `
+id = "volta"
+name = "Volta"
+description = "Devolve o trabalho"
+[[stages]]
+id = "spec"
+title = "Spec"
+agent = "architect"
+prompt_template = "{{task}}"
+[[stages.outputs]]
+key = "spec"
+[[stages]]
+id = "rev"
+title = "Rev"
+agent = "architect"
+prompt_template = "{{task}}"
+max_attempts = 2
+[stages.on]
+volta = "spec"
+ok = "next"
+`);
     const snapshots: SessionRecord[] = [];
     const store = new SessionStore({ homeDir: home });
     const create = store.createRecorder.bind(store);
@@ -302,22 +325,33 @@ describe("os dois formatos da mesma sessão", () => {
       recorder.onEvent = (event) => {
         onEvent(event);
         const { buildSnapshot } = recorder as unknown as { buildSnapshot(): SessionRecord };
-        snapshots.push(JSON.parse(JSON.stringify(buildSnapshot.call(recorder))));
+        const { durationMs, ...state } = JSON.parse(JSON.stringify(buildSnapshot.call(recorder))) as SessionRecord;
+        const { durationMs: _, ...last } = snapshots.at(-1) ?? { durationMs: 0 };
+        if (JSON.stringify(state) !== JSON.stringify(last)) snapshots.push({ ...state, durationMs });
       };
       return recorder;
     });
-    const harness = createHarness({ homeDir: home, workingDirectory: home, sessionStore: store, runtime: new MockAgentRuntime({ defaultDelayMs: 0 }) });
-    await harness.engine.run({ task: "Corrigir", workingDirectory: home, workflowId: "quick-fix", autoApprove: true });
-    expect(snapshots.length).toBeGreaterThan(20);
+    const harness = createHarness({ homeDir: home, workingDirectory: home, sessionStore: store, ...(workflowId === "volta" ? { workflowDirs: [path.join(home, ".devx", "workflows")] } : {}),
+      runtime: new MockAgentRuntime({ defaultDelayMs: 0, scripts: { rev: { output: "VERDICT: volta" } } }) });
+    const { status } = await harness.engine.run({ task: "Corrigir", workingDirectory: home, workflowId, autoApprove: true });
+    expect(status).toBe(workflowId === "volta" ? "failed" : "completed");
+    expect(snapshots.length).toBeGreaterThan(10);
     const final = JSON.parse(JSON.stringify(await store.get(snapshots[0]!.runId))) as SessionRecord;
     const file = (ext: string) => path.join(dir, `${final.runId}.${ext}`);
-    for (const past of snapshots) {
+    // Contra o estado final e contra o seguinte, que uma versão antiga ainda aberta grava depois da conversão.
+    for (const [i, past] of snapshots.entries()) for (const next of [final, snapshots[i + 1] ?? final]) {
+      await writeFile(file("jsonl"), encodeJsonl(past, SESSION_JSONL));
+      await writeFile(file("json"), JSON.stringify(next));
+      await utimes(file("json"), new Date(), new Date(Date.now() + 60_000));
+      expect(await store.migrateLegacy(), `estado ${i}`).toEqual({ dryRun: false, migrated: [final.runId], failed: [] });
+      expect(withoutResume((await store.get(final.runId))!), `estado ${i}`).toEqual(withoutResume(next));
+      if (next !== final) continue;
       await writeFile(file("jsonl"), encodeJsonl(final, SESSION_JSONL));
       await writeFile(file("json"), JSON.stringify(past));
-      expect(await store.migrateLegacy()).toEqual({ dryRun: false, migrated: [final.runId], failed: [] });
+      expect(await store.migrateLegacy(), `estado ${i}`).toEqual({ dryRun: false, migrated: [final.runId], failed: [] });
       expect(await store.get(final.runId)).toMatchObject({ status: final.status, finishedAt: final.finishedAt });
     }
-  });
+  }, 30_000);
 
   it("aceita um .json válido se o .jsonl estiver truncado, sem descartar o truncado", async () => {
     await both(encodeJsonl(session("run-a1"), SESSION_JSONL).slice(0, -30), session("run-a1"), "jsonl");

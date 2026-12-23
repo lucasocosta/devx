@@ -20,7 +20,7 @@ Relatório de dezembro de 2026. A base de comparação é o commit `2a0601f` (v1
 
 O formato está descrito em [Arquitetura](./arquitetura.md#formato-json-lines). Continuam em JSON a saída de `--json`, que é contrato da CLI, o conteúdo das travas e o `results.json` dos evals, que é um relatório e não um log.
 
-**Volta de versão.** A v1.1.0 não lê sessões convertidas. Copie `~/.devx/sessions/` antes de atualizar se precisar voltar.
+**Volta de versão.** Versões até a v1.2.1 não leem sessões convertidas. Copie `~/.devx/sessions/` antes de atualizar se precisar voltar.
 
 ## Por que a conversão não perde dados
 
@@ -66,7 +66,7 @@ A conversão ocorre em lotes de 50 para não reter a trava do histórico. Com 1.
 
 | Verificação | v1.1.0 | Esta branch |
 | --- | --- | --- |
-| `npm test` | 489 de 489 | 1.158 de 1.158 |
+| `npm test` | 489 de 489 | 1.295 de 1.296 (1 só roda no Windows) |
 | `typecheck`, `build`, `validate` e `doctor --mock` | não medido | todos com saída 0 |
 | Evals `superpowers`, `bmad`, `spec-kit` e `sessions`, com runtime simulado | não medido | 4 de 4 com saída 0 |
 | Matriz da CLI | 273 de 273 | 273 de 273 |
@@ -205,6 +205,26 @@ A v1.2.1 da `main` divide credenciais grandes no cofre do Windows e foi incorpor
 - Um logout interrompido no Windows não impede mais um novo login.
 
 Os cenários do Windows foram simulados, com uma biblioteca de cofre falsa que impõe o limite por entrada. A medição de cobertura, a conversão de 1.000 sessões e os fluxos aleatórios são da versão anterior a essa junção, que só alterou código do login MCP.
+
+### Revisão do mantenedor
+
+A revisão técnica no PR apontou dez problemas e três itens menores. Cada um foi reproduzido, corrigido com um teste que reprova sem a correção e conferido por outro revisor com cenários escritos do zero.
+
+- **Histórico:** duas cópias da mesma sessão são lidas e comparadas antes de qualquer remoção, e a que se contradiz é preservada com o final `.conflict`. O índice é refeito depois de cada conversão, também se ela parar no meio.
+- **Aprovações:** a sessão registra cada aprovação obrigatória, inclusive em sub-workflows e lotes, e a retomada não passa de uma que foi acrescentada, movida ou alterada.
+- **Login MCP:** a renovação só segue sem trava se o sistema não permitir criar arquivos na pasta dela. A posse é conferida antes de gravar, uma credencial removida não volta, e uma trava inválida falha na hora.
+- **Worktree e travas:** uma restauração que falha preserva as cópias e indica a pasta. A trava só é renovada por quem ainda é o dono.
+- **Rascunhos:** um artefato aprovado não é regravado sem o registro no histórico.
+- **Vereditos e permissões:** a continuação de uma citação não vale como veredito, e o pedido mostra o arquivo real, as exceções ao sandbox e os links que saem do projeto.
+- **Cofre e lotes:** os reinícios do processo auxiliar têm limite, e um lote é refeito quando só o segredo mudou.
+
+O `devx doctor` mantém `ok` com conversões pendentes, porque as sessões continuam legíveis e são convertidas sozinhas. Ele passou a recomendar a cópia da pasta.
+
+O que resta desta rodada:
+
+- Em sessões gravadas por versões anteriores, uma aprovação que mudou de conteúdo sem mudar de lugar é aceita, porque o histórico delas não guarda o conteúdo aprovado. O conteúdo dos arquivos de script e de agente também não é comparado.
+- Um texto que já chega como `[REDACTED]` não permite saber se o segredo mudou.
+- As cópias preservadas de uma restauração que falhou ficam na pasta temporária do sistema.
 
 ### Limites conhecidos
 
