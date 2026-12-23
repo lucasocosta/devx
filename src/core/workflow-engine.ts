@@ -1168,12 +1168,20 @@ export class WorkflowEngine {
       }
 
       const publishedFiles = new PublishedFiles(sandboxCtx.workingDirectory, async drafts => {
-        this.activeRecorder?.setDraftArtifacts(drafts.map(({ file, key, backupFile }) => ({
+        const recorder = this.activeRecorder;
+        recorder?.setDraftArtifacts(drafts.map(({ file, key, backupFile }) => ({
           key,
           relativePath: formatRelativeArtifactPath(file, sandboxCtx.workingDirectory),
           ...(backupFile ? { backupPath: formatRelativeArtifactPath(backupFile, sandboxCtx.workingDirectory) } : {}),
         })));
-        await this.activeRecorder?.flush();
+        // Sem este registro, uma queda faria a retomada tomar o rascunho por aprovado. Se nenhuma sessão
+        // chegou ao disco, não há o que retomar, e a falha segue como aviso.
+        const required = drafts.length > 0 && Boolean(previous || recorder?.resumable);
+        await recorder?.flush(required).catch(cause => {
+          const files = drafts.map(({ file }) => `"${formatRelativeArtifactPath(file, sandboxCtx.workingDirectory)}"`).join(", ");
+          throw new Error(`Não foi possível gravar o histórico antes de refazer ${files}. O conteúdo aprovado foi mantido. ` +
+            "Verifique o espaço em disco e retome a execução.", { cause });
+        });
       });
       // Uma retomada só carrega os artefatos das etapas anteriores à inicial. Os que ela vai refazer
       // podem ter sido aprovados em qualquer sessão da cadeia.

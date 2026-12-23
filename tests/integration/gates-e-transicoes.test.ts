@@ -4,7 +4,7 @@ import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/pr
 import os from "node:os";
 import path from "node:path";
 import type { CopilotClient } from "@microsoft/copilot-sdk";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import {
   CopilotSdkRuntime,
   GitWorktreeSandbox,
@@ -22,6 +22,7 @@ import {
 
 const tempDirs: string[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   while (tempDirs.length > 0) await rm(tempDirs.pop()!, { recursive: true, force: true });
 });
 
@@ -491,6 +492,76 @@ for (const mode of ["capture", "file"] as const) {
     expect(await drafts()).toEqual([]);
   });
 }
+
+/** `disk.full` faz falhar toda gravação do histórico. */
+function fillDisk(sessionStore: { save(record: SessionRecord): Promise<unknown> }) {
+  const disk = { full: false };
+  const save = sessionStore.save.bind(sessionStore);
+  sessionStore.save = async record => {
+    if (disk.full) throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+    return save(record);
+  };
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  return disk;
+}
+
+for (const mode of ["capture", "file"] as const) {
+  it(`mode=${mode}: sem gravar o registro do rascunho, a etapa não regrava o arquivo aprovado`, async () => {
+    const { engine, base, read, seen, sessionStore, drafts } = await specSetup(mode);
+    const disk = fillDisk(sessionStore!);
+    let runId = "";
+    engine.subscribe(event => { if (event.type === "workflow.started") runId = event.runId; });
+    const reply = answers({ action: "approve" }, again);
+    await expect(engine.run({ ...base, approvalHandler: async request => {
+      if (request.stageId === "plan") {
+        await vi.waitFor(async () => expect((await sessionStore!.get(runId))!.stages[1]!.status).toBe("awaiting_approval"));
+        disk.full = true;
+      }
+      return reply();
+    } })).rejects.toThrow(/histórico antes de refazer "docs\/spec\.md".*foi mantido/);
+    expect(seen).toEqual(["spec:undefined", "plan:v1"]);
+    expect(await read()).toBe("v1");
+    expect(await drafts()).toEqual([]);
+
+    // Mesmo sem ter gravado o motivo da parada, a sessão continua retomável.
+    disk.full = false;
+    seen.length = 0;
+    const saved = (await sessionStore!.get(runId))!;
+    const plan = async (fromStage?: string) => buildResumePlan(saved, fromStage ? { fromStage } : {});
+    const fromSpec = await plan("spec");
+    // A retomada, ainda sem gravação própria, também não pode regravar o que a sessão anterior aprovou.
+    disk.full = true;
+    await expect(engine.run({ ...fromSpec, approvalHandler: answers() })).rejects.toThrow(/foi mantido/);
+    expect(seen).toEqual([]);
+    expect(await read()).toBe("v1");
+
+    disk.full = false;
+    const resumed = await engine.run({ ...await plan(), approvalHandler: answers() });
+    expect(resumed.status).toBe("completed");
+    expect(resumed.artifacts.spec).toBe("v1");
+    expect(seen).toEqual(["plan:v1"]);
+  });
+}
+
+it("falha de gravação do histórico segue como aviso quando nenhum arquivo aprovado corre risco", async () => {
+  // Nada foi aprovado ainda.
+  const first = await specSetup("capture");
+  const disk = fillDisk(first.sessionStore!);
+  first.engine.subscribe(event => { if (event.type === "stage.started") disk.full = true; });
+  expect((await first.engine.run({ ...first.base, approvalHandler: answers() })).status).toBe("completed");
+
+  // Nenhuma sessão chegou ao disco, ou a execução não usa histórico: não há retomada que confunda o rascunho.
+  const never = await specSetup("capture");
+  fillDisk(never.sessionStore!).full = true;
+  const off = await specSetup("capture");
+  const none = await specSetup("capture", "", "", () => ({ sessionStore: null }));
+  for (const [env, extra] of [[never, {}], [off, { recordHistory: false }], [none, {}]] as const) {
+    const state = await env.engine.run({ ...env.base, ...extra, approvalHandler: answers({ action: "approve" }, again, { action: "skip" }) });
+    expect(state.status).toBe("completed");
+    expect(env.seen).toEqual(["spec:undefined", "plan:v1", "spec:v1", "plan:v1"]);
+    expect(await env.read()).toBe("v1");
+  }
+});
 
 it("a versão aprovada continua protegida em uma cadeia de retomadas da mesma etapa", async () => {
   const { engine, base, read, seen, sessionStore } = await specSetup("capture");

@@ -1053,6 +1053,7 @@ export class SessionRecorder {
   private timelineCounter = 0;
   private pendingFlush?: Promise<void>;
   private checkpointFailed = false;
+  private saved = false;
   private dirty = false;
   private warned = false;
 
@@ -1068,6 +1069,11 @@ export class SessionRecorder {
 
   get currentRecord(): SessionRecord | null {
     return this.record;
+  }
+
+  /** Alguma gravação desta sessão chegou ao disco, e portanto ela pode ser retomada. */
+  get resumable(): boolean {
+    return this.saved;
   }
 
   private scheduleCheckpoint(): void {
@@ -1086,6 +1092,7 @@ export class SessionRecorder {
       try {
         await this.store.save(this.buildSnapshot());
         this.checkpointFailed = false;
+        this.saved = true;
         retried = false;
       } catch (error) {
         // Só esta execução grava esta sessão: com a trava de volta, a gravação recomeça sobre o índice atual.
