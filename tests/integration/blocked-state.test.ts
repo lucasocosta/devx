@@ -1281,7 +1281,9 @@ blocked = "block"
     const homeDir = await makeTempDir("devx-blocked-cli-home-");
     const cwd = await makeTempDir("devx-blocked-cli-work-");
     const prevHome = process.env.HOME;
+    const prevProfile = process.env.USERPROFILE;
     process.env.HOME = homeDir;
+    process.env.USERPROFILE = homeDir;
     try {
       const pkgDir = path.join(homeDir, "pkg-cli-block");
       await mkdir(pkgDir, { recursive: true });
@@ -1309,6 +1311,8 @@ blocked = "block"
     } finally {
       if (prevHome === undefined) delete process.env.HOME;
       else process.env.HOME = prevHome;
+      if (prevProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = prevProfile;
     }
   });
 });

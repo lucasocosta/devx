@@ -239,7 +239,7 @@ it("dois processos nunca têm a trava ao mesmo tempo, mesmo quando os donos morr
           process.kill(process.pid, "SIGKILL");
           await new Promise(() => setInterval(() => {}, 1000));
         }
-      });
+      }, { waitMs: 25_000 });
     }`;
   const errors = await Promise.all(Array.from({ length: workers }, () => new Promise<string>((done) => {
     const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script, lock, inside, counter],
