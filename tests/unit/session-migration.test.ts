@@ -406,6 +406,32 @@ describe("índice depois da conversão", () => {
     expect(await files()).not.toContain("run-i1.json");
     expect((await store.prune({ all: true })).keptWorktrees.map((s) => s.runId)).toEqual(["run-i1"]);
   });
+
+  it.each([
+    ["conversão", (store: SessionStore) => writeLegacy(session("run-i1", { status: "completed" })).then(() => store.migrateLegacy())],
+    ["gravação", (store: SessionStore) => store.save(session("run-i1", { status: "completed" }))],
+  ] as const)("uma queda na %s não revive o índice antigo, mesmo se uma v1.2.1 consultar o histórico em seguida", async (_, update) => {
+    for (let at = 1; ; at++) {
+      await rm(dir, { recursive: true, force: true });
+      await mkdir(dir, { recursive: true });
+      const store = await usual(2);
+      crash.count = 0;
+      crash.at = at;
+      await update(store).catch(() => {});
+      const finished = crash.count < at;
+      crash.at = Infinity;
+      await rm(path.join(dir, ".sessions.lock"), { force: true });
+      // Ao publicar o próprio índice, a v1.2.1 remove o marcador que as duas versões reconhecem.
+      await writeFile(path.join(dir, "index.json"), JSON.stringify({ version: 1, sessions: [] }));
+      await rm(path.join(dir, ".index-dirty"), { force: true });
+      const { status } = (await store.get("run-i1"))!;
+      expect((await store.list({ all: true })).find((s) => s.runId === "run-i1")?.status, `ponto ${at}`).toBe(status);
+      if (finished) {
+        expect(status).toBe("completed");
+        break;
+      }
+    }
+  });
 });
 
 describe("queda em qualquer operação de disco", () => {

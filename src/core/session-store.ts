@@ -2007,6 +2007,14 @@ export class SessionStore {
     await this.removeProtected(path.join(this.sessionsDir, "index.json"));
   }
 
+  /**
+   * Obriga a refazer o índice se a gravação de um registro for interrompida. O marcador `.index-dirty`
+   * das versões até a 1.2.1 não basta: elas o removem ao publicar o próprio índice, em index.json.
+   */
+  private async invalidateIndex(): Promise<void> {
+    await this.atomicWrite(this.indexPath, "");
+  }
+
   private async readHistoryFile(file: string): Promise<string> {
     const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
@@ -2173,7 +2181,7 @@ export class SessionStore {
 
   private async migrateLegacyUnsafe(dryRun = false, only?: string): Promise<SessionMigrationReport> {
     const report: SessionMigrationReport = { dryRun, migrated: [], failed: [] };
-    let marked = false;
+    let invalidated = false;
     for (const id of only ? [only] : (await this.sessionIdsOnDisk()).legacy) {
       // O restante continua legível e será convertido no próximo lote.
       if (!dryRun && report.migrated.length >= MIGRATION_BATCH) break;
@@ -2186,9 +2194,9 @@ export class SessionStore {
         const conflict = source.conflict && `${id}.${source.conflict}`;
         if (dryRun && conflict) (report.conflicts ??= []).push({ file: conflict });
         if (!dryRun) {
-          // O índice pode já ter um resumo antigo deste ID. Sem a marca, ele continuaria valendo.
-          if (!marked) await this.atomicWrite(path.join(this.sessionsDir, ".index-dirty"), id);
-          marked = true;
+          // O índice pode já ter um resumo antigo deste ID. Se a operação parar aqui, ele não pode continuar valendo.
+          if (!invalidated) await this.invalidateIndex();
+          invalidated = true;
           if (conflict) (report.conflicts ??= []).push({ file: conflict, keptAs: await this.setAside(conflict) });
           // O flush evita remover o original antes de a cópia chegar ao disco.
           if (source.legacy) await this.atomicWrite(this.sessionFilePath(id), content, true);
@@ -2329,7 +2337,7 @@ export class SessionStore {
       if ((await this.statSession(record.runId)).json !== undefined) await this.migrateLegacyUnsafe(false, record.runId);
       // Updating an existing run leaves membership unchanged if publication is interrupted.
       if ([...sessions, ...unreadable].some((s) => s.runId === record.runId)) {
-        await this.atomicWrite(path.join(this.sessionsDir, ".index-dirty"), record.runId);
+        await this.invalidateIndex();
       }
       await this.atomicWrite(this.sessionFilePath(record.runId), encodeJsonl(record, SESSION_JSONL));
       // Só resta um legado se ele não pôde ser convertido.
