@@ -1,18 +1,98 @@
 import { createHash, randomUUID } from "node:crypto";
-import { windowsMcpStore } from "./windows-mcp-store.js";
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { rm, stat, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { resolveMcpServerForSdk } from "../core/mcp-registry.js";
+import { assertLockHeld, LockLostError, withFileLock } from "../core/file-lock.js";
 class LoginError extends Error {
 }
 const vaultError = () => new LoginError("Cofre de credenciais do sistema indisponível. Verifique o acesso ao cofre.");
-async function vault(id, url) {
-    const { AsyncEntry } = await import("@napi-rs/keyring");
-    const key = createHash("sha256")
-        .update(JSON.stringify([id, url.href]))
-        .digest("hex");
-    const entry = (suffix) => new AsyncEntry("devx-mcp", key + suffix);
-    return process.platform === "win32" ? windowsMcpStore(entry) : entry("");
+const credentialKey = (id, url) => createHash("sha256")
+    .update(JSON.stringify([id, url.href]))
+    .digest("hex");
+async function vault(key) {
+    const { openVault } = await import("./vault.js");
+    return openVault("devx-mcp", key);
+}
+// Um cofre à espera de desbloqueio pode nunca responder.
+const interruptible = (signal, operation) => new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted)
+        abort();
+    else
+        signal.addEventListener("abort", abort, { once: true });
+    operation.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+});
+/** Prazo, depois do cancelamento, para concluir uma renovação já enviada ao servidor. */
+const COMMIT_GRACE_MS = 2_000;
+/** Prazo para uma falha passageira da trava, como a falta de descritores de arquivo. */
+const LOCK_RETRY_MS = 2_000;
+const lockFile = (key) => path.join(os.homedir(), ".devx", "locks", `mcp-${key}.lock`);
+/**
+ * Verdadeiro se o sistema não deixa criar arquivos onde fica a trava. O erro dela não basta para saber: no
+ * Windows, EPERM também é uma trava em exclusão. Disco cheio ou falha de leitura não contam, pois outro
+ * processo pode ter criado a trava antes.
+ */
+async function cannotLock(lock) {
+    try {
+        // A pasta existente mais próxima: a criação recursiva informa ENOENT em um disco somente leitura.
+        let dir = path.dirname(lock);
+        let found;
+        while (!(found = await stat(dir).catch((error) => { if (error.code !== "ENOENT")
+            throw error; }))) {
+            if (dir === path.dirname(dir))
+                return true;
+            dir = path.dirname(dir);
+        }
+        if (!found.isDirectory())
+            return true;
+        const probe = path.join(dir, `.devx-${randomUUID()}`);
+        await writeFile(probe, "", { flag: "wx", mode: 0o600 });
+        await rm(probe, { force: true }).catch(() => { });
+        return false;
+    }
+    catch (error) {
+        return ["EROFS", "EACCES", "EPERM", "ENOTDIR"].includes(error.code ?? "");
+    }
+}
+/**
+ * Um processo por vez altera cada credencial. Nunca envolve a espera pelo navegador. O cancelamento
+ * interrompe a espera pela trava; depois de obtida, é a operação que o trata. `locked` só é falso se não há
+ * onde criar a trava, como em uma pasta pessoal somente leitura: resta à operação reler o cofre.
+ */
+async function exclusive(key, signal, operation) {
+    const lock = lockFile(key);
+    let retryUntil;
+    while (true) {
+        let acquired = false;
+        const started = Date.now();
+        try {
+            return await withFileLock(lock, "credencial MCP", async () => {
+                signal.throwIfAborted();
+                acquired = true;
+                return operation(true);
+            }, { signal, waitMs: Infinity });
+        }
+        catch (error) {
+            if (acquired)
+                throw error;
+            signal.throwIfAborted();
+            const { code, message } = error;
+            if (code && (await cannotLock(lock)))
+                return operation(false);
+            // Uma tentativa longa esperou o dono da trava, e a falha é outra. No Windows, uma trava ocupada também
+            // demora a falhar, mas já teve ali o próprio prazo.
+            const waited = Date.now() - started > LOCK_RETRY_MS && !["EPERM", "EACCES", "EBUSY"].includes(code ?? "");
+            if (waited || !retryUntil)
+                retryUntil = Date.now() + LOCK_RETRY_MS;
+            if (!code || Date.now() >= retryUntil)
+                throw new LoginError(`Não foi possível usar a trava da credencial MCP em ${lock} (${code ?? message}). Corrija o problema e tente novamente.`);
+        }
+        await delay(100, undefined, { signal });
+    }
 }
 function safeUrl(url, loopback) {
     if (url.username ||
@@ -69,26 +149,40 @@ export async function authorize(id, url, options = {}) {
         AbortSignal.timeout(180_000),
         ...(options.signal ? [options.signal] : []),
     ]);
+    // O servidor pode já ter trocado o token de renovação: interromper a troca ou a gravação perderia a credencial.
+    const commit = new AbortController();
+    signal.addEventListener("abort", () => {
+        setTimeout(() => commit.abort(signal.reason), COMMIT_GRACE_MS).unref();
+    }, { once: true });
     const local = url.protocol === "http:";
     safeUrl(url, local);
-    const store = options.store ?? (await vault(id, url).catch(() => undefined));
+    const key = credentialKey(id, url);
+    const store = options.store ?? (await vault(key));
+    const read = async (limit = signal) => {
+        limit.throwIfAborted();
+        return JSON.parse((await interruptible(limit, store.getPassword(limit))) ?? "{}");
+    };
+    const unsaved = () => {
+        throw new LoginError("O MCP aceitou o login, mas o devx não conseguiu salvar a credencial no cofre do sistema.");
+    };
+    const save = async (value) => {
+        await interruptible(commit.signal, store.setPassword(JSON.stringify(value), commit.signal)).catch(unsaved);
+    };
     let grant = {};
     let readable = false;
     try {
-        if (store) {
-            grant = JSON.parse((await store.getPassword()) ?? "{}");
-            readable = true;
-        }
+        grant = await read();
+        readable = true;
     }
     catch {
         /* Public servers can still work without an OS vault. */
     }
-    const request = async (input, init) => {
+    const request = async (input, init, limit = signal) => {
         safeUrl(new URL(input instanceof Request ? input.url : input), local);
         return fetch(input, {
             ...init,
             redirect: "error",
-            signal: AbortSignal.any([signal, ...(init?.signal ? [init.signal] : []), AbortSignal.timeout(15000)]),
+            signal: AbortSignal.any([limit, ...(init?.signal ? [init.signal] : []), AbortSignal.timeout(15000)]),
         });
     };
     async function probe(token) {
@@ -120,34 +214,163 @@ export async function authorize(id, url, options = {}) {
             await client.close().catch(() => { });
         }
     }
+    /** Resposta 401 do servidor, ou nada se ele aceitou o token. */
+    async function unauthorized(token) {
+        const response = await probe(token);
+        if (response && response.status !== 401)
+            throw new LoginError(`MCP "${id}" respondeu HTTP ${response.status}. Verifique URL e permissões.`);
+        return response;
+    }
+    const clientMetadata = (redirectUrl) => ({
+        client_name: "devx",
+        redirect_uris: [redirectUrl],
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+    });
+    /** Credencial que o servidor já trocou pela de `grant`. */
+    let rotated;
+    /**
+     * Grava a credencial trocada. Sem trava, ou depois de perdê-la, só o faz se o cofre ainda tiver a que foi
+     * renovada: outro processo pode tê-la apagado ou gravado uma mais nova, que então prevalece.
+     */
+    async function settle(locked, reclaimed) {
+        const held = () => assertLockHeld(lockFile(key)).then(() => locked, (error) => {
+            if (error instanceof LockLostError)
+                throw error;
+            return false;
+        });
+        if (reclaimed || !(await held())) {
+            const stored = await read(commit.signal).catch(unsaved);
+            if (JSON.stringify(stored) !== JSON.stringify(grant)) {
+                const token = stored.tokens?.access_token;
+                return token && !(await unauthorized(token)) ? token : undefined;
+            }
+            await held();
+        }
+        await save(rotated);
+        const token = rotated.tokens.access_token;
+        return (await unauthorized(token)) ? undefined : token;
+    }
+    /**
+     * Renova sem abrir o navegador nem registrar cliente. Um token de renovação rotativo vale uma única vez:
+     * outro processo pode tê-lo usado antes da trava ou, sem trava, como até a v1.2.1, durante a renovação.
+     * Retorna `undefined` se for preciso um novo login.
+     */
+    async function renew(params, locked) {
+        const { auth } = await import("@modelcontextprotocol/sdk/client/auth.js");
+        const { OAuthError } = await import("@modelcontextprotocol/sdk/server/auth/errors.js");
+        const renewedElsewhere = async () => {
+            const stored = await read().catch(() => {
+                throw vaultError();
+            });
+            const token = stored.tokens?.access_token;
+            const changed = token !== grant.tokens?.access_token;
+            grant = stored;
+            return changed && token && !(await unauthorized(token)) ? token : undefined;
+        };
+        const current = await renewedElsewhere();
+        if (current || !grant.tokens?.refresh_token)
+            return current;
+        const next = { ...grant };
+        const refused = new LoginError("Renovação recusada.");
+        const refuse = () => {
+            throw refused;
+        };
+        const redirectUrl = "http://127.0.0.1/callback";
+        const provider = {
+            redirectUrl,
+            clientMetadata: clientMetadata(redirectUrl),
+            // Só é lido para registrar outro cliente.
+            get clientMetadataUrl() {
+                return refuse();
+            },
+            clientInformation: () => next.client,
+            saveClientInformation: (client) => {
+                next.client = client;
+            },
+            tokens: () => next.tokens,
+            saveTokens: (tokens) => {
+                next.tokens = tokens;
+            },
+            saveCodeVerifier: () => { },
+            codeVerifier: () => "",
+            invalidateCredentials: refuse,
+            redirectToAuthorization: refuse,
+        };
+        let lost;
+        try {
+            await auth(provider, {
+                ...params,
+                fetchFn: async (input, init) => {
+                    if (init?.method !== "POST")
+                        return request(input, init);
+                    // Quem assumiu a trava pode já ter usado o token de renovação.
+                    await assertLockHeld(lockFile(key)).catch((reason) => {
+                        lost = { reason };
+                        throw reason;
+                    });
+                    return request(input, init, commit.signal);
+                },
+            });
+        }
+        catch (error) {
+            signal.throwIfAborted();
+            if (lost)
+                throw lost.reason;
+            for (const wait of [0, 1000]) {
+                await delay(wait, undefined, { signal });
+                const token = await renewedElsewhere();
+                if (token)
+                    return token;
+            }
+            if (error === refused || error instanceof OAuthError)
+                return undefined;
+            throw error;
+        }
+        // Antes de qualquer outra chamada: o token anterior pode já não valer.
+        rotated = next;
+        return settle(locked, false);
+    }
+    /** Se este processo perder a trava por ficar suspenso, retoma do ponto em que parou, com a trava de novo. */
+    async function renewExclusively(params) {
+        while (true) {
+            try {
+                return await exclusive(key, rotated ? commit.signal : signal, (locked) => rotated ? settle(locked, true) : renew(params, locked));
+            }
+            catch (error) {
+                if (!(error instanceof LockLostError))
+                    throw error;
+            }
+        }
+    }
     let listener;
     try {
         signal.throwIfAborted();
-        const response = await probe(grant.tokens?.access_token);
+        const response = await unauthorized(grant.tokens?.access_token);
         if (!response)
             return grant.tokens?.access_token;
-        if (response.status !== 401)
-            throw new LoginError(`MCP "${id}" respondeu HTTP ${response.status}. Verifique URL e permissões.`);
-        if (!readable || !store)
+        if (!readable)
             throw vaultError();
-        if (!options.prompt && !grant.tokens?.refresh_token)
-            throw new LoginError(`Autenticação necessária. Execute devx mcp login ${id}.`);
         const { auth, extractWWWAuthenticateParams } = await import("@modelcontextprotocol/sdk/client/auth.js");
         const { resourceMetadataUrl, scope } = extractWWWAuthenticateParams(response);
-        if (!grant.tokens?.refresh_token)
-            grant = {};
+        const params = { serverUrl: url, scope, resourceMetadataUrl, fetchFn: (input, init) => request(input, init) };
+        if (grant.tokens?.refresh_token) {
+            const renewed = await renewExclusively(params);
+            if (renewed)
+                return renewed;
+        }
+        const { prompt } = options;
+        if (!prompt)
+            throw new LoginError(`Autenticação necessária. Execute devx mcp login ${id}.`);
+        // O registro guardado só cobre a porta do login anterior.
+        grant = {};
         listener = await callback(signal);
         const { state, redirectUrl, result } = listener;
         let verifier = "";
         const provider = {
             redirectUrl,
-            clientMetadata: {
-                client_name: "devx",
-                redirect_uris: [redirectUrl],
-                grant_types: ["authorization_code", "refresh_token"],
-                response_types: ["code"],
-                token_endpoint_auth_method: "none",
-            },
+            clientMetadata: clientMetadata(redirectUrl),
             state: () => state,
             clientInformation: () => grant.client,
             saveClientInformation: (client) => {
@@ -169,9 +392,7 @@ export async function authorize(id, url, options = {}) {
             },
             redirectToAuthorization: async (target) => {
                 safeUrl(target, local);
-                if (!options.prompt)
-                    throw new LoginError(`Autenticação necessária. Execute devx mcp login ${id}.`);
-                if (!(await options.prompt(id, target.origin, signal)))
+                if (!(await prompt(id, target.origin, signal)))
                     throw new LoginError("Login MCP cancelado.");
                 signal.throwIfAborted();
                 if (options.browser)
@@ -183,7 +404,6 @@ export async function authorize(id, url, options = {}) {
                 }
             },
         };
-        const params = { serverUrl: url, scope, resourceMetadataUrl, fetchFn: request };
         if ((await auth(provider, params)) === "REDIRECT") {
             const code = await result;
             signal.throwIfAborted();
@@ -194,10 +414,7 @@ export async function authorize(id, url, options = {}) {
         const token = grant.tokens?.access_token;
         if (!token || (await probe(token)))
             throw new LoginError(`O MCP "${id}" não aceitou a autorização.`);
-        signal.throwIfAborted();
-        await store.setPassword(JSON.stringify(grant)).catch(() => {
-            throw new LoginError("O MCP aceitou o login, mas o devx não conseguiu salvar a credencial no cofre do sistema.");
-        });
+        await exclusive(key, signal, () => save(grant));
         return token;
     }
     catch (e) {
@@ -238,10 +455,12 @@ export async function mcpCommand(registry, args) {
         throw new Error("Endpoint HTTP obrigatório.");
     const url = new URL(resolved.url);
     if (action === "logout") {
-        const removed = await vault(id, url)
-            .then((s) => s.deleteCredential())
-            .catch(() => {
-            throw vaultError();
+        const key = credentialKey(id, url);
+        const store = await vault(key);
+        // Uma renovação em andamento gravaria a credencial de volta.
+        const signal = AbortSignal.timeout(180_000);
+        const removed = await exclusive(key, signal, () => interruptible(signal, store.deleteCredential(signal))).catch((error) => {
+            throw error instanceof LoginError ? error : vaultError();
         });
         console.log(removed ? "Credencial local removida." : "Nenhuma credencial local.");
         return;

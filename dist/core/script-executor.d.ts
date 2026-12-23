@@ -59,6 +59,8 @@ export declare class MockScriptExecutor implements ScriptExecutor {
     readonly calls: ScriptExecutionRequest[];
     private readonly handlers;
     constructor(handlers?: Record<string, MockScriptHandler>);
+    /** Indica se quem criou o executor definiu respostas. Sem elas, todo script simulado termina com sucesso. */
+    get hasHandlers(): boolean;
     execute(request: ScriptExecutionRequest): Promise<ScriptExecutionResult>;
 }
 export declare class BlockedScriptExecutor implements ScriptExecutor {

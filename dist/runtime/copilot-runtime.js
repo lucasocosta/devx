@@ -28,15 +28,13 @@ async function collectGitUnstagedFallback(workingDirectory, unavailableReason) {
     try {
         const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
         const [numstatRes, statRes] = await Promise.all([
-            execFileAsync("git", ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--numstat"], { cwd: workingDirectory, env, timeout: 4_000, encoding: "utf8" }),
-            execFileAsync("git", ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--stat"], { cwd: workingDirectory, env, timeout: 4_000, encoding: "utf8" }),
+            execFileAsync("git", ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--numstat", "-z"], { cwd: workingDirectory, env, timeout: 4_000, encoding: "utf8" }),
+            execFileAsync("git", ["-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--stat"], { cwd: workingDirectory, env, timeout: 4_000, encoding: "utf8" }),
         ]);
         const files = [];
         let insertions = 0;
         let deletions = 0;
-        for (const line of numstatRes.stdout.split(/\r?\n/)) {
-            if (!line.trim())
-                continue;
+        for (const line of numstatRes.stdout.split("\0")) {
             const parts = line.split("\t");
             if (parts.length < 3)
                 continue;
@@ -44,7 +42,7 @@ async function collectGitUnstagedFallback(workingDirectory, unavailableReason) {
             const del = parts[1] === "-" ? 0 : Number.parseInt(parts[1], 10) || 0;
             insertions += ins;
             deletions += del;
-            files.push({ path: parts[2], changeType: parts[0] === "-" ? "binary" : "modified" });
+            files.push({ path: parts.slice(2).join("\t"), changeType: parts[0] === "-" ? "binary" : "modified" });
         }
         const statText = statRes.stdout.trim() ||
             (files.length === 0
@@ -167,7 +165,7 @@ export function createCopilotScriptTool(tool, ctx) {
                 };
             }
             const signal = combineAbortSignals(ctx.signal, invocation?.signal);
-            if (!signal?.aborted && ctx.authorize && !await ctx.authorize(invocation)) {
+            if (!signal?.aborted && ctx.authorize && !await ctx.authorize(invocation, validation.value)) {
                 const message = `Permissão negada para a ferramenta "${tool.id}".`;
                 return { resultType: "failure", textResultForLlm: message, error: message };
             }
@@ -199,7 +197,7 @@ export function createCopilotScriptTool(tool, ctx) {
                 args: validation.value,
             });
             reportProgress(`Executando tool "${tool.id}"...`);
-            const secrets = new SecretFilter();
+            const secrets = new SecretFilter(ctx.secretEnv);
             secrets.collect({}, tool.env);
             try {
                 const res = secrets.payload(await ctx.scriptExecutor.execute({
@@ -319,14 +317,15 @@ export function buildCopilotSessionOptions(request, options = {}) {
             agentId: request.agent.id,
             exposure,
             scriptExecutor: executor,
-            authorize: async (invocation) => {
+            secretEnv: request.permissionPolicy?.secret_env,
+            authorize: async (invocation, args) => {
                 const id = invocation?.toolCallId;
                 if (id && approvedToolCalls.get(id) === tool.id) {
                     approvedToolCalls.delete(id);
                     return true;
                 }
                 const decision = await effectivePermissionHandler({
-                    kind: "custom-tool", toolName: tool.id, toolDescription: tool.description,
+                    kind: "custom-tool", toolName: tool.id, toolDescription: tool.description, args: args,
                 }, { sessionId: invocation?.sessionId ?? "" });
                 return (decision.kind === "attributed" ? decision.result : decision).kind === "approved";
             },
@@ -607,15 +606,52 @@ export function buildCopilotSessionOptions(request, options = {}) {
         },
     };
 }
+/** Espera a sessão até a interrupção. Se o SDK ainda a entregar depois disso, desconecta. */
+async function openSession(opening, interrupted) {
+    try {
+        return await Promise.race([opening, interrupted]);
+    }
+    catch (error) {
+        void Promise.resolve(opening).then(session => session.disconnect()).catch(() => { });
+        throw error;
+    }
+}
 function stageTimeout() {
     const ms = Number(process.env.DEVX_STAGE_TIMEOUT_MS);
     return Number.isSafeInteger(ms) && ms > 0 && ms <= 2_147_483_647 ? ms : 600_000;
+}
+/** Iniciar o cliente ou listar modelos leva segundos; sem limite, uma falha do SDK prenderia a execução e stop(). */
+const CONNECTION_TIMEOUT_MS = 60_000;
+/** Depois de stop(), quanto ainda se espera por uma dessas chamadas. */
+const CLOSING_GRACE_MS = 5_000;
+async function limitConnection(call, action, closing) {
+    let timer;
+    let expire;
+    const expired = new Promise((_, reject) => {
+        expire = () => reject(new Error(`O Copilot não respondeu a tempo ao ${action}.`));
+    });
+    const arm = (ms) => {
+        clearTimeout(timer);
+        timer = setTimeout(expire, ms);
+    };
+    const close = () => arm(CLOSING_GRACE_MS);
+    arm(closing.aborted ? CLOSING_GRACE_MS : CONNECTION_TIMEOUT_MS);
+    closing.addEventListener("abort", close, { once: true });
+    try {
+        return await Promise.race([call, expired]);
+    }
+    finally {
+        clearTimeout(timer);
+        closing.removeEventListener("abort", close);
+    }
 }
 export class CopilotSdkRuntime {
     name = "copilot-sdk-2.0";
     options;
     client;
     stopping;
+    /** Abortado por stop() para liberar criações de sessão pendentes. */
+    closing = new AbortController();
     active = new Set();
     activeSessions = new Map();
     constructor(options = {}) {
@@ -649,11 +685,14 @@ export class CopilotSdkRuntime {
             ? this.options.clientFactory()
             : new CopilotClient(this.options.clientOptions ?? { mode: "coding-agent" });
         try {
-            await client.start();
+            await limitConnection(client.start(), "iniciar", this.closing.signal);
             return client;
         }
         catch (error) {
-            await client.stop().catch(() => { });
+            // stop() cancela a inicialização, mas também pode ficar à espera dela.
+            await limitConnection(client.stop(), "encerrar", AbortSignal.abort()).catch(() => {
+                void Promise.resolve(client.forceStop?.()).catch(() => { });
+            });
             throw error;
         }
     }
@@ -677,7 +716,7 @@ export class CopilotSdkRuntime {
         return this.withClient(async () => { });
     }
     async listModels() {
-        const models = await this.withClient((client) => client.listModels());
+        const models = await this.withClient((client) => limitConnection(client.listModels(), "listar modelos", this.closing.signal));
         return models.map((m) => ({
             id: m.id,
             name: m.name || m.id,
@@ -705,8 +744,10 @@ export class CopilotSdkRuntime {
             const { authorize } = await import("./mcp-oauth.js");
             try {
                 const token = await authorize(id, url, { signal: request.signal, prompt: request.onMcpLogin });
-                if (token)
+                if (token) {
                     tokens.set(id, { endpoint: resolved.url, token });
+                    request.onSecret?.(token);
+                }
             }
             catch (error) {
                 return {
@@ -735,6 +776,7 @@ export class CopilotSdkRuntime {
         let inputFailure;
         let rejectRun;
         const interrupted = new Promise((_, reject) => { rejectRun = reject; });
+        interrupted.catch(() => { });
         let activeSession;
         let activeSteeringEntry;
         const deactivateSteering = () => {
@@ -802,7 +844,7 @@ export class CopilotSdkRuntime {
             }
         };
         // O SDK pode repetir URLs, argumentos ou cabeçalhos em diagnósticos.
-        const secrets = new SecretFilter();
+        const secrets = new SecretFilter(request.permissionPolicy?.secret_env);
         secrets.collect(request.mcpServers, request.customTools?.flatMap(tool => tool.env));
         for (const item of request.attachments ?? [])
             if (item.kind === "blob")
@@ -988,47 +1030,32 @@ export class CopilotSdkRuntime {
         };
         let sessionMode = "fresh";
         let sessionFallbackReason;
-        if (request.resumeSessionId && typeof client.resumeSession === "function") {
-            try {
-                const { sessionId: _omitId, name: _omitName, cloud: _omitCloud, filesystem: rawFs, instructions: _omitInst, ...baseOptions } = sessionOptions;
-                const resumeFilesystem = rawFs
-                    ? {
-                        ...(rawFs.trackFileChanges !== undefined ? { trackFileChanges: rawFs.trackFileChanges } : {}),
-                        ...(rawFs.additionalDirectories ? { additionalDirectories: rawFs.additionalDirectories } : {}),
-                        ...(rawFs.trustWorkingDirectory === "session" ? { trustWorkingDirectory: "session" } : {}),
-                    }
-                    : undefined;
-                const resumeOptions = {
-                    ...baseOptions,
-                    ...(resumeFilesystem && Object.keys(resumeFilesystem).length > 0
-                        ? { filesystem: resumeFilesystem }
-                        : {}),
-                    continuePendingWork: false,
-                };
-                activeSession = await client.resumeSession(request.resumeSessionId, resumeOptions);
-                sessionMode = "resumed";
-            }
-            catch (resumeErr) {
-                const rawReason = resumeErr instanceof Error ? resumeErr.message : String(resumeErr);
-                const safeReason = redact(rawReason).replaceAll(request.resumeSessionId, "[sessão]");
-                if (isTransportOrAuthError(rawReason) ||
-                    (sandboxMode === "auto" && isSandboxError(resumeErr) && !sandboxUnavailable(rawReason))) {
-                    throw new Error(safeReason);
-                }
-                if (sandboxMode === "required" && isSandboxError(resumeErr)) {
-                    throw new Error(`Sandbox obrigatório (--sandbox required) rejeitado ao retomar sessão: ${safeReason}`);
-                }
-                sessionMode = "resumed_fallback";
-                sessionFallbackReason = safeReason;
-            }
-        }
-        if (!activeSession)
-            request.signal?.throwIfAborted();
+        const invokedSkills = new Set(request.requiredSkills.map((s) => s.metadata.name));
+        let streamedOutput = "";
+        const failure = (err) => {
+            const message = err instanceof Error ? err.message : String(err);
+            const timedOut = activeTimedOut || humanTimedOut || (!inputFailure && /timeout|timed out/i.test(message));
+            if (timedOut || waiting)
+                interrupt(err);
+            return {
+                status: "failed",
+                output: redact(streamedOutput),
+                invokedSkills: Array.from(invokedSkills),
+                ...(inputFailure ? { userInputFailure: inputFailure } : {}),
+                error: humanTimedOut
+                    ? `Tempo limite de espera por resposta humana (${humanWaitBudgetMs} ms) excedido na etapa "${request.stageId}".`
+                    : timedOut
+                        ? `Tempo limite de ${activeTimeoutMs} ms excedido na etapa "${request.stageId}". Ajuste DEVX_STAGE_TIMEOUT_MS.`
+                        : redact(message),
+            };
+        };
         const createWithSandboxHandling = async () => {
             try {
-                return await client.createSession(sessionOptions);
+                return await openSession(client.createSession(sessionOptions), interrupted);
             }
             catch (error) {
+                if (toolsController.signal.aborted)
+                    throw error;
                 const rawMsg = error instanceof Error ? error.message : String(error);
                 const safeMsg = secrets.active ? redact(rawMsg) : rawMsg;
                 if (sandboxMode === "required" && isSandboxError(error) && !isTransportOrAuthError(rawMsg)) {
@@ -1042,9 +1069,9 @@ export class CopilotSdkRuntime {
                         code: "sandbox_fallback",
                         message: `Sandbox nativo indisponível nesta plataforma/runtime (${safeMsg}); prosseguindo sem sandbox (--sandbox auto).`,
                     });
-                    request.signal?.throwIfAborted();
-                    return await client.createSession(stripSandbox(sessionOptions)).catch((fallbackErr) => {
-                        if (!secrets.active)
+                    toolsController.signal.throwIfAborted();
+                    return await openSession(client.createSession(stripSandbox(sessionOptions)), interrupted).catch((fallbackErr) => {
+                        if (!secrets.active || toolsController.signal.aborted)
                             throw fallbackErr;
                         throw new Error(redact(fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)));
                     });
@@ -1054,12 +1081,70 @@ export class CopilotSdkRuntime {
                 throw new Error(safeMsg);
             }
         };
-        const session = activeSession ?? (await createWithSandboxHandling());
-        activeSession = session;
-        const invokedSkills = new Set(request.requiredSkills.map((s) => s.metadata.name));
+        // Abort, relógio da etapa e stop() já valem durante a criação ou a retomada da sessão.
+        const abort = () => interrupt(request.signal?.reason);
+        const closing = this.closing.signal;
+        const close = () => interrupt(closing.reason);
+        request.signal?.addEventListener("abort", abort, { once: true });
+        closing.addEventListener("abort", close, { once: true });
+        startActiveTimer();
+        let session;
+        if (closing.aborted)
+            close();
+        try {
+            toolsController.signal.throwIfAborted();
+            if (request.resumeSessionId && typeof client.resumeSession === "function") {
+                try {
+                    const { sessionId: _omitId, name: _omitName, cloud: _omitCloud, filesystem: rawFs, instructions: _omitInst, ...baseOptions } = sessionOptions;
+                    const resumeFilesystem = rawFs
+                        ? {
+                            ...(rawFs.trackFileChanges !== undefined ? { trackFileChanges: rawFs.trackFileChanges } : {}),
+                            ...(rawFs.additionalDirectories ? { additionalDirectories: rawFs.additionalDirectories } : {}),
+                            ...(rawFs.trustWorkingDirectory === "session" ? { trustWorkingDirectory: "session" } : {}),
+                        }
+                        : undefined;
+                    const resumeOptions = {
+                        ...baseOptions,
+                        ...(resumeFilesystem && Object.keys(resumeFilesystem).length > 0
+                            ? { filesystem: resumeFilesystem }
+                            : {}),
+                        continuePendingWork: false,
+                    };
+                    activeSession = await openSession(client.resumeSession(request.resumeSessionId, resumeOptions), interrupted);
+                    sessionMode = "resumed";
+                }
+                catch (resumeErr) {
+                    if (toolsController.signal.aborted)
+                        throw resumeErr;
+                    const rawReason = resumeErr instanceof Error ? resumeErr.message : String(resumeErr);
+                    const safeReason = redact(rawReason).replaceAll(request.resumeSessionId, "[sessão]");
+                    if (isTransportOrAuthError(rawReason) ||
+                        (sandboxMode === "auto" && isSandboxError(resumeErr) && !sandboxUnavailable(rawReason))) {
+                        throw new Error(safeReason);
+                    }
+                    if (sandboxMode === "required" && isSandboxError(resumeErr)) {
+                        throw new Error(`Sandbox obrigatório (--sandbox required) rejeitado ao retomar sessão: ${safeReason}`);
+                    }
+                    sessionMode = "resumed_fallback";
+                    sessionFallbackReason = safeReason;
+                }
+            }
+            session = activeSession ??= await createWithSandboxHandling();
+        }
+        catch (error) {
+            const interruptedOpening = toolsController.signal.aborted;
+            clearTimers();
+            request.signal?.removeEventListener("abort", abort);
+            toolsController.abort();
+            if (!interruptedOpening)
+                throw error;
+            return failure(error);
+        }
+        finally {
+            closing.removeEventListener("abort", close);
+        }
         const toolStarts = new Map();
         const seenUsageIds = new Set();
-        let streamedOutput = "";
         let sessionError;
         let toolRejected = false;
         const onEvent = (event) => {
@@ -1277,13 +1362,10 @@ export class CopilotSdkRuntime {
         const hasHumanWait = Boolean((request.askUser && request.onUserInputRequest) ||
             wrappedElicitation ||
             (request.interactiveHumanWait ?? Boolean(request.onShellAuthenticationRequest || request.permissionHandler)));
-        const timeoutMs = activeTimeoutMs;
         const sdkTimeoutMs = hasHumanWait
             ? Math.min(2_147_483_647, activeTimeoutMs + humanWaitBudgetMs)
             : activeTimeoutMs;
         let unsubscribe;
-        const abort = () => interrupt(request.signal?.reason);
-        request.signal?.addEventListener("abort", abort, { once: true });
         let result;
         let sessionDetached = false;
         let changePreview;
@@ -1293,9 +1375,6 @@ export class CopilotSdkRuntime {
             }
             unsubscribe = session.on(onEvent);
             request.signal?.throwIfAborted();
-            if (hasHumanWait) {
-                startActiveTimer();
-            }
             if (request.steeringKey) {
                 activeSteeringEntry = { session, lifetime: new AbortController() };
                 this.activeSessions.set(request.steeringKey, activeSteeringEntry);
@@ -1333,21 +1412,7 @@ export class CopilotSdkRuntime {
             }
         }
         catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            const timedOut = activeTimedOut || humanTimedOut || (!inputFailure && /timeout|timed out/i.test(message));
-            if (timedOut || waiting)
-                interrupt(err);
-            result = {
-                status: "failed",
-                output: redact(streamedOutput),
-                invokedSkills: Array.from(invokedSkills),
-                ...(inputFailure ? { userInputFailure: inputFailure } : {}),
-                error: humanTimedOut
-                    ? `Tempo limite de espera por resposta humana (${humanWaitBudgetMs} ms) excedido na etapa "${request.stageId}".`
-                    : timedOut
-                        ? `Tempo limite de ${timeoutMs} ms excedido na etapa "${request.stageId}". Ajuste DEVX_STAGE_TIMEOUT_MS.`
-                        : redact(message),
-            };
+            result = failure(err);
         }
         finally {
             deactivateSteering();
@@ -1404,11 +1469,16 @@ export class CopilotSdkRuntime {
                     reason: "O cliente Copilot atual não suporta retomada de sessão para rewind experimental.",
                 };
             }
-            const session = await client.resumeSession(options.sessionId, {
+            const closing = this.closing.signal;
+            closing.throwIfAborted();
+            let close;
+            const closed = new Promise((_, reject) => { close = () => reject(closing.reason); });
+            closing.addEventListener("abort", close, { once: true });
+            const session = await openSession(client.resumeSession(options.sessionId, {
                 workingDirectory: options.workingDirectory,
                 continuePendingWork: false,
                 filesystem: { trackFileChanges: true },
-            });
+            }), closed).finally(() => closing.removeEventListener("abort", close));
             try {
                 const historyRpc = session.rpc?.history;
                 if (!historyRpc?.listRewindPoints ||
@@ -1480,7 +1550,10 @@ export class CopilotSdkRuntime {
         return this.stopping;
     }
     async closeClient() {
+        // Só client.stop() cancela a criação no SDK, e ele vem depois das operações ativas.
+        this.closing.abort(new Error("Runtime encerrado antes de a sessão do Copilot ser criada."));
         await Promise.allSettled(this.active);
+        this.closing = new AbortController();
         const client = await this.client;
         this.client = undefined;
         const errors = await client?.stop();

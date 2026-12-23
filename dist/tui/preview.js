@@ -1,7 +1,8 @@
 import { jsxs as _jsxs, jsx as _jsx, Fragment as _Fragment } from "react/jsx-runtime";
 import { decisionLabels } from "../core/labels.js";
 import { useEffect, useMemo, useState } from "react";
-import { Box, Text, useApp, useInput } from "ink";
+import { Box, useApp, useInput } from "ink";
+import { Text } from "./components/Text.js";
 import { Header } from "./components/Header.js";
 import { StagePipeline } from "./components/StagePipeline.js";
 import { ActivityFeed, } from "./components/ActivityFeed.js";

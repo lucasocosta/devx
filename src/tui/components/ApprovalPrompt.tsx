@@ -1,8 +1,9 @@
 import { sanitizeTerminalDiffText } from "../../sandbox/git-worktree-sandbox.js";
 import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
 import wrapAnsi from "wrap-ansi";
-import { eraseLast, useTerminalSize, useModalInput, type ModalInput } from "../input.js";
+import { eraseLast, useTerminalSize, useModalInput, usePasteGuard, type ModalInput } from "../input.js";
 import type { ModalMouseHandler } from "./AgentModal.js";
 import type { GateDecision, HumanApprovalRequest } from "../../core/types.js";
 
@@ -114,6 +115,7 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
     revertOnSubmitRef.current = false;
   }, [request.kind, request.workflowId, request.callPath, request.stageId, request.attempt, initialFeedbackMode, initialFeedbackText]);
 
+  const isPaste = usePasteGuard();
   const handleInput = useCallback(
     (
       input: string,
@@ -193,7 +195,7 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
         return;
       }
 
-      if (key.ctrl || key.meta) return;
+      if (key.ctrl || key.meta || isPaste(input, key)) return;
       const lower = input.toLowerCase();
       if (isOptionalStageRef.current) {
         if (key.return || lower === "e" || lower === "a") {
@@ -229,7 +231,7 @@ export const ApprovalPrompt: React.FC<ApprovalPromptProps> = ({
         onResolveRef.current({ action: "abort", feedback: "Abortado pelo usuário na TUI" });
       }
     },
-    [],
+    [isPaste],
   );
 
   useModalInput(handleInput, modalInput);

@@ -40,16 +40,22 @@ export async function renderTui(view, fullScreen, exitOnCtrlC = true) {
         process.exitCode = 143;
         instance?.unmount();
     };
+    const hangup = () => {
+        process.exitCode = 129;
+        instance?.unmount();
+    };
     try {
         instance = render(view(finish), { exitOnCtrlC });
         process.on("SIGINT", interrupt);
         process.on("SIGTERM", terminate);
+        process.on("SIGHUP", hangup);
         await instance.waitUntilExit();
     }
     finally {
         clearTimeout(timer);
         process.off("SIGINT", interrupt);
         process.off("SIGTERM", terminate);
+        process.off("SIGHUP", hangup);
         if (fullScreen) {
             writeMouseTracking(false);
         }
@@ -61,16 +67,28 @@ export async function runHarnessTui(options) {
     const stayOpen = options.interactiveLoop ?? !options.runOptions.task;
     let resolvedState;
     let failure;
+    let interrupted = false;
     await renderTui((finish) => _jsx(HarnessApp, { engine: options.engine, sessionStore: options.sessionStore, runOptions: options.runOptions, runtimeName: options.runtimeName, sandboxKind: options.sandboxKind, availableWorkflows: options.availableWorkflows, availableAgentsCount: options.availableAgentsCount, availableSkillsCount: options.availableSkillsCount, availableModels: options.availableModels, loadModels: options.loadModels, onSaveDefaultModel: options.onSaveDefaultModel, interactiveLoop: stayOpen, fullScreen: useFullScreen, onComplete: (state) => {
             failure = undefined;
             resolvedState = state;
-            if (!stayOpen)
+            if (stayOpen)
+                interrupted = false;
+            else
                 finish();
         }, onError: (err) => {
             failure = err;
-            if (!stayOpen)
+            if (stayOpen)
+                interrupted = false;
+            else
                 finish();
+        }, onInterrupt: () => {
+            // O resultado de uma tarefa anterior da mesma TUI não responde pela execução interrompida.
+            failure = undefined;
+            resolvedState = undefined;
+            interrupted = true;
         } }), useFullScreen, false);
+    if (interrupted && resolvedState?.status !== "completed")
+        process.exitCode ??= 130;
     if (failure)
         throw failure;
     return resolvedState;

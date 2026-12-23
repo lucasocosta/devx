@@ -1,18 +1,25 @@
 import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
+import { sanitizeTerminalDiffText } from "../../sandbox/git-worktree-sandbox.js";
 import wrapAnsi from "wrap-ansi";
-import { eraseLast, useModalInput, useTerminalSize, type ModalInput } from "../input.js";
+import { eraseLast, useModalInput, usePasteGuard, useTerminalSize, type ModalInput } from "../input.js";
 import type { ShellAuthRequest, ShellAuthResponse } from "../../core/types.js";
 
 export interface ShellAuthPromptProps {
   request: ShellAuthRequest;
   modalInput?: ModalInput;
+  /** O teclado ainda está em outro campo; não convida a digitar a credencial. */
+  paused?: boolean;
   onResolve: (response: ShellAuthResponse) => void;
 }
+
+const MAX_COMMAND_LINES = 4;
 
 export const ShellAuthPrompt: React.FC<ShellAuthPromptProps> = ({
   request,
   modalInput,
+  paused = false,
   onResolve,
 }) => {
   const [length, setLength] = useState(0);
@@ -31,14 +38,17 @@ export const ShellAuthPrompt: React.FC<ShellAuthPromptProps> = ({
   const { columns } = useTerminalSize();
   const width = Math.max(24, (columns || 80) - 8);
   const promptLines = useMemo(
-    () => wrapAnsi(request.prompt || "Informe a credencial solicitada.", width, { hard: true, trim: false }).split("\n").slice(0, 3),
+    () => wrapAnsi(sanitizeTerminalDiffText(request.prompt).replaceAll("\t", "    ") || "Informe a credencial solicitada.", width, { hard: true, trim: false }).split("\n").slice(0, 3),
     [request.prompt, width],
   );
-  const commandLine = useMemo(
-    () => wrapAnsi(request.command || request.program, width, { hard: true, trim: false }).split("\n")[0] ?? request.program,
-    [request.command, request.program, width],
-  );
+  // Quem digita a credencial autoriza o comando inteiro; um corte precisa ficar visível.
+  const commandLines = useMemo(() => {
+    const all = wrapAnsi(`Comando: ${sanitizeTerminalDiffText(request.command || request.program).replaceAll("\t", "    ")}`, width, { hard: true, trim: false }).split("\n");
+    const hidden = all.length - MAX_COMMAND_LINES;
+    return hidden > 0 ? [...all.slice(0, MAX_COMMAND_LINES), `… comando cortado: mais ${hidden} ${hidden === 1 ? "linha" : "linhas"}`] : all;
+  }, [request.command, request.program, width]);
 
+  const isPaste = usePasteGuard();
   const handleInput = useCallback(
     (
       input: string,
@@ -59,7 +69,7 @@ export const ShellAuthPrompt: React.FC<ShellAuthPromptProps> = ({
       }
 
       if (inputKindRef.current === "confirm") {
-        if (key.ctrl || key.meta) return;
+        if (key.ctrl || key.meta || isPaste(input, key)) return;
         const lower = input.toLowerCase();
         if (lower === "s" || lower === "y") {
           onResolveRef.current({ action: "accept", value: "yes" });
@@ -96,7 +106,7 @@ export const ShellAuthPrompt: React.FC<ShellAuthPromptProps> = ({
         setLength(Array.from(next).length);
       }
     },
-    [],
+    [isPaste],
   );
 
   useModalInput(handleInput, modalInput);
@@ -116,7 +126,9 @@ export const ShellAuthPrompt: React.FC<ShellAuthPromptProps> = ({
         </Box>
 
         <Box flexDirection="column" marginTop={1}>
-          <Text dimColor wrap="truncate">Comando: {commandLine}</Text>
+          {commandLines.map((line, idx) => (
+            <Text key={`auth-command-${idx}`} dimColor wrap="truncate">{line || " "}</Text>
+          ))}
           {promptLines.map((line, idx) => (
             <Text key={`auth-line-${idx}`} color="white" bold={idx === 0} wrap="truncate">
               {line || " "}
@@ -124,7 +136,11 @@ export const ShellAuthPrompt: React.FC<ShellAuthPromptProps> = ({
           ))}
         </Box>
 
-        {request.inputKind === "confirm" ? (
+        {paused ? (
+          <Box marginTop={1}>
+            <Text color="yellow">Aguardando você concluir a mensagem acima. Não digite a resposta ainda.</Text>
+          </Box>
+        ) : request.inputKind === "confirm" ? (
           <Box marginTop={1}>
             <Text color="cyan">[s] Confirmar (yes) · [n] Recusar · [Esc] Cancelar</Text>
           </Box>

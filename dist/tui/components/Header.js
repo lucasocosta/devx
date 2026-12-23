@@ -4,7 +4,8 @@ import { formatAttachmentBadge } from "../../core/attachments.js";
 import { complexityLabels } from "../../core/labels.js";
 import { formatAiCreditsBadgeWithBudget } from "../../core/usage.js";
 import { useTerminalSize } from "../input.js";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
 export function formatDuration(seconds) {
     const safe = Math.max(0, Math.floor(seconds));
     const mins = Math.floor(safe / 60);

@@ -1,27 +1,26 @@
 import { jsxs as _jsxs, jsx as _jsx } from "react/jsx-runtime";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
+import { sanitizeTerminalDiffText } from "../../sandbox/git-worktree-sandbox.js";
 import wrapAnsi from "wrap-ansi";
-import { eraseLast, useModalInput, useTerminalSize } from "../input.js";
+import { eraseLast, useModalInput, usePasteGuard, useTerminalSize } from "../input.js";
 import { getArrayEnumOptions, getFieldEnumOptions, validateElicitationResponse, } from "../../core/elicitation.js";
 function buildInitialDrafts(entries) {
     const drafts = {};
     for (const entry of entries) {
         const { key, field, enumOptions } = entry;
         if (field.type === "boolean") {
-            drafts[key] = typeof field.default === "boolean" ? field.default : false;
+            drafts[key] = typeof field.default === "boolean" ? field.default : undefined;
         }
         else if (field.type === "number" || field.type === "integer") {
             drafts[key] = typeof field.default === "number" ? String(field.default) : "";
         }
         else if (field.type === "array") {
-            drafts[key] = Array.isArray(field.default) ? [...field.default] : [];
+            drafts[key] = Array.isArray(field.default) ? [...field.default] : undefined;
         }
         else if (enumOptions && enumOptions.length > 0) {
-            const def = typeof field.default === "string" && enumOptions.some((o) => o.value === field.default)
-                ? field.default
-                : enumOptions[0].value;
-            drafts[key] = def;
+            drafts[key] = enumOptions.find((o) => o.value === field.default)?.value;
         }
         else {
             drafts[key] = typeof field.default === "string" ? field.default : "";
@@ -34,7 +33,7 @@ function convertDraftsToContent(entries, drafts) {
     for (const entry of entries) {
         const raw = drafts[entry.key];
         if (entry.field.type === "boolean") {
-            content[entry.key] = Boolean(raw);
+            content[entry.key] = typeof raw === "boolean" ? raw : undefined;
         }
         else if (entry.field.type === "number" || entry.field.type === "integer") {
             const text = typeof raw === "string" ? raw.trim() : "";
@@ -53,7 +52,9 @@ function convertDraftsToContent(entries, drafts) {
             }
         }
         else if (entry.field.type === "array") {
-            content[entry.key] = Array.isArray(raw) ? raw : [];
+            // Desmarcar tudo em uma lista opcional que exige mínimo equivale a não responder.
+            const omitted = Array.isArray(raw) && !raw.length && !entry.required && entry.field.minItems;
+            content[entry.key] = Array.isArray(raw) && !omitted ? raw : undefined;
         }
         else {
             const text = typeof raw === "string" ? raw : "";
@@ -120,6 +121,7 @@ export const ElicitationPrompt = ({ request, modalInput, onResolve, }) => {
             content: validation.action === "accept" ? validation.content : undefined,
         });
     }, []);
+    const isPaste = usePasteGuard();
     const handleInput = useCallback((input, key) => {
         if (key.ctrl && input.toLowerCase() === "c") {
             onResolveRef.current({ action: "cancel" });
@@ -155,6 +157,10 @@ export const ElicitationPrompt = ({ request, modalInput, onResolve, }) => {
             return;
         }
         const idx = focusRef.current;
+        const focused = currentEntries[idx];
+        const choice = !focused || focused.field.type === "boolean" || focused.enumOptions || focused.arrayOptions;
+        if (choice && isPaste(input, key))
+            return;
         // Action buttons
         if (idx >= currentEntries.length) {
             const actionIdx = idx - currentEntries.length; // 0=confirm, 1=decline, 2=cancel
@@ -182,9 +188,17 @@ export const ElicitationPrompt = ({ request, modalInput, onResolve, }) => {
         }
         const entry = currentEntries[idx];
         const currentVal = draftsRef.current[entry.key];
+        if (choice && (key.backspace || key.delete)) {
+            const next = { ...draftsRef.current, [entry.key]: undefined };
+            draftsRef.current = next;
+            setDrafts(next);
+            setValidationError(null);
+            return;
+        }
         if (entry.field.type === "boolean") {
             if (input === " " || key.leftArrow || key.rightArrow) {
-                const next = { ...draftsRef.current, [entry.key]: !Boolean(currentVal) };
+                const value = currentVal === undefined ? !key.leftArrow : !currentVal;
+                const next = { ...draftsRef.current, [entry.key]: value };
                 draftsRef.current = next;
                 setDrafts(next);
                 setValidationError(null);
@@ -203,7 +217,8 @@ export const ElicitationPrompt = ({ request, modalInput, onResolve, }) => {
             const opts = entry.enumOptions;
             const curIdx = Math.max(0, opts.findIndex((o) => o.value === currentVal));
             if (key.leftArrow || key.rightArrow || input === " ") {
-                const delta = key.leftArrow ? -1 : 1;
+                // Espaço em um campo sem resposta escolhe a opção que está à mostra.
+                const delta = key.leftArrow ? -1 : currentVal === undefined && input === " " ? 0 : 1;
                 const nextOpt = opts[(curIdx + delta + opts.length) % opts.length];
                 const next = { ...draftsRef.current, [entry.key]: nextOpt.value };
                 draftsRef.current = next;
@@ -270,11 +285,11 @@ export const ElicitationPrompt = ({ request, modalInput, onResolve, }) => {
             setDrafts(next);
             setValidationError(null);
         }
-    }, [submitForm]);
+    }, [isPaste, submitForm]);
     useModalInput(handleInput, modalInput);
     const { columns, rows } = useTerminalSize();
     const width = Math.max(24, (columns || 80) - 8);
-    const messageLines = useMemo(() => wrapAnsi(request.message.replaceAll("\t", "    "), width, { hard: true, trim: false }).split("\n"), [request.message, width]);
+    const messageLines = useMemo(() => wrapAnsi(sanitizeTerminalDiffText(request.message).replaceAll("\t", "    "), width, { hard: true, trim: false }).split("\n"), [request.message, width]);
     const available = Math.max(4, (rows || 24) - 11);
     const maxMsgRows = Math.min(messageLines.length, Math.max(1, Math.min(3, available - 3)));
     const maxVisibleFields = Math.max(1, available - maxMsgRows - (validationError ? 3 : 2));
@@ -294,11 +309,15 @@ export const ElicitationPrompt = ({ request, modalInput, onResolve, }) => {
                         const reqMark = entry.required ? "*" : "";
                         let valueRender;
                         if (entry.field.type === "boolean") {
-                            valueRender = val ? "[x Sim]" : "[  Não]";
+                            valueRender = val === undefined
+                                ? focused ? "(sem resposta) Espaço/→ sim · ← não" : "(sem resposta)"
+                                : val ? "[x Sim]" : "[  Não]";
                         }
                         else if (entry.enumOptions) {
                             const found = entry.enumOptions.find((o) => o.value === val);
-                            valueRender = `< ${found?.label ?? String(val ?? "")} >`;
+                            valueRender = found
+                                ? `< ${found.label} >`
+                                : focused ? `(sem resposta) < ${entry.enumOptions[0]?.label ?? ""} > Espaço escolhe` : "(sem resposta)";
                         }
                         else if (entry.arrayOptions) {
                             const selected = Array.isArray(val) ? val : [];
@@ -316,6 +335,6 @@ export const ElicitationPrompt = ({ request, modalInput, onResolve, }) => {
                             valueRender = focused ? `${Array.from(str).slice(-20).join("")}▌` : (str || "(vazio)");
                         }
                         return (_jsxs(Text, { wrap: "truncate-end", children: [_jsx(Text, { color: focused ? "black" : "cyan", backgroundColor: focused ? "magenta" : undefined, bold: focused, children: focused ? ` ❯ ${label}${reqMark}: ` : `   ${label}${reqMark}: ` }), _jsxs(Text, { color: focused ? "white" : "gray", bold: focused, children: [" ", valueRender] })] }, entry.key));
-                    }) }), validationError ? (_jsx(Box, { marginTop: 0, children: _jsxs(Text, { color: "red", wrap: "truncate-end", children: ["\u2717 ", validationError] }) })) : null, _jsxs(Box, { marginTop: 1, gap: 2, children: [_jsx(Text, { color: confirmSelected ? "black" : "green", backgroundColor: confirmSelected ? "green" : undefined, bold: confirmSelected, children: confirmSelected ? " [Confirmar] " : "[Confirmar]" }), _jsx(Text, { color: declineSelected ? "black" : "yellow", backgroundColor: declineSelected ? "yellow" : undefined, bold: declineSelected, children: declineSelected ? " [Recusar] " : "[Recusar]" }), _jsx(Text, { color: cancelSelected ? "black" : "red", backgroundColor: cancelSelected ? "red" : undefined, bold: cancelSelected, children: cancelSelected ? " [Cancelar] " : "[Cancelar]" })] }), _jsx(Box, { marginTop: 0, children: _jsx(Text, { dimColor: true, wrap: "truncate-end", children: "Tab/\u2191\u2193 navegar \u00B7 Espa\u00E7o/\u2190\u2192 alternar \u00B7 Ctrl+S confirmar \u00B7 Esc cancelar" }) })] }) }));
+                    }) }), validationError ? (_jsx(Box, { marginTop: 0, children: _jsxs(Text, { color: "red", wrap: "truncate-end", children: ["\u2717 ", validationError] }) })) : null, _jsxs(Box, { marginTop: 1, gap: 2, children: [_jsx(Text, { color: confirmSelected ? "black" : "green", backgroundColor: confirmSelected ? "green" : undefined, bold: confirmSelected, children: confirmSelected ? " [Confirmar] " : "[Confirmar]" }), _jsx(Text, { color: declineSelected ? "black" : "yellow", backgroundColor: declineSelected ? "yellow" : undefined, bold: declineSelected, children: declineSelected ? " [Recusar] " : "[Recusar]" }), _jsx(Text, { color: cancelSelected ? "black" : "red", backgroundColor: cancelSelected ? "red" : undefined, bold: cancelSelected, children: cancelSelected ? " [Cancelar] " : "[Cancelar]" })] }), _jsx(Box, { marginTop: 0, children: _jsx(Text, { dimColor: true, wrap: "truncate-end", children: "\u2191\u2193 navega \u00B7 Espa\u00E7o/\u2190\u2192 alterna \u00B7 Bksp limpa \u00B7 Ctrl+S envia \u00B7 Esc cancela" }) })] }) }));
 };
 //# sourceMappingURL=ElicitationPrompt.js.map

@@ -36,15 +36,18 @@ export interface ParsedCliArgs {
     allowAll?: boolean;
     sandboxMode?: SandboxMode;
     worktree?: boolean;
+    includeNested?: boolean;
     worktreeFinalize?: WorktreeFinalizeAction;
     trackChanges?: boolean;
     noProjectContext?: boolean;
     checkNetwork?: boolean;
     recordPath?: string;
     replayPath?: string;
+    dryRun?: boolean;
 }
 export declare function parseCliArgs(argv: string[], defaultCwd?: string): ParsedCliArgs;
-export declare function createApprovalPrompt(): {
+/** `onInterrupt` recebe o Ctrl+C digitado em um pedido, quando o terminal não gera SIGINT. */
+export declare function createApprovalPrompt(onInterrupt?: () => void): {
     close: () => void | undefined;
     ask(request: HumanApprovalRequest): Promise<GateDecision>;
     askWorktreeFinalize(request: WorktreeFinalizeRequest): Promise<WorktreeFinalizeDecision>;

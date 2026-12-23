@@ -1,7 +1,9 @@
 import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
+import { sanitizeTerminalDiffText } from "../../sandbox/git-worktree-sandbox.js";
 import wrapAnsi from "wrap-ansi";
-import { useModalInput, useTerminalSize, type ModalInput } from "../input.js";
+import { useModalInput, usePasteGuard, useTerminalSize, type ModalInput } from "../input.js";
 import { permissionCategoryLabel } from "../../core/permissions.js";
 import type {
   PermissionPromptAction,
@@ -74,7 +76,7 @@ export const PermissionPrompt: React.FC<PermissionPromptProps> = ({
   const { columns } = useTerminalSize();
   const width = Math.max(24, (columns || 80) - 8);
   const lines = useMemo(() => [request.summary, ...(request.details ?? [])].flatMap(
-    (text, index) => wrapAnsi(text, width, { hard: true, trim: false }).split("\n")
+    (text, index) => wrapAnsi(sanitizeTerminalDiffText(text).replaceAll("\t", "    "), width, { hard: true, trim: false }).split("\n")
       .map(line => ({ line, detail: index > 0 })),
   ), [request.summary, request.details, width]);
   const pageSize = 6;
@@ -82,6 +84,7 @@ export const PermissionPrompt: React.FC<PermissionPromptProps> = ({
   const pageCount = Math.ceil(lines.length / pageSize);
   useLayoutEffect(() => setPage(0), [request.id, width]);
 
+  const isPaste = usePasteGuard();
   const handleInput = useCallback(
     (
       input: string,
@@ -105,6 +108,7 @@ export const PermissionPrompt: React.FC<PermissionPromptProps> = ({
         return;
       }
       if (!key.escape && (key.ctrl || key.meta)) return;
+      if (isPaste(input, key)) return;
 
       if (key.pageUp || key.pageDown) {
         setPage(current => Math.max(0, Math.min(pageCount - 1, current + (key.pageUp ? -1 : 1))));
@@ -146,7 +150,7 @@ export const PermissionPrompt: React.FC<PermissionPromptProps> = ({
         }
       }
     },
-    [pageCount],
+    [isPaste, pageCount],
   );
 
   useModalInput(handleInput, modalInput);

@@ -69,7 +69,7 @@ Desde a **`v0.4.0`**, o `devx` separa claramente o **catálogo global da máquin
 | **Built-ins do `devx`** | `<pacote>/workflows/<id>/`, `agents/`, `skills/`, `tools/` | 6 workflows padrão (`quick-fix`, `feature`, `architecture`, `sdd`, `verify-and-test`, `workflow-author`) e agentes/skills base |
 | **Store global** | `~/.devx/store/<id>@<hash>/` + `~/.devx/workflows.lock.toml` | Workflows auto-contidos instalados via `devx workflow add` e suas dependências versionadas |
 | **Config global** | `~/.devx/config.toml` | Modelo/effort, permissões, MCP, orçamento, contexto e finalização da worktree |
-| **Histórico global** | `~/.devx/sessions/` | Histórico de sessões (`index.json` + `<runId>.json`) com passos, artefatos e métricas de gastos |
+| **Histórico global** | `~/.devx/sessions/` | Histórico de sessões (`index.jsonl` + `<runId>.jsonl`) com passos, artefatos e métricas de gastos |
 | **Config do projeto** | `<cwd>/.devx/config.toml` | MCP, orçamento e contexto do repositório. Modelo, esforço e `[permissions]` locais são ignorados |
 | **Artefatos do projeto** | `<cwd>/.devx/specs/<slug>/` | Artefatos gerados durante a execução (ex.: `spec.md`, `plan.md`, `tasks.md`) |
 
@@ -79,10 +79,12 @@ Cada workflow em pasta (`<id>/workflow.toml`) resolve seus recursos primeiro na 
 
 ## 5. Interface TUI e Atalhos
 
-A TUI roda em tela cheia (*alternate screen buffer*) e restaura o terminal automaticamente em qualquer caminho de saída (normal, erro, `Esc`, `Ctrl+C`, `SIGINT`, `SIGTERM`).
+A TUI roda em tela cheia (*alternate screen buffer*) e restaura o terminal automaticamente em qualquer caminho de saída (normal, erro, `Esc`, `Ctrl+C`, `SIGINT`, `SIGTERM`, `SIGHUP`).
+
+O texto de agentes, ferramentas, arquivos, workflows e issues é exibido sem sequências de controle do terminal, tanto na TUI quanto em `--headless`. O histórico e os artefatos guardam o conteúdo original.
 
 ### Organização da tela
-- **Cabeçalho**: workflow ativo, complexidade, runtime, contador ao vivo de **AI Credits** (`⚡ X AI credits`) e seletor de modelo/effort.
+- **Cabeçalho**: workflow ativo, complexidade, runtime, contador ao vivo de **AI Credits** (`⚡ X AI credits`) e seletor de modelo/effort. Sem orçamento, o contador soma as tarefas abertas na mesma TUI. Com orçamento, mostra o consumo da execução atual contra o teto, incluindo uma única vez o uso anterior de uma retomada.
 - **Stepper horizontal**: todas as etapas do workflow em 1 linha com status, spinner e duração.
 - **Feed agrupado por etapa (accordion inline)**:
   - Por padrão, cada etapa exibe apenas o cabeçalho com resumo compacto das ações (ex.: `3 leituras · 2 edições · 1 comando`), badge de pressão de contexto (`[42% ctx]`) e a ação ao vivo enquanto está rodando.
@@ -109,7 +111,9 @@ A TUI roda em tela cheia (*alternate screen buffer*) e restaura o terminal autom
 | `Ctrl+D` | Mostra ou oculta permissões individuais, uso, tokens e recursos carregados |
 | `Ctrl+T` | Pausa/reativa captura de cliques do mouse SGR (útil para selecionar texto nativamente no terminal) |
 | `Ctrl+N` | Após a execução interativa, volta para a tela inicial |
-| `Esc` / `Ctrl+C` | `Esc` fecha o painel aberto ou limpa a mensagem durante a execução. `Ctrl+C` encerra a TUI |
+| `Esc` / `Ctrl+C` | `Esc` fecha o painel aberto ou limpa a mensagem durante a execução. `Ctrl+C` encerra a TUI, inclusive em um formulário; em um pedido de permissão aborta a execução e em uma senha cancela só a autenticação |
+
+Quando um pedido (gate, permissão, pergunta, formulário, senha ou finalização da worktree) abre enquanto há uma mensagem em edição, o teclado continua na mensagem. Ela aparece no topo com o aviso `Enter envia · Esc descarta`, e os atalhos do pedido só valem depois de uma dessas teclas. Se o campo estiver vazio, mas houve digitação no último segundo, a TUI ignora as teclas até uma pausa de 0,4 s. Nos atalhos de uma tecla, texto colado não conta como resposta. `Ctrl+C` funciona em todos esses casos.
 
 ### Cliques do Mouse (SGR)
 - Clique em uma etapa no feed → seleciona e expande/recolhe o accordion.
@@ -126,16 +130,35 @@ A TUI roda em tela cheia (*alternate screen buffer*) e restaura o terminal autom
 | `devx run "<tarefa>"` | Executa diretamente na TUI (ou em texto se sem TTY) |
 | `devx run "<tarefa>" --headless -y` | Execução não interativa para CI e automações |
 | `devx run "<tarefa>" --mock` | Executa sem chamar LLM (usa `MockAgentRuntime` e `MockScriptExecutor`) |
-| `devx run "<tarefa>" --record <arquivo.json>` | Grava eventos do Copilot SDK em cassette |
-| `devx run "<tarefa>" --replay <arquivo.json>` | Reproduz offline (scripts locais ficam bloqueados por segurança) |
+| `devx run "<tarefa>" --record <arquivo.jsonl>` | Grava eventos do Copilot SDK em cassette JSON Lines |
+| `devx run "<tarefa>" --replay <arquivo.jsonl>` | Reproduz offline (scripts locais ficam bloqueados por segurança) |
 | `devx workflow add <origem>` | Instala workflow auto-contido globalmente em `~/.devx/store/` (Git ou pasta local) |
 | `devx workflow list`, `devx workflow update [id]`, `devx workflow remove <id>` | Gerencia workflows instalados e dependências no lockfile global |
 | `devx list` | Lista workflows built-in e instalados, agentes/skills base e servidores MCP |
 | `devx validate` | Valida workflows, referências e definições de ferramentas e MCP usadas pelos agentes principais e etapas |
 | `devx doctor [-w <id>] [--check-network] [--mock] [--json]` | Diagnóstico preflight de ambiente, config, contexto do projeto, variáveis MCP, scripts e autenticação Copilot |
 | `devx models` | Lista modelos disponíveis e configuração ativa de modelo/effort |
-| `devx history [list \| show \| stats \| delete \| prune]` | Consulta histórico de sessões e métricas de gastos (`~/.devx/sessions/`, filtrado pelo projeto ou `--all`) |
+| `devx history [list \| show \| stats \| delete \| prune \| migrate]` | Consulta histórico de sessões e métricas de gastos (`~/.devx/sessions/`, filtrado pelo projeto ou `--all`) |
 | `devx resume <runId>` | Retoma a primeira etapa pendente ou reexecuta a etapa indicada por `--from-stage` |
+
+### Código de saída da TUI
+
+| Como terminou | `devx run` e `devx resume` | `devx` (TUI interativa) |
+| --- | --- | --- |
+| `Ctrl+C` durante a execução, inclusive em um pedido | 130 | 130 |
+| Execução concluída | 0 | 0 |
+| Falha ou `[q]` / `Esc` que aborta a execução | 1 | 1, se foi a última tarefa |
+| Saída sem tarefa em andamento | – | o da última tarefa, ou 0 se não houve nenhuma |
+
+`Ctrl+C` em um pedido de senha cancela só a autenticação e não altera o código. Na TUI interativa, `Ctrl+C` em um pedido de permissão aborta a tarefa e mantém a TUI aberta.
+
+### Interrupção em `--headless`
+
+Um `Ctrl+C`, em um pedido (inclusive de senha) ou entre pedidos, aborta a execução: a etapa ativa é cancelada, a sessão é gravada como abortada e a CLI mostra em stderr o comando `devx resume <runId>`. Se só faltava finalizar a worktree, mostra `devx worktree apply <runId>` e `devx worktree discard <runId>`. O código de saída é 130. `SIGTERM` faz o mesmo e termina com 143. Um segundo `Ctrl+C` encerra o processo e os scripts em execução na hora, sem esperar a gravação.
+
+Fechar o terminal (`SIGHUP`) também aborta a execução, na TUI e em `--headless`, encerra o script da etapa e termina com 129. Para manter a execução, use `nohup devx run ... --headless &`. O Node não informa se herdou o sinal ignorado, por isso a CLI reconhece o `nohup` pela variável `_` do Bash e do Zsh, por um shell pai que ignora `SIGHUP` ou, no Linux, pela entrada que o `nohup` desvia do terminal. Fora do Linux e do Windows, também continua quando nem entrada nem saída são um terminal. No Linux, com outro shell e a entrada já redirecionada, prefira `setsid`.
+
+Quando quem lê a saída fecha o pipe (`devx run ... --headless | head -2`), a CLI aborta a execução na próxima linha que escrever, grava a sessão e termina com 141. Sem leitor, ninguém veria os pedidos nem o gasto de créditos. Para continuar, use `devx resume <runId>`. Para manter a execução, grave tudo em um arquivo e leia o arquivo. Os outros comandos terminam o trabalho, param de escrever e mantêm o código de saída normal.
 
 
 ### Contexto automático e diagnóstico
@@ -148,11 +171,34 @@ O `doctor` percorre as dependências instaladas, valida agentes e subagentes e v
 
 ### Persistência e retomada de sessões
 
-O `SessionRecorder` começa em `workflow.started`. Erros de configuração anteriores a esse evento não geram sessões. Cada execução grava um arquivo JSON local com modo `0600` em sistemas POSIX. No Windows, o controle de acesso depende das permissões do diretório. A fila agrupa eventos enquanto há uma gravação em andamento. Uma trava de arquivo serializa alterações entre processos e cada arquivo é publicado por renomeação atômica. Os registros individuais permitem reconstruir o índice, inclusive após interrupção entre duas gravações. O motor aguarda a gravação final antes de notificar os assinantes de `workflow.completed`. Uma falha de gravação gera um aviso sem interromper o workflow. A API aceita `sessionStore: null` no harness ou `recordHistory: false` em uma execução.
+O `SessionRecorder` começa em `workflow.started`. Erros de configuração anteriores a esse evento não geram sessões. Cada execução grava um arquivo JSON Lines local com modo `0600` em sistemas POSIX. No Windows, o controle de acesso depende das permissões do diretório. A fila agrupa eventos enquanto há uma gravação em andamento. Uma trava de arquivo serializa alterações entre processos e cada arquivo é publicado por renomeação atômica. Se o dono da trava for encerrado, ela é recuperada na hora pelo PID gravado. Se o PID não puder ser consultado, como o de outra máquina ou contêiner, ou se a máquina foi reiniciada, a trava só é recuperada após 60 segundos sem ser renovada pelo dono. Quem espera entra em uma fila por ordem de chegada (pasta `<trava>.queue`), e quem morre ou fica suspenso nela perde a vez em até um segundo. Um dono que ficou suspenso confere a trava antes de cada renomeação ou remoção e para com erro se outro processo a assumiu; o temporário que ele já tinha escrito é apagado pelo novo dono. O arquivo temporário de uma gravação interrompida é removido pela próxima gravação ou exclusão, que só o faz com a trava. Os registros individuais permitem reconstruir o índice, inclusive após interrupção entre duas gravações. Um registro ilegível fica fora do histórico sem ser excluído: `devx doctor` mostra o ID, e `devx history delete <id>` remove o arquivo. O motor aguarda a gravação final antes de notificar os assinantes de `workflow.completed`. Uma falha de gravação gera um aviso sem interromper o workflow. Há exceções, em que seguir comprometeria a retomada: respostas de `ask_user`, itens de `for_each`, reutilização de sessão e o momento em que uma etapa vai regravar um arquivo já aprovado. Neste último caso, a execução para antes de a etapa começar, com o arquivo aprovado intacto, e pode ser retomada. Se nenhuma gravação da sessão chegou ao disco e ela não é uma retomada, se a worktree já está em um commit que o histórico não registrou (a sessão não poderia ser retomada) ou se o histórico está desativado, a falha continua sendo só um aviso. A API aceita `sessionStore: null` no harness ou `recordHistory: false` em uma execução.
+
+#### Formato JSON Lines
+
+Sessões, índice e cassettes usam o mesmo envelope, definido em `src/core/jsonl.ts`:
+
+```jsonl
+{"type":"session","format":1,"data":{"version":1,"runId":"run-1a2b","stages":[],"artifacts":{}}}
+{"type":"stages","data":{"id":"plan","title":"Planejar","status":"completed"}}
+{"type":"artifacts","key":"plan","data":"# Plano"}
+{"type":"end","lines":3}
+```
+
+A primeira linha traz os metadados e indica quais listas e mapas existem. Cada item ocupa uma linha, na ordem original: etapas, passos, eventos, artefatos e decisões nas sessões, resumos no índice e etapas gravadas nos cassettes. A última linha registra quantas a antecedem, e a leitura recusa arquivos truncados. O arquivo é regravado por inteiro a cada checkpoint, pois o estado das etapas muda durante a execução. Assim, `grep '"type":"decisions"'` ou `jq -c 'select(.type == "stageRuns") | .data'` funcionam sem carregar o documento todo.
+
+Registros JSON da v1.2.1 ou anterior são convertidos sob a trava do histórico, em lotes de 50, ou de uma vez com `devx history migrate`. A cópia é sincronizada com o disco, relida e comparada com o original antes da remoção dele. O índice é reconstruído a partir dos registros convertidos.
+
+Os dois formatos da mesma sessão só coexistem após uma conversão interrompida, se uma versão antiga do devx gravou depois da conversão ou se uma cópia foi restaurada. O devx lê e valida os dois arquivos:
+
+- Se forem iguais, ou se um for um estado anterior do outro, vale o estado mais avançado, qualquer que seja a data dos arquivos, e o outro é removido. Entre dois momentos da mesma etapa em andamento, vale o mais recente.
+- Se um deles for inválido, vale o válido. Se os dois se contradisserem, vale o de data mais recente. Nesses casos, o outro é preservado como `<arquivo>.<uuid>.conflict`, fora do histórico. `history migrate` informa o nome, em `conflicts` com `--json`, e `devx doctor` lista essas cópias. `history delete` e `history prune` as excluem junto com a sessão.
+- Se um deles não puder ser lido por falha de acesso ou de disco, ou se os dois forem inválidos, nada muda, e o `devx doctor` mostra o ID.
+
+O `devx doctor` informa as conversões pendentes sem marcar um aviso, pois elas são automáticas e as sessões continuam legíveis.
 
 As métricas somam o uso registrado por sessão e por modelo. O par `sourceSessionId` e `usageId` identifica chamadas repetidas. A taxa de sucesso considera apenas sessões concluídas, abortadas ou com falha. Gravações reais com `--record` entram nos totais. Simulações com `--mock` e reproduções com `--replay` exigem `history stats --include-simulated`.
 
-A retomada cria uma sessão com `resumedFromRunId` e reinicia as tentativas. Quando um limite impede o retorno solicitado por um veredito, a retomada propõe a etapa de destino com o parecer. Os orçamentos configurados continuam considerando o uso anterior. O plano reaproveita entradas pré-carregadas e saídas das etapas anteriores. Arquivos válidos no projeto têm preferência sobre a cópia do histórico. Uma cópia truncada exige substituição por `--artifact` se o arquivo não estiver disponível. A TUI permite consultar outros projetos e restringe a retomada ao projeto aberto. A CLI usa o diretório original ou `--cwd` para um projeto movido. A listagem e as métricas também estão disponíveis por `devx sessions`.
+A retomada cria uma sessão com `resumedFromRunId` e reinicia as tentativas. Quando um limite impede o retorno solicitado por um veredito, por `on_fail` ou por uma rejeição no gate, a retomada propõe a etapa de destino com o parecer ou o diagnóstico da falha. O mesmo vale quando o retorno acontece, mas o destino falha ou é interrompido antes de concluir. Em um sub-workflow, o parecer entra na sessão assim que surge, em `pendingReviews`, e sai dela quando a etapa interna o atende. Enquanto isso, ele segue para o destino de `on_fail` da etapa pai, para a próxima execução dela e para a retomada, mesmo se o processo cair no meio do sub-workflow. Dentro do sub-workflow, só a etapa que deve atendê-lo o recebe, e em `for_each`, só no item em que surgiu. Em qualquer nível, uma falha não atende o parecer que a etapa já devia atender: ela o recebe de novo ao repetir a tentativa ou ao voltar de `on_fail`. Os orçamentos configurados continuam considerando o uso anterior. O plano reaproveita entradas pré-carregadas e saídas das etapas anteriores. Se a retomada recomeça antes de uma etapa cuja saída veio de outra retomada, essa saída é ignorada, e a etapa e a aprovação dela são refeitas. Arquivos válidos no projeto têm preferência sobre a cópia do histórico. Se a sessão caiu enquanto uma etapa regravava um arquivo já aprovado, vale a cópia do conteúdo aprovado indicada em `draftArtifacts`. Uma cópia truncada exige substituição por `--artifact` se o arquivo não estiver disponível. A TUI permite consultar outros projetos e restringe a retomada ao projeto aberto. A CLI usa o diretório original ou `--cwd` para um projeto movido. A listagem e as métricas também estão disponíveis por `devx sessions`.
 
 ## 7. Controle do motor, entradas e limites
 
@@ -173,6 +219,8 @@ Com `--worktree`, `GitWorktreeSandbox` cria uma branch e uma worktree em `~/.dev
 
 ## 9. Persistência e estabilidade
 
-`SessionStore` mantém índice, etapas, métricas, decisões, entradas e ponto de retomada em `~/.devx/sessions/`. Antes de persistir, o devx mascara formatos claros de tokens GitHub, chaves de API, Bearer tokens, chaves privadas e senhas em URLs com `[REDACTED]`; a mesma proteção vale para cassettes. Essa redação é básica e conservadora: não altera hashes Git nem IDs comuns e não promete detectar todo segredo arbitrário. A sanitização não reescreve registros individuais antigos nem remove dados do repositório Git. A retomada e o replay usam os valores mascarados do JSON. Quando várias opções de um formulário contêm credenciais, o cassette pode usar máscaras numeradas para distingui-las.
+`SessionStore` mantém índice, etapas, métricas, decisões, entradas e ponto de retomada em `~/.devx/sessions/`. Antes de persistir, o devx mascara formatos claros de tokens GitHub, chaves de API, Bearer tokens, chaves privadas e senhas em URLs de qualquer esquema com `[REDACTED]`; a mesma proteção vale para cassettes. Essa redação é básica e conservadora: não altera hashes Git, nem os campos estruturais do registro (diretório do projeto, branch da worktree, caminhos de arquivos e IDs de sessão, workflow, etapa, item, agente, skill, ferramenta e MCP), e não promete detectar todo segredo arbitrário. A sanitização não reescreve registros antigos nem remove dados do repositório Git, e a conversão para JSON Lines preserva todos os valores. A retomada e o replay usam os valores mascarados. Para saber se um segredo mudou entre execuções de um lote `for_each`, a sessão guarda um HMAC-SHA256 das entradas que o contêm. A chave é aleatória, criada só quando necessária em `~/.devx/history.key` (modo `0600` em POSIX), fora da pasta do histórico: uma sessão compartilhada sem ela não permite testar palpites. Sem a chave, o lote é refeito. Quando várias opções de um formulário contêm credenciais, o cassette pode usar máscaras numeradas para distingui-las.
+
+Uma falha ao encerrar o runtime ou ao gravar o cassette de `--record` gera o aviso `runtime_stop_failed` e não muda o resultado da execução. Se a execução já tinha falhado, o erro original é mantido. O cassette é gravado mesmo quando o encerramento do SDK falha.
 
 O [contrato da v1.0.0](../CHANGELOG.md) estabiliza a CLI e os formatos documentados. `--sandbox`, `--track-changes` e `rewind` são experimentais por dependerem do Copilot SDK/CLI. O histórico de conversas externo e a disponibilidade dos modelos continuam sujeitos ao serviço.

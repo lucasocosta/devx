@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { redactSecrets, redactSecretsInPayload } from "../../src/core/redact.js";
 
@@ -58,4 +59,54 @@ it("trata entradas extensas e vários inícios de PEM sem fechamento", () => {
   expect(redactSecrets(text)).toBe(text);
   expect(redactSecrets("-----BEGIN PRIVATE KEY-----\n".repeat(5000) + text)).toBe("[REDACTED]");
   expect(redactSecrets("sk-".repeat(40000))).toBe("[REDACTED]");
+});
+
+it("mascara a senha de URLs com qualquer esquema, inclusive sem usuário e em listas", () => {
+  for (const [text, expected] of [
+    ["DATABASE_URL=postgres://app:s3nh4Forte@db.local:5432/x", "DATABASE_URL=postgres://app:[REDACTED]@db.local:5432/x"],
+    ["redis://:s3nh4@h:6379", "redis://:[REDACTED]@h:6379"],
+    ["ssh://git:pw12345@h/r", "ssh://git:[REDACTED]@h/r"],
+    ["jdbc:postgresql://u:p@h", "jdbc:postgresql://u:[REDACTED]@h"],
+    ["mongodb+srv://u:p@h1:27017,h2:27017/db", "mongodb+srv://u:[REDACTED]@h1:27017,h2:27017/db"],
+    ["amqp://u:p1@h1,amqps://u:p2@h2", "amqp://u:[REDACTED]@h1,amqps://u:[REDACTED]@h2"],
+  ] as const) expect(redactSecrets(text)).toBe(expected);
+  for (const text of ["ssh://git@github.com:22/a/b", "s3://bucket/chave", "redis://localhost:6379/0", "http://[::1]:80/a@b",
+    "file:///c:/a@b", "std::vec e a@b.com"]) {
+    expect(redactSecrets(text)).toBe(text);
+  }
+});
+
+it("poupa prosa depois de Bearer, em português e inglês, e mascara o restante", () => {
+  for (const text of [
+    "Implementar autenticação com Bearer token na API", "Bearer authentication flow", "use Bearer tokens, please",
+    "Suporte a Bearer autenticação", "o esquema Bearer é aceito", "Bearer e Basic", "Bearer não informado.", "BEARER TOKEN",
+    "Bearer token.\nDepois", "(Bearer token)", "Bearer inválido", "Bearer is required",
+  ]) expect(redactSecrets(text)).toBe(text);
+  for (const [text, expected] of [
+    ["Bearer segredo", "Bearer [REDACTED]"], ["Bearer tokenabc", "Bearer [REDACTED]"], ["Bearer token-a1b2", "Bearer [REDACTED]"],
+    ["Bearer token.a1b2", "Bearer [REDACTED]"], ["Bearer token1", "Bearer [REDACTED]"], ["Bearer auth=", "Bearer [REDACTED]"],
+    ["Authorization: Bearer token", "Authorization: Bearer [REDACTED]"],
+    ["authorization:bearer exemplo.", "authorization:bearer [REDACTED]"],
+    ['{"Authorization": "Bearer token"}', '{"Authorization": "Bearer [REDACTED]"}'],
+    ["Authorization=Bearer com", "Authorization=Bearer [REDACTED]"],
+  ] as const) expect(redactSecrets(text)).toBe(expected);
+});
+
+it("é idempotente", () => {
+  const piece = fc.constantFrom("Bearer ", "Authorization: ", "token", "tokens", ".", "-", ":", "://", "@", "/", "=", " ", "\n", "é",
+    "https", "redis", "u", "a1b2", "sk-", "x".repeat(24), "ghp_", "AKIA1234567890ABCDEF", "[REDACTED]", '"', ",",
+    "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----");
+  fc.assert(fc.property(fc.oneof(fc.string(), fc.array(piece, { maxLength: 14 }).map((parts) => parts.join(""))), (text) => {
+    const once = redactSecrets(text);
+    expect(redactSecrets(once)).toBe(once);
+  }), { numRuns: 3000 });
+});
+
+it("não degrada com entradas repetitivas", () => {
+  for (const text of ["a.", "://", "://a:", "Bearer ", "Authorization: ", ":"]) {
+    const started = performance.now();
+    redactSecrets(text.repeat(100_000));
+    redactSecrets(`x://${text.trim().repeat(100_000)}`);
+    expect(performance.now() - started, text).toBeLessThan(2_000);
+  }
 });

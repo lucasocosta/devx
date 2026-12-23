@@ -13,6 +13,15 @@ export interface ForEachItemOutput {
     value: string;
 }
 export declare function sha256Hex(value: string): string;
+/** Forma em que o histórico guarda o texto, estável mesmo quando a ocultação de segredos é reaplicada. */
+export declare function persistedText(text: string): string;
+/** Hash dos exports de um item na forma persistida, para conferir igual em memória e após a leitura do histórico. */
+export declare function hashItemExports(exports: Record<string, string>): string;
+/**
+ * Chave do checkpoint de um lote, sem as tentativas das etapas chamadoras, que
+ * recomeçam em 1 na retomada (`entrega#2/fluxo/lote` → `entrega/fluxo/lote`).
+ */
+export declare function forEachCheckpointKey(callPath: string): string;
 /**
  * Faz o parse estrito, valida unicidade/segurança de IDs, limites e dependências,
  * e retorna os itens em ordenação topológica estável (preservando a ordem original

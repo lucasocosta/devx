@@ -11,6 +11,7 @@ Para configurar workflows, artefatos, scripts, tools e MCP em detalhes, consulte
 - **[Workflows, Artefatos e Hooks](docs/workflows-e-artefatos.md)** — referência completa de `<id>/workflow.toml`, `inputs`/`outputs`, `required_sections`, hooks `before`/`after`, sub-workflows, gates HITL e retomada (`--artifact` / `--from-stage`).
 - **[Scripts, Validadores e Tools Customizadas](docs/scripts-e-tools.md)** — etapas `kind = "script"`, validadores determinísticos, contrato JSON `stdin`/`stdout` e `tools/<id>.toml` dentro do workflow.
 - **[Configuração e Servidores MCP](docs/mcp-e-configuracao.md)** — `config.toml` global/local, modelos, `reasoning_effort`, `[mcp_servers.<id>]` (`stdio`/`http`/`sse`) e placeholders `${VAR}`.
+- **[Migração para JSON Lines e auditoria](docs/auditoria-jsonl.md)** — conversão do histórico, falhas corrigidas, verificações e limites conhecidos.
 
 ## Instalação (direto do GitHub)
 
@@ -179,11 +180,12 @@ devx history show <runId>           # detalha passos, ferramentas, artefatos e g
 devx history stats [--all]          # métricas consolidadas (créditos, tokens, modelos, sucesso)
 devx history delete <runId>         # exclui uma sessão pelo ID ou prefixo único
 devx history prune --keep 20        # limpa sessões antigas
+devx history migrate                # converte sessões antigas de JSON para JSON Lines
 devx resume <runId>                 # retoma sessão que falhou/abortou a partir da etapa pendente
 
 # Gravar sessão real em cassette e reproduzir offline em ms
-devx run "Corrigir typo no README" --record .devx/cassettes/quick-fix.json
-devx run "Corrigir typo no README" --replay .devx/cassettes/quick-fix.json
+devx run "Corrigir typo no README" --record .devx/cassettes/quick-fix.jsonl
+devx run "Corrigir typo no README" --replay .devx/cassettes/quick-fix.jsonl
 ```
 
 A política de permissões é configurada em `~/.devx/config.toml`. O projeto não pode alterar essa política em seu próprio arquivo. Na TUI, você pode ligar/desligar o **Piloto automático** com **Ctrl+Y** (exceto durante a autenticação de shell), `/piloto` (`/piloto on`, `/piloto off`, `/autopilot`) ou ativá-lo com `[p]` em pedidos elegíveis. Ele libera apenas permissões nesta sessão e **nunca** pula gates de aprovação, `ask_user`/`elicitation`, `ShellAuthPrompt`, `readOnlyStrict` em `parallel` ou a finalização de `--worktree`. Em CI, `-y` aprova os gates que permitem aprovação automática e recusa pedidos de permissão sem regra. Reserve `--allow-all` para projetos confiáveis. Veja [permissões e sandbox](docs/mcp-e-configuracao.md#permissões-confiança-e-sandbox-permissions).
@@ -214,6 +216,8 @@ devx worktree discard <runId> --yes
 ### Histórico e retomada
 
 `devx sessions` é um alias de `devx history`. A lista mostra as 20 sessões mais recentes do projeto. Use `--limit N`, `--status` ou `--real-only` para ajustar a lista. Tanto a lista quanto `stats` aceitam `--days N`, `--workflow ID` e `--all`. As métricas ignoram `--mock` e `--replay` por padrão. Use `--include-simulated` para incluí-los. Os subcomandos de consulta e limpeza aceitam `--json`.
+
+O histórico e as gravações de `--record` usam JSON Lines (`.jsonl`), com um registro por linha. Sessões em JSON da v1.2.1 ou anterior são convertidas em lotes no próximo uso do histórico. Para converter tudo de uma vez, use `devx history migrate`. Com `--dry-run`, o comando só verifica. Cada original é removido depois que a cópia é relida e comparada com ele. Arquivos inválidos são mantidos. Se houver duas cópias divergentes da mesma sessão, a que não vale é preservada com o final `.conflict`. **Versões anteriores do devx não leem sessões convertidas.** Copie `~/.devx/sessions/` antes se precisar voltar de versão. Cassettes `.json` continuam aceitos em `--replay` e podem ser convertidos com `devx history migrate <arquivo.json>`, que preserva o original.
 
 Na TUI interativa, abra o histórico com **Ctrl+L** antes ou depois de uma execução. Use **Tab** para alternar entre sessões e métricas, **a** para mudar o escopo e **m** para incluir simulações nas métricas. **Enter** abre a sessão, **r** retoma a etapa pendente e **Ctrl+R** retoma durante a inspeção. Para excluir, pressione **d** e confirme com **d**, **s** ou **Enter**. **Esc** cancela a confirmação ou fecha a janela.
 
@@ -385,6 +389,15 @@ npm run eval:sessions -- --live --code generalista correcao
 No Node 22.23.3 usado nesta avaliação, `--code` usa um serviço de estoque em memória. O fluxo deve manter a API existente, implementar reservas atômicas e idempotentes, adaptar os erros e escrever testes em Node. O caso `correcao` troca `<=` por `<` na função de disponibilidade após a primeira implementação, tornando uma reserva com saldo exato inválida. O tester pode modificar o arquivo de testes novo. Só a implementação pode corrigir o código do serviço.
 
 Esse cenário requer `--live`, consome créditos e executa o código gerado em diretórios temporários locais. Em `results.json`, confira `validation` para a suíte do projeto e os 12 grupos de asserções externos e uma sequência de 500 requisições, `injected` para a regressão e `stages` para os vereditos e retomadas. Uma aprovação do fluxo sozinha não satisfaz o eval. As verificações externas são executadas após a conclusão e não entram no prompt.
+
+### Eval da conversão para JSON Lines
+
+```bash
+npm run build
+node evals/migracao-jsonl.mjs <raiz-compilada-da-v1.1.0>
+```
+
+A v1.1.0 gera sessões e cassettes. A versão atual converte 1.000 registros e deve responder às mesmas consultas da CLI com a mesma saída, retomar uma sessão antiga e reproduzir os cassettes nos dois formatos. O comando retorna código 1 se houver divergência.
 
 ## Estabilidade e licença
 

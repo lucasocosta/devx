@@ -38,9 +38,14 @@ Instale workflows de fontes confiáveis e revise o código antes de executar. A 
 - **Sem shell**: `shell: false` sempre na criação do processo.
 - **Ambiente sanitizado**: apenas variáveis básicas do sistema (`PATH`, `HOME`, `TMPDIR`, etc.) são herdadas por padrão. Variáveis de injeção (`NODE_OPTIONS`, `LD_PRELOAD`, `PYTHONPATH`, etc.) são bloqueadas.
 - **Allowlist explícita**: para passar segredos ou variáveis do projeto (ex.: `JIRA_TOKEN`, `DATABASE_URL`), declare seus nomes em `env = ["JIRA_TOKEN"]`.
+- **Filtro de segredos**: o devx troca por `[oculto]`, nas saídas, eventos e artefatos capturados, os valores das variáveis declaradas:
+  - Se o nome indicar um segredo (`TOKEN`, `SECRET`, `PASSWORD`, `KEY`, `AUTH`, `PAT` e semelhantes), ou se um servidor MCP usar a variável em `${VAR}`, o valor é sempre filtrado, com qualquer tamanho.
+  - Nas demais, só valores que pareçam credenciais são filtrados: os que misturam letras e dígitos ou símbolos, palavras com mais de 15 letras, números com 12 dígitos ou mais e URLs com usuário, senha ou parâmetros. Com menos de 8 caracteres, apenas como palavra inteira.
+  - Palavras, números menores, versões, caminhos e URLs comuns, como `NODE_ENV=test` e `CI=1`, ficam visíveis. Se uma senha for formada só por palavras, use um nome de variável que indique segredo ou declare a variável em `secret_env`, na seção `[permissions]` de `~/.devx/config.toml`.
+  - Identificadores de etapa, ferramenta e sessão nunca são alterados.
 - **Timeout e cancelamento**: todo script respeita `timeout_ms` e encerra a árvore de processos em caso de timeout ou cancelamento (`Ctrl+C` / abort).
 - **Mock e Replay**:
-  - Com `--mock`, o `MockScriptExecutor` simula scripts sem disparar processos reais.
+  - Com `--mock`, o `MockScriptExecutor` simula scripts sem disparar processos reais. Antes de começar, o motor confere se os scripts das etapas e dos hooks existem, inclusive nos sub-workflows, e recusa a simulação indicando a etapa e o caminho. Em um TOML avulso, carregado pela API com `workflowDirs`, o script fica no projeto e só pode faltar se for a saída declarada (`path` em `[[stages.outputs]]`) de uma etapa anterior, inclusive das que chamam o sub-workflow, ou da própria etapa, em um hook `after`. Os scripts das ferramentas customizadas são conferidos por `devx validate` e `devx doctor`.
   - Com `--replay`, o `BlockedScriptExecutor` bloqueia execução real de scripts para garantir reprodução 100% offline.
 
 ---

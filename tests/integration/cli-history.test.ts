@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseCliArgs, runCli } from "../../src/cli.js";
-import { SessionStore, type SessionRecord } from "../../src/index.js";
+import { createEmptyUsageMetrics, SessionStore, type SessionRecord } from "../../src/index.js";
 
 let projectDir: string;
 let otherProjectDir: string;
@@ -238,4 +238,43 @@ it("rejeita opções sem efeito ou conflitantes antes de executar o comando", ()
     ["models", "--days", "3"], ["workflow", "list", "--json"], ["validate", "--all"],
     ["run", "teste", "--json"], ["--real-only"], ["--mock", "--replay", "teste"],
   ]) expect(() => parseCliArgs(args), args.join(" ")).toThrow();
+});
+
+it("o aviso da retomada lista só os artefatos que o motor carrega", async () => {
+  const store = new SessionStore();
+  const session = (runId: string, source: "stage-capture" | "preloaded", extra: Partial<SessionRecord>): SessionRecord => ({
+    version: 1, runId, workingDirectory: projectDir, task: "t", workflowId: "feature", workflowName: "Feature", complexity: "standard",
+    runtimeName: "mock-deterministic", simulated: true, sandboxKind: "local", status: "failed",
+    startedAt: new Date().toISOString(), durationMs: 1, usage: createEmptyUsageMetrics(), modelsUsed: [], usageByModel: {},
+    stages: ["plan", "implement", "test", "review"].map((id, idx) => ({ id, title: id, agent: "x", gate: "none" as const,
+      status: idx < 2 ? "completed" as const : idx === 2 ? "failed" as const : "pending" as const })),
+    stageRuns: [], timeline: [], artifacts: {},
+    artifactRecords: Object.fromEntries([["plan", "plan"], ["implementation", "implement"]].map(([key, stageId]) =>
+      [key!, { key: key!, content: `versão antiga de ${key}`, source, ...(source === "preloaded" ? {} : { stageId }) }])),
+    loadedAgents: [], loadedSkills: [], interventions: [], decisions: [], ...extra,
+  });
+  await store.save(session("run-cadeia01", "stage-capture", {}));
+  const second = session("run-cadeia02", "preloaded", { resumedFromRunId: "run-cadeia01" });
+  second.artifactRecords.notas = { key: "notas", content: "do usuário", source: "preloaded" };
+  await store.save(second);
+
+  const logs: string[] = [];
+  const spies = [vi.spyOn(console, "log").mockImplementation((...args) => { logs.push(args.map(String).join(" ")); }),
+    vi.spyOn(console, "error").mockImplementation((...args) => { logs.push(args.map(String).join(" ")); })];
+  const banner = async (...args: string[]) => {
+    logs.length = 0;
+    expect(await runCli(["resume", "run-cadeia02", ...args, "--mock", "--headless", "-y"]), logs.join("\n")).toBe(0);
+    const line = logs.find(item => item.startsWith("[retomada] sessão"))!;
+    const loaded = logs.filter(item => item.endsWith("(pré-carregado)")).map(item => item.trim().split(" ")[1]);
+    expect(line.split("artefatos=")[1]!.split(", ").map(item => item.split("(")[0])).toEqual(loaded);
+    return line;
+  };
+  try {
+    expect(await banner("--from-stage", "plan"))
+      .toBe('[retomada] sessão run-cadeia02 → etapa "plan" | artefatos=plan(histórico), notas(histórico)');
+    expect(await banner())
+      .toBe('[retomada] sessão run-cadeia02 → etapa "test" | artefatos=plan(histórico), implementation(histórico), notas(histórico)');
+  } finally {
+    for (const spy of spies) spy.mockRestore();
+  }
 });

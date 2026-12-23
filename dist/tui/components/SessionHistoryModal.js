@@ -2,7 +2,8 @@ import { jsx as _jsx, jsxs as _jsxs, Fragment as _Fragment } from "react/jsx-run
 import { sanitizeTerminalDiffText } from "../../sandbox/git-worktree-sandbox.js";
 import path from "node:path";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
 import { statusLabels } from "../../core/labels.js";
 import { formatSessionDuration, formatSessionShortDate, sessionStatusIcon, truncateSingleLine, } from "../../core/session-format.js";
 import { normalizeWorkingDirectory } from "../../core/session-store.js";

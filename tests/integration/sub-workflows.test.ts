@@ -6,6 +6,7 @@ import {
   LocalScriptExecutor,
   MockAgentRuntime,
   RecordReplayRuntime,
+  parseCassette,
   resolveDefaultDirectories,
   WorkflowDefinitionSchema,
   createHarness,
@@ -200,7 +201,7 @@ gates = "inherit"
       { stop: stopSpy },
     );
 
-    const cassettePath = path.join(projectDir, "composed-cassette.json");
+    const cassettePath = path.join(projectDir, "composed-cassette.jsonl");
     const recordRuntime = new RecordReplayRuntime({
       mode: "record",
       cassettePath,
@@ -250,7 +251,7 @@ gates = "inherit"
     expect(runtime.calls[0]?.agent.prompt).toBe("PROMPT_DO_PAI");
 
     // Cassette v2 reproduz exatamente a mesma árvore com duas chamadas distintas ao mesmo filho!
-    const rawCassette = JSON.parse(await readFile(cassettePath, "utf8"));
+    const rawCassette = parseCassette(await readFile(cassettePath, "utf8"));
     expect(rawCassette.version).toBe(2);
     expect(rawCassette.interactions).toHaveLength(5);
 
@@ -626,11 +627,11 @@ it("valida também o ramo mais longo do diamante e bloqueia ciclos e profundidad
 
 it("rejeita duplicatas v2 e reproduz o test de feature gravado em v1 com escopo único", async () => {
   const workingDirectory = await makeTempDir("devx-old-cassette-");
-  const cassettePath = path.join(workingDirectory, "feature.json");
+  const cassettePath = path.join(workingDirectory, "feature.jsonl");
   const options = { task: "QA", workflowId: "feature", workingDirectory, autoApprove: true };
   const recorder = new RecordReplayRuntime({ mode: "record", cassettePath, innerRuntime: new MockAgentRuntime() });
   const original = await createHarness({ workingDirectory, runtime: recorder }).engine.run(options);
-  const cassette = JSON.parse(await readFile(cassettePath, "utf8"));
+  const cassette = parseCassette(await readFile(cassettePath, "utf8"));
   const test = cassette.interactions.find((item: { stageId: string }) => item.stageId === "test");
   expect(test.callPath).toBe("test#1/verify-and-test/test#1");
   expect(test.events.every((event: { callPath?: string }) => !event.callPath)).toBe(true);

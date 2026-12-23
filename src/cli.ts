@@ -11,6 +11,7 @@ import {
   formatUsageDetails,
   getArrayEnumOptions,
   getFieldEnumOptions,
+  redactSecrets,
   resolveRunAttachments,
   validateElicitationResponse,
   AgentIdSchema,
@@ -26,9 +27,11 @@ import {
   saveUserDevxConfig,
   permissionCategoryLabel,
   permissionDecisionLabel,
+  type WorkflowEngine,
   WorkflowStore,
   SessionStore,
   buildResumePlan,
+  computeResumePoint,
   formatSessionListCli,
   formatSessionDetailCli,
   formatSessionStatsCli,
@@ -39,7 +42,10 @@ import {
   RecordReplayRuntime,
   CopilotSdkRuntime,
   MockAgentRuntime,
+  migrateCassette,
   GitWorktreeSandbox,
+  isWorktreeGone,
+  findNestedBackup,
   sanitizeTerminalDiffText,
   SessionIdSchema,
   createExistingWorktreeContext,
@@ -71,6 +77,7 @@ import {
 } from "./index.js";
 import { statusLabels, complexityLabels, triggerLabel } from "./core/labels.js";
 import { runHarnessTui } from "./tui/run-tui.js";
+import { isHangupIgnored } from "./core/hangup.js";
 
 export interface ParsedCliArgs {
   command: "tui" | "run" | "list" | "validate" | "doctor" | "mcp" | "models" | "workflow" | "history" | "resume" | "worktree" | "help";
@@ -108,12 +115,14 @@ export interface ParsedCliArgs {
   allowAll?: boolean;
   sandboxMode?: SandboxMode;
   worktree?: boolean;
+  includeNested?: boolean;
   worktreeFinalize?: WorktreeFinalizeAction;
   trackChanges?: boolean;
   noProjectContext?: boolean;
   checkNetwork?: boolean;
   recordPath?: string;
   replayPath?: string;
+  dryRun?: boolean;
 }
 
 const VALID_STATUS_FILTERS = new Set<WorkflowRunState["status"]>([
@@ -295,6 +304,8 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
       result.sandboxMode = parsedSandbox.data;
     } else if (token === "--worktree") {
       result.worktree = true;
+    } else if (token === "--include-nested") {
+      result.includeNested = true;
     } else if (token === "--worktree-finalize") {
       const value = valueFor();
       const parsedFinalize = WorktreeFinalizeSchema.safeParse(value);
@@ -310,6 +321,8 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
       result.noProjectContext = true;
     } else if (token === "--check-network") {
       result.checkNetwork = true;
+    } else if (token === "--dry-run") {
+      result.dryRun = true;
     } else if (token === "--record") {
       result.recordPath = valueFor();
     } else if (token === "--replay") {
@@ -353,6 +366,7 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
       for (const flag of ["--all", "--keep", "--older-than"]) allowed.add(flag);
     } else {
       allowed.delete("--cwd");
+      if (action === "migrate") allowed.add("--dry-run");
     }
   } else if (command === "workflow") {
     allowed.add("--force");
@@ -374,6 +388,7 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
       allowed.add("--all");
       allowed.add("--json");
     } else if (action === "diff") allowed.add("--json");
+    else if (action === "apply") allowed.add("--include-nested");
     else if (action === "discard") {
       allowed.add("--yes");
       allowed.add("-y");
@@ -452,6 +467,15 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
   return result;
 }
 
+// Uma falha no encerramento não invalida o que o comando já fez.
+async function stopRuntime(runtime: AgentRuntime): Promise<void> {
+  try {
+    await runtime.stop?.();
+  } catch (error) {
+    printError(`Aviso: falha ao encerrar o runtime: ${redactSecrets(error instanceof Error ? error.message : String(error))}`);
+  }
+}
+
 function printHelp(): void {
   console.log(`devx - Orquestrador CLI/TUI para desenvolvimento assistido por IA (Copilot SDK 2.0 + TOML)
 
@@ -478,10 +502,11 @@ Uso:
   devx history stats [opções]          Exibe métricas consolidadas de gastos, modelos e sucesso
   devx history delete <runId>          Remove uma sessão específica do histórico
   devx history prune [opções]          Sem --keep ou --older-than, apaga todo o escopo
+  devx history migrate [cassette.json...] [--dry-run] [--json]  Converte sessões (ou cassettes) de JSON para JSON Lines
   devx resume <runId> [opções]         Retoma a etapa pendente ou reexecuta com --from-stage
   devx worktree list [--all] [--json]  Lista worktrees isoladas gerenciadas pelo devx
   devx worktree diff <runId> [--json]  Exibe o diff acumulado da worktree de uma sessão
-  devx worktree apply <runId>          Aplica alterações da worktree no repositório original
+  devx worktree apply <runId> [--include-nested]  Aplica alterações da worktree no repositório original
   devx worktree discard <runId> [--yes] Descarta worktree e branch isolada de uma sessão
   devx list [--cwd <dir>]              Lista workflows, agentes, skills, ferramentas e servidores MCP
   devx validate [--cwd <dir>]          Valida workflows TOML e referências cruzadas
@@ -511,6 +536,8 @@ Opções:
       --sandbox <modo>                 Sandbox nativo experimental do SDK: off | auto | required (padrão: off)
       --worktree                       Isola em worktree Git com checkpoints (execute na raiz limpa do repositório)
       --worktree-finalize <ação>       Ação final em --headless/-y: keep | apply | discard (padrão: keep)
+      --include-nested                 Em \`devx worktree apply\`, inclui os arquivos de repositórios Git internos
+                                       e guarda o .git de cada um fora do projeto
       --track-changes                  Rastreia alterações via API experimental do SDK (fora de --worktree)
       --no-project-context             Desativa o contexto automático em run, tui e resume
       --check-network                  No \`devx doctor\`, testa conectividade HTTP dos MCPs remotos
@@ -522,8 +549,9 @@ Opções:
       --include-simulated              Inclui execuções simuladas nas métricas de gastos
       --keep <n> / --older-than <dias> Critérios de limpeza em \`devx history prune\`
       --json                           Saída estruturada em JSON (histórico e doctor)
-      --record <cassette.json>         Grava eventos do Copilot SDK para replay offline
-      --replay <cassette.json>         Reproduz uma gravação local
+      --dry-run                        Em \`devx history migrate\`, verifica a conversão sem gravar
+      --record <cassette.jsonl>        Grava eventos do Copilot SDK em JSON Lines para replay offline
+      --replay <cassette.jsonl>        Reproduz uma gravação local (também aceita o formato .json antigo)
   -h, --help                           Exibe esta ajuda
 
 Na TUI, Ctrl+P abre o seletor de modelo e esforço. Enter salva o padrão global.
@@ -532,16 +560,91 @@ Confirmações obrigatórias são mantidas. Ctrl+Y fica inativo na autenticaçã
 `);
 }
 
-export function createApprovalPrompt() {
+// Texto de agentes, ferramentas, arquivos e workflows só chega ao terminal sem controles.
+const print = (text: string) => console.log(sanitizeTerminalDiffText(text));
+const printError = (text: string) => console.error(sanitizeTerminalDiffText(text));
+const printWarning = (text: string) => console.warn(sanitizeTerminalDiffText(text));
+
+/** Interrupções mais próximas que isto são o mesmo Ctrl+C, repassado por npm ou npx. */
+const SAME_INTERRUPT_MS = 250;
+
+/** Leitor que fechou a saída, como em `devx ... | head`. No Windows, também chega como EOF. */
+const isClosedOutput = (error: NodeJS.ErrnoException) =>
+  ["EPIPE", "EOF", "ERR_STREAM_DESTROYED"].includes(error.code ?? "");
+
+/** Terminal que deixou de existir. O SIGHUP pode chegar só depois da primeira escrita que falha. */
+const isClosedTerminal = (error: NodeJS.ErrnoException, stream: { isTTY?: boolean }) =>
+  Boolean(stream.isTTY) && error.code === "EIO";
+
+/**
+ * Interrupção da execução headless: a primeira aborta o motor, que grava a sessão;
+ * um Ctrl+C ou SIGTERM seguinte encerra o processo na hora. Um SIGHUP seguinte não muda nada:
+ * o shell e o sistema podem enviar um cada ao fechar o terminal.
+ */
+function watchInterruptions() {
+  const controller = new AbortController();
+  let exitCode: number | undefined;
+  let interruptedAt = 0;
+  const abort = (code: number, reason: string) => {
+    if (exitCode !== undefined) {
+      if (Date.now() - interruptedAt >= SAME_INTERRUPT_MS) process.exit(code);
+      return;
+    }
+    exitCode = code;
+    interruptedAt = Date.now();
+    printError(`\n[interrupção] ${reason}. Salvando a sessão; Ctrl+C de novo encerra na hora.`);
+    controller.abort();
+  };
+  const interrupt = () => abort(130, "Ctrl+C");
+  const terminate = () => abort(143, "SIGTERM");
+  const hangup = () => {
+    if (exitCode === undefined) abort(129, "Terminal fechado");
+  };
+  // Sem leitor, ninguém vê os pedidos nem o gasto: a execução para e pode ser retomada.
+  const outputError = (error: NodeJS.ErrnoException) => {
+    if (isClosedTerminal(error, outputStream)) hangup();
+    else if (exitCode === undefined && isClosedOutput(error)) abort(141, "Saída fechada pelo leitor");
+  };
+  outputStream.on("error", outputError);
+  process.on("SIGINT", interrupt);
+  process.on("SIGTERM", terminate);
+  if (!isHangupIgnored()) process.on("SIGHUP", hangup);
+  return {
+    signal: controller.signal,
+    interrupt,
+    exitCode: () => exitCode,
+    dispose() {
+      process.off("SIGINT", interrupt);
+      process.off("SIGTERM", terminate);
+      if (exitCode !== 129) process.off("SIGHUP", hangup);
+      outputStream.off("error", outputError);
+    },
+  };
+}
+
+/** Fechada a TUI, scripts e sessões ainda encerram. Um novo sinal sai na hora, pelos tratadores de "exit". */
+function exitOnNextSignal() {
+  process.on("SIGINT", () => process.exit(130));
+  process.on("SIGTERM", () => process.exit(143));
+  process.on("SIGHUP", () => {
+    if (process.exitCode !== 129) process.exit(129);
+  });
+}
+
+/** `onInterrupt` recebe o Ctrl+C digitado em um pedido, quando o terminal não gera SIGINT. */
+export function createApprovalPrompt(onInterrupt?: () => void) {
   let rl: ReturnType<typeof createInterface> | undefined;
   let lines: AsyncIterator<string> | undefined;
   async function read(prompt: string) {
     if (!rl) {
       rl = createInterface({ input: inputStream, output: outputStream });
-      rl.on("SIGINT", () => rl?.close());
+      rl.on("SIGINT", () => {
+        onInterrupt?.();
+        rl?.close();
+      });
       lines = rl[Symbol.asyncIterator]();
     }
-    outputStream.write(prompt);
+    outputStream.write(sanitizeTerminalDiffText(prompt));
     const line = await lines!.next();
     return line.done ? undefined : line.value.trim();
   }
@@ -549,9 +652,9 @@ export function createApprovalPrompt() {
     close: () => rl?.close(),
     async ask(request: HumanApprovalRequest): Promise<GateDecision> {
       if (request.kind === "optional_stage") {
-        console.log(`\n=== Etapa opcional: ${request.stageTitle} ===`);
-        console.log(request.summary);
-        if (request.output) console.log(sanitizeTerminalDiffText(request.output));
+        print(`\n=== Etapa opcional: ${request.stageTitle} ===`);
+        print(request.summary);
+        if (request.output) print(request.output);
         const answer = (await read("[e] Executar / [n] Executar com orientação / [s] Pular / [q] Abortar: "))?.toLowerCase();
         if (answer === "e" || answer === "executar" || answer === "run" || answer === "a") {
           return { action: "approve" };
@@ -564,31 +667,31 @@ export function createApprovalPrompt() {
         if (answer === "s" || answer === "pular" || answer === "skip") return { action: "skip" };
         return { action: "abort", feedback: "Execução encerrada na etapa opcional." };
       }
-      console.log(`\n=== Aprovação: ${request.stageTitle} ===`);
-      console.log(request.summary);
+      print(`\n=== Aprovação: ${request.stageTitle} ===`);
+      print(request.summary);
       if (request.verdict) {
-        console.log(`Veredito: ${request.verdict.field}=${request.verdict.value} -> ${request.verdict.target}`);
+        print(`Veredito: ${request.verdict.field}=${request.verdict.value} -> ${request.verdict.target}`);
       }
       if (request.diffSummary) {
-        console.log(
+        print(
           `Diff da etapa: ${request.diffSummary.filesChanged} arquivo(s) (+${request.diffSummary.insertions} -${request.diffSummary.deletions})`,
         );
         if (request.cumulativeDiffSummary) {
-          console.log(
+          print(
             `Diff acumulado: ${request.cumulativeDiffSummary.filesChanged} arquivo(s) (+${request.cumulativeDiffSummary.insertions} -${request.cumulativeDiffSummary.deletions})`,
           );
         }
         if (request.diffSummary.statText) {
-          console.log(request.diffSummary.statText);
+          print(request.diffSummary.statText);
         }
       } else if (request.changePreview) {
         const src =
           request.changePreview.source === "sdk-experimental"
             ? "SDK experimental"
             : "Git sem preparação (alternativa)";
-        console.log(`Alterações (${src}): ${sanitizeTerminalDiffText(request.changePreview.statText)}`);
+        print(`Alterações (${src}): ${request.changePreview.statText}`);
       }
-      console.log(sanitizeTerminalDiffText(request.output));
+      print(request.output);
       const allowSkip = request.allowSkip !== false;
       const revertOpt = request.canRevertStage ? " / [x] Revisar e reverter etapa" : "";
       const promptText = allowSkip
@@ -609,7 +712,7 @@ export function createApprovalPrompt() {
         }
         if (answer === "s" || answer === "pular" || answer === "skip") {
           if (allowSkip) return { action: "skip" };
-          console.log("Esta etapa tem aprovação obrigatória (gate_allow_skip = false) e não pode ser pulada.");
+          print("Esta etapa tem aprovação obrigatória (gate_allow_skip = false) e não pode ser pulada.");
           continue;
         }
         return { action: "abort", feedback: "Execução encerrada sem aprovação." };
@@ -618,17 +721,17 @@ export function createApprovalPrompt() {
     async askWorktreeFinalize(
       request: WorktreeFinalizeRequest,
     ): Promise<WorktreeFinalizeDecision> {
-      console.log(`\n=== Finalização da Worktree (${sanitizeTerminalDiffText(request.branch)}) ===`);
-      console.log(
+      print(`\n=== Finalização da Worktree (${request.branch}) ===`);
+      print(
         `Diff acumulado: ${request.diffSummary.filesChanged} arquivo(s), +${request.diffSummary.insertions} -${request.diffSummary.deletions}`,
       );
       if (request.diffSummary.statText) {
-        console.log(request.diffSummary.statText);
+        print(request.diffSummary.statText);
       }
       if (request.lastApplyError?.reason) {
-        console.error(`Não foi possível aplicar: ${sanitizeTerminalDiffText(request.lastApplyError.reason)}`);
+        printError(`Não foi possível aplicar: ${request.lastApplyError.reason}`);
         if (request.lastApplyError.conflicts?.length) {
-          console.error(`Conflitos: ${sanitizeTerminalDiffText(request.lastApplyError.conflicts.join(", "))}`);
+          printError(`Conflitos: ${request.lastApplyError.conflicts.join(", ")}`);
         }
       }
       while (true) {
@@ -665,9 +768,9 @@ export function createApprovalPrompt() {
       signal?.throwIfAborted();
       signal?.addEventListener("abort", close, { once: true });
       try {
-        console.log(`\n=== Formulário do agente: ${request.stageTitle} (${request.agentId}) ===`);
-        console.log(request.message);
-        console.log('(Digite "cancel" para cancelar ou "decline" para recusar o formulário)');
+        print(`\n=== Formulário do agente: ${request.stageTitle} (${request.agentId}) ===`);
+        print(request.message);
+        print('(Digite "cancel" para cancelar ou "decline" para recusar o formulário)');
         const requiredSet = new Set(request.requestedSchema.required ?? []);
         const content: Record<string, ElicitationFieldValue | undefined> = {};
 
@@ -678,11 +781,11 @@ export function createApprovalPrompt() {
           const arrayOpts = getArrayEnumOptions(field);
 
           if (enumOpts) {
-            console.log(`\n${label}${isRequired ? " *" : ""}${field.description ? ` — ${field.description}` : ""}:`);
-            enumOpts.forEach((opt, idx) => console.log(`  [${idx + 1}] ${opt.label} (${opt.value})`));
+            print(`\n${label}${isRequired ? " *" : ""}${field.description ? ` — ${field.description}` : ""}:`);
+            enumOpts.forEach((opt, idx) => print(`  [${idx + 1}] ${opt.label} (${opt.value})`));
           } else if (arrayOpts) {
-            console.log(`\n${label}${isRequired ? " *" : ""}${field.description ? ` — ${field.description}` : ""} (separe por vírgula):`);
-            arrayOpts.forEach((opt, idx) => console.log(`  [${idx + 1}] ${opt.label} (${opt.value})`));
+            print(`\n${label}${isRequired ? " *" : ""}${field.description ? ` — ${field.description}` : ""} (separe por vírgula):`);
+            arrayOpts.forEach((opt, idx) => print(`  [${idx + 1}] ${opt.label} (${opt.value})`));
           }
 
           while (true) {
@@ -717,7 +820,7 @@ export function createApprovalPrompt() {
                 { type: "object", properties: { [key]: field }, required: isRequired ? [key] : [] },
                 { action: "accept", content: { [key]: value } },
               );
-              if (!result.ok) console.log(result.error);
+              if (!result.ok) print(result.error);
               return result.ok;
             };
             if (field.type === "boolean") {
@@ -733,7 +836,7 @@ export function createApprovalPrompt() {
                 content[key] = false;
                 break;
               }
-              console.log('Resposta inválida. Informe "s" (sim) ou "n" (não).');
+              print('Resposta inválida. Informe "s" (sim) ou "n" (não).');
               continue;
             }
 
@@ -747,20 +850,20 @@ export function createApprovalPrompt() {
                   content[key] = undefined;
                   break;
                 }
-                console.log(`O campo "${label}" é obrigatório.`);
+                print(`O campo "${label}" é obrigatório.`);
                 continue;
               }
               const parsedNum = Number(raw.replace(",", "."));
               if (!Number.isFinite(parsedNum) || (field.type === "integer" && !Number.isInteger(parsedNum))) {
-                console.log(`Valor inválido para "${label}". Informe um número${field.type === "integer" ? " inteiro" : ""}.`);
+                print(`Valor inválido para "${label}". Informe um número${field.type === "integer" ? " inteiro" : ""}.`);
                 continue;
               }
               if (field.minimum !== undefined && parsedNum < field.minimum) {
-                console.log(`O valor deve ser >= ${field.minimum}.`);
+                print(`O valor deve ser >= ${field.minimum}.`);
                 continue;
               }
               if (field.maximum !== undefined && parsedNum > field.maximum) {
-                console.log(`O valor deve ser <= ${field.maximum}.`);
+                print(`O valor deve ser <= ${field.maximum}.`);
                 continue;
               }
               content[key] = parsedNum;
@@ -786,7 +889,7 @@ export function createApprovalPrompt() {
                 content[key] = exact.value;
                 break;
               }
-              console.log(`Opção inválida. Informe um número de 1 a ${enumOpts.length} ou um dos valores listados.`);
+              print(`Opção inválida. Informe um número de 1 a ${enumOpts.length} ou um dos valores listados.`);
               continue;
             }
 
@@ -796,7 +899,7 @@ export function createApprovalPrompt() {
                   content[key] = field.default;
                   break;
                 }
-                console.log(`O campo "${label}" exige ao menos uma opção.`);
+                print(`O campo "${label}" exige ao menos uma opção.`);
                 continue;
               }
               const parts = raw.split(",").map((p) => p.trim()).filter(Boolean);
@@ -816,7 +919,7 @@ export function createApprovalPrompt() {
                 }
               }
               if (invalid) {
-                console.log("Uma ou mais opções são inválidas.");
+                print("Uma ou mais opções são inválidas.");
                 continue;
               }
               if (!valid(selected)) continue;
@@ -834,7 +937,7 @@ export function createApprovalPrompt() {
                 content[key] = undefined;
                 break;
               }
-              console.log(`O campo obrigatório "${label}" não pode ficar vazio.`);
+              print(`O campo obrigatório "${label}" não pode ficar vazio.`);
               continue;
             }
             if (!valid(raw)) continue;
@@ -848,7 +951,7 @@ export function createApprovalPrompt() {
           content,
         });
         if (!validation.ok) {
-          console.log(`Formulário inválido: ${validation.error}`);
+          print(`Formulário inválido: ${validation.error}`);
           return { action: "cancel" };
         }
         return {
@@ -864,10 +967,10 @@ export function createApprovalPrompt() {
       signal?.throwIfAborted();
       signal?.addEventListener("abort", close, { once: true });
       try {
-        console.log(`\n=== Permissão (${permissionCategoryLabel(request.category)}): ${request.stageTitle} ===`);
-        console.log(request.summary);
+        print(`\n=== Permissão (${permissionCategoryLabel(request.category)}): ${request.stageTitle} ===`);
+        print(request.summary);
         for (const detail of request.details ?? []) {
-          console.log(`  ${detail}`);
+          print(`  ${detail}`);
         }
         const onceOnly = request.managedApprovalRequired || request.noSession;
         const promptText = onceOnly
@@ -900,9 +1003,9 @@ export function createApprovalPrompt() {
         rl = undefined;
         lines = undefined;
       }
-      console.log(`\n=== Autenticação de shell (${request.program}) ===`);
-      console.log(`Comando: ${request.command}`);
-      outputStream.write(`${request.prompt} ${request.inputKind === "confirm" ? "[s/n]" : "(entrada oculta)"}: `);
+      print(`\n=== Autenticação de shell (${request.program}) ===`);
+      print(`Comando: ${request.command}`);
+      outputStream.write(`${sanitizeTerminalDiffText(request.prompt)} ${request.inputKind === "confirm" ? "[s/n]" : "(entrada oculta)"}: `);
       return new Promise<ShellAuthResponse>((resolve) => {
         let buffer = "";
         let settled = false;
@@ -930,6 +1033,7 @@ export function createApprovalPrompt() {
           for (const ch of text) {
             if (ch === "\u0003" || ch === "\u001b") {
               finish({ action: "cancel" });
+              if (ch === "\u0003") onInterrupt?.();
               return;
             }
             if (ch === "\r" || ch === "\n") {
@@ -965,11 +1069,11 @@ export function createApprovalPrompt() {
   };
 
   async function askUser(request: UserInputRequest): Promise<UserInputResponse> {
-    console.log(`\n=== Pergunta do agente: ${request.stageTitle} (${request.agentId}) ===`);
-    console.log(request.question);
+    print(`\n=== Pergunta do agente: ${request.stageTitle} (${request.agentId}) ===`);
+    print(request.question);
     const choices = request.choices ?? [];
     if (choices.length > 0) {
-      choices.forEach((choice, idx) => console.log(`  ${idx + 1}. ${choice}`));
+      choices.forEach((choice, idx) => print(`  ${idx + 1}. ${choice}`));
     }
     while (true) {
       const promptLabel = choices.length > 0
@@ -988,7 +1092,7 @@ export function createApprovalPrompt() {
           return { answer: choices[idx]!, wasFreeform: false };
         }
         if (!request.allowFreeform) {
-          console.log(`Opção inválida. Escolha entre 1 e ${choices.length}.`);
+          print(`Opção inválida. Escolha entre 1 e ${choices.length}.`);
           continue;
         }
       }
@@ -996,7 +1100,7 @@ export function createApprovalPrompt() {
         return { answer: raw, wasFreeform: false };
       }
       if (!request.allowFreeform && choices.length > 0) {
-        console.log(`Resposta livre não permitida. Escolha entre 1 e ${choices.length}.`);
+        print(`Resposta livre não permitida. Escolha entre 1 e ${choices.length}.`);
         continue;
       }
       return { answer: raw, wasFreeform: true };
@@ -1021,7 +1125,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
     if (action === "add") {
       if (sub.length !== 2 || !sub[1]?.trim()) {
-        console.error("Uso: devx workflow add <origem> [--force]");
+        printError("Uso: devx workflow add <origem> [--force]");
         return 1;
       }
       const installed = await store.add(sub[1], {
@@ -1033,14 +1137,14 @@ export async function runCli(argv: string[]): Promise<number> {
         : installed.ref
           ? ` #${installed.ref}`
           : "";
-      console.log(`✓ Workflow "${installed.id}" (v${installed.version}) instalado em ${installed.storePath}`);
-      console.log(`  Origem: ${installed.source}${refSuffix}`);
+      print(`✓ Workflow "${installed.id}" (v${installed.version}) instalado em ${installed.storePath}`);
+      print(`  Origem: ${installed.source}${refSuffix}`);
       const depEntries = Object.entries(installed.dependencies);
       if (depEntries.length > 0) {
-        console.log(`  Dependências: ${depEntries.map(([k, v]) => `${k} -> ${v}`).join(", ")}`);
+        print(`  Dependências: ${depEntries.map(([k, v]) => `${k} -> ${v}`).join(", ")}`);
       }
       if (installed.requiredMcpServers.length > 0) {
-        console.log(
+        print(
           `  Servidores MCP requeridos: ${installed.requiredMcpServers.join(", ")} (configure em ~/.devx/config.toml ou .devx/config.toml)`,
         );
       }
@@ -1049,33 +1153,35 @@ export async function runCli(argv: string[]): Promise<number> {
 
     if (action === "list") {
       if (sub.length !== 1) {
-        console.error("Uso: devx workflow list");
+        printError("Uso: devx workflow list");
         return 1;
       }
       const entries = await store.list();
       const roots = entries.filter((e) => e.isRoot);
       const transitives = entries.filter((e) => !e.isRoot);
-      console.log(`Workflows instalados em ${store.devxHomeDir}:`);
+      const flags = (e: (typeof entries)[number]) => (e.missing ? " [AUSENTE OU ADULTERADO NO STORE]" : "") +
+        (e.builtinConflict ? ` [IGNORADO: "${e.builtinConflict}" é um workflow embutido]` : "");
+      print(`Workflows instalados em ${store.devxHomeDir}:`);
       if (roots.length === 0) {
-        console.log("  (nenhum workflow instalado — use `devx workflow add <origem>`)");
+        print("  (nenhum workflow instalado — use `devx workflow add <origem>`)");
       } else {
         for (const item of roots) {
           const rev = item.commit ? item.commit.slice(0, 12) : item.sourceKind;
-          const status = item.missing ? " [AUSENTE OU ADULTERADO NO STORE]" : "";
-          console.log(
+          const status = flags(item);
+          print(
             `  - ${item.id} (v${item.version}) · ${item.source}${item.ref ? `#${item.ref}` : ""} [${rev}]${status}`,
           );
           const depKeys = Object.entries(item.deps);
           if (depKeys.length > 0) {
-            console.log(`      deps: ${depKeys.map(([k, v]) => `${k} -> ${v}`).join(", ")}`);
+            print(`      deps: ${depKeys.map(([k, v]) => `${k} -> ${v}`).join(", ")}`);
           }
         }
       }
       if (transitives.length > 0) {
-        console.log("\nDependências transitivas no store:");
+        print("\nDependências transitivas no store:");
         for (const dep of transitives) {
-          const status = dep.missing ? " [AUSENTE OU ADULTERADO NO STORE]" : "";
-          console.log(`  - ${dep.nodeKey} (v${dep.version}) · ${dep.source}${status}`);
+          const status = flags(dep);
+          print(`  - ${dep.nodeKey} (v${dep.version}) · ${dep.source}${status}`);
         }
       }
       return 0;
@@ -1083,44 +1189,49 @@ export async function runCli(argv: string[]): Promise<number> {
 
     if (action === "update") {
       if (sub.length > 2) {
-        console.error("Uso: devx workflow update [id]");
+        printError("Uso: devx workflow update [id]");
         return 1;
       }
       const targetId = sub[1]?.trim();
       if (targetId !== undefined && !WorkflowIdSchema.safeParse(targetId).success) {
-        console.error(`ID de workflow inválido: "${targetId}".`);
+        printError(`ID de workflow inválido: "${targetId}".`);
         return 1;
       }
       const updated = await store.update(targetId);
+      const skipped = targetId ? [] : (await store.list()).filter((item) => item.isRoot && item.builtinConflict);
+      for (const item of skipped) {
+        print(`! ${item.id} não foi atualizado: "${item.builtinConflict}" agora é um workflow embutido. Remova com \`devx workflow remove ${item.id}\`.`);
+      }
       if (updated.length === 0) {
-        console.log("Nenhum workflow instalado para atualizar.");
+        if (skipped.length) return 0;
+        print("Nenhum workflow instalado para atualizar.");
         return 0;
       }
       for (const item of updated) {
         const rev = item.commit ? item.commit.slice(0, 12) : item.sourceKind;
-        console.log(`✓ ${item.id} (v${item.version}) atualizado [${rev}] (${item.nodeKey})`);
+        print(`✓ ${item.id} (v${item.version}) atualizado [${rev}] (${item.nodeKey})`);
       }
       return 0;
     }
 
     if (action === "remove") {
       if (sub.length !== 2 || !sub[1]?.trim() || !WorkflowIdSchema.safeParse(sub[1].trim()).success) {
-        console.error("Uso: devx workflow remove <id>");
+        printError("Uso: devx workflow remove <id>");
         return 1;
       }
       const res = await store.remove(sub[1].trim());
-      console.log(`✓ Workflow "${res.removedId}" removido dos workflows ativos.`);
+      print(`✓ Workflow "${res.removedId}" removido dos workflows ativos.`);
       if (res.stillReferencedBy.length > 0) {
-        console.log(
+        print(
           `  Nota: mantido no store porque ainda é dependência de: ${res.stillReferencedBy.join(", ")}.`,
         );
       } else if (res.prunedStoreDirs.length > 0) {
-        console.log(`  Store limpo: ${res.prunedStoreDirs.join(", ")}`);
+        print(`  Store limpo: ${res.prunedStoreDirs.join(", ")}`);
       }
       return 0;
     }
 
-    console.error("Uso: devx workflow <add <origem> | list | update [id] | remove <id>>");
+    printError("Uso: devx workflow <add <origem> | list | update [id] | remove <id>>");
     return 1;
   }
 
@@ -1134,7 +1245,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
     if (action === "list") {
       if (sub.length > 1) {
-        console.error("Uso: devx history [list] [--all] [--limit <n>] [--status <status>] [--workflow <id>] [--days <n>] [--real-only] [--json]");
+        printError("Uso: devx history [list] [--all] [--limit <n>] [--status <status>] [--workflow <id>] [--days <n>] [--real-only] [--json]");
         return 1;
       }
       const sessions = await sessionStore.list({
@@ -1149,32 +1260,32 @@ export async function runCli(argv: string[]): Promise<number> {
       if (parsed.json) {
         console.log(JSON.stringify(sessions, null, 2));
       } else {
-        console.log(formatSessionListCli(sessions, { scopeLabel, showProject: parsed.all }));
+        print(formatSessionListCli(sessions, { scopeLabel, showProject: parsed.all }));
       }
       return 0;
     }
 
     if (action === "show") {
       if (sub.length !== 2 || !sub[1]?.trim()) {
-        console.error("Uso: devx history show <runId> [--json]");
+        printError("Uso: devx history show <runId> [--json]");
         return 1;
       }
       const session = await sessionStore.get(sub[1].trim());
       if (!session) {
-        console.error(`Sessão "${sub[1].trim()}" não encontrada no histórico.`);
+        printError(`Sessão "${sub[1].trim()}" não encontrada no histórico.`);
         return 1;
       }
       if (parsed.json) {
         console.log(JSON.stringify(session, null, 2));
       } else {
-        console.log(formatSessionDetailCli(session));
+        print(formatSessionDetailCli(session));
       }
       return 0;
     }
 
     if (action === "stats") {
       if (sub.length > 1) {
-        console.error("Uso: devx history stats [--all] [--days <n>] [--workflow <id>] [--include-simulated] [--json]");
+        printError("Uso: devx history stats [--all] [--days <n>] [--workflow <id>] [--include-simulated] [--json]");
         return 1;
       }
       const stats = await sessionStore.stats({
@@ -1187,28 +1298,28 @@ export async function runCli(argv: string[]): Promise<number> {
       if (parsed.json) {
         console.log(JSON.stringify(stats, null, 2));
       } else {
-        console.log(formatSessionStatsCli(stats, scopeLabel));
+        print(formatSessionStatsCli(stats, scopeLabel));
       }
       return 0;
     }
 
     if (action === "delete" || action === "remove" || action === "rm") {
       if (sub.length !== 2 || !sub[1]?.trim()) {
-        console.error("Uso: devx history delete <runId>");
+        printError("Uso: devx history delete <runId>");
         return 1;
       }
       const removed = await sessionStore.delete(sub[1].trim());
       if (parsed.json) {
         console.log(JSON.stringify({ deleted: removed }, null, 2));
       } else {
-        console.log(`✓ Sessão "${removed.runId}" removida do histórico.`);
+        print(`✓ Sessão "${removed.runId}" removida do histórico.`);
       }
       return 0;
     }
 
     if (action === "prune" || action === "clear") {
       if (sub.length > 1) {
-        console.error("Uso: devx history prune [--keep <n>] [--older-than <dias>] [--all]");
+        printError("Uso: devx history prune [--keep <n>] [--older-than <dias>] [--all]");
         return 1;
       }
       const res = await sessionStore.prune({
@@ -1218,16 +1329,56 @@ export async function runCli(argv: string[]): Promise<number> {
         olderThanDays: parsed.olderThanDays,
       });
       if (parsed.json) {
-        console.log(JSON.stringify({ removed: res.removed.map((r) => r.runId), remaining: res.remaining }, null, 2));
+        console.log(JSON.stringify({
+          removed: res.removed.map((r) => r.runId),
+          keptWorktrees: res.keptWorktrees.map((r) => r.runId),
+          remaining: res.remaining,
+        }, null, 2));
       } else {
-        console.log(
+        print(
           `✓ ${res.removed.length} ${res.removed.length === 1 ? "sessão removida" : "sessões removidas"} (${scopeLabel}). Restam ${res.remaining} no histórico.`,
         );
+        if (res.keptWorktrees.length) {
+          print(
+            `${res.keptWorktrees.length} ${res.keptWorktrees.length === 1 ? "sessão mantida" : "sessões mantidas"} por ainda ter worktree ou alterações na branch: ${res.keptWorktrees.map((r) => r.runId).join(", ")}. Execute \`devx worktree apply <runId>\` ou \`devx worktree discard <runId>\`.`,
+          );
+        }
       }
       return 0;
     }
 
-    console.error("Uso: devx history <list | show <runId> | stats | delete <runId> | prune | resume <runId>>");
+    if (action === "migrate") {
+      const files = sub.slice(1);
+      const report = files.length ? undefined : await sessionStore.migrateLegacy({ dryRun: parsed.dryRun });
+      const migrated: string[] = report?.migrated ?? [];
+      const failed = report?.failed ?? [];
+      for (const file of files) {
+        try {
+          migrated.push((await migrateCassette(path.resolve(parsed.cwd, file), { dryRun: parsed.dryRun })).target);
+        } catch (error) {
+          failed.push({ file, reason: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      if (parsed.json) {
+        console.log(JSON.stringify({ dryRun: Boolean(parsed.dryRun), migrated, failed, ...(report?.conflicts ? { conflicts: report.conflicts } : {}) }, null, 2));
+      } else {
+        const noun = files.length ? "cassette(s)" : "sessão(ões)";
+        if (!files.length && !migrated.length && !failed.length) print("Nenhuma sessão em JSON para converter.");
+        else print(parsed.dryRun
+          ? `Conversão verificada: ${migrated.length} ${noun}. Nenhum arquivo foi alterado.`
+          : `✓ Conversão concluída: ${migrated.length} ${noun}. O conteúdo gravado foi conferido com o original.`);
+        if (files.length) for (const target of migrated) print(`  ${target}`);
+        for (const item of report?.conflicts ?? []) {
+          print(`! ${item.file}: difere da cópia que vale para a sessão e ${item.keptAs ? `foi preservado como ${item.keptAs}` : "será preservado com outro nome"}.`);
+        }
+        for (const item of failed) {
+          printError(`✗ ${item.file}: ${item.reason} Arquivo mantido.`);
+        }
+      }
+      return failed.length ? 1 : 0;
+    }
+
+    printError("Uso: devx history <list | show <runId> | stats | delete <runId> | prune | migrate | resume <runId>>");
     return 1;
   }
 
@@ -1252,15 +1403,15 @@ export async function runCli(argv: string[]): Promise<number> {
         kept: "mantida",
         discarded: "descartada",
       };
-      console.log(`Worktrees gerenciadas pelo devx (${parsed.all ? "todos os projetos" : sanitizeTerminalDiffText(parsed.cwd)}):`);
+      print(`Worktrees gerenciadas pelo devx (${parsed.all ? "todos os projetos" : parsed.cwd}):`);
       if (withWorktree.length === 0) {
-        console.log("  (nenhuma worktree registrada)");
+        print("  (nenhuma worktree registrada)");
         return 0;
       }
       for (const s of withWorktree) {
         const wt = s.worktree!;
-        console.log(
-          `  • ${s.runId}  ${sanitizeTerminalDiffText(wt.branch)}  [${statusMap[wt.status] ?? wt.status}]  ${sanitizeTerminalDiffText(wt.worktreePath)}`,
+        print(
+          `  • ${s.runId}  ${wt.branch}  [${statusMap[wt.status] ?? wt.status}]  ${wt.worktreePath}`,
         );
       }
       return 0;
@@ -1268,17 +1419,17 @@ export async function runCli(argv: string[]): Promise<number> {
 
     const targetId = sub[1]?.trim();
     if (sub.length !== 2 || !SessionIdSchema.safeParse(targetId).success || !targetId || !["diff", "apply", "discard"].includes(action)) {
-      console.error("Uso: devx worktree <list [--all] [--json] | diff <runId> | apply <runId> | discard <runId> [-y]>");
+      printError("Uso: devx worktree <list [--all] [--json] | diff <runId> | apply <runId> [--include-nested] | discard <runId> [-y]>");
       return 1;
     }
 
     const session = await sessionStore.get(targetId);
     if (!session) {
-      console.error(`Sessão "${targetId}" não encontrada no histórico.`);
+      printError(`Sessão "${targetId}" não encontrada no histórico.`);
       return 1;
     }
     if (!session.worktree?.enabled) {
-      console.error(`A sessão "${targetId}" não foi executada com --worktree.`);
+      printError(`A sessão "${targetId}" não foi executada com --worktree.`);
       return 1;
     }
 
@@ -1291,9 +1442,39 @@ export async function runCli(argv: string[]): Promise<number> {
       }
       const wtCtx = createExistingWorktreeContext(latest.worktree);
 
+      if (["active", "kept"].includes(latest.worktree.status)) {
+        // As retomadas continuam na mesma worktree, e só a sessão que a encerra registra isso.
+        const others = (await sessionStore.list({ all: true })).filter(item => item.runId !== latest.runId &&
+          item.worktree?.worktreePath === latest.worktree!.worktreePath);
+        if (await isWorktreeGone(latest.worktree)) {
+          const closedBy = others.find(item => item.worktree!.status === "applied") ??
+            others.find(item => item.worktree!.status === "discarded");
+          if (closedBy) {
+            const status = closedBy.worktree!.status;
+            const message = `A worktree da sessão "${targetId}" já foi ${status === "applied" ? "aplicada" : "descartada"} pela sessão "${closedBy.runId}".`;
+            if (action === "diff" || (action === "apply" && status === "discarded")) {
+              printError(message);
+              return 1;
+            }
+            latest.worktree.status = status;
+            await sessionStore.save(latest);
+            print(action === "discard" && status === "applied" ? `${message} Não há o que descartar.` : message);
+            return 0;
+          }
+        } else if (action !== "diff") {
+          // Descartar pela sessão antiga apagaria o trabalho da mais recente.
+          const newer = others.find(item => ["active", "kept"].includes(item.worktree!.status) &&
+            Date.parse(item.startedAt) > Date.parse(latest.startedAt));
+          if (newer) {
+            printError(`A sessão "${newer.runId}" retomou esta worktree e tem as alterações mais recentes. Execute \`devx worktree ${action} ${newer.runId}\`.`);
+            return 1;
+          }
+        }
+      }
+
       if (action === "diff") {
         if (latest.worktree.status === "applied" || latest.worktree.status === "discarded") {
-          console.error(
+          printError(
             `A worktree da sessão "${targetId}" já foi ${latest.worktree.status === "applied" ? "aplicada" : "descartada"} e não possui mais pasta no disco.`,
           );
           return 1;
@@ -1303,61 +1484,75 @@ export async function runCli(argv: string[]): Promise<number> {
           console.log(JSON.stringify(diff, null, 2));
           return 0;
         }
-        console.log(`Worktree ${sanitizeTerminalDiffText(latest.worktree.branch)} (${latest.runId}):`);
-        console.log(`  Arquivos alterados: ${diff.filesChanged} (+${diff.insertions} -${diff.deletions})`);
-        if (diff.statText) console.log(`\n${diff.statText}`);
-        if (diff.patch) console.log(`\n${diff.patch}`);
+        print(`Worktree ${latest.worktree.branch} (${latest.runId}):`);
+        print(`  Arquivos alterados: ${diff.filesChanged} (+${diff.insertions} -${diff.deletions})`);
+        if (diff.statText) print(`\n${diff.statText}`);
+        if (diff.patch) print(`\n${diff.patch}`);
         return 0;
       }
 
       if (action === "apply") {
         if (latest.worktree.status === "applied") {
-          console.log(`A worktree da sessão "${targetId}" já foi aplicada anteriormente.`);
+          print(`A worktree da sessão "${targetId}" já foi aplicada anteriormente.`);
           return 0;
         }
         if (latest.worktree.status === "discarded") {
-          console.error(`A worktree da sessão "${targetId}" já foi descartada.`);
+          printError(`A worktree da sessão "${targetId}" já foi descartada.`);
           return 1;
         }
-        const res = await wtSandbox.applyToOriginal(wtCtx);
+        const res = await wtSandbox.applyToOriginal(wtCtx, { includeNested: parsed.includeNested });
         if (!res.applied) {
           if (wtCtx.worktree!.headCommit !== latest.worktree.headCommit) {
             latest.worktree = wtCtx.worktree!;
             await sessionStore.save(latest);
           }
-          console.error(res.reason ?? "Não foi possível aplicar a worktree no repositório original.");
+          printError(res.reason ?? "Não foi possível aplicar a worktree no repositório original.");
           if (res.conflicts?.length) {
-            console.error(`Arquivos em conflito: ${sanitizeTerminalDiffText(res.conflicts.join(", "))}`);
+            printError(`Arquivos em conflito: ${res.conflicts.join(", ")}`);
           }
           return 1;
         }
         latest.worktree = wtCtx.worktree!;
         await sessionStore.save(latest);
-        console.log(`✓ Alterações da worktree "${sanitizeTerminalDiffText(latest.worktree.branch)}" aplicadas em ${sanitizeTerminalDiffText(latest.worktree.originalRoot)}.`);
+        print(`✓ Alterações da worktree "${latest.worktree.branch}" aplicadas em ${latest.worktree.originalRoot}.`);
+        if (res.nestedBackup) {
+          print(`O histórico dos repositórios internos está em ${res.nestedBackup}. ` +
+            "Para voltar a usá-lo, mova cada pasta .git para o mesmo caminho no projeto.");
+        }
         return 0;
       }
 
       if (action === "discard") {
         if (latest.worktree.status === "discarded") {
-          console.log(`A worktree da sessão "${targetId}" já foi descartada.`);
+          print(`A worktree da sessão "${targetId}" já foi descartada.`);
           return 0;
         }
         if (latest.worktree.status === "applied") {
-          console.error("Esta worktree já foi aplicada.");
+          printError("Esta worktree já foi aplicada.");
           return 1;
         }
         if (!parsed.autoApprove) {
           if (!inputStream.isTTY || !outputStream.isTTY) {
-            console.error("Confirmação necessária para descartar worktree em modo não-interativo. Informe --yes ou -y.");
+            printError("Confirmação necessária para descartar worktree em modo não-interativo. Informe --yes ou -y.");
             return 1;
           }
           const rl = createInterface({ input: inputStream, output: outputStream });
+          let interrupted = false;
+          rl.on("SIGINT", () => {
+            interrupted = true;
+            rl.close();
+          });
+          // Ctrl+D e Ctrl+C fecham a leitura sem resposta.
+          const closed = new Promise<string>((resolve) => rl.once("close", () => resolve("")));
           try {
-            const answer = (
-              await rl.question(`Descartar worktree e branch "${sanitizeTerminalDiffText(latest.worktree.branch)}"? [s/N]: `)
-            ).trim().toLowerCase();
+            const question = rl.question(`Descartar worktree e branch "${sanitizeTerminalDiffText(latest.worktree.branch)}"? [s/N]: `);
+            const answer = (await Promise.race([question.catch(() => ""), closed])).trim().toLowerCase();
+            if (interrupted) {
+              print("\nDescarte cancelado.");
+              return 130;
+            }
             if (answer !== "s" && answer !== "sim" && answer !== "y" && answer !== "yes") {
-              console.log("Descarte cancelado.");
+              print("Descarte cancelado.");
               return 0;
             }
           } finally {
@@ -1367,7 +1562,9 @@ export async function runCli(argv: string[]): Promise<number> {
         await wtSandbox.discard(wtCtx);
         latest.worktree = wtCtx.worktree!;
         await sessionStore.save(latest);
-        console.log(`✓ Worktree e branch "${sanitizeTerminalDiffText(latest.worktree.branch)}" descartadas.`);
+        print(`✓ Worktree e branch "${latest.worktree.branch}" descartadas.`);
+        const backup = await findNestedBackup(latest.worktree);
+        if (backup) print(`Uma aplicação interrompida deixou o histórico de repositórios internos em ${backup}. Apague a pasta se não precisar dele.`);
         return 0;
       }
       return 1;
@@ -1409,7 +1606,7 @@ export async function runCli(argv: string[]): Promise<number> {
     if (parsed.json) {
       console.log(JSON.stringify(report, null, 2));
     } else {
-      console.log(formatDoctorReportCli(report));
+      print(formatDoctorReportCli(report));
     }
     return report.ok ? 0 : 1;
   }
@@ -1422,23 +1619,23 @@ export async function runCli(argv: string[]): Promise<number> {
   let automaticResume = false;
   let resumeContext: Pick<
     Awaited<ReturnType<typeof buildResumePlan>>,
-    "initialUserInputs" | "initialFeedback" | "initialForEachCheckpoints" | "initialUsageKeys" | "initialReusableSessions"
+    "initialUserInputs" | "initialFeedback" | "initialPendingReviews" | "initialForEachCheckpoints" | "initialUsageKeys" | "initialReusableSessions"
   > = {};
   let effectiveInitialArtifacts: Record<string, InitialArtifactInput> | undefined = parsed.initialArtifacts;
   let resumedFromRunId: string | undefined;
   let resumedWorktree: SessionWorktreeState | undefined;
-  let resumeBanner: string | undefined;
+  let describeResume: ((engine: WorkflowEngine) => Promise<string>) | undefined;
 
   if (parsed.command === "resume") {
     const targetId = parsed.resumeTarget?.trim();
     if (!targetId || (parsed.subArgs && parsed.subArgs.length > 1)) {
-      console.error("Uso: devx resume <runId> [--from-stage <etapa>] [opções]");
+      printError("Uso: devx resume <runId> [--from-stage <etapa>] [opções]");
       return 1;
     }
     const sessionStore = new SessionStore();
     const session = await sessionStore.get(targetId);
     if (!session) {
-      console.error(`Sessão "${targetId}" não encontrada no histórico.`);
+      printError(`Sessão "${targetId}" não encontrada no histórico.`);
       return 1;
     }
     const plan = await buildResumePlan(session, {
@@ -1447,13 +1644,13 @@ export async function runCli(argv: string[]): Promise<number> {
       overrideKeys: Object.keys(parsed.initialArtifacts ?? {}),
     });
     if (!statSync(plan.workingDirectory, { throwIfNoEntry: false })?.isDirectory()) {
-      console.error(
+      printError(
         `Diretório do projeto da sessão não encontrado: "${plan.workingDirectory}". Informe --cwd <dir> se o repositório foi movido.`,
       );
       return 1;
     }
     if (session.attachments?.length) {
-      console.log("[retomada] Anexos anteriores não são reenviados. Apenas os novos --attach serão usados.");
+      print("[retomada] Anexos anteriores não são reenviados. Apenas os novos --attach serão usados.");
     }
     effectiveCwd = plan.workingDirectory;
     effectiveTask = plan.task;
@@ -1465,6 +1662,7 @@ export async function runCli(argv: string[]): Promise<number> {
       resumeContext = {
         initialUserInputs: plan.initialUserInputs,
         initialFeedback: plan.initialFeedback,
+        initialPendingReviews: plan.initialPendingReviews,
         initialForEachCheckpoints: plan.initialForEachCheckpoints,
         initialUsageKeys: plan.initialUsageKeys,
         initialReusableSessions: plan.initialReusableSessions,
@@ -1476,12 +1674,15 @@ export async function runCli(argv: string[]): Promise<number> {
     };
     resumedFromRunId = plan.resumedFromRunId;
     resumedWorktree = plan.worktree;
-    const artNote =
-      plan.loadedArtifacts.length > 0
-        ? ` | artefatos=${plan.loadedArtifacts.map((a) => `${a.key}(${a.source === "disk" ? "disco" : "histórico"})`).join(", ")}`
-        : "";
-    const wtNote = resumedWorktree ? ` | worktree=${resumedWorktree.branch}` : "";
-    resumeBanner = `[retomada] sessão ${plan.sourceRunId} → etapa "${plan.fromStage}"${artNote}${wtNote}`;
+    describeResume = async (engine) => {
+      const artifacts = await engine.usableResumeArtifacts(session, plan, effectiveWorkflowId);
+      const artNote =
+        artifacts.length > 0
+          ? ` | artefatos=${artifacts.map((a) => `${a.key}(${a.source === "disk" ? "disco" : "histórico"})`).join(", ")}`
+          : "";
+      const wtNote = plan.worktree ? ` | worktree=${plan.worktree.branch}` : "";
+      return `[retomada] sessão ${plan.sourceRunId} → etapa "${plan.fromStage}"${artNote}${wtNote}`;
+    };
   }
 
   const loadedConfig = await loadDevxConfig(effectiveCwd);
@@ -1528,6 +1729,9 @@ export async function runCli(argv: string[]): Promise<number> {
       cassettePath: parsed.replayPath,
     });
   } else if (parsed.recordPath) {
+    if (/\.json$/i.test(parsed.recordPath)) {
+      printError("Aviso: --record grava JSON Lines. Prefira a extensão .jsonl.");
+    }
     runtime = new RecordReplayRuntime({
       mode: "record",
       cassettePath: parsed.recordPath,
@@ -1548,21 +1752,21 @@ export async function runCli(argv: string[]): Promise<number> {
       if ((reset ? sub.length > 3 : sub.length !== 2 || parts.length > 2) ||
           (agent !== undefined && !AgentIdSchema.safeParse(agent).success) ||
           (level !== "auto" && !parsedLevel.success)) {
-        console.error("Uso: devx models effort [agente=]<auto|low|medium|high|xhigh> ou reset [agente]");
+        printError("Uso: devx models effort [agente=]<auto|low|medium|high|xhigh> ou reset [agente]");
         return 1;
       }
       const effort = parsedLevel.data ?? null;
       const saved = await saveUserDevxConfig(agent
         ? { agent_efforts: { [agent]: effort } }
         : { default_reasoning_effort: effort });
-      console.log(`✓ Esforço ${agent ?? "padrão"}: ${effort ?? "padrão global removido"} em ${saved.filePath}`);
+      print(`✓ Esforço ${agent ?? "padrão"}: ${effort ?? "padrão global removido"} em ${saved.filePath}`);
       return 0;
     }
 
     if (action === "set") {
       const arg = sub[1]?.trim();
       if (!arg || sub.length !== 2) {
-        console.error(
+        printError(
           "Uso: devx models set <modelo> ou devx models set <agente>=<modelo>",
         );
         return 1;
@@ -1570,25 +1774,25 @@ export async function runCli(argv: string[]): Promise<number> {
       if (arg.includes("=")) {
         const [agentId, modelId, extra] = arg.split("=");
         if (extra !== undefined || !agentId || !modelId || !AgentIdSchema.safeParse(agentId.trim()).success || !ModelIdSchema.safeParse(modelId).success) {
-          console.error("Formato inválido. Exemplo: devx models set planner=claude-opus-4.5");
+          printError("Formato inválido. Exemplo: devx models set planner=claude-opus-4.5");
           return 1;
         }
         const saved = await saveUserDevxConfig({
           agent_models: { [agentId.trim()]: modelId.trim() === "auto" ? null : modelId.trim() },
         });
-        console.log(
+        print(
           `✓ Modelo global do agente "${agentId.trim()}" salvo como "${modelId.trim()}" em ${saved.filePath}`,
         );
         return 0;
       }
       if (!ModelIdSchema.safeParse(arg).success) {
-        console.error("ID de modelo inválido.");
+        printError("ID de modelo inválido.");
         return 1;
       }
       const saved = await saveUserDevxConfig({
         default_model: arg === "auto" ? null : arg.trim(),
       });
-      console.log(
+      print(
         arg === "auto"
           ? `✓ Modelo padrão global removido de ${saved.filePath}`
           : `✓ Modelo padrão global salvo como "${arg.trim()}" em ${saved.filePath}`,
@@ -1599,23 +1803,23 @@ export async function runCli(argv: string[]): Promise<number> {
     if (action === "reset") {
       const targetAgent = sub[1]?.trim();
       if (sub.length > 2 || (sub.length === 2 && !AgentIdSchema.safeParse(targetAgent).success)) {
-        console.error("Uso: devx models reset [agente]");
+        printError("Uso: devx models reset [agente]");
         return 1;
       }
       if (targetAgent) {
         const saved = await saveUserDevxConfig({
           agent_models: { [targetAgent]: null },
         });
-        console.log(`✓ Modelo global do agente "${targetAgent}" removido em ${saved.filePath}`);
+        print(`✓ Modelo global do agente "${targetAgent}" removido em ${saved.filePath}`);
         return 0;
       }
       const saved = await saveUserDevxConfig({ default_model: null });
-      console.log(`✓ Modelo padrão global removido de ${saved.filePath}`);
+      print(`✓ Modelo padrão global removido de ${saved.filePath}`);
       return 0;
     }
 
     if (action !== undefined) {
-      console.error("Uso: devx models [set <modelo> | effort [agente=]<nível> | reset [agente]]");
+      printError("Uso: devx models [set <modelo> | effort [agente=]<nível> | reset [agente]]");
       return 1;
     }
     let models: RuntimeModelInfo[] = [];
@@ -1626,13 +1830,13 @@ export async function runCli(argv: string[]): Promise<number> {
       fromFallback = true;
       models = FALLBACK_COPILOT_MODELS;
       const reason = err instanceof Error ? err.message : String(err);
-      console.error(`Aviso: não foi possível consultar listModels() no Copilot SDK (${reason}).`);
-      console.error("Exibindo lista de referência local:\n");
+      printError(`Aviso: não foi possível consultar listModels() no Copilot SDK (${reason}).`);
+      printError("Exibindo lista de referência local:\n");
     } finally {
-      await runtime.stop?.();
+      await stopRuntime(runtime);
     }
 
-    console.log(
+    print(
       `Modelos disponíveis (${fromFallback ? "referência local" : runtime.name}):`,
     );
     for (const m of models) {
@@ -1643,24 +1847,24 @@ export async function runCli(argv: string[]): Promise<number> {
         ? ` · raciocínio: ${m.supportedReasoningEfforts?.join(", ") || "níveis não informados"}` +
           (m.defaultReasoningEffort ? ` (padrão: ${m.defaultReasoningEffort})` : "")
         : " · raciocínio: n/a";
-      console.log(`${marker}${m.id.padEnd(26)} ${m.name}${vendor}${reasoning}`);
+      print(`${marker}${m.id.padEnd(26)} ${m.name}${vendor}${reasoning}`);
     }
 
-    console.log(
+    print(
       `\nModelo padrão atual: ${devxConfig.default_model ?? "auto (padrão do agente / Copilot)"}`,
     );
-    console.log(`Esforço padrão atual: ${devxConfig.default_reasoning_effort ?? "auto"}`);
+    print(`Esforço padrão atual: ${devxConfig.default_reasoning_effort ?? "auto"}`);
     for (const [agent, effort] of Object.entries(devxConfig.agent_efforts)) {
-      console.log(`  - Esforço de ${agent}: ${effort}`);
+      print(`  - Esforço de ${agent}: ${effort}`);
     }
     const agentEntries = Object.entries(devxConfig.agent_models);
     if (agentEntries.length > 0) {
-      console.log("Modelos por agente (~/.devx/config.toml):");
+      print("Modelos por agente (~/.devx/config.toml):");
       for (const [agentId, modelId] of agentEntries) {
-        console.log(`  - ${agentId}: ${modelId}`);
+        print(`  - ${agentId}: ${modelId}`);
       }
     }
-    console.log(
+    print(
       '\nDicas: use `devx models set <id>`, `devx models set planner=<id>`, `devx --model <id>` ou `[Ctrl+P]` na TUI.',
     );
     return 0;
@@ -1671,7 +1875,7 @@ export async function runCli(argv: string[]): Promise<number> {
     throw new Error("Use --worktree-finalize com --worktree ou ao retomar uma worktree ativa.");
   }
   if (useWorktree && parsed.trackChanges) {
-    console.warn(
+    printWarning(
       "[aviso] --track-changes combinado com --worktree: --worktree já fornece diffs determinísticos via Git.",
     );
   }
@@ -1701,29 +1905,29 @@ export async function runCli(argv: string[]): Promise<number> {
       harness.mcpRegistry.discover(),
     ]);
 
-    console.log("Workflows (TOML):");
+    print("Workflows (TOML):");
     for (const entry of harness.workflowRegistry.listEntries()) {
       const wf = entry.workflow;
       const routeLabel = wf.routing && wf.routing.complexities.length > 0
         ? `complexidades: ${wf.routing.complexities.map((c) => complexityLabels[c]).join(", ")}`
         : "manual";
       const sourceLabel = entry.sourceKind === "installed" ? ` · instalado v${wf.version}` : "";
-      console.log(
+      print(
         `  - ${wf.id}: ${wf.name} [${routeLabel}${sourceLabel}] (${wf.stages.length} ${wf.stages.length === 1 ? "etapa" : "etapas"})`,
       );
     }
-    console.log("\nAgentes base (sob demanda, nenhum arquivo lido):");
-    console.log(`  ${harness.agentRegistry.listAvailableIds().join(", ")}`);
-    console.log("\nSkills base (sob demanda, nenhum conteúdo lido):");
-    console.log(`  ${harness.skillRegistry.listAvailableIds().join(", ")}`);
-    for (const error of harness.toolRegistry.getDiscoveryErrors()) console.warn(error);
+    print("\nAgentes base (sob demanda, nenhum arquivo lido):");
+    print(`  ${harness.agentRegistry.listAvailableIds().join(", ")}`);
+    print("\nSkills base (sob demanda, nenhum conteúdo lido):");
+    print(`  ${harness.skillRegistry.listAvailableIds().join(", ")}`);
+    for (const error of harness.toolRegistry.getDiscoveryErrors()) printWarning(error);
     const toolIds = harness.toolRegistry.listAvailableIds();
-    console.log("\nTools base (sob demanda, nenhum arquivo lido):");
-    console.log(`  ${toolIds.length > 0 ? toolIds.join(", ") : "(nenhuma)"}`);
-    for (const error of harness.mcpRegistry.getDiscoveryErrors()) console.warn(error);
+    print("\nTools base (sob demanda, nenhum arquivo lido):");
+    print(`  ${toolIds.length > 0 ? toolIds.join(", ") : "(nenhuma)"}`);
+    for (const error of harness.mcpRegistry.getDiscoveryErrors()) printWarning(error);
     const mcpIds = harness.mcpRegistry.listAvailableIds();
-    console.log("\nServidores MCP (config.toml):");
-    console.log(`  ${mcpIds.length > 0 ? mcpIds.join(", ") : "(nenhum)"}`);
+    print("\nServidores MCP (config.toml):");
+    print(`  ${mcpIds.length > 0 ? mcpIds.join(", ") : "(nenhum)"}`);
     return 0;
   }
 
@@ -1740,7 +1944,7 @@ export async function runCli(argv: string[]): Promise<number> {
       ...harness.toolRegistry.getDiscoveryErrors(),
       ...harness.mcpRegistry.getDiscoveryErrors(),
     ];
-    for (const error of discoveryErrors) console.error(error);
+    for (const error of discoveryErrors) printError(error);
     let hasErrors = discoveryErrors.length > 0;
     for (const wf of harness.workflowRegistry.list()) {
       const check = await harness.workflowRegistry.validateReferences(
@@ -1755,10 +1959,10 @@ export async function runCli(argv: string[]): Promise<number> {
         },
       );
       if (check.valid) {
-        console.log(`✓ ${wf.id} (${wf.stages.length} ${wf.stages.length === 1 ? "etapa" : "etapas"}) — válido`);
+        print(`✓ ${wf.id} (${wf.stages.length} ${wf.stages.length === 1 ? "etapa" : "etapas"}) — válido`);
       } else {
         hasErrors = true;
-        console.error(`✗ ${wf.id} — inválido:\n  - ${check.errors.join("\n  - ")}`);
+        printError(`✗ ${wf.id} — inválido:\n  - ${check.errors.join("\n  - ")}`);
       }
     }
     return hasErrors ? 1 : 0;
@@ -1837,12 +2041,15 @@ export async function runCli(argv: string[]): Promise<number> {
         return { defaultModel: config.default_model, defaultReasoningEffort: config.default_reasoning_effort };
       },
       interactiveLoop: true,
-    }).finally(() => runtime.stop?.());
+    }).finally(() => {
+      exitOnNextSignal();
+      return stopRuntime(runtime);
+    });
     return state && state.status !== "completed" ? 1 : 0;
   }
 
   if (!effectiveTask) {
-    console.error("Informe a tarefa. Consulte `devx --help`.");
+    printError("Informe a tarefa. Consulte `devx --help`.");
     return 1;
   }
 
@@ -1851,22 +2058,25 @@ export async function runCli(argv: string[]): Promise<number> {
   const useHeadless = parsed.headless || inCI || !process.stdout.isTTY || !process.stdin.isTTY;
 
   if (useHeadless) {
-    if (resumeBanner) {
-      console.log(resumeBanner);
+    if (describeResume) {
+      print(await describeResume(harness.engine));
     }
+    const interruption = watchInterruptions();
+    let startedRunId: string | undefined;
     const unsubscribe = harness.engine.subscribe((event) => {
       const indent = "callPath" in event && event.callPath ? "  ".repeat(Math.floor(event.callPath.split("/").length / 2)) : "";
       switch (event.type) {
         case "workflow.started": {
-          console.log(
+          startedRunId = event.runId;
+          print(
             `[workflow] ${event.workflowName} (${event.workflowId}) | complexidade=${complexityLabels[event.complexity]}`,
           );
           const budgetSummary = formatBudgetLimit(event.budget);
           if (budgetSummary) {
-            console.log(`[orçamento] limite de ${budgetSummary}`);
+            print(`[orçamento] limite de ${budgetSummary}`);
           }
           if (event.projectContextSources && event.projectContextSources.length > 0) {
-            console.log(
+            print(
               `[contexto] ${event.projectContextSources.map((s) => `${s.relativePath} (${s.chars} chars${s.truncated ? ", truncado" : ""})`).join(", ")}`,
             );
           }
@@ -1874,11 +2084,11 @@ export async function runCli(argv: string[]): Promise<number> {
         }
         case "stage.started": {
           if (event.stageKind === "script") {
-            console.log(`${indent}[etapa] ${event.stageId} (script, tentativa=${event.attempt})`);
+            print(`${indent}[etapa] ${event.stageId} (script, tentativa=${event.attempt})`);
           } else if (event.stageKind === "workflow") {
-            console.log(`${indent}[etapa] ${event.stageId} (workflow=${event.childWorkflowId ?? event.agentId}, tentativa=${event.attempt})`);
+            print(`${indent}[etapa] ${event.stageId} (workflow=${event.childWorkflowId ?? event.agentId}, tentativa=${event.attempt})`);
           } else {
-            console.log(
+            print(
               `${indent}[etapa] ${event.stageId} (agente=${event.agentId}, modelo=${event.model ?? "auto"}, effort=${event.reasoningEffort ?? "auto"}, tentativa=${event.attempt}, skills=[${event.requiredSkills.join(",")}])`,
             );
           }
@@ -1893,66 +2103,68 @@ export async function runCli(argv: string[]): Promise<number> {
                 : event.resource.kind === "mcp"
                   ? "mcp"
                   : "skill";
-          console.log(
+          print(
             `${indent}  [sob demanda] ${kindLabel} "${event.resource.id}" (${triggerLabel(event.resource.trigger)})`,
           );
           break;
         }
         case "skill.invoked":
-          console.log(`${indent}  [skill] invocada "${event.skillName}" (${triggerLabel(event.trigger)})`);
+          print(`${indent}  [skill] invocada "${event.skillName}" (${triggerLabel(event.trigger)})`);
           break;
         case "artifact.saved":
-          console.log(
+          print(
             `  [artefato] ${event.key}${event.relativePath ? ` -> ${event.relativePath}` : ""}${event.source === "preloaded" ? " (pré-carregado)" : ""}`,
           );
           break;
         case "permission.resolved":
-          console.log(
+          print(
             `${indent}  [permissão] ${permissionCategoryLabel(event.record.category)}: ${event.record.target} -> ${permissionDecisionLabel(event.record.decision)}`,
           );
           break;
         case "runtime.warning":
-          console.warn(`${indent}  [aviso] ${event.message}`);
+          printWarning(`${indent}  [aviso] ${event.message}`);
           break;
         case "worktree.checkpoint":
-          console.log(
+          print(
             `${indent}  [checkpoint] ${event.checkpoint.stageId} -> ${event.headCommit.slice(0, 8)} (${event.checkpoint.filesChanged} arq, +${event.checkpoint.insertions} -${event.checkpoint.deletions})`,
           );
           break;
         case "worktree.reverted":
-          console.log(
+          print(
             `${indent}  [reversão] ${event.stageId} revertida para ${event.targetCommit.slice(0, 8)}${event.reason ? ` (${event.reason})` : ""}`,
           );
           break;
         case "worktree.finalized":
-          console.log(
-            `[worktree] ${event.action === "apply" ? "aplicada" : event.action === "discard" ? "descartada" : "mantida"}${event.reason ? ` · ${sanitizeTerminalDiffText(event.reason)}` : ""}`,
+          print(
+            `[worktree] ${event.action === "apply" ? "aplicada" : event.action === "discard" ? "descartada" : "mantida"}${event.reason ? ` · ${event.reason}` : ""}`,
           );
           break;
         case "stage.completed":
-          console.log(
+          print(
             `${indent}[etapa:${event.result.stageId}] ${statusLabels[event.result.status]} (${event.result.durationMs}ms)`,
           );
-          if (event.result.error) console.error(event.result.error);
+          if (event.result.error) printError(event.result.error);
           break;
         case "workflow.completed":
-          console.log(`[fim] workflow ${statusLabels[event.state.status]} (${event.state.runId})`);
+          print(`[fim] workflow ${statusLabels[event.state.status]} (${event.state.runId})`);
           if (event.state.stopReason) {
-            console.error(`[parada] ${sanitizeTerminalDiffText(event.state.stopReason)}`);
-            console.log(`[retomada] devx resume ${event.state.runId} · novas tentativas`);
+            printError(`[parada] ${event.state.stopReason}`);
+            if (!interruption.signal.aborted) print(`[retomada] devx resume ${event.state.runId} · novas tentativas`);
           }
           if (event.state.usage && event.state.usage.calls > 0) {
-            console.log(`[uso] ${formatUsageDetails(event.state.usage)}`);
+            print(`[uso] ${formatUsageDetails(event.state.usage)}`);
           }
           if (event.state.usage && event.state.budget?.previousUsage) {
-            console.log(`[uso acumulado] ${formatUsageDetails(budgetUsage(event.state.usage, event.state.budget))}`);
+            print(`[uso acumulado] ${formatUsageDetails(budgetUsage(event.state.usage, event.state.budget))}`);
           }
           break;
       }
     });
 
-    const approval = createApprovalPrompt();
+    const approval = createApprovalPrompt(interruption.interrupt);
+    interruption.signal.addEventListener("abort", approval.close, { once: true });
     const state = await harness.engine.run({
+      signal: interruption.signal,
       task: effectiveTask,
       workingDirectory: effectiveCwd,
       workflowId: effectiveWorkflowId,
@@ -1984,11 +2196,29 @@ export async function runCli(argv: string[]): Promise<number> {
         parsed.nonInteractive || parsed.autoApprove || !inputStream.isTTY || !outputStream.isTTY
           ? undefined
           : approval.askShellAuth,
+    }).catch((error: unknown) => {
+      if (!interruption.signal.aborted) throw error;
+      if (error !== interruption.signal.reason) printError(error instanceof Error ? error.message : String(error));
+      return undefined;
     }).finally(() => {
       unsubscribe();
       approval.close();
+      interruption.dispose();
     });
 
+    const interrupted = interruption.exitCode();
+    if (interrupted !== undefined && state?.status !== "completed") {
+      // stderr: o Ctrl+C também encerra quem lê stdout, como em `devx run ... | tee`.
+      if (startedRunId) {
+        const session = await harness.sessionStore?.get(startedRunId).catch(() => undefined);
+        // Interrompida na finalização, a sessão não tem etapa a retomar: só falta decidir a worktree.
+        const onlyWorktree = session?.worktree?.status === "active" && !computeResumePoint(session);
+        printError(onlyWorktree
+          ? `[worktree] etapas concluídas · devx worktree apply ${startedRunId} · devx worktree discard ${startedRunId}`
+          : `[retomada] devx resume ${startedRunId} · novas tentativas`);
+      }
+      return interrupted;
+    }
     return state?.status === "completed" ? 0 : 1;
   }
 
@@ -2018,7 +2248,7 @@ export async function runCli(argv: string[]): Promise<number> {
     },
     runtimeName: harness.runtime.name,
     sandboxKind: harness.sandbox.kind,
-  });
+  }).finally(exitOnNextSignal);
 
   return state?.status === "completed" ? 0 : 1;
 }
@@ -2029,12 +2259,30 @@ const isDirectExecution =
   realpathSync.native(process.argv[1]!) === realpathSync.native(fileURLToPath(import.meta.url));
 
 if (isDirectExecution) {
+  for (const stream of [process.stdout, process.stderr]) {
+    stream.on("error", (error) => {
+      if (!isClosedTerminal(error, stream)) {
+        if (!isClosedOutput(error)) throw error;
+      } else if (stream === process.stdout) {
+        // Sem terminal de controle, como sob setsid, o sistema não envia o sinal, e a TUI ficaria aberta.
+        process.emit("SIGHUP", "SIGHUP");
+      }
+    });
+  }
+  // Também falha ao sair do modo de leitura tecla a tecla, antes que qualquer escrita falhe.
+  if (inputStream.isTTY) {
+    inputStream.on("error", (error: NodeJS.ErrnoException) => {
+      if (!isClosedTerminal(error, inputStream)) throw error;
+      process.emit("SIGHUP", "SIGHUP");
+    });
+  }
+  if (isHangupIgnored()) process.on("SIGHUP", () => {});
   runCli(process.argv.slice(2))
     .then((code) => {
       process.exitCode ??= code;
     })
     .catch((err) => {
-      console.error(sanitizeTerminalDiffText(err instanceof Error ? err.message : String(err)));
-      process.exitCode = 1;
+      printError(err instanceof Error ? err.message : String(err));
+      process.exitCode ??= 1;
     });
 }

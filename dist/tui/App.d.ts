@@ -33,6 +33,8 @@ export interface HarnessAppProps {
     fullScreen?: boolean;
     onComplete?: (state: WorkflowRunState) => void;
     onError?: (error: Error) => void;
+    /** Ctrl+C durante uma execução, antes de fechar a TUI ou de abortar pelo pedido de permissão. */
+    onInterrupt?: () => void;
 }
 export declare function parseAutopilotCommand(raw: string): "toggle" | "on" | "off" | null;
 export declare const HarnessApp: React.FC<HarnessAppProps>;

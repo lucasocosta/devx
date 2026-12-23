@@ -84,7 +84,7 @@ Use uma branch, tag ou SHA completo de 40 dígitos hexadecimais após `#`. Se br
 
 Em `[dependencies]`, a chave precisa coincidir com o ID do manifesto externo. Uma origem `builtin:<id>` admite um alias. Workflows locais podem usar caminhos relativos à pasta que contém o manifesto, como `../verificar`, dentro da pasta pai do workflow que declara a dependência. Workflows obtidos por Git só podem depender de Git ou de embutidos. O limite é de 64 nós por raiz e cinco níveis abaixo dela.
 
-> Os IDs dos 6 workflows built-in (`architecture`, `feature`, `quick-fix`, `sdd`, `verify-and-test`, `workflow-author`) são reservados e não podem ser sobrescritos por instalações externas.
+> Os IDs dos 6 workflows built-in (`architecture`, `feature`, `quick-fix`, `sdd`, `verify-and-test`, `workflow-author`) são reservados e não podem ser sobrescritos por instalações externas. Se uma nova versão do devx embutir um ID que você já instalou, o embutido prevalece: a instalação, e as raízes que dependem dela, ficam fora do catálogo. Os demais workflows continuam disponíveis. `devx workflow list` e `devx doctor` mostram o conflito, e `devx workflow remove <id>` o resolve.
 
 ---
 

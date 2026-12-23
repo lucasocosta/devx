@@ -4,7 +4,7 @@ import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, readFile, rename, rm, 
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import { isLiveProcess, withFileLock } from "./file-lock.js";
+import { assertLockHeld, isLiveProcess, withFileLock } from "./file-lock.js";
 import { WorkflowDefinitionSchema, WorkflowIdSchema, } from "./schemas.js";
 import { parseTomlFile, parseTomlString } from "./toml.js";
 import { MAX_WORKFLOW_DEPTH } from "./workflow-registry.js";
@@ -696,8 +696,10 @@ export class WorkflowStore {
             const depths = new Map();
             const visit = (id, target, depth) => {
                 const node = lock.nodes[target];
-                if (!node || node.id !== id || this.reservedBuiltinIds.has(id)) {
-                    throw new Error(`Lockfile inconsistente: nó ausente, reservado ou incompatível para "${id}" (${target}).`);
+                // Um ID reservado é aceito aqui: o built-in pode ter surgido depois da instalação, e a
+                // remoção precisa ler o lockfile. `add` recusa esses IDs e o catálogo os ignora.
+                if (!node || node.id !== id) {
+                    throw new Error(`Lockfile inconsistente: nó ausente ou incompatível para "${id}" (${target}).`);
                 }
                 if (depth > MAX_WORKFLOW_DEPTH)
                     throw new Error("Ciclo ou profundidade excessiva no lockfile.");
@@ -734,6 +736,24 @@ export class WorkflowStore {
         if (visited.size !== Object.keys(lock.nodes).length)
             throw new Error("Lockfile inconsistente: nós órfãos.");
     }
+    /** Primeiro ID do grafo que pertence a um workflow embutido. */
+    findBuiltinConflict(lock, rootKey) {
+        const seen = new Set();
+        const visit = (key) => {
+            const node = lock.nodes[key];
+            if (!node || seen.has(key))
+                return undefined;
+            seen.add(key);
+            if (this.reservedBuiltinIds.has(node.id))
+                return node.id;
+            for (const target of Object.values(node.deps)) {
+                const found = target.startsWith("builtin:") ? undefined : visit(target);
+                if (found)
+                    return found;
+            }
+        };
+        return visit(rootKey);
+    }
     async checkStoreDirectory() {
         const stat = await lstat(this.storeDir);
         if (!stat.isDirectory())
@@ -752,7 +772,17 @@ export class WorkflowStore {
         return path.join(this.storeDir, node.store_dir);
     }
     async withStoreLock(operation) {
-        return withFileLock(this.lockMutexPath, "workflow", operation);
+        return withFileLock(this.lockMutexPath, "workflow", async () => {
+            // Um dono anterior suspenso não pode mais publicar o que já tinha escrito.
+            const prefix = `${path.basename(this.lockFilePath)}.`;
+            for (const name of await readdir(path.dirname(this.lockFilePath)).catch(() => [])) {
+                if (!name.startsWith(prefix) || !/^[0-9a-f-]{36}\.tmp$/.test(name.slice(prefix.length)))
+                    continue;
+                await assertLockHeld();
+                await rm(path.join(path.dirname(this.lockFilePath), name), { force: true }).catch(() => { });
+            }
+            return operation();
+        });
     }
     async writeLockAtomically(lock) {
         const content = serializeWorkflowsLockToml(lock);
@@ -761,6 +791,7 @@ export class WorkflowStore {
         const tmp = `${this.lockFilePath}.${randomUUID()}.tmp`;
         try {
             await writeFile(tmp, content, { flag: "wx", mode: 0o600, flush: true });
+            await assertLockHeld();
             await rename(tmp, this.lockFilePath);
         }
         finally {
@@ -788,6 +819,7 @@ export class WorkflowStore {
             // Never overwrite a directory referenced by another resolution.
             throw new Error(`Colisão de digest detectada no store para "${snapshot.storeDirName}".`);
         }
+        await assertLockHeld();
         await rename(snapshot.stagingDir, finalPath);
         publishedDirs.push(finalPath);
         return finalPath;
@@ -987,6 +1019,14 @@ export class WorkflowStore {
                 names.add(node.store_dir);
             }
             await writeFile(reader, JSON.stringify([...names]), { flag: "wx", mode: 0o600 });
+            try {
+                // Quem assumiu a trava antes deste registro pode ter removido o grafo.
+                await assertLockHeld();
+            }
+            catch (err) {
+                await rm(reader, { force: true });
+                throw err;
+            }
             return names;
         });
         return async () => {
@@ -1012,6 +1052,12 @@ export class WorkflowStore {
             // Recover published snapshots left by an interrupted process. Ignore unrelated entries.
             for (const entry of await readdir(this.storeDir, { withFileTypes: true })) {
                 const name = entry.name;
+                // Esta operação já publicou as próprias cópias, e só quem tem a trava cria outras: esta foi interrompida.
+                if (entry.isDirectory() && /^\.tmp-[A-Za-z0-9]{6}$/.test(name)) {
+                    await assertLockHeld();
+                    await rm(path.join(this.storeDir, name), { recursive: true, force: true }).catch(() => { });
+                    continue;
+                }
                 if (!entry.isDirectory() || kept.has(name) || candidates.has(name) || !StoreDirNameSchema.safeParse(name).success)
                     continue;
                 try {
@@ -1058,6 +1104,7 @@ export class WorkflowStore {
                 const st = await lstat(fullPath);
                 if (!st.isDirectory())
                     continue;
+                await assertLockHeld();
                 await rm(fullPath, { recursive: true, force: true });
                 removed.push(name);
             }
@@ -1121,9 +1168,14 @@ export class WorkflowStore {
     async update(targetId) {
         return this.withStoreLock(async () => {
             const currentLock = await this.readLock();
-            const targetIds = targetId ? [targetId] : Object.keys(currentLock.roots).sort();
+            // Uma raiz em conflito não pode impedir a atualização das demais.
+            const targetIds = targetId ? [targetId] : Object.keys(currentLock.roots).sort()
+                .filter((id) => !this.findBuiltinConflict(currentLock, currentLock.roots[id]));
             if (targetId !== undefined && !Object.hasOwn(currentLock.roots, targetId)) {
                 throw new Error(`Workflow instalado "${targetId}" não encontrado.`);
+            }
+            if (targetId !== undefined && this.reservedBuiltinIds.has(targetId)) {
+                throw new Error(`O ID "${targetId}" agora pertence a um workflow embutido do devx. Remova o instalado com \`devx workflow remove ${targetId}\`.`);
             }
             if (targetIds.length === 0)
                 return [];
@@ -1239,12 +1291,15 @@ export class WorkflowStore {
         for (const [nodeKey, node] of Object.entries(lock.nodes).sort(([a], [b]) => a.localeCompare(b))) {
             const storePath = this.resolveNodeStorePath(node);
             let missing = false;
+            let altered = false;
             try {
                 await this.verifyNode(node);
             }
             catch {
                 missing = true;
+                altered = await lstat(storePath).then(() => true, (err) => err.code !== "ENOENT");
             }
+            const builtinConflict = this.findBuiltinConflict(lock, nodeKey);
             entries.push({
                 id: node.id,
                 nodeKey,
@@ -1257,6 +1312,8 @@ export class WorkflowStore {
                 storePath,
                 deps: { ...node.deps },
                 ...(missing ? { missing: true } : {}),
+                ...(altered ? { altered: true } : {}),
+                ...(builtinConflict ? { builtinConflict } : {}),
             });
         }
         return entries;

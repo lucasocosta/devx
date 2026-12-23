@@ -1,6 +1,7 @@
 import React from "react";
 import wrapAnsi from "wrap-ansi";
-import { Box, Text, useStdout } from "ink";
+import { Box, useStdout } from "ink";
+import { Text } from "./Text.js";
 import { budgetUsage, formatBudgetLimit, formatUsageDetails } from "../../core/usage.js";
 import { activeStageIndex, computeStagePipelineWindow, stageElapsedText, stagePipelineWidth } from "../feed-model.js";
 import type {

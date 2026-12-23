@@ -4,7 +4,8 @@ import { complexityLabels } from "../../core/labels.js";
 import { formatAiCreditsBadgeWithBudget } from "../../core/usage.js";
 import React from "react";
 import { useTerminalSize } from "../input.js";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
 import type { RunBudget, TaskComplexity, UsageMetrics } from "../../core/types.js";
 
 export interface HeaderProps {

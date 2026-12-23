@@ -1,9 +1,10 @@
-import { mkdtemp, readFile, symlink, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, stat, symlink, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   MockAgentRuntime,
+  SESSION_JSONL,
   SessionStore,
   buildResumePlan,
   computeResumePoint,
@@ -11,9 +12,15 @@ import {
   isSimulatedRuntime,
   createEmptyUsageMetrics,
   createHarness,
+  decodeJsonl,
+  encodeJsonl,
   mergeUsageMetrics,
   type SessionRecord,
 } from "../../src/index.js";
+import { withFileLock } from "../../src/core/file-lock.js";
+
+const INDEX_LAYOUT = { kind: "index", fields: ["sessions"] };
+const readIndex = (raw: string) => (decodeJsonl(raw, INDEX_LAYOUT) as { sessions: unknown[] }).sessions;
 
 let tmpHome: string;
 let projectA: string;
@@ -259,8 +266,8 @@ describe("SessionStore, metrics aggregation, and resume plans", () => {
     expect(withSim.totalSessions).toBe(3);
     expect(withSim.excludedSimulatedCount).toBe(0);
 
-    // Corrupt index.json and verify self-healing rebuild
-    await writeFile(path.join(store.sessionsDir, "index.json"), "{ invalid json", "utf8");
+    // Corrupt index.jsonl and verify self-healing rebuild
+    await writeFile(path.join(store.sessionsDir, "index.jsonl"), "{ invalid json", "utf8");
     const recovered = await store.list({ all: true });
     expect(recovered).toHaveLength(4);
 
@@ -404,27 +411,76 @@ describe("SessionStore, metrics aggregation, and resume plans", () => {
 
 it("serializa instâncias, repara o índice e rejeita IDs inseguros, vazios ou ambíguos", async () => {
   const store = new SessionStore({ homeDir: tmpHome });
-  const index = path.join(store.sessionsDir, "index.json");
+  const index = path.join(store.sessionsDir, "index.jsonl");
   await Promise.all(["run-abc1", "run-abc2", "run-abc3"].map((runId) =>
     new SessionStore({ homeDir: tmpHome }).save(makeSyntheticSession({ runId })),
   ));
-  expect(JSON.parse(await readFile(index, "utf8")).sessions).toHaveLength(3);
+  expect(readIndex(await readFile(index, "utf8"))).toHaveLength(3);
   for (const runId of ["index", "INDEX", "../fora", "a/b"]) {
     await expect(store.save(makeSyntheticSession({ runId }))).rejects.toThrow();
   }
   await expect(store.delete("abc")).rejects.toThrow(/ambíguo/);
   await expect(store.get("abc")).rejects.toThrow(/ambíguo/);
   expect(await store.get("inexistente")).toBeUndefined();
-  await writeFile(index, JSON.stringify({ version: 1, sessions: [null] }));
+  await writeFile(index, encodeJsonl({ version: 1, sessions: [null] }, INDEX_LAYOUT));
   if (process.platform !== "win32") {
-    await symlink(path.join(store.sessionsDir, "run-abc1.json"), path.join(store.sessionsDir, "run-link.json"));
+    await symlink(path.join(store.sessionsDir, "run-abc1.jsonl"), path.join(store.sessionsDir, "run-link.jsonl"));
   }
   expect(await store.list()).toHaveLength(3);
-  expect(JSON.parse(await readFile(index, "utf8")).sessions).toHaveLength(3);
+  expect(readIndex(await readFile(index, "utf8"))).toHaveLength(3);
   if (process.platform !== "win32") expect(await store.get("run-link")).toBeUndefined();
   await store.prune({ keep: 1 });
   await expect(store.delete(" ")).rejects.toThrow(/ID/);
   expect(await store.list()).toHaveLength(1);
+});
+
+describe("arquivos temporários de gravações interrompidas", () => {
+  const id = "5c30e1ed-7879-4c22-9114-88e82bb4ec85";
+  const leftovers = [`run-morta.jsonl.${id}.tmp`, `run-morta.json.${id}.tmp`, `index.jsonl.${id}.tmp`, `.index-dirty.${id}.tmp`];
+  const others = ["notas.tmp", `notas.txt.${id}.tmp`, `run-morta.jsonl.${id}.tmp.bak`, "run-morta.jsonl.copia.tmp"];
+
+  async function interrupted() {
+    const store = new SessionStore({ homeDir: tmpHome });
+    await store.save(makeSyntheticSession({ runId: "run-abc1" }));
+    await store.save(makeSyntheticSession({ runId: "run-abc2" }));
+    for (const name of [...leftovers, ...others]) await writeFile(path.join(store.sessionsDir, name), "conteúdo da sessão");
+    await mkdir(path.join(store.sessionsDir, `run-pasta.jsonl.${id}.tmp`));
+    return store;
+  }
+  const temporary = async (store: SessionStore) =>
+    (await readdir(store.sessionsDir)).filter(name => name.includes(".tmp") && !name.startsWith("run-pasta")).sort();
+
+  it.each([
+    ["delete", (store: SessionStore) => store.delete("run-abc1")],
+    ["prune", (store: SessionStore) => store.prune({ all: true })],
+    ["save", (store: SessionStore) => store.save(makeSyntheticSession({ runId: "run-abc3" }))],
+  ] as const)("%s remove só os do devx", async (_name, operation) => {
+    const store = await interrupted();
+    await operation(store);
+    expect(await temporary(store)).toEqual([...others].sort());
+    expect(await readdir(store.sessionsDir)).toContain(`run-pasta.jsonl.${id}.tmp`);
+  });
+
+  it("não toca em arquivos enquanto outra gravação tem a trava", async () => {
+    const store = await interrupted();
+    let pruned: Promise<unknown> | undefined;
+    await withFileLock(path.join(store.sessionsDir, ".sessions.lock"), "histórico", async () => {
+      pruned = store.prune({ all: true });
+      await new SessionStore({ homeDir: tmpHome }).list();
+      await new Promise(resolve => setTimeout(resolve, 150));
+      expect(await temporary(store)).toEqual([...leftovers, ...others].sort());
+    });
+    await pruned;
+    expect(await temporary(store)).toEqual([...others].sort());
+  });
+
+  it("gravações simultâneas não removem o temporário uma da outra", async () => {
+    const runIds = Array.from({ length: 12 }, (_, index) => `run-par${index}`);
+    await Promise.all(runIds.map(runId => new SessionStore({ homeDir: tmpHome }).save(makeSyntheticSession({ runId }))));
+    const store = new SessionStore({ homeDir: tmpHome });
+    expect((await store.list()).map(item => item.runId).sort()).toEqual([...runIds].sort());
+    expect(await temporary(store)).toEqual([]);
+  });
 });
 
 it("recalcula a retomada e exclui artefatos posteriores e caminhos inseguros", async () => {
@@ -526,7 +582,7 @@ it("recupera a atualização interrompida e neutraliza controles do terminal na 
   record.task = "Teste\x1b[2J";
   record.error = "\x1b]52;c;dados\x07";
   await writeFile(path.join(store.sessionsDir, ".index-dirty"), record.runId);
-  await writeFile(path.join(store.sessionsDir, record.runId + ".json"), JSON.stringify(record));
+  await writeFile(path.join(store.sessionsDir, record.runId + ".jsonl"), encodeJsonl(record, SESSION_JSONL));
   expect((await store.list())[0]?.status).toBe("completed");
   expect(formatSessionDetailCli(record)).not.toMatch(/[\x1b\x07]/);
   expect((await store.get(record.runId))?.task).toBe(record.task);
@@ -573,8 +629,8 @@ it("redige respostas humanas, formulários, erros e orientações no registro e 
     timeline: [{ kind: "event", id: "evento-1", entryKind: "error", label: "Erro", detail: secret }],
   });
   await store.save(original);
-  const raw = await readFile(path.join(store.sessionsDir, `${original.runId}.json`), "utf8");
-  const index = await readFile(path.join(store.sessionsDir, "index.json"), "utf8");
+  const raw = await readFile(path.join(store.sessionsDir, `${original.runId}.jsonl`), "utf8");
+  const index = await readFile(path.join(store.sessionsDir, "index.jsonl"), "utf8");
   expect(raw + index).not.toContain(secret);
   const saved = await store.get(original.runId);
   expect(saved?.userInputs?.[0]?.answer).toBe("[REDACTED]");
@@ -584,8 +640,141 @@ it("redige respostas humanas, formulários, erros e orientações no registro e 
   expect(saved?.error).toBe("[REDACTED]");
   expect(original.error).toBe(secret);
   // Simula um registro anterior à redação e a reconstrução do índice.
-  await writeFile(path.join(store.sessionsDir, `${original.runId}.json`), JSON.stringify(original));
-  await rm(path.join(store.sessionsDir, "index.json"));
+  await writeFile(path.join(store.sessionsDir, `${original.runId}.jsonl`), encodeJsonl(original, SESSION_JSONL));
+  await rm(path.join(store.sessionsDir, "index.jsonl"));
   expect((await store.list())[0]?.task).toBe("Configure [REDACTED]");
-  expect(await readFile(path.join(store.sessionsDir, "index.json"), "utf8")).not.toContain(secret);
+  expect(await readFile(path.join(store.sessionsDir, "index.jsonl"), "utf8")).not.toContain(secret);
+});
+
+it("preserva identificadores e caminhos que lembram uma chave, sem deixar de redigir o texto livre", async () => {
+  const id = "sk-pagamentos-servico-backend";
+  const dir = path.join(projectA, id);
+  await mkdir(dir);
+  const store = new SessionStore({ homeDir: tmpHome });
+  const usage = createEmptyUsageMetrics();
+  const record = makeSyntheticSession({
+    runId: `run-${id}`, resumedFromRunId: id, workingDirectory: dir, workflowId: id, status: "failed", task: `Ajuste ${id}`,
+    stages: [{ id, title: id, agent: "planner", gate: "none", status: "failed" }],
+    stageRuns: [{
+      key: `${id}#1`, stageId: id, stageTitle: "Etapa", agentId: "planner", attempt: 1, gate: "none", status: "failed",
+      callPath: `${id}#1`, startedAt: "2026-12-18T10:00:00.000Z", startedAtMs: 1, requiredSkills: [], optionalSkills: [],
+      loadedSkills: [], invokedSkills: [], subagents: [], tools: [], toolCounts: { total: 0, ok: 0, error: 0 }, usage, output: id,
+    }],
+    timeline: [{ kind: "stage", id: "tl-1", stageKey: `${id}#1` }],
+    pendingJump: { target: id, source: id, feedback: id },
+    artifactRecords: { spec: { key: "spec", content: id, path: path.join(dir, "spec.md"), relativePath: `${id}/spec.md`, stageId: id, source: "stage-file" } },
+    // As chaves de um formulário são livres e não protegem o valor.
+    userInputs: [{ id: "r1", timestamp: "2026-12-18T10:00:00.000Z", workflowId: id, stageId: id, attempt: 1, question: "?",
+      answer: id, wasFreeform: true, fields: { workingDirectory: id, branch: id, path: id } }],
+    worktree: { enabled: true, originalRoot: dir, worktreePath: path.join(dir, "wt"), branch: `devx/${id}`, status: "active",
+      baseCommit: "a".repeat(40), headCommit: "b".repeat(40),
+      checkpoints: [{ stageId: id, stageName: id, attempt: 1, beforeCommit: "a".repeat(40), afterCommit: "b".repeat(40),
+        filesChanged: 0, insertions: 0, deletions: 0, createdAt: "2026-12-18T10:00:00.000Z" }] },
+  });
+  await store.save(record);
+
+  const [listed] = await store.list({ workingDirectory: dir });
+  expect(listed).toMatchObject({ runId: record.runId, resumedFromRunId: id, workflowId: id, resumableFromStage: id,
+    task: "Ajuste [REDACTED]",
+    worktree: { originalRoot: dir, worktreePath: path.join(dir, "wt"), branch: `devx/${id}` } });
+  const saved = (await store.get(record.runId))!;
+  expect(saved.worktree).toEqual({ ...record.worktree, checkpoints: [{ ...record.worktree!.checkpoints[0], stageName: "[REDACTED]" }] });
+  expect(saved).toMatchObject({
+    workingDirectory: dir, resumePoint: { fromStage: id }, pendingJump: { target: id, source: id, feedback: "[REDACTED]" },
+    stages: [{ id, title: "[REDACTED]" }], stageRuns: [{ key: `${id}#1`, stageId: id, output: "[REDACTED]" }],
+    timeline: [{ stageKey: `${id}#1` }],
+    artifactRecords: { spec: { ...record.artifactRecords.spec, content: "[REDACTED]" } },
+    userInputs: [{ stageId: id, answer: "[REDACTED]", fields: { workingDirectory: "[REDACTED]", branch: "[REDACTED]", path: "[REDACTED]" } }],
+  });
+});
+
+it("preserva os rascunhos de artefatos, os repositórios internos e os demais identificadores do registro", async () => {
+  const id = "sk-pagamentos-servico-backend";
+  const store = new SessionStore({ homeDir: tmpHome });
+  const usage = createEmptyUsageMetrics();
+  const at = "2026-12-18T10:00:00.000Z";
+  const diff = { filesChanged: 1, insertions: 1, deletions: 0 };
+  const record = makeSyntheticSession({
+    runId: "run-rascunho", status: "failed", loadedAgents: [id], loadedSkills: [id], usageKeys: [`${id}:1`],
+    stages: [{ id: "plan", title: "Plano", agent: id, gate: "none", status: "completed" },
+      { id: "code", title: "Código", agent: id, gate: "none", status: "failed" }],
+    stageRuns: [{
+      key: "code#1", stageId: "code", stageTitle: "Código", agentId: id, attempt: 1, gate: "none", status: "failed",
+      startedAt: at, startedAtMs: 1, requiredSkills: [id], optionalSkills: [id], customTools: [id], mcpServers: [id],
+      loadedSkills: [{ id, trigger: "t", fromCache: false }], invokedSkills: [id], subagents: [{ name: id, displayName: "Sub", status: "ok" }],
+      tools: [{ toolCallId: id, stageKey: "code#1", stageId: "code", agentId: id, toolName: "edit", mcpServer: id, status: "ok",
+        startedAtMs: 1, fileEdits: [{ kind: "update", path: `/r/${id}/a.ts` }] }],
+      toolCounts: { total: 1, ok: 1, error: 0 }, lastCompletedToolId: id, deliveredInputs: [id],
+      forEachProgress: { total: 1, completed: 0, reused: 0, failedItemId: id },
+      parallelBranches: [{ id, agentId: id, status: "passed", deliveredInputs: [id] }], usage,
+    }],
+    artifactRecords: { spec: { key: "spec", content: "APROVADO", relativePath: `${id}/spec.md`, stageId: "plan", source: "stage-file" } },
+    draftArtifacts: [{ key: id, relativePath: `${id}/spec.md`, backupPath: `${id}/copia.md` }],
+    attachments: [{ kind: "file", displayName: "a.md", relativePath: `${id}/a.md` }],
+    projectContextSources: [{ relativePath: `${id}/AGENTS.md`, chars: 1, originalChars: 1, truncated: false, origin: "auto" }],
+    permissionDecisions: [{ id, timestamp: at, workflowId: id, stageId: id, rootStageId: id, parentStageKey: id, attempt: 1,
+      category: "read", source: "devx", target: "x", decision: "denied" }],
+    worktree: { enabled: true, originalRoot: projectA, worktreePath: path.join(projectA, "wt"), branch: "devx/x", status: "active",
+      baseCommit: "a".repeat(40), headCommit: "b".repeat(40), checkpoints: [{ stageId: "plan", stageName: "Plano", rootStageId: id,
+        attempt: 1, beforeCommit: "a".repeat(40), afterCommit: "b".repeat(40), ...diff, createdAt: at, nestedGitDirs: [`libs/${id}`] }],
+      finalDiffSummary: { ...diff, statText: "", files: [{ path: `${id}/b.ts`, oldPath: `${id}/a.ts`, status: "renamed", insertions: 1, deletions: 0 }] } },
+  } as unknown as Partial<SessionRecord>);
+  await store.save(record);
+  const saved = (await store.get(record.runId))!;
+  const { resumePoint, ...rest } = saved;
+  expect(rest).toEqual(JSON.parse(JSON.stringify(record)));
+  expect(resumePoint).toMatchObject({ fromStage: "code", availableArtifacts: ["spec"] });
+
+  // Sem o caminho do rascunho, a retomada tomaria o arquivo em disco por aprovado.
+  await mkdir(path.join(projectA, id));
+  await writeFile(path.join(projectA, id, "spec.md"), "RASCUNHO");
+  await writeFile(path.join(projectA, id, "copia.md"), "APROVADO");
+  delete saved.worktree;
+  expect((await buildResumePlan(saved)).initialArtifacts).toEqual({ spec: { content: "APROVADO" } });
+});
+
+it("mantém o índice válido com registros ilegíveis, tenta de novo se mudarem e só os exclui a pedido", async () => {
+  const store = new SessionStore({ homeDir: tmpHome });
+  for (const runId of ["run-ok", "run-ruim", "run-parcial"]) await store.save(makeSyntheticSession({ runId }));
+  const file = (runId: string, ext = "jsonl") => path.join(store.sessionsDir, `${runId}.${ext}`);
+  const good = await readFile(file("run-ruim"), "utf8");
+  await writeFile(file("run-ruim"), "{");
+  await writeFile(file("run-parcial"), good.slice(0, good.length / 2));
+  await writeFile(file("run-legado", "json"), "{");
+  await rm(path.join(store.sessionsDir, "index.jsonl"));
+
+  const ids = async (s = store) => (await s.list({ all: true })).map((item) => item.runId);
+  expect(await ids()).toEqual(["run-ok"]);
+  expect(await store.listUnreadable()).toEqual(["run-legado", "run-parcial", "run-ruim"]);
+  // Um índice válido é usado como está, sem nova publicação.
+  expect(await store.inspectIndex(projectA)).toBe(1);
+  const index = await stat(path.join(store.sessionsDir, "index.jsonl"));
+  await ids();
+  expect((await stat(path.join(store.sessionsDir, "index.jsonl"))).ino).toBe(index.ino);
+
+  // Salvar e limpar outras sessões não toca nos ilegíveis.
+  await store.save(makeSyntheticSession({ runId: "run-novo" }));
+  expect((await store.prune({ all: true })).removed.map((s) => s.runId).sort()).toEqual(["run-novo", "run-ok"]);
+  expect(await store.listUnreadable()).toEqual(["run-legado", "run-parcial", "run-ruim"]);
+
+  // Restaurado por fora, o registro volta ao histórico.
+  await writeFile(file("run-ruim"), good);
+  expect(await ids()).toEqual(["run-ruim"]);
+  // Uma nova gravação substitui o registro ilegível.
+  await store.save(makeSyntheticSession({ runId: "run-parcial" }));
+  expect((await ids()).sort()).toEqual(["run-parcial", "run-ruim"]);
+
+  expect(await store.delete("lega")).toEqual({ runId: "run-legado" });
+  expect(await store.listUnreadable()).toEqual([]);
+  expect(await readdir(store.sessionsDir)).toEqual(["index.jsonl", "run-parcial.jsonl", "run-ruim.jsonl"]);
+});
+
+it("não esconde um registro que outra versão do devx recusou", async () => {
+  const store = new SessionStore({ homeDir: tmpHome });
+  await store.save(makeSyntheticSession({ runId: "run-a1" }));
+  const file = path.join(store.sessionsDir, "run-a1.jsonl");
+  const info = await stat(file);
+  await writeFile(path.join(store.sessionsDir, "index.jsonl"), encodeJsonl({ version: 1, sessions: [],
+    unreadable: [{ runId: "run-a1", signature: `0.0.1/${info.ino}:${info.size}:${info.ctimeMs}/-` }] }, INDEX_LAYOUT));
+  expect((await store.list({ all: true })).map((s) => s.runId)).toEqual(["run-a1"]);
 });

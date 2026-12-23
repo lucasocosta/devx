@@ -11,6 +11,7 @@ import {
   createHarness,
 } from "../../src/index.js";
 import { HarnessApp } from "../../src/tui/App.js";
+import { waitForFrame } from "./wait.js";
 
 const tempDirs: string[] = [];
 
@@ -25,20 +26,6 @@ afterEach(async () => {
     await rm(tempDirs.pop()!, { recursive: true, force: true });
   }
 });
-
-async function waitForFrame(
-  getFrame: () => string | undefined,
-  predicate: (frame: string) => boolean,
-  timeoutMs = 5000,
-): Promise<string> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    const frame = getFrame() ?? "";
-    if (predicate(frame)) return frame;
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  throw new Error(`Timeout aguardando frame da TUI. Último frame:\n${getFrame() ?? "(vazio)"}`);
-}
 
 describe("TUI: ask_user interativo e gate obrigatório com veredito", () => {
   it("exibe UserInputPrompt para ask_user, respeita gate_allow_skip=false e mostra badge do veredito", async () => {

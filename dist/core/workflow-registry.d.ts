@@ -25,6 +25,18 @@ export interface WorkflowReferenceValidationResult {
     valid: boolean;
     errors: string[];
 }
+/** Aprovação obrigatória encontrada na árvore de sub-workflows. */
+export interface MandatoryApproval {
+    /** Caminho legível desde a etapa inspecionada, como "aprovar › decidir". */
+    path: string;
+    /** Mesmo lugar no formato do histórico, sem tentativas nem itens de lote, como "aprovar/filho/decidir". */
+    callPath: string;
+    stage: WorkflowDefinition["stages"][number];
+    /** O que permite concluir a etapa inspecionada sem abrir esta aprovação: etapas opcionais e vereditos "complete" anteriores. */
+    bypasses: string[];
+    /** Sub-workflow que declara a aprovação. Ausente quando ela é da própria etapa. */
+    workflowId?: string;
+}
 export interface AdaptiveSelectionResult {
     workflow: WorkflowDefinition;
     entry?: ResolvedWorkflowEntry;
@@ -72,6 +84,8 @@ export declare class WorkflowRegistry {
     private discovery?;
     private builtins;
     private workflows;
+    /** Raízes instaladas ignoradas e o ID embutido com que conflitam. */
+    private conflicts;
     private readonly scopedAgents;
     private readonly scopedSkills;
     private readonly scopedTools;
@@ -102,6 +116,11 @@ export declare class WorkflowRegistry {
      */
     workflowTreeHasScriptsOrHooks(entry: ResolvedWorkflowEntry | undefined, visited?: Set<string>, includeDecisions?: boolean): boolean;
     /**
+     * Lista as aprovações obrigatórias (gate_allow_skip = false) das etapas informadas e dos
+     * sub-workflows delas, em qualquer profundidade, que podem abrir em alguma das complexidades.
+     */
+    findMandatoryApprovals(entry: ResolvedWorkflowEntry | undefined, stages: readonly WorkflowDefinition["stages"][number][], complexities: readonly TaskComplexity[], ancestors?: readonly string[]): MandatoryApproval[];
+    /**
      * Returns resource registries scoped to a workflow bundle.
      * When the workflow has no private resource directories, returns the shared base registries
      * directly so lazy caches and telemetry remain intact.
@@ -113,6 +132,8 @@ export declare class WorkflowRegistry {
      */
     validateReferences(workflow: WorkflowDefinition, agentRegistry: AgentRegistry, skillRegistry: SkillRegistry, toolRegistry?: ToolRegistry, options?: {
         validateToolDefinitions?: boolean;
+        /** Confere também os scripts das etapas e hooks. Os de workflows sem pasta própria ficam neste projeto. */
+        scriptsFrom?: string;
         mcpRegistry?: McpRegistry;
         validateMcpDefinitions?: boolean;
         entry?: ResolvedWorkflowEntry;
@@ -122,6 +143,7 @@ export declare class WorkflowRegistry {
         _depth?: number;
         _pathPrefix?: string;
         _inForEach?: boolean;
+        _projectOutputs?: string[];
     }): Promise<WorkflowReferenceValidationResult>;
     /**
      * Adaptively picks the best TOML workflow for a task, or resolves an explicit workflow ID.

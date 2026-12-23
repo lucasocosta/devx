@@ -1,3 +1,5 @@
+import { fenceReadings } from "./markdown.js";
+
 export const RESERVED_TRANSITION_TARGETS = new Set([
   "next",
   "gate",
@@ -10,34 +12,19 @@ export type ReservedTransitionTarget = "next" | "gate" | "fail" | "complete";
 /**
  * Remove linhas dentro de blocos cercados (``` ou ~~~) e citações Markdown (>),
  * evitando que exemplos, trechos de código ou textos citados disparem falsos
- * positivos de STATUS ou veredito.
+ * positivos de STATUS ou veredito. Uma linha sem ">" que continua o parágrafo de uma citação é
+ * mantida: aqui ela só serve para descrever um erro.
  */
 export function stripNonDirectiveLines(text: string): string[] {
-  const result: string[] = [];
-  let fenceChar: "`" | "~" | null = null;
-  let fenceLength = 0;
+  return directiveLines(fenceReadings(text)[0]!.lines);
+}
 
-  for (const rawLine of text.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    const fenceMatch = rawLine.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-    if (fenceMatch) {
-      const marker = fenceMatch[1]!;
-      const rest = fenceMatch[2]!.trim();
-      const ch = marker[0] as "`" | "~";
-      if (!fenceChar) {
-        fenceChar = ch;
-        fenceLength = marker.length;
-        continue;
-      }
-      if (ch === fenceChar && marker.length >= fenceLength && rest === "") {
-        fenceChar = null;
-        fenceLength = 0;
-        continue;
-      }
-    }
-    if (fenceChar) continue;
-    if (/^\s*>/.test(rawLine)) continue;
-    if (trimmed && !/^(?: {4}| {0,3}\t)/.test(rawLine)) {
+function directiveLines(lines: string[]): string[] {
+  const result: string[] = [];
+  for (const line of lines) {
+    if (/^\s*>/.test(line)) continue;
+    const trimmed = line.trim();
+    if (trimmed && !/^(?: {4}| {0,3}\t)/.test(line)) {
       result.push(trimmed);
     }
   }
@@ -64,11 +51,17 @@ function unwrapSimpleMarkdown(line: string): string {
 
 /**
  * Extrai o último marcador legado `STATUS: PASS` ou `STATUS: FAIL` em linha própria,
- * ignorando blocos de código cercados e citações Markdown.
+ * ignorando blocos de código cercados e citações Markdown. Se o texto admite mais de uma leitura
+ * (cercas ou continuação de uma citação), FAIL em qualquer uma prevalece.
  */
 export function extractLegacyStatus(text: string): "PASS" | "FAIL" | undefined {
+  const found = fenceReadings(text).flatMap(({ unquoted, lines }) => [unquoted, lines].map(lastLegacyStatus));
+  return found.includes("FAIL") ? "FAIL" : found[0];
+}
+
+function lastLegacyStatus(lines: string[]): "PASS" | "FAIL" | undefined {
   let found: "PASS" | "FAIL" | undefined;
-  for (const line of stripNonDirectiveLines(text)) {
+  for (const line of directiveLines(lines)) {
     const clean = unwrapSimpleMarkdown(line);
     const match = clean.match(
       /^(?:\*\*|__)?STATUS(?:\*\*|__)?\s*:\s*(?:\*\*|__)?(PASS|FAIL)(?:\*\*|__)?(?:\s*(?:[-–—:(].*)?)?$/i,
@@ -85,30 +78,54 @@ export interface ExtractedVerdict {
   matched?: string;
 }
 
+/** Lê o último marcador `<FIELD>: <valor>` de uma das leituras do texto. */
+function markerReader(field: string): (lines: string[]) => string | undefined {
+  const escapedField = escapeRegExp(field.trim());
+  const pattern = new RegExp(
+    `^(?:\\*\\*|__)?${escapedField}(?:\\*\\*|__)?\\s*:\\s*(?:(\\*\\*|__))?([a-zA-Z0-9][a-zA-Z0-9_-]*?)\\1$`,
+    "i",
+  );
+  return (lines) => {
+    let raw: string | undefined;
+    for (const line of directiveLines(lines)) {
+      const match = unwrapSimpleMarkdown(line).match(pattern);
+      if (match) raw = match[2]!;
+    }
+    return raw;
+  };
+}
+
+/** Marcadores de todas as leituras do texto, em minúsculas, mesmo quando elas divergem e nenhum é aceito. */
+export function possibleVerdicts(text: string, field = "VERDICT"): Set<string> {
+  const markers = fenceReadings(text).flatMap(({ unquoted, lines }) => [unquoted, lines]).map(markerReader(field));
+  return new Set(markers.flatMap(marker => marker?.toLowerCase() ?? []));
+}
+
 /**
  * Extrai o último marcador `<FIELD>: <valor>` em linha própria fora de blocos de
  * código cercados e citações Markdown. Quando `allowedValues` é informado, resolve
- * a chave canônica de forma insensível a maiúsculas/minúsculas.
+ * a chave canônica de forma insensível a maiúsculas/minúsculas. Se o texto admite
+ * leituras com vereditos diferentes, nenhum é aceito.
+ *
+ * Uma linha logo abaixo de uma citação, sem ">", ainda faz parte dela em CommonMark, mas o autor
+ * pode tê-la escrito como veredito. Sozinha ela não vale, e também não pode contradizer o aceito.
  */
 export function extractStageVerdict(
   text: string,
   field = "VERDICT",
   allowedValues?: readonly string[],
 ): ExtractedVerdict | undefined {
-  const escapedField = escapeRegExp(field.trim());
-  const pattern = new RegExp(
-    `^(?:\\*\\*|__)?${escapedField}(?:\\*\\*|__)?\\s*:\\s*(?:(\\*\\*|__))?([a-zA-Z0-9][a-zA-Z0-9_-]*?)\\1$`,
-    "i",
-  );
-  let lastRaw: string | undefined;
-  for (const line of stripNonDirectiveLines(text)) {
-    const clean = unwrapSimpleMarkdown(line);
-    const match = clean.match(pattern);
-    if (match) {
-      lastRaw = match[2]!;
-    }
-  }
+  const lastMarker = markerReader(field);
+  const [strict, ...others] = fenceReadings(text);
+  // Um fechamento sem o recuo do item abriria outro bloco até o fim e esconderia o veredito.
+  const closed = strict!.open ? others.find(({ open }) => !open) : undefined;
+  const lastRaw = lastMarker(strict!.unquoted) ?? (closed && lastMarker(closed.unquoted));
   if (!lastRaw) return undefined;
+  // Outra leitura não conta se só ela deixa uma cerca aberta até o fim.
+  const plausible = others.filter(({ open }) => strict!.open || !open);
+  const differs = (marker?: string) => marker?.toLowerCase() !== lastRaw.toLowerCase();
+  if (plausible.some(({ unquoted, lines }) => differs(lastMarker(unquoted)) || differs(lastMarker(lines)))) return undefined;
+  if (differs(lastMarker(strict!.lines) ?? lastRaw)) return undefined;
   if (!allowedValues || allowedValues.length === 0) {
     return { raw: lastRaw, matched: lastRaw.toLowerCase() };
   }

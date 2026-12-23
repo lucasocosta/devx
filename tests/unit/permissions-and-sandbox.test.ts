@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -6,15 +6,19 @@ import type { CopilotClient, PermissionRequest } from "@microsoft/copilot-sdk";
 import {
   buildCopilotSessionOptions,
   CopilotSdkRuntime,
+  createHarness,
   createSdkPermissionHandler,
   evaluatePermissionRequest,
   loadDevxConfig,
+  LocalSandbox,
+  MockAgentRuntime,
   PermissionSessionMemory,
   resolvePermissionPolicy,
   resolveSandboxConfig,
   serializeDevxConfigToml,
   type AgentDefinition,
   type HarnessEvent,
+  type PermissionPromptRequest,
   type StageRunRequest,
 } from "../../src/index.js";
 import { parseCliArgs } from "../../src/cli.js";
@@ -77,6 +81,7 @@ describe("Pacote 2: Configuração [permissions] e CLI flags", () => {
         "[permissions]",
         'mode = "rules"',
         'allow_shell = ["git status"]',
+        'secret_env = ["DB_LOGIN"]',
         'sandbox = "auto"',
         "sandbox_mcp_servers = true",
       ].join("\n"),
@@ -90,6 +95,7 @@ describe("Pacote 2: Configuração [permissions] e CLI flags", () => {
         'allow_write = ["src/**"]',
         'allow_scripts = ["lint"]',
         'trusted_workflows = ["feature"]',
+        'secret_env = ["PATH"]',
         'sandbox = "required"',
         "sandbox_mcp_servers = false",
       ].join("\n"),
@@ -100,6 +106,7 @@ describe("Pacote 2: Configuração [permissions] e CLI flags", () => {
     expect(loaded.config.permissions).toEqual({
       mode: "rules",
       allow_shell: ["git status"],
+      secret_env: ["DB_LOGIN"],
       sandbox: "auto",
       sandbox_mcp_servers: true,
     });
@@ -108,6 +115,7 @@ describe("Pacote 2: Configuração [permissions] e CLI flags", () => {
     expect(serialized).toContain("[permissions]");
     expect(serialized).toContain('mode = "rules"');
     expect(serialized).toContain('sandbox = "auto"');
+    expect(serialized).toContain('secret_env = ["DB_LOGIN"]');
     expect(serialized).toContain("sandbox_mcp_servers = true");
   });
 
@@ -339,6 +347,18 @@ describe("Pacote 2: CopilotSdkRuntime (readOnlyStrict, shell auth e sandbox)", (
     });
     expect(result).toMatchObject({ resultType: "failure" });
     expect(execute).not.toHaveBeenCalled();
+
+    const requests: PermissionRequest[] = [];
+    const visible = buildCopilotSessionOptions(makeStageRequest({
+      customTools: [{ id: "local_tool", command: ["echo"], description: "test", args: [], env: [],
+        parameters: { alvo: { type: "string", required: true } }, read_only: true, timeout_ms: 5000 }],
+      scriptExecutor: { name: "test", execute },
+      permissionHandler: request => { requests.push(request); return { kind: "approved" }; },
+    }));
+    await visible.tools!.definitions![0]!.handler({ alvo: "producao" }, {
+      sessionId: "s", toolCallId: "2", toolName: "local_tool", arguments: { alvo: "producao" },
+    });
+    expect(requests).toMatchObject([{ kind: "custom-tool", toolName: "local_tool", args: { alvo: "producao" } }]);
   });
 
   it("repassa onShellAuthenticationRequest, pausa relógio ativo e cancela em abort", async () => {
@@ -653,4 +673,314 @@ it("distingue aprovação avulsa da obrigatória na ativação e filtra segredos
   expect(prompts[1]).toMatchObject({ managedApprovalRequired: true });
   expect(records[0]).toMatchObject({ reason: "piloto automático" });
   expect(JSON.stringify([prompts, records])).not.toContain("segredo123");
+});
+
+describe("escrita, raiz por link e exemplos documentados", () => {
+  const context = { workflowId: "w", stageId: "s", stageTitle: "S", agentId: "a", attempt: 1 };
+  const write = (fileName: string, fileEdits?: object[], extra: object = {}) => ({
+    kind: "write", fileName, resolvedPath: fileName, intention: "editar", diff: "",
+    canOfferSessionApproval: true, ...(fileEdits ? { fileEdits } : {}), ...extra,
+  }) as PermissionRequest;
+  const edit = (before?: string, after = before) => ({
+    ...(before ? { before: { path: before, content: "a" } } : {}),
+    ...(after ? { after: { path: after, content: "b" } } : {}),
+  });
+  const approved = { kind: "approved" };
+  const denied = { kind: "denied-no-approval-rule-and-could-not-request-from-user" };
+
+  it("allow_write aprova fileEdits só quando todos os caminhos são cobertos e internos", async () => {
+    const root = await makeTempDir("devx-edits-");
+    const at = (file: string) => path.join(root, ...file.split("/"));
+    await symlink(os.tmpdir(), at("fora"), "junction");
+    const handle = createSdkPermissionHandler({
+      policy: resolvePermissionPolicy({ mode: "rules", allow_write: ["src/**", "tests/**", "fora/**", "../**"] }, root),
+      memory: new PermissionSessionMemory(), interactive: false, context,
+      readOnlyFiles: [at("src/protegido.md")],
+    });
+    const run = (request: PermissionRequest) => handle(request, { sessionId: "s" });
+    expect(await run(write(at("src/a.ts"), [edit(at("src/a.ts"))]))).toEqual(approved);
+    expect(await run(write(at("src/a.ts"), [edit(undefined, at("src/a.ts")), edit(at("tests/a.ts"))]))).toEqual(approved);
+    expect(await run(write(at("src/a.ts"), [edit(at("src/a.ts"), at("tests/b.ts"))]))).toEqual(approved);
+
+    expect(await run(write(at("src/a.ts"), [edit(at("src/a.ts")), edit(at("docs/x.md"))]))).toEqual(denied);
+    expect(await run(write(at("src/a.ts"), [edit(at("docs/x.md"), at("src/a.ts"))]))).toEqual(denied);
+    expect(await run(write(at("src/a.ts"), [edit(at("src/a.ts")), {}]))).toEqual(denied);
+    expect(await run(write(at("src/a.ts"), [edit(at("src/a.ts")), edit(path.join(os.tmpdir(), "x"))]))).toEqual(denied);
+    expect(await run(write(at("src/a.ts"), [edit(at("fora/x"))]))).toEqual(denied);
+    expect(await run(write(at("src/a.ts"), [edit(at("src/a.ts")), edit(at("src/protegido.md"))])))
+      .toEqual({ kind: "denied-by-rules", rules: [] });
+  });
+
+  it("[s] vale para as pastas mostradas e volta a perguntar pelas demais", async () => {
+    const root = path.resolve("/workspace/repo");
+    const at = (file: string) => path.join(root, ...file.split("/"));
+    const prompts: PermissionPromptRequest[] = [];
+    const handle = createSdkPermissionHandler({
+      policy: resolvePermissionPolicy({ mode: "ask" }, root), memory: new PermissionSessionMemory(), context,
+      interactive: true, handler: request => { prompts.push(request); return { action: "approve_session" }; },
+    });
+    const run = (request: PermissionRequest) => handle(request, { sessionId: "s" });
+    for (let i = 0; i < 3; i++) await run(write(at("src/a.ts"), [edit(at("src/a.ts"))]));
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toMatchObject({ sessionRuleLabel: 'escrita em "src"', details: ["editar"] });
+
+    await run(write(at("src/a.ts"), [edit(at("src/a.ts")), edit(at("docs/x.md"))]));
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toMatchObject({ sessionRuleLabel: 'escrita em "src", "docs"',
+      details: ['Também altera "docs/x.md"', "editar"] });
+    await run(write(at("docs/y.md"), [edit(at("docs/y.md"))]));
+    expect(prompts).toHaveLength(2);
+
+    const outside = write(at("src/a.ts"), [edit(at("src/a.ts")), edit(path.resolve("/fora/x"))]);
+    await run(outside);
+    await run(outside);
+    expect(prompts).toHaveLength(4);
+    expect(prompts[3]!.noSession).toBe(true);
+    await run(write(at("src/a.ts"), [edit(at("src/a.ts"))], { canOfferSessionApproval: false }));
+    expect(prompts).toHaveLength(5);
+  });
+
+  it("compara pela raiz real quando o projeto é aberto por link, sem aceitar links internos", async () => {
+    const base = await realpath(await makeTempDir("devx-raiz-"));
+    const real = path.join(base, "real");
+    const link = path.join(base, "link");
+    await mkdir(path.join(real, "src"), { recursive: true });
+    await mkdir(path.join(base, "fora"));
+    await symlink(real, link, "junction");
+    await symlink(path.join(base, "fora"), path.join(real, "ponte"), "junction");
+    await symlink(path.join(real, "src"), path.join(real, "interno"), "junction");
+    const { workingDirectory } = await new LocalSandbox().prepare(link);
+
+    const readOnly = buildCopilotSessionOptions(makeStageRequest({
+      readOnlyStrict: true, permissionPolicy: { mode: "approve-all" },
+      sandbox: { kind: "local", workingDirectory },
+    })).permissions!.onRequest!;
+    const read = (file: string, resolvedPath?: string) =>
+      readOnly({ kind: "read", path: file, resolvedPath, intention: "" } as PermissionRequest, { sessionId: "s" });
+    expect(await read(path.join(link, "src", "a.ts"), path.join(real, "src", "a.ts"))).toEqual(approved);
+    expect(await read(path.join(real, "src", "a.ts"))).toEqual(approved);
+    expect(await read("src/a.ts", path.join(real, "src", "a.ts"))).toEqual(approved);
+    expect(await read(link, real)).toEqual(approved);
+    for (const [file, resolved] of [
+      [path.join(link, "ponte", "x"), path.join(base, "fora", "x")],
+      [path.join(real, "ponte", "x")], [path.join(link, "interno", "a.ts")],
+      [path.join(link, "src", "a.ts"), path.join(base, "fora", "a.ts")],
+      [path.join(base, "fora", "x")], [base], [`${real}-outro`],
+    ] as const) expect(await read(file, resolved)).toEqual({ kind: "reject" });
+
+    const handle = createSdkPermissionHandler({
+      policy: resolvePermissionPolicy({ mode: "rules", allow_write: ["src/**"] }, workingDirectory),
+      memory: new PermissionSessionMemory(), interactive: false, context,
+      readOnlyFiles: [path.join(link, "src", "protegido.md")],
+    });
+    const run = (request: PermissionRequest) => handle(request, { sessionId: "s" });
+    expect(await run(write(path.join(real, "src", "a.ts")))).toEqual(approved);
+    expect(await run(write(path.join(real, "README.md")))).toEqual(denied);
+    expect(await run(write(path.join(real, "src", "protegido.md")))).toEqual({ kind: "denied-by-rules", rules: [] });
+  });
+
+  it("executa os exemplos de [permissions] da documentação", async () => {
+    const doc = await readFile(new URL("../../docs/mcp-e-configuracao.md", import.meta.url), "utf8");
+    const block = /```toml\r?\n(\[permissions\]\r?\nmode[\s\S]*?)```/.exec(doc)![1]!;
+    const home = await makeTempDir("devx-doc-");
+    await mkdir(path.join(home, ".devx"));
+    await writeFile(path.join(home, ".devx", "config.toml"), block);
+    const { config } = await loadDevxConfig(home, home);
+    const check = (rules: object, request: object) => createSdkPermissionHandler({
+      policy: resolvePermissionPolicy({ ...config.permissions, mode: "rules", ...rules }, "/workspace/repo"),
+      memory: new PermissionSessionMemory(), interactive: false, context: { ...context, workflowId: "outro" },
+    })(request as PermissionRequest, { sessionId: "s" });
+    const shell = (fullCommandText: string, rules = {}) => check(rules, { kind: "shell", fullCommandText });
+    const url = (address: string, rules = {}) => check(rules, { kind: "url", url: address });
+
+    for (const command of ["npm test", "npm test -- --run", "npm test -- tests/a.test.ts", "git status"]) {
+      expect(await shell(command), command).toEqual(approved);
+    }
+    for (const command of ["npm testar", "npm test -- a; reboot", "npm test\nreboot", "git status -s", "npm run x"]) {
+      expect(await shell(command), command).toEqual(denied);
+    }
+    for (const address of ["https://api.github.com/user", "https://api.github.com/repos/o/r?x=1"]) {
+      expect(await url(address), address).toEqual(approved);
+    }
+    for (const address of ["https://api.github.com.exemplo.net/", "http://api.github.com/user", "https://exemplo.net/api.github.com/"]) {
+      expect(await url(address), address).toEqual(denied);
+    }
+    expect(await check({}, write("/workspace/repo/src/sub/a.ts"))).toEqual(approved);
+    expect(await check({}, write("/workspace/repo/README.md"))).toEqual(denied);
+
+    // Afirmações da seção sobre curingas.
+    expect(await shell("npm test -- --run", { allow_shell: ["npm test*"] })).toEqual(approved);
+    expect(await shell("npm test -- tests/a.test.ts", { allow_shell: ["npm test*"] })).toEqual(denied);
+    expect(await url("https://api.github.com/repos/o/r", { allow_url: ["https://api.github.com/*"] })).toEqual(denied);
+    expect(await url("https://api.github.com.exemplo.net/", { allow_url: ["https://api.github.com**"] })).toEqual(approved);
+    expect(await url("https://exemplo.net?x=.github.com/", { allow_url: ["https://*.github.com/**"] })).toEqual(approved);
+    expect(await url("http://api.github.com/a/b", { allow_url: ["api.github.com"] })).toEqual(approved);
+  });
+});
+
+describe("criação de sessão pendente", () => {
+  const pendingClient = () => {
+    const opening = Promise.withResolvers<never>();
+    const disconnect = vi.fn(async () => {});
+    const client = {
+      start: vi.fn(async () => {}), stop: vi.fn(async () => []),
+      createSession: vi.fn(() => opening.promise), resumeSession: vi.fn(() => opening.promise),
+    };
+    const runtime = new CopilotSdkRuntime({ clientFactory: () => client as unknown as CopilotClient });
+    return { client, disconnect, opening, runtime, session: { sessionId: "tardia", disconnect } as never };
+  };
+  const cases = [["createSession", {}], ["resumeSession", { resumeSessionId: "anterior" }]] as const;
+
+  it.each(cases)("abort libera %s, desconecta a sessão tardia e não tenta outra", async (method, extra) => {
+    const { client, disconnect, opening, runtime, session } = pendingClient();
+    const controller = new AbortController();
+    const stage = runtime.executeStage(makeStageRequest({ ...extra, signal: controller.signal }));
+    await vi.waitFor(() => expect(client[method]).toHaveBeenCalledOnce());
+    controller.abort(new Error("cancelado pelo usuário"));
+    expect(await stage).toMatchObject({ status: "failed", error: "cancelado pelo usuário" });
+    expect(client.createSession.mock.calls.length + client.resumeSession.mock.calls.length).toBe(1);
+    expect(disconnect).not.toHaveBeenCalled();
+    opening.resolve(session);
+    await vi.waitFor(() => expect(disconnect).toHaveBeenCalledOnce());
+    await runtime.stop();
+  });
+
+  it.each(cases)("o limite da etapa vale durante %s e uma rejeição tardia não escapa", async (method, extra) => {
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    try {
+      const { client, opening, runtime } = pendingClient();
+      const response = await runtime.executeStage(makeStageRequest({ ...extra, timeoutMs: 20 }));
+      expect(response).toMatchObject({ status: "failed" });
+      expect(response.error).toContain("Tempo limite de 20 ms");
+      expect(client[method]).toHaveBeenCalledOnce();
+      opening.reject(new Error("tarde demais"));
+      await new Promise(resolve => setImmediate(resolve));
+      expect(unhandled).not.toHaveBeenCalled();
+      await runtime.stop();
+    } finally {
+      process.off("unhandledRejection", unhandled);
+    }
+  });
+
+  it.each(cases)("stop() libera %s e encerra o cliente", async (method, extra) => {
+    const { client, disconnect, opening, runtime, session } = pendingClient();
+    const stage = runtime.executeStage(makeStageRequest(extra));
+    await vi.waitFor(() => expect(client[method]).toHaveBeenCalledOnce());
+    await runtime.stop();
+    expect(client.stop).toHaveBeenCalledOnce();
+    expect((await stage).error).toContain("Runtime encerrado");
+    opening.resolve(session);
+    await vi.waitFor(() => expect(disconnect).toHaveBeenCalledOnce());
+    await runtime.start();
+    await runtime.stop();
+    expect(client.stop).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["start", "listModels"] as const)("%s sem resposta tem limite e não prende stop()", async method => {
+    vi.useFakeTimers();
+    try {
+      const never = () => new Promise<never>(() => {});
+      const client = { start: vi.fn(async () => {}), listModels: vi.fn(async () => []), stop: vi.fn(async () => []), [method]: vi.fn(never) };
+      const runtime = new CopilotSdkRuntime({ clientFactory: () => client as unknown as CopilotClient });
+      const settled = vi.fn();
+      const wait = async (call: Promise<unknown>, before: number, after: number) => {
+        settled.mockClear();
+        const result = call.then(() => "ok", (error: Error) => error.message).finally(settled);
+        await vi.advanceTimersByTimeAsync(before);
+        expect(settled).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(after);
+        expect(settled).toHaveBeenCalled();
+        return result;
+      };
+      expect(await wait(runtime.listModels(), 59_000, 2_000)).toContain("não respondeu a tempo");
+
+      // Depois de stop(), resta só uma tolerância curta para a chamada em andamento.
+      const listing = runtime.listModels().catch((error: Error) => error.message);
+      await vi.advanceTimersByTimeAsync(0);
+      client.stop.mockClear();
+      expect(await wait(runtime.stop(), 4_000, 2_000)).toBe("ok");
+      expect(await listing).toContain("não respondeu a tempo");
+      expect(client.stop).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("força o encerramento do cliente que não inicia nem responde a stop()", async () => {
+    vi.useFakeTimers();
+    try {
+      const never = vi.fn(() => new Promise<never>(() => {}));
+      const forceStop = vi.fn(async () => {});
+      const runtime = new CopilotSdkRuntime({
+        clientFactory: () => ({ start: never, stop: never, forceStop }) as unknown as CopilotClient,
+      });
+      const failed = expect(runtime.start()).rejects.toThrow("não respondeu a tempo ao iniciar");
+      await vi.advanceTimersByTimeAsync(66_000);
+      await failed;
+      expect(forceStop).toHaveBeenCalledOnce();
+      await runtime.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("abortar a execução não espera o runtime iniciar", async () => {
+    const controller = new AbortController();
+    const runtime = new MockAgentRuntime();
+    const stop = vi.fn(async () => {});
+    Object.assign(runtime, { stop, start: () => { queueMicrotask(() => controller.abort(new Error("cancelado"))); return new Promise(() => {}); } });
+    const dir = await makeTempDir("devx-start-");
+    const { engine } = createHarness({ workingDirectory: dir, homeDir: dir, runtime });
+    const state = await engine.run({ task: "corrigir texto", workflowId: "quick-fix", workingDirectory: dir,
+      autoApprove: true, signal: controller.signal }).catch((error: Error) => error);
+    expect(state instanceof Error ? state.message : state.status).toMatch(/cancelado|aborted/);
+    expect(stop).toHaveBeenCalledOnce();
+  });
+
+  it("stop() libera o rewind à espera da retomada", async () => {
+    const { client, runtime } = pendingClient();
+    const rewind = runtime.experimentalRewindSession({
+      sessionId: "s", workingDirectory: "/workspace/repo", confirmed: true, confirmRewind: () => true,
+    });
+    const rejected = expect(rewind).rejects.toThrow("Runtime encerrado");
+    await vi.waitFor(() => expect(client.resumeSession).toHaveBeenCalledOnce());
+    await runtime.stop();
+    await rejected;
+  });
+
+  it("soma criação e execução em um só limite e desconta a espera humana", async () => {
+    vi.useFakeTimers();
+    try {
+      const disconnect = vi.fn(async () => {});
+      const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+      const run = async (creation: number, human: number, work: number) => {
+        const client = {
+          start: async () => {}, stop: async () => [],
+          createSession: async (opts: ReturnType<typeof buildCopilotSessionOptions>) => {
+            await wait(creation);
+            // Pedido feito antes de a sessão ser entregue também pausa o relógio.
+            await opts.permissions!.onRequest!({ kind: "url", url: "https://x.test" } as PermissionRequest, { sessionId: "s" });
+            return {
+              sessionId: "s", on: () => () => {}, abort: async () => {}, disconnect,
+              sendAndWait: async () => { await wait(work); return { data: { content: "ok" } }; },
+            };
+          },
+        };
+        const stage = new CopilotSdkRuntime({ clientFactory: () => client as unknown as CopilotClient })
+          .executeStage(makeStageRequest({
+            timeoutMs: 1_000, userInputTimeoutMs: 60_000, interactiveHumanWait: true,
+            permissionHandler: async () => { await wait(human); return { kind: "approved" }; },
+          }));
+        await vi.advanceTimersByTimeAsync(120_000);
+        return stage;
+      };
+      expect(await run(600, 30_000, 300)).toMatchObject({ status: "passed" });
+      const late = await run(600, 0, 600);
+      expect(late.error).toContain("Tempo limite de 1000 ms");
+      expect(disconnect).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

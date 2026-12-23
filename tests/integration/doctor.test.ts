@@ -1,4 +1,4 @@
-import { chmod, readFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, readFile, readdir, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -298,7 +298,7 @@ it("relata índices corrompidos e erros do runtime sem sobrescrever dados nem ex
   const harness = createHarness({ workingDirectory: projectDir, homeDir: tmpHome, mock: true });
   const sessions = harness.sessionStore!.sessionsDir;
   await mkdir(sessions, { recursive: true });
-  const index = path.join(sessions, "index.json");
+  const index = path.join(sessions, "index.jsonl");
   await writeFile(index, "SEGREDO_INDEX");
   await writeFile(harness.workflowStore.lockFilePath, "SEGREDO_STORE");
   vi.spyOn(harness.runtime, "listModels").mockRejectedValue(new Error("SEGREDO_RUNTIME"));
@@ -395,4 +395,19 @@ it("emite aviso amigável quando .devx/config.toml local define modelo ou esfor�
   expect(cfgCheck?.message).toContain("default_model");
   expect(cfgCheck?.message).toContain("agent_efforts");
   expect(cfgCheck?.hint).toContain("~/.devx/config.toml");
+});
+
+it("nomeia os registros de sessão ilegíveis, que podem ser excluídos pela CLI", async () => {
+  const harness = createHarness({ workingDirectory: projectDir, homeDir: tmpHome, mock: true });
+  const { sessionsDir } = harness.sessionStore!;
+  await mkdir(sessionsDir, { recursive: true });
+  await writeFile(path.join(sessionsDir, "run-ruim.jsonl"), "SEGREDO {");
+  await writeFile(path.join(sessionsDir, "run-legado.json"), "SEGREDO {");
+  const check = async () => (await runDoctor({ ...harness, workingDirectory: projectDir })).checks.find((c) => c.id === "sessions.store")!;
+  const found = await check();
+  expect(found).toMatchObject({ status: "warn", details: ["run-legado", "run-ruim"], hint: expect.stringContaining("devx history delete <id>") });
+  expect(JSON.stringify(found)).not.toContain("SEGREDO");
+  expect((await readdir(sessionsDir)).sort()).toEqual(["run-legado.json", "run-ruim.jsonl"]);
+  for (const id of found.details!) await harness.sessionStore!.delete(id);
+  expect(await check()).toMatchObject({ status: "ok" });
 });

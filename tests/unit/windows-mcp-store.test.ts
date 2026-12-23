@@ -32,3 +32,27 @@ it("mantém tokens grandes no WinCred e preserva o login anterior durante uma fa
   expect(await store.deleteCredential()).toBe(true);
   expect(data.size).toBe(0);
 });
+
+it("uma parte antiga que não pode ser apagada não desfaz a gravação, mas impede o logout", async () => {
+  const data = new Map<string, string>();
+  let stuck: string | undefined;
+  const store = windowsMcpStore(key => ({
+    getPassword: async () => data.get(key) ?? null,
+    setPassword: async value => { data.set(key, value); },
+    deleteCredential: async () => {
+      if (key === stuck) throw new Error("Recusado");
+      return data.delete(key);
+    },
+  }));
+  for (const next of ["curta", "y".repeat(4_000)]) {
+    await store.setPassword("x".repeat(4_000));
+    const old = [...data.keys()].filter(Boolean);
+    stuck = old[0];
+    await store.setPassword(next);
+    expect(await store.getPassword()).toBe(next);
+    expect(old.filter(key => data.has(key))).toEqual([stuck]);
+    data.delete(stuck!);
+  }
+  stuck = [...data.keys()].find(Boolean);
+  await expect(store.deleteCredential()).rejects.toThrow("Recusado");
+});

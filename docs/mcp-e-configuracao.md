@@ -28,6 +28,8 @@ tester = "low"
 - **Modelo**: `--model` da CLI → `stage.model` → `workflow.default_model` → `[agent_models].<agente>` → `agent.model` → `default_model` do config.
 - **Nível de raciocínio**: `--effort` da CLI → `stage.reasoning_effort` → `workflow.default_reasoning_effort` → `[agent_efforts].<agente>` → `agent.reasoning_effort` → `default_reasoning_effort` do config.
 
+Os ramos de `parallel` seguem a mesma ordem, com `model` e `reasoning_effort` do ramo no lugar dos campos da etapa.
+
 ### Comandos rápidos da CLI
 ```bash
 devx models                          # lista modelos disponíveis na conta Copilot + config global
@@ -42,7 +44,7 @@ devx models effort reset [agente]    # remove esforço global configurado
 > Na TUI, pressione **`Ctrl+P`** para escolher modelo e esforço. Pressione **Enter** para salvar ou **Espaço** para aplicar só na próxima execução. Salvar modelo ou esforço em `~/.devx/config.toml` **preserva integralmente** `[sandbox]`, `[permissions]`, `[budget]`, `[context]`, `[mcp_servers.*]` e placeholders `${VAR}`.
 
 ### Variáveis de ambiente da CLI
-- `DEVX_STAGE_TIMEOUT_MS`: tempo limite (em milissegundos) de espera por etapa no Copilot SDK (padrão: `600000` = 10 minutos).
+- `DEVX_STAGE_TIMEOUT_MS`: tempo limite (em milissegundos) de cada tentativa de etapa no Copilot SDK, da abertura da sessão até a resposta, sem contar a espera por você (padrão: `600000` = 10 minutos). A conexão com o Copilot e a consulta de modelos têm um limite próprio de 60 segundos cada.
 
 ### Contexto Automático do Projeto (`[project_context]`)
 Por padrão, o `devx` descobre **uma única vez por execução** (em workflows com agentes LLM) os arquivos `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md` e `.devx/instructions.md`, nessa ordem de precedência crescente, com teto seguro de `16000` caracteres (preservando os arquivos mais específicos primeiro e bloqueando symlinks/caminhos externos). Você pode ajustar ou desativar em `config.toml`:
@@ -69,7 +71,7 @@ max_calls = 12
 
 - **Ordem de precedência:** flag da CLI (`--max-credits` / `--max-calls`) > `config.toml` (projeto > global) > `[budget]` no `workflow.toml`.
 - Antes de iniciar qualquer nova etapa `agent` (incluindo retries, saltos, itens de `for_each`, sub-workflows filhos e branches de `parallel`), o motor verifica o consumo acumulado deduplicado da execução. Ao atingir ou ultrapassar o limite, a execução encerra de forma limpa e terminal (`failed`, sem disparar retry nem `on_fail`).
-- A retomada com `devx resume` inclui o consumo das sessões anteriores no orçamento. Cada limite segue a precedência acima e, se ausente nas três fontes, mantém o valor salvo. Para continuar após esgotar o orçamento, informe um teto maior. As estatísticas do histórico contam o consumo de cada sessão uma vez.
+- A retomada com `devx resume` inclui no orçamento o consumo das sessões anteriores da cadeia que ainda estão no histórico, mesmo que elas não tivessem teto. Cada limite segue a precedência acima e, se ausente nas três fontes, mantém o valor salvo. Para continuar após esgotar o orçamento, informe um teto maior. As estatísticas do histórico contam o consumo de cada sessão uma vez.
 - Em `parallel`, cada ramo em preparação reserva uma chamada até terminar.
 - **Nota sobre contabilização:** os créditos e chamadas são reportados ao fim de cada turno/chamada do provedor; portanto, em execução paralela ou durante um turno já em andamento pode haver um pequeno excedente antes de bloquear a próxima etapa.
 
@@ -146,11 +148,11 @@ devx mcp list
 devx mcp login atlassian
 ```
 
-A lista mostra os servidores configurados sem testar a conexão. O login inicia uma sessão MCP de teste. Se o servidor exigir autenticação, confira o domínio e autorize no navegador do computador que executa o devx. O retorno usa uma porta temporária em `127.0.0.1`. O devx confirma a inicialização MCP após o login. As permissões para operações específicas continuam dependendo do servidor e da sua conta.
+A lista mostra os servidores configurados sem testar a conexão. O login inicia uma sessão MCP de teste. Se o servidor exigir autenticação, confira o domínio e autorize no navegador do computador que executa o devx. O retorno usa uma porta temporária em `127.0.0.1`, e cada novo login registra o cliente com o endereço dessa porta. O devx confirma a inicialização MCP após o login. As permissões para operações específicas continuam dependendo do servidor e da sua conta.
 
-- **TUI**. Quando a etapa precisar de login, pressione Enter para abrir o navegador. A etapa continua após a autorização, mesmo com o piloto automático ligado. Esc cancela a execução. O tempo limite do login é de três minutos.
-- **Execução sem interface**. Faça login antes no mesmo ambiente e usuário. O devx reutiliza a credencial e tenta renová-la se o servidor devolver 401 e houver token de renovação.
-- **Credenciais**. O devx usa o cofre do sistema por ID e URL efetiva. É preciso ter um cofre acessível. A sessão do VS Code é independente. Para apagar a credencial local, execute `devx mcp logout atlassian` antes de mudar a URL ou remover o servidor. Para revogar o acesso remoto, use as configurações do provedor.
+- **TUI**. Quando a etapa precisar de login, pressione Enter para abrir o navegador. A etapa continua após a autorização, mesmo com o piloto automático ligado. Esc cancela a execução. Outro pedido que surgir durante a espera pelo navegador aparece na tela e pode ser respondido. O tempo limite do login é de três minutos.
+- **Execução sem interface**. Faça login antes no mesmo ambiente e usuário. O devx reutiliza a credencial e tenta renová-la se o servidor devolver 401 e houver token de renovação. Execuções simultâneas renovam uma de cada vez, com uma trava em `~/.devx/locks/`. Se o sistema não permitir criar arquivos nessa pasta, como em um diretório pessoal somente leitura, a renovação segue sem a trava. Em outras falhas, como disco cheio ou um caminho inválido, o devx não usa o token de renovação e mostra o erro. Um cancelamento durante a renovação aguarda até dois segundos para gravar a nova credencial.
+- **Credenciais**. O devx usa o cofre do sistema por ID e URL efetiva. É preciso ter um cofre acessível. O acesso ocorre em um processo auxiliar, com limite de 60 segundos para desbloquear o cofre, e pode ser cancelado. No Windows, uma credencial grande ocupa várias entradas do cofre. A sessão do VS Code é independente. Para apagar a credencial local, execute `devx mcp logout atlassian` antes de mudar a URL ou remover o servidor. Para revogar o acesso remoto, use as configurações do provedor.
 - **Compatibilidade**. O login requer MCP HTTP via HTTPS, OAuth com PKCE e registro dinâmico de clientes. HTTP sem TLS só é aceito para testes em loopback. Servidores com headers configurados, SSE e stdio seguem sua configuração manual.
 
 ---
@@ -211,14 +213,26 @@ A seção `[permissions]` em `~/.devx/config.toml` unifica a política de permis
 mode = "ask"                  # "ask" | "rules" | "approve-all"
 allow_read = ["**"]
 allow_write = ["src/**", "tests/**"]
-allow_shell = ["npm test*", "git status"]
-allow_url = ["https://api.github.com/*"]
+allow_shell = ["npm test", "npm test **", "git status"]
+allow_url = ["https://api.github.com/**"]
 allow_mcp = ["github"]
 allow_scripts = ["lint", "scripts/check.sh"]
 trusted_workflows = ["feature"]
+secret_env = ["DB_LOGIN"]     # variáveis sempre tratadas como segredo
 sandbox = "off"               # "off" | "auto" | "required" (experimental)
 sandbox_mcp_servers = true
 ```
+
+### Curingas nas regras (`*` e `**`)
+
+Os curingas funcionam do mesmo modo em todas as listas, inclusive em comandos e URLs:
+
+- `*` corresponde a qualquer sequência de caracteres, **exceto `/`**. `npm test*` aprova `npm test -- --run`, mas não `npm test -- tests/a.test.ts`; `https://api.github.com/*` aprova `/user`, mas não `/repos/org/projeto`.
+- `**` corresponde a qualquer sequência, inclusive `/`. Use `npm test **` para aceitar argumentos com caminhos e `https://api.github.com/**` para a API inteira. O espaço em `npm test **` evita aprovar `npm testar`; por isso o exemplo também lista `npm test`, sem argumentos.
+- Uma regra com apenas `*` ou `**` aprova tudo naquela categoria.
+- Comandos com `;`, `&`, `|`, `<`, `>`, `$`, crase, barra invertida ou quebra de linha nunca são aprovados por `allow_shell`. Mesmo assim, `**` aceita qualquer argumento: prefira comandos cujos argumentos não executem outros programas.
+- Em `allow_url`, escreva o host completo e termine-o com `/`. `https://api.github.com**` também aprovaria `https://api.github.com.exemplo.net`, e `https://*.github.com/**` aprovaria `https://exemplo.net?x=.github.com/`. Uma regra só com o host, como `api.github.com`, vale para qualquer caminho e protocolo desse host.
+- Uma escrita que altera vários arquivos só é aprovada por `allow_write` se todos os caminhos forem cobertos e estiverem dentro do projeto. O mesmo vale para `[s]`, que memoriza a pasta de cada arquivo listado no pedido.
 
 ### Modos de permissão (`--permissions` / `--allow-all`)
 
@@ -242,9 +256,15 @@ Durante uma sessão interativa da TUI, você pode ligar ou desligar o **Piloto a
 **Precedência e regras de segurança:**
 - As flags da CLI prevalecem sobre `~/.devx/config.toml`. O padrão é `ask` em execuções reais. A seção `[permissions]` local é ignorada integralmente para impedir que o repositório se autorize ou desative o sandbox.
 - As regras globais por nome valem em **todos os projetos**, inclusive se um projeto redefinir um servidor, script ou workflow com o mesmo ID. Evite curingas e IDs genéricos. A confiança no workflow pai não se estende ao filho.
+- Se o projeto for aberto por um link simbólico, a raiz real é usada na comparação. Links dentro do projeto continuam exigindo aprovação.
 - Em `ask` e `rules`, leituras externas, com `..` ou links simbólicos exigem aprovação individual mesmo com `allow_read = ["**"]`. A verificação de caminho ocorre na solicitação e não impede trocas posteriores do arquivo. O sandbox do SDK não isola scripts, hooks ou ferramentas locais do Devx.
 - **Interação com `-y` (`--auto-approve`):** `-y` aprova gates de workflow automaticamente, mas **nunca** aprova permissões sensíveis silenciosamente fora de `approve-all`. Em modo `ask` ou `rules` sem terminal interativo (ou com `-y`), ações não cobertas por regras são **negadas explicitamente**. Para CI totalmente não interativo, combine `-y` com `--allow-all` (ou configure `mode = "rules"` com as allowlists necessárias).
 - **Branches paralelos (`kind = "parallel"`):** o modo `readOnlyStrict` é **sempre soberano** — mutações, shell, MCP e ferramentas customizadas são sempre negados em branches paralelos, mesmo sob `--allow-all`.
+- **O que o pedido mostra:** o devx oculta com `[oculto]` credenciais literais, como em `--token=...`, mas nunca o que o shell possa executar ou expandir (`$(...)`, crases, `${...}`, `;`, `|`, `&`, `<`, `>`). Quebras de linha aparecem como `⏎`, e caracteres de controle, como `\x1b`. Se um valor simples, como em `token=programa; $token`, puder ser usado como comando, ele também aparece. Por isso, uma senha simples (só letras, ou letras com um grupo de dígitos) fica visível quando o comando também executa variáveis, `eval`, `sh -c` ou similares. Evite escrever credenciais em comandos.
+- **Alcance do pedido:** se o arquivo real for outro, por causa de um link simbólico, o pedido mostra também esse caminho. Informa ainda outros arquivos alterados ou apagados, a pasta do comando quando não é a do projeto e os links citados nele que levam para fora do projeto. O conteúdo da alteração não aparece. A aprovação de um comando pela sessão vale para a mesma pasta e os mesmos links.
+- **Pedidos ligados ao sandbox:** o texto diferencia a saída do sandbox de uma nova tentativa dentro dele sem bloquear arquivos nem processos, e mostra o caminho que foi bloqueado. Aprovar vale para a ação inteira: o devx não libera só esse caminho. Esses pedidos sempre exigem confirmação humana.
+- **Chamadas de ferramentas:** pedidos de MCP, ferramentas customizadas e hooks do SDK mostram todos os argumentos; valores de campos com nome de segredo, como `password`, `githubToken` e `senha`, aparecem como `[oculto]`, salvo se contiverem algo que um shell possa executar. Se outro argumento lê variáveis, como em `sh -c $TOKEN`, ou o ambiente inteiro, como em `env | sh`, ou se o campo guarda um programa, como `credential.helper`, só valores com forma de credencial são ocultos. Um nome com forma de token, como em `/tmp/ghp_...`, aparece quando é um arquivo ou o programa, mas não em URLs, cabeçalhos ou valores de opções. Pedidos de URL informam o endereço que originou o redirecionamento.
+- **Variáveis declaradas como segredo (`secret_env`):** o devx troca por `[oculto]` o valor destas variáveis em pedidos, saídas, eventos, artefatos capturados e gravações, com qualquer nome, formato ou tamanho. O histórico recebe esses textos já filtrados. O filtro não cobre o conteúdo de arquivos, como artefatos `mode = "file"` ou de `--artifact`, e diffs, nem o que você digita (tarefa, ajustes e respostas): se o valor estiver ali, ele aparece na aprovação e pode ser salvo no histórico. Use quando a senha for formada por palavras e o nome da variável não indicar segredo. Um valor curto ou comum também é trocado onde aparecer por coincidência. Versões até a 1.2.1 recusam esta chave.
 - **Histórico sem segredos:** decisões de permissão são registradas em `devx history show <runId>` com alvo e resultado sanitizados (sem expandir variáveis de ambiente ou tokens).
 
 ### Autenticação de shell (`sudo`, `ssh`, `git`)
@@ -282,6 +302,8 @@ track_file_changes = false     # ativa --track-changes por padrão fora de --wor
 - **Comandos de gerenciamento:**
   - `devx worktree list [--all] [--json]`: lista worktrees vinculadas às sessões do histórico.
   - `devx worktree diff <runId> [--json]`: exibe o diff acumulado de uma worktree preservada.
-  - `devx worktree apply <runId>`: valida árvore limpa e faz um checkpoint das alterações pendentes e verifica o patch binário com `git apply --check`. Em conflito, preserva a worktree e os arquivos originais. Em caso de sucesso, deixa as alterações sem commit no projeto e remove a worktree e a branch.
+  - `devx worktree apply <runId> [--include-nested]`: valida árvore limpa e faz um checkpoint das alterações pendentes e verifica o patch binário com `git apply --check`. Em conflito, ou se houver um repositório Git aninhado ou submódulo alterado, preserva a worktree e os arquivos originais e informa o motivo. Com `--include-nested`, os arquivos de repositórios aninhados são aplicados como comuns e o `.git` de cada um fica guardado fora do projeto. A aplicação também é recusada se um arquivo da worktree substituir uma pasta do projeto que tem conteúdo ignorado pelo Git. Em caso de sucesso, deixa as alterações sem commit no projeto e remove a worktree e a branch. Se a gravação ou a limpeza falhar, desfaz o patch e mantém a worktree. Um arquivo que outro programa alterou durante a aplicação fica como está. Se algum arquivo não puder ser desfeito, a mensagem indica a pasta com as versões anteriores, que não é apagada: copie de lá o que faltar antes de repetir o comando. Se a pasta da worktree não existir mais, mas a branch estiver intacta, `apply` e `discard` a recriam a partir da branch.
   - `devx worktree discard <runId> [--yes]`: remove a worktree e a branch isolada mediante confirmação explícita. Sem terminal interativo, exige `--yes` ou `-y`. Copie antes os arquivos ignorados que deseja guardar, pois a remoção da worktree também exclui esses arquivos.
+  - Depois de uma retomada, a sessão antiga e a nova usam a mesma worktree. `apply` e `discard` só aceitam a mais recente e, se receberem a antiga, informam o ID correto. Se uma delas já aplicou ou descartou a worktree, os comandos nas demais informam qual foi.
+  - `devx history delete` recusa, e `devx history prune` mantém e informa, sessões cuja worktree ainda existe ou cujas alterações, sem a pasta, continuam só na branch. Aplique ou descarte a worktree antes de excluir a sessão.
 - **Diagnóstico (`devx doctor --worktree`):** verifica a instalação do `git`, validade do repositório, existência de `HEAD` e se a árvore está limpa para executar com `--worktree`.

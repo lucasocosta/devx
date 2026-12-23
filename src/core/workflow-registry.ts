@@ -1,6 +1,7 @@
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
 import {
+  ComplexitySchema,
   artifactProducers,
   missingProducerComplexity,
   READ_ONLY_BUILTIN_TOOLS,
@@ -40,6 +41,19 @@ export interface WorkflowReferenceValidationResult {
   errors: string[];
 }
 
+/** Aprovação obrigatória encontrada na árvore de sub-workflows. */
+export interface MandatoryApproval {
+  /** Caminho legível desde a etapa inspecionada, como "aprovar › decidir". */
+  path: string;
+  /** Mesmo lugar no formato do histórico, sem tentativas nem itens de lote, como "aprovar/filho/decidir". */
+  callPath: string;
+  stage: WorkflowDefinition["stages"][number];
+  /** O que permite concluir a etapa inspecionada sem abrir esta aprovação: etapas opcionais e vereditos "complete" anteriores. */
+  bypasses: string[];
+  /** Sub-workflow que declara a aprovação. Ausente quando ela é da própria etapa. */
+  workflowId?: string;
+}
+
 export interface AdaptiveSelectionResult {
   workflow: WorkflowDefinition;
   entry?: ResolvedWorkflowEntry;
@@ -53,43 +67,74 @@ export interface ScopedWorkflowRegistries {
   toolRegistry?: ToolRegistry;
 }
 
+// Palavras e frases inteiras, no singular ou plural. O "*" final marca um radical: "refator*" vale para
+// refatorar e refatoração. Já "auth*" casaria com "author", e "format*" com "formato".
 const COMPLEX_KEYWORDS = [
   "architecture",
-  "arquitetura",
-  "migrate",
-  "migrar",
+  "arquitetura*",
+  "migrate*",
+  "migrar*",
   "migration",
   "migração",
-  "refactor",
-  "refatorar",
+  "refactor*",
+  "refator*",
   "distributed",
   "kubernetes",
   "security",
   "segurança",
   "auth",
+  "auth0",
+  "authn",
+  "authz",
+  "oauth*",
+  "authenticat*",
+  "authoriz*",
+  "authoris*",
+  "unauth*",
   "autenticação",
-  "multi-tenant",
+  "multi-tenant*",
   "microservices",
-  "sandbox",
-  "database schema",
-  "redesign",
+  "sandbox*",
+  "database schema*",
+  "redesign*",
 ];
 
 const SIMPLE_KEYWORDS = [
   "typo",
   "fix typo",
-  "rename",
-  "renomear",
-  "hotfix",
+  "rename*",
+  "renomear*",
+  "hotfix*",
   "quick fix",
   "small fix",
   "corrigir texto",
   "bump version",
   "update readme",
   "log message",
-  "lint",
+  "lint*",
+  "eslint",
   "format",
+  "formatt*",
+  "formata*",
+  "reformat*",
 ];
+
+// A partir deste tamanho, a palavra-chave de um workflow também vale como radical ("implement" em "implementing").
+const STEM_MIN_LENGTH = 5;
+
+/** Compara sem diferenciar maiúsculas nem a forma de composição dos acentos. */
+function containsKeyword(text: string, keyword: string, stem: boolean): boolean {
+  const words = keyword.normalize("NFC").trim().split(/\s+/);
+  const phrase = words.map((word) => word.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&")).join("\\s+");
+  const start = /^[\p{L}\p{N}]/u.test(words[0]!) ? "(?<![\\p{L}\\p{M}\\p{N}])" : "";
+  const end = /[\p{L}\p{M}\p{N}]$/u.test(words.at(-1)!) && !stem ? "(?:e?s)?(?![\\p{L}\\p{M}\\p{N}])" : "";
+  return Boolean(phrase) && new RegExp(start + phrase + end, "iu").test(text.normalize("NFC"));
+}
+
+function findKeyword(text: string, keywords: readonly string[]): string | undefined {
+  return keywords.map((item) => item.replace(/\*$/, ""))
+    .find((item, index) => containsKeyword(text, item, keywords[index]!.endsWith("*")));
+}
 
 export function classifyTaskComplexity(task: string): {
   complexity: TaskComplexity;
@@ -97,13 +142,12 @@ export function classifyTaskComplexity(task: string): {
 } {
   const normalized = task.toLowerCase();
 
-  for (const keyword of COMPLEX_KEYWORDS) {
-    if (normalized.includes(keyword)) {
-      return {
-        complexity: "complex",
-        reason: `Palavra-chave de alta complexidade "${keyword}"`,
-      };
-    }
+  const complexKeyword = findKeyword(task, COMPLEX_KEYWORDS);
+  if (complexKeyword) {
+    return {
+      complexity: "complex",
+      reason: `Palavra-chave de alta complexidade "${complexKeyword}"`,
+    };
   }
 
   const wordCount = normalized.split(/\s+/).filter(Boolean).length;
@@ -114,13 +158,12 @@ export function classifyTaskComplexity(task: string): {
     };
   }
 
-  for (const keyword of SIMPLE_KEYWORDS) {
-    if (normalized.includes(keyword)) {
-      return {
-        complexity: "simple",
-        reason: `Palavra-chave de baixa complexidade "${keyword}"`,
-      };
-    }
+  const simpleKeyword = findKeyword(task, SIMPLE_KEYWORDS);
+  if (simpleKeyword) {
+    return {
+      complexity: "simple",
+      reason: `Palavra-chave de baixa complexidade "${simpleKeyword}"`,
+    };
   }
 
   if (wordCount <= 8 && /\b(fix|corrigir|ajustar|trocar)\b/.test(normalized)) {
@@ -141,8 +184,8 @@ export function scoreRoute(
   complexity: TaskComplexity,
   routing: { complexities: TaskComplexity[]; keywords?: string[]; priority?: number },
 ) {
-  const normalized = task.toLowerCase();
-  const matchedKeywords = routing.keywords?.filter((word) => normalized.includes(word.toLowerCase())) ?? [];
+  const matchedKeywords = routing.keywords?.filter((keyword) =>
+    containsKeyword(task, keyword, keyword.trim().split(/\s+/).at(-1)!.length >= STEM_MIN_LENGTH)) ?? [];
   const score = (routing.priority ?? 0) + (routing.complexities.includes(complexity) ? 100 : 0)
     + matchedKeywords.length * 25;
   return { score, matchedKeywords };
@@ -206,6 +249,8 @@ export class WorkflowRegistry {
   private discovery?: Promise<void>;
   private builtins = new Map<string, ResolvedWorkflowEntry>();
   private workflows = new Map<string, ResolvedWorkflowEntry>();
+  /** Raízes instaladas ignoradas e o ID embutido com que conflitam. */
+  private conflicts = new Map<string, string>();
   private readonly scopedAgents = new Map<string, AgentRegistry>();
   private readonly scopedSkills = new Map<string, SkillRegistry>();
   private readonly scopedTools = new Map<string, ToolRegistry>();
@@ -311,6 +356,7 @@ export class WorkflowRegistry {
         }
       }
     }
+    const conflicts = new Map<string, string>();
     if (this.workflowStore) {
       const lock = await this.workflowStore.readLock();
       const loadedNodeEntries = new Map<string, ResolvedWorkflowEntry>();
@@ -411,10 +457,11 @@ export class WorkflowRegistry {
       };
 
       for (const [rootId, rootNodeKey] of Object.entries(lock.roots).sort(([a], [b]) => a.localeCompare(b))) {
-        if (builtins.has(rootId)) {
-          throw new Error(
-            `Colisão entre workflow instalado "${rootId}" e um workflow built-in do devx. Remova o instalado com \`devx workflow remove ${rootId}\`.`,
-          );
+        // O embutido prevalece. A raiz instalada fica fora do catálogo até ser removida.
+        const conflict = builtins.has(rootId) ? rootId : this.workflowStore.findBuiltinConflict(lock, rootNodeKey);
+        if (conflict) {
+          conflicts.set(rootId, conflict);
+          continue;
         }
         const entry = await loadLockNode(rootNodeKey, rootId);
         workflows.set(rootId, entry);
@@ -423,6 +470,7 @@ export class WorkflowRegistry {
 
     this.builtins = builtins;
     this.workflows = workflows;
+    this.conflicts = conflicts;
     this.scopedAgents.clear();
     this.scopedSkills.clear();
     this.scopedTools.clear();
@@ -514,6 +562,38 @@ export class WorkflowRegistry {
   }
 
   /**
+   * Lista as aprovações obrigatórias (gate_allow_skip = false) das etapas informadas e dos
+   * sub-workflows delas, em qualquer profundidade, que podem abrir em alguma das complexidades.
+   */
+  findMandatoryApprovals(
+    entry: ResolvedWorkflowEntry | undefined,
+    stages: readonly WorkflowDefinition["stages"][number][],
+    complexities: readonly TaskComplexity[],
+    ancestors: readonly string[] = [],
+  ): MandatoryApproval[] {
+    const found: MandatoryApproval[] = [];
+    const endings: string[] = [];
+    for (const stage of stages) {
+      const active = complexities.filter(level => !stage.when_complexity?.length || stage.when_complexity.includes(level));
+      if (!active.length) continue;
+      // Na raiz, "complete" encerra a execução e deixa pendentes as etapas seguintes.
+      const bypasses = [...(ancestors.length ? endings : []), ...(stage.optional ? [stage.id] : [])];
+      endings.push(...Object.entries(stage.on ?? {})
+        .filter(([, target]) => target.trim() === "complete").map(([verdict]) => `${stage.id}=${verdict}`));
+      if (!stage.gate_allow_skip) found.push({ path: stage.id, callPath: stage.id, stage, bypasses });
+      const child = stage.kind === "workflow" ? this.resolveChildWorkflowEntry(entry, stage.workflow!) : undefined;
+      const key = child && (child.nodeKey ?? child.filePath ?? child.workflow.id);
+      if (!child || !key || ancestors.includes(key) || ancestors.length >= MAX_WORKFLOW_DEPTH) continue;
+      for (const nested of this.findMandatoryApprovals(child, child.workflow.stages, active, [...ancestors, key])) {
+        found.push({ workflowId: child.workflow.id, ...nested, path: `${stage.id} › ${nested.path}`,
+          callPath: `${stage.id}/${child.workflow.id}/${nested.callPath}`,
+          bypasses: [...bypasses, ...nested.bypasses.map(place => `${stage.id}/${child.workflow.id}/${place}`)] });
+      }
+    }
+    return found;
+  }
+
+  /**
    * Returns resource registries scoped to a workflow bundle.
    * When the workflow has no private resource directories, returns the shared base registries
    * directly so lazy caches and telemetry remain intact.
@@ -578,6 +658,8 @@ export class WorkflowRegistry {
     toolRegistry?: ToolRegistry,
     options: {
       validateToolDefinitions?: boolean;
+      /** Confere também os scripts das etapas e hooks. Os de workflows sem pasta própria ficam neste projeto. */
+      scriptsFrom?: string;
       mcpRegistry?: McpRegistry;
       validateMcpDefinitions?: boolean;
       entry?: ResolvedWorkflowEntry;
@@ -587,6 +669,7 @@ export class WorkflowRegistry {
       _depth?: number;
       _pathPrefix?: string;
       _inForEach?: boolean;
+      _projectOutputs?: string[];
     } = {},
   ): Promise<WorkflowReferenceValidationResult> {
     await this.ensureDiscovered();
@@ -620,14 +703,37 @@ export class WorkflowRegistry {
       }
     }
 
-    for (const stage of workflow.stages) {
-      if (options.validateToolDefinitions && entry?.scriptRoot) {
+    for (const [index, stage] of workflow.stages.entries()) {
+      // O schema só enxerga as etapas deste nível. Aqui os sub-workflows já podem ser resolvidos.
+      const levels = ComplexitySchema.options.filter(level => !stage.when_complexity?.length || stage.when_complexity.includes(level));
+      for (const [origin, target, first] of [
+        ["por on_fail", stage.on_fail, index],
+        ["por on_reject", stage.on_reject, index + 1],
+        ...Object.entries(stage.on ?? {}).map(([verdict, to]) => [`do veredito "${verdict}"`, to.trim(), index + 1] as const),
+      ] as const) {
+        const targetIdx = workflow.stages.findIndex(item => item.id === target);
+        const [blocked] = this.findMandatoryApprovals(entry, workflow.stages.slice(first, Math.max(first, targetIdx)), levels);
+        if (blocked) {
+          errors.push(`${prefix}O salto ${origin} da etapa "${stage.id}" para "${target}" não pode ignorar a aprovação obrigatória "${blocked.path}".`);
+        }
+      }
+      const scriptRoot = options.validateToolDefinitions || options.scriptsFrom ? entry?.scriptRoot ?? options.scriptsFrom : undefined;
+      // No projeto, o script pode ser a saída declarada de uma etapa anterior, inclusive das que chamam este workflow.
+      const priorOutputs = [...options._projectOutputs ?? [], ...workflow.stages.slice(0, index).flatMap(prior =>
+        prior.outputs.flatMap(output => output.path ? [path.normalize(output.path)] : []))];
+      if (scriptRoot) {
         for (const item of [stage, ...stage.before, ...stage.after]) {
           if (!item.script) continue;
           try {
-            await resolveScriptInvocation({ script: item.script, workingDirectory: entry.scriptRoot });
+            await resolveScriptInvocation({ script: item.script, workingDirectory: scriptRoot });
           } catch (err) {
-            errors.push(`${prefix}Etapa "${stage.id}", script "${item.script}": ${err instanceof Error ? err.message : err}`);
+            const missing = (err as NodeJS.ErrnoException)?.code === "ENOENT";
+            // Um hook after também pode conferir a saída da própria etapa.
+            const ownOutput = stage.after.some(hook => hook === item) &&
+              stage.outputs.some(output => output.path && path.normalize(output.path) === path.normalize(item.script!));
+            if (missing && !entry?.scriptRoot && (ownOutput || priorOutputs.includes(path.normalize(item.script)))) continue;
+            errors.push(`${prefix}Etapa "${stage.id}", script "${item.script}": ${
+              missing ? `arquivo não encontrado em "${path.resolve(scriptRoot, item.script)}".` : err instanceof Error ? err.message : err}`);
           }
         }
       }
@@ -763,6 +869,7 @@ export class WorkflowRegistry {
               _depth: depth + 1,
               _pathPrefix: `${prefix}${stage.id} › ${childEntry.workflow.id}`,
               _inForEach: nextInForEach,
+              _projectOutputs: priorOutputs,
             },
           );
           errors.push(...childCheck.errors);
@@ -896,6 +1003,12 @@ export class WorkflowRegistry {
     if (options.workflowId) {
       const explicitEntry = this.getEntry(options.workflowId);
       if (!explicitEntry) {
+        const conflict = this.conflicts.get(options.workflowId);
+        if (conflict) {
+          throw new Error(
+            `O workflow instalado "${options.workflowId}" depende de "${conflict}", ID que agora pertence a um workflow embutido do devx. Atualize-o com \`devx workflow update ${options.workflowId}\`, se a origem já tiver mudado, ou remova-o com \`devx workflow remove ${options.workflowId}\`.`,
+          );
+        }
         const available = this.list()
           .map((w) => w.id)
           .join(", ");

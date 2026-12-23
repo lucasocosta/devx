@@ -51,6 +51,7 @@ export declare const PermissionsConfigSchema: z.ZodObject<{
     allow_mcp: z.ZodOptional<z.ZodArray<z.ZodString>>;
     allow_scripts: z.ZodOptional<z.ZodArray<z.ZodString>>;
     trusted_workflows: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    secret_env: z.ZodOptional<z.ZodArray<z.ZodString>>;
     sandbox: z.ZodOptional<z.ZodEnum<{
         required: "required";
         auto: "auto";
@@ -130,6 +131,7 @@ export declare const DevxConfigSchema: z.ZodObject<{
         allow_mcp: z.ZodOptional<z.ZodArray<z.ZodString>>;
         allow_scripts: z.ZodOptional<z.ZodArray<z.ZodString>>;
         trusted_workflows: z.ZodOptional<z.ZodArray<z.ZodString>>;
+        secret_env: z.ZodOptional<z.ZodArray<z.ZodString>>;
         sandbox: z.ZodOptional<z.ZodEnum<{
             required: "required";
             auto: "auto";

@@ -52,6 +52,8 @@ export interface WorktreeCheckpoint {
   deletions: number;
   createdAt: string;
   reverted?: boolean;
+  /** Pastas versionadas que já tinham um .git próprio neste ponto. Ausente em sessões antigas. */
+  nestedGitDirs?: string[];
 }
 
 export interface SessionWorktreeState {
@@ -71,6 +73,8 @@ export interface WorktreeApplyResult {
   applied: boolean;
   reason?: string;
   conflicts?: string[];
+  /** Pasta com os `.git` dos repositórios internos cujos arquivos foram aplicados. */
+  nestedBackup?: string;
 }
 
 export interface WorktreeFinalizeRequest {
@@ -364,6 +368,8 @@ export interface PermissionPolicyConfig {
   allow_mcp?: string[];
   allow_scripts?: string[];
   trusted_workflows?: string[];
+  /** Variáveis cujo valor é sempre um segredo, mesmo que o nome não indique. */
+  secret_env?: string[];
   sandbox?: SandboxMode;
   sandbox_mcp_servers?: boolean;
 }
@@ -483,9 +489,21 @@ export interface ForEachCompletedItemCheckpoint {
   completedAt: string;
 }
 
+/** Aprovação obrigatória declarada por uma etapa quando a sessão começou. */
+export interface RecordedApproval {
+  id: string;
+  /** O que permitia concluir a etapa sem abrir a aprovação. */
+  bypasses?: string[];
+}
+
 export interface ForEachStageCheckpoint {
   stageId: string;
   fingerprint: string;
+  /**
+   * Resumo com chave local de cada entrada que continha segredos. O fingerprint usa o texto já mascarado e
+   * sozinho não distingue um segredo de outro.
+   */
+  secretSources?: Record<string, string>;
   completedItems: ForEachCompletedItemCheckpoint[];
 }
 
@@ -623,10 +641,19 @@ export interface WorkflowRunState {
   finishedAt?: string;
 }
 
+/** Parecer ainda não atendido. O caminho vai da etapa do workflow externo até a que deve atendê-lo. */
+export interface PendingReview {
+  path: Array<{ stage: string; /** Item de for_each em que o sub-workflow da etapa rodava. */ item?: string }>;
+  feedback: string;
+}
+
 export type HarnessEvent =
   | {
       type: "workflow.started";
+      /** Etapa inicial de uma retomada. As anteriores não rodam. */
+      fromStage?: string;
       pendingJump?: { target: string; feedback: string };
+      pendingReviews?: PendingReview[];
       userInputs?: UserInputRecord[];
       forEachCheckpoints?: Record<string, ForEachStageCheckpoint>;
       usageKeys?: string[];
@@ -651,6 +678,7 @@ export type HarnessEvent =
         agent: string;
         gate: GateMode;
         gateAllowSkip?: boolean;
+        mandatoryApprovals?: RecordedApproval[];
         kind?: StageExecutionKind;
         optional?: boolean;
         optionalDefault?: OptionalStageDefault;
@@ -854,6 +882,12 @@ export type HarnessEvent =
       checkpoint: ForEachStageCheckpoint;
       stageKey?: string;
     } & EventScopeMeta)
+  | {
+      /** Todos os pareceres internos de sub-workflows ainda não atendidos. */
+      type: "reviews.updated";
+      timestamp: string;
+      reviews: PendingReview[];
+    }
   | ({
       type: "session.reusable_updated";
       timestamp: string;

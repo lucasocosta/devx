@@ -16,25 +16,13 @@ import {
   type WorkflowRunState,
 } from "../../src/index.js";
 import { HarnessApp } from "../../src/tui/App.js";
+import { ShellAuthPrompt } from "../../src/tui/components/ShellAuthPrompt.js";
+import { waitForFrame } from "./wait.js";
 
 function checkViewport(frame: string, columns: number, rows: number) {
   const lines = frame.split("\n");
   expect(lines).toHaveLength(rows - 1);
   expect(lines.filter((line) => stringWidth(line) > columns)).toEqual([]);
-}
-
-async function waitForFrame(
-  getFrame: () => string | undefined,
-  predicate: (frame: string) => boolean,
-  timeoutMs = 4000,
-): Promise<string> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const frame = getFrame() ?? "";
-    if (predicate(frame)) return frame;
-    await new Promise((r) => setTimeout(r, 15));
-  }
-  throw new Error(`Tempo esgotado aguardando frame da TUI. Último frame:\n${getFrame() ?? "(vazio)"}`);
 }
 
 let tmpDir: string;
@@ -260,6 +248,25 @@ prompt_template = "Deploy {{task}}"
     } finally {
       app.unmount();
     }
+  });
+});
+
+describe("comando no pedido de credencial do shell", () => {
+  const show = (command: string) => {
+    const app = render(<ShellAuthPrompt onResolve={() => {}} request={{ id: "a", requestId: "r", workflowId: "w", stageId: "s", stageTitle: "S",
+      agentId: "a", attempt: 1, program: "sudo", prompt: "senha", inputKind: "secret", command, cwd: "/" }} />);
+    const frame = app.lastFrame() ?? "";
+    app.unmount();
+    return frame;
+  };
+
+  it("mostra a continuação do comando e avisa quando ele não cabe", () => {
+    const tail = `sudo-extra ${"x".repeat(70)}`;
+    expect(show(`sudo ls; ${tail}`)).toContain("sudo-extra");
+    expect(show("sudo ls")).not.toContain("cortado");
+    const long = show(`sudo ls; ${"echo 123456789; ".repeat(60)}sudo-extra`);
+    expect(long).not.toContain("sudo-extra");
+    expect(long).toMatch(/comando cortado: mais \d+ linhas/);
   });
 });
 

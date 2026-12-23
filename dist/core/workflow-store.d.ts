@@ -95,6 +95,10 @@ export interface WorkflowStoreListEntry {
     storePath: string;
     deps: Record<string, string>;
     missing?: boolean;
+    /** Acompanha `missing` quando a pasta existe, mas o conteúdo mudou: `update` não a substitui. */
+    altered?: boolean;
+    /** ID de um workflow embutido usado por este nó ou por uma dependência. O nó fica fora do catálogo. */
+    builtinConflict?: string;
 }
 export declare class WorkflowStore {
     readonly devxHomeDir: string;
@@ -110,6 +114,8 @@ export declare class WorkflowStore {
      */
     readLock(): Promise<WorkflowsLockFile>;
     private validateLock;
+    /** Primeiro ID do grafo que pertence a um workflow embutido. */
+    findBuiltinConflict(lock: WorkflowsLockFile, rootKey: string): string | undefined;
     private checkStoreDirectory;
     verifyNode(node: LockNodeEntry): Promise<string>;
     resolveNodeStorePath(node: Pick<LockNodeEntry, "store_dir">): string;

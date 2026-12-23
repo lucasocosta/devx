@@ -1,6 +1,7 @@
 import React from "react";
 import { useTerminalSize } from "../input.js";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
 import type { InterventionDelivery } from "../../core/types.js";
 
 export interface SentNoteInfo {
@@ -163,6 +164,21 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
           ? `${pilot}  ${mouse}  [Ctrl+O] Agente  [Ctrl+C] Sair`
           : `[Enter] ${isTyping ? "Enviar" : "Abrir"} · [Ctrl+O] Agente · [Ctrl+D] ${showDetails ? "Ocultar" : "Detalhes"} · [Ctrl+C] Sair${hasArtifacts ? " · [Tab]" : ""} · ${pilot} · ${mouse}`}
       </Text>
+    </Box>
+  );
+};
+
+/** Rascunho que segura o teclado enquanto um pedido aguarda resposta. */
+export const HeldDraft: React.FC<{ value: string }> = ({ value }) => {
+  const { columns } = useTerminalSize();
+  return (
+    <Box justifyContent="space-between" gap={2} width="100%">
+      <Box flexShrink={1}>
+        <Text color="cyan" bold wrap="truncate-start">❯ {value.replace(/\s+/g, " ")}▌</Text>
+      </Box>
+      <Box flexShrink={0}>
+        <Text color="yellow">{(columns || 80) < 72 ? "" : "Conclua a mensagem: "}Enter envia · Esc descarta</Text>
+      </Box>
     </Box>
   );
 };

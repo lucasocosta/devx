@@ -4,6 +4,7 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { toAttachmentMetadata } from "../core/attachments.js";
 import { getArrayEnumOptions, getFieldEnumOptions, formatElicitationAnswerSummary, normalizeElicitationSchema, validateElicitationResponse } from "../core/elicitation.js";
+import { decodeJsonl, encodeJsonl, isJsonl, sameJsonDocument } from "../core/jsonl.js";
 import { SecretFilter } from "../core/permissions.js";
 // Mantém a identidade relativa das origens de uso sem persistir handles do SDK.
 function sanitizeInteraction(item, previousId) {
@@ -32,10 +33,16 @@ function sanitizeInteraction(item, previousId) {
     }));
     return { ...item, ...payload };
 }
+// Identificadores que o replay compara com a etapa solicitada ou usa para associar pedidos e respostas.
+const SCOPE = { workflowId: true, stageId: true, callPath: true, agentId: true, rootStageId: true, parentStageKey: true };
+const REQUEST = { ...SCOPE, id: true };
 // Duas opções distintas não podem virar a mesma máscara. Para texto livre com
 // restrições de tamanho/formato, o replay aceita apenas o valor já mascarado.
 function redactInteraction(item) {
-    const safe = redactSecretsInPayload(item);
+    const safe = redactSecretsInPayload(item, {
+        ...SCOPE, key: true, requiredSkills: { "*": true }, response: { userInputs: { "*": REQUEST } },
+        events: { "*": { ...SCOPE, skillName: true, request: REQUEST, record: REQUEST } },
+    });
     const records = [
         ...safe.events.flatMap(e => e.type === "user_input.resolved" ? [e.record] : []),
         ...(safe.response.userInputs ?? []),
@@ -94,10 +101,58 @@ function redactInteraction(item) {
     }
     return safe;
 }
+/** Uma linha por etapa gravada, com seus eventos e a resposta. */
+const CASSETTE_JSONL = { kind: "cassette", fields: ["interactions"] };
+export function serializeCassette(cassette) {
+    return encodeJsonl(cassette, CASSETTE_JSONL);
+}
+/** Aceita JSON Lines e o documento JSON único gravado até a v1.2.1. */
+export function parseCassette(raw) {
+    return (isJsonl(raw, CASSETTE_JSONL) ? decodeJsonl(raw, CASSETTE_JSONL) : JSON.parse(raw));
+}
+function assertCassetteVersion(cassette, file) {
+    if (cassette?.version !== 1 && cassette?.version !== 2 && cassette?.version !== 3) {
+        throw new Error(`Versão de cassette não suportada (${String(cassette?.version)}) em ${file}.`);
+    }
+}
+/**
+ * Converte um cassette JSON em um novo arquivo `.jsonl` ao lado do original, que é preservado.
+ * O conteúdo não muda. A cópia é relida e comparada com o original antes de retornar.
+ */
+export async function migrateCassette(file, options = {}) {
+    const source = path.resolve(file);
+    const raw = await readFile(source, "utf8");
+    if (isJsonl(raw, CASSETTE_JSONL))
+        throw new Error(`${source} já está em JSON Lines.`);
+    let cassette;
+    try {
+        cassette = JSON.parse(raw);
+    }
+    catch {
+        throw new Error(`${source} não contém um JSON válido.`);
+    }
+    assertCassetteVersion(cassette, source);
+    if (!Array.isArray(cassette.interactions))
+        throw new Error(`Cassette sem interações em ${source}.`);
+    const content = serializeCassette(cassette);
+    if (!sameJsonDocument(parseCassette(content), cassette))
+        throw new Error(`Conversão divergente em ${source}.`);
+    const target = `${source.replace(/\.json$/i, "")}.jsonl`;
+    if (options.dryRun)
+        return { source, target };
+    await writeFile(target, content, { flag: "wx", mode: 0o600, flush: true }).catch((error) => {
+        throw error.code === "EEXIST" ? new Error(`${target} já existe e não foi alterado.`) : error;
+    });
+    if (!sameJsonDocument(parseCassette(await readFile(target, "utf8")), cassette)) {
+        await rm(target, { force: true });
+        throw new Error(`A cópia gravada diverge de ${source}.`);
+    }
+    return { source, target };
+}
 /**
  * Record & Replay cassette runtime:
  * - In "record" mode, delegates to a real runtime (e.g., CopilotSdkRuntime) and saves
- *   all streaming events + responses into a JSON cassette file.
+ *   all streaming events + responses into a JSON Lines cassette file.
  * - In "replay" mode, replays recorded stages offline in milliseconds with zero network/LLM cost.
  */
 export class RecordReplayRuntime {
@@ -108,6 +163,8 @@ export class RecordReplayRuntime {
     innerRuntime;
     recordedInteractions = [];
     inFlightRecordKeys = new Set();
+    /** Credenciais obtidas em qualquer etapa: uma etapa seguinte também pode repeti-las. */
+    obtainedSecrets = new Set();
     replayMap = new Map();
     loaded = false;
     replayVersion;
@@ -133,10 +190,8 @@ export class RecordReplayRuntime {
             return;
         }
         const raw = await readFile(this.cassettePath, "utf8");
-        const cassette = JSON.parse(raw);
-        if (cassette.version !== 1 && cassette.version !== 2 && cassette.version !== 3) {
-            throw new Error(`Versão de cassette não suportada (${String(cassette.version)}) em ${this.cassettePath}.`);
-        }
+        const cassette = parseCassette(raw);
+        assertCassetteVersion(cassette, this.cassettePath);
         this.replayVersion = cassette.version;
         this.replayMap.clear();
         for (const item of cassette.interactions) {
@@ -238,13 +293,20 @@ export class RecordReplayRuntime {
                         return answer;
                     }
                     : undefined;
-                const secrets = new SecretFilter();
+                const secrets = new SecretFilter(request.permissionPolicy?.secret_env);
                 for (const item of request.attachments ?? [])
                     if (item.kind === "blob")
                         secrets.add(item.data);
                 secrets.collect(request.mcpServers, request.customTools?.flatMap(tool => tool.env));
+                for (const value of this.obtainedSecrets)
+                    secrets.add(value);
                 const response = secrets.payload(await this.innerRuntime.executeStage({
                     ...request,
+                    onSecret: (value) => {
+                        this.obtainedSecrets.add(value);
+                        secrets.add(value);
+                        request.onSecret?.(value);
+                    },
                     onShellAuthenticationRequest: request.onShellAuthenticationRequest && (async (req) => {
                         const response = await request.onShellAuthenticationRequest(req);
                         if (response.action === "accept" && req.inputKind !== "confirm")
@@ -338,10 +400,20 @@ export class RecordReplayRuntime {
     }
     async stop() {
         if (this.mode === "record") {
-            await this.innerRuntime?.stop?.();
-            if (!this.loaded || !this.recordedInteractions.length)
-                return;
-            this.loaded = false;
+            try {
+                await this.innerRuntime?.stop?.();
+            }
+            finally {
+                // Uma falha ao encerrar o SDK não pode descartar a gravação.
+                await this.saveCassette();
+            }
+        }
+    }
+    async saveCassette() {
+        if (!this.loaded || !this.recordedInteractions.length)
+            return;
+        this.loaded = false;
+        try {
             await mkdir(path.dirname(this.cassettePath), { recursive: true });
             const hasV3Features = this.recordedInteractions.some((i) => (i.response.userInputs?.length ?? 0) > 0 ||
                 (i.attachments?.length ?? 0) > 0 ||
@@ -355,12 +427,16 @@ export class RecordReplayRuntime {
             };
             const temporary = `${this.cassettePath}.${randomUUID()}.tmp`;
             try {
-                await writeFile(temporary, JSON.stringify(cassette, null, 2), { flag: "wx", mode: 0o600 });
+                await writeFile(temporary, serializeCassette(cassette), { flag: "wx", mode: 0o600 });
                 await rename(temporary, this.cassettePath);
             }
             finally {
                 await rm(temporary, { force: true });
             }
+        }
+        catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            throw new Error(`Não foi possível gravar o cassette em ${this.cassettePath}: ${reason}`, { cause: error });
         }
     }
 }

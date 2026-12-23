@@ -1,5 +1,6 @@
 import React, { useRef, useState } from "react";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
 import { useModalInput, useVisibleRows, type ModalInput } from "../input.js";
 import { ReasoningEffortSchema, type ReasoningEffort } from "../../core/schemas.js";
 import type { RuntimeModelInfo } from "../../runtime/agent-runtime.js";

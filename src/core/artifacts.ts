@@ -1,5 +1,6 @@
 import { constants, lstat, mkdir, open, unlink } from "node:fs/promises";
 import path from "node:path";
+import { fenceReadings } from "./markdown.js";
 
 export interface ArtifactPathContext {
   artifactsDir?: string;
@@ -131,7 +132,7 @@ export async function resolveWorkspaceArtifactPath(
 export async function writeWorkspaceArtifact(
   absolutePath: string,
   workingDirectory: string,
-  content: string,
+  content: string | Uint8Array,
 ): Promise<void> {
   const safePath = await assertPathWithinRoot(workingDirectory, absolutePath, path.basename(absolutePath));
   await mkdir(path.dirname(safePath), { recursive: true });
@@ -213,13 +214,17 @@ export async function assertWorkspaceRegularFile(
 }
 
 export async function readArtifactFileIfExists(filePath: string, workingDirectory: string): Promise<string | undefined> {
+  return (await readArtifactBytesIfExists(filePath, workingDirectory))?.toString("utf8");
+}
+
+export async function readArtifactBytesIfExists(filePath: string, workingDirectory: string): Promise<Buffer | undefined> {
   const safePath = await assertPathWithinRoot(workingDirectory, filePath, "leitura");
   try {
     const file = await open(safePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     try {
       const stat = await file.stat();
       if (!stat.isFile() || stat.nlink !== 1) throw new Error(`Arquivo de artefato inseguro: ${safePath}`);
-      return await file.readFile("utf8");
+      return await file.readFile();
     } finally {
       await file.close();
     }
@@ -235,16 +240,8 @@ export function findMissingRequiredSections(content: string, requiredSections: s
   const normalize = (line: string) => line.trim().normalize("NFD").replace(/\p{M}/gu, "")
     .toLowerCase().replace(/\s+/g, " ").replace(/^(#{1,6} )\d+[.)] +/, "$1").replace(/ +#+$/, "");
   const headings = new Set<string>();
-  let fence: string | undefined;
-  for (const line of content.split(/\r?\n/)) {
-    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if (fence) {
-      if (marker?.[1]?.startsWith(fence) && !marker[2]?.trim()) fence = undefined;
-    } else if (marker) {
-      fence = marker[1];
-    } else if (!/^( {4}|\t)/.test(line)) {
-      headings.add(normalize(line));
-    }
+  for (const line of fenceReadings(content).flatMap(({ lines, unclosed }) => unclosed ? [] : lines)) {
+    if (!/^( {4}|\t)/.test(line)) headings.add(normalize(line));
   }
   return requiredSections.filter((required) => !headings.has(normalize(required)));
 }

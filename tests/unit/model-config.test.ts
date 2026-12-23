@@ -6,6 +6,7 @@ import type { CopilotClient } from "@microsoft/copilot-sdk";
 import {
   CopilotSdkRuntime,
   MockAgentRuntime,
+  WorkflowStore,
   buildCopilotSessionOptions,
   createHarness,
   loadDevxConfig,
@@ -13,6 +14,7 @@ import {
   saveUserDevxConfig,
   type StageRunRequest,
 } from "../../src/index.js";
+import { runCli } from "../../src/cli.js";
 
 describe("Model discovery, config persistence, and precedence", () => {
   it("carrega modelo e esforço exclusivamente de ~/.devx/config.toml, ignora chaves locais legadas sem erro e preserva [sandbox]/[permissions]/[budget]/[context]/[mcp_servers]", async () => {
@@ -441,5 +443,67 @@ command = "node"
     });
   } finally {
     await rm(home, { recursive: true, force: true });
+  }
+});
+
+it("aplica aos ramos paralelos a mesma precedência de modelo da etapa agent", async () => {
+  const homeDir = await mkdtemp(path.join(os.tmpdir(), "devx-modelo-paralelo-"));
+  try {
+    const pkgDir = path.join(homeDir, "pkg-modelos");
+    await mkdir(pkgDir);
+    const ramo = (id: string, extra = "") => `[[stages.branches]]
+id = "${id}"
+title = "${id}"
+agent = "reviewer"
+prompt_template = "${id}"
+${extra}
+[[stages.branches.outputs]]
+key = "${id}"
+`;
+    const toml = (padrao: string) => `id = "modelos"
+name = "Modelos"
+description = "Precedência"
+${padrao}
+[[stages]]
+id = "unica"
+title = "Única"
+agent = "reviewer"
+prompt_template = "Revise"
+[[stages]]
+id = "lentes"
+title = "Lentes"
+kind = "parallel"
+${ramo("herda")}${ramo("proprio", 'model = "do-ramo"')}`;
+    const modelos = async (padrao: string, options = {}) => {
+      await writeFile(path.join(pkgDir, "workflow.toml"), toml(padrao));
+      await new WorkflowStore({ homeDir }).add(pkgDir, { force: true });
+      const runtime = new MockAgentRuntime();
+      const { engine } = createHarness({ workingDirectory: homeDir, homeDir, runtime });
+      expect((await engine.run({ task: "teste", workflowId: "modelos", workingDirectory: homeDir, autoApprove: true,
+        defaultModel: "do-config", ...options })).status).toBe("completed");
+      return Object.fromEntries(runtime.calls.map(call => [call.stageId, call.model]));
+    };
+    const agentModelOverrides = { reviewer: "do-agente" };
+    expect(await modelos('default_model = "do-workflow"', { agentModelOverrides }))
+      .toEqual({ unica: "do-workflow", herda: "do-workflow", proprio: "do-ramo" });
+    expect(await modelos("", { agentModelOverrides })).toEqual({ unica: "do-agente", herda: "do-agente", proprio: "do-ramo" });
+    expect(await modelos("")).toEqual({ unica: "do-config", herda: "do-config", proprio: "do-ramo" });
+  } finally {
+    await rm(homeDir, { recursive: true, force: true });
+  }
+});
+
+it("devx models mostra a lista mesmo se o SDK falhar ao encerrar", async () => {
+  const listar = vi.spyOn(CopilotSdkRuntime.prototype, "listModels").mockResolvedValue([{ id: "modelo-x", name: "Modelo X" }]);
+  const parar = vi.spyOn(CopilotSdkRuntime.prototype, "stop").mockRejectedValue(new Error("shutdown timed out"));
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  const erro = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    expect(await runCli(["models"])).toBe(0);
+    expect(parar).toHaveBeenCalled();
+    expect(log.mock.calls.flat().join("\n")).toContain("modelo-x");
+    expect(erro.mock.calls.flat().join("\n")).toContain("shutdown timed out");
+  } finally {
+    for (const spy of [listar, parar, log, erro]) spy.mockRestore();
   }
 });

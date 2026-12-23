@@ -11,6 +11,7 @@ import {
   createHarness,
 } from "../../src/index.js";
 import { HarnessApp } from "../../src/tui/App.js";
+import { trackRuns, waitForFrame } from "./wait.js";
 
 const tempDirs: string[] = [];
 
@@ -25,20 +26,6 @@ afterEach(async () => {
     await rm(tempDirs.pop()!, { recursive: true, force: true });
   }
 });
-
-async function waitForFrame(
-  getFrame: () => string | undefined,
-  predicate: (frame: string) => boolean,
-  timeoutMs = 5000,
-): Promise<string> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    const frame = getFrame() ?? "";
-    if (predicate(frame)) return frame;
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  throw new Error(`Timeout aguardando frame da TUI. Último frame:\n${getFrame() ?? "(vazio)"}`);
-}
 
 describe("TUI: steering ao vivo vs enfileirado e exibição de orçamento", () => {
   it("exibe limite de orçamento no cabeçalho/detalhes e distingue envio ao vivo de enfileirado", async () => {
@@ -129,7 +116,7 @@ prompt_template = "Execute {{task}}"
 
       // Digita orientação e envia com Enter enquanto o agente está rodando -> entrega ao vivo
       app.stdin.write("Priorize o parser");
-      await new Promise((r) => setTimeout(r, 40));
+      await waitForFrame(app.lastFrame, (f) => f.includes("❯ Priorize o parser▌"));
       app.stdin.write("\r");
 
       const liveFrame = await waitForFrame(
@@ -142,7 +129,7 @@ prompt_template = "Execute {{task}}"
       // Simula fallback (steer retorna false) -> exibe "Enfileirado"
       runtime.steer = async () => false;
       app.stdin.write("Nota para depois");
-      await new Promise((r) => setTimeout(r, 40));
+      await waitForFrame(app.lastFrame, (f) => f.includes("❯ Nota para depois▌"));
       app.stdin.write("\r");
 
       const queuedFrame = await waitForFrame(
@@ -206,6 +193,7 @@ prompt_template = "Execute {{task}}"
     },
   });
   const { engine } = createHarness({ workingDirectory: workDir, homeDir, workflowStore, sessionStore: null, runtime });
+  const finishRuns = trackRuns(engine);
   const app = render(
     <HarnessApp fullScreen engine={engine} runtimeName={runtime.name} sandboxKind="local"
       runOptions={{ task: "Teste", workflowId: "login", workingDirectory: workDir, autoApprove: true,
@@ -221,8 +209,11 @@ prompt_template = "Execute {{task}}"
     if (key === "Enter") done.abort();
     await waitForFrame(app.lastFrame, f => !f.includes("Autenticação MCP") && answers.length > 0);
     expect(answers).toEqual([key === "Enter"]);
+    const finished = await waitForFrame(app.lastFrame, f => !f.includes("EXECUTANDO"));
+    expect(finished).toContain(key === "Enter" ? "CONCLUÍDO" : "ABORTADO");
   } finally {
     done.abort();
     app.unmount();
+    await finishRuns();
   }
 });

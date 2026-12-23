@@ -1,6 +1,8 @@
 import type { PermissionHandler, PermissionRequest, PermissionRequestResult } from "@microsoft/copilot-sdk";
 export type SdkPermissionInvocation = Parameters<PermissionHandler>[1];
 import type { EventScopeMeta, PermissionCategory, PermissionDecisionOutcome, PermissionDecisionRecord, PermissionPolicyConfig, PermissionPolicyMode, PermissionPromptHandler, PermissionPromptRequest, RuntimeSandboxConfig, SandboxMode } from "./types.js";
+import { sanitizePermissionText } from "./permission-text.js";
+export { sanitizePermissionText };
 export interface ResolvedPermissionPolicy {
     mode: PermissionPolicyMode;
     workingDirectory: string;
@@ -19,13 +21,16 @@ export declare function resolveSandboxConfig(config: PermissionPolicyConfig | un
 /** Per-run values stay in memory only. Filter before truncating or normalizing. */
 export declare class SecretFilter {
     private readonly values;
+    /** Valores curtos sem nome de segredo: só como palavra inteira. */
+    private readonly words;
+    /** `secretEnv` são as variáveis que a configuração global declara como segredo, com qualquer valor. */
+    constructor(secretEnv?: string[]);
     add(value?: string): void;
     collect(servers: unknown, env?: string[]): void;
     get active(): boolean;
     redact: (text: string) => string;
     payload<T>(data: T): T;
 }
-export declare function sanitizePermissionText(text: string, redact?: (value: string) => string): string;
 export declare function permissionCategoryLabel(category: PermissionCategory): string;
 export declare function permissionDecisionLabel(decision: PermissionDecisionOutcome): string;
 /**
@@ -47,8 +52,12 @@ export interface PermissionEvaluationDescriptor {
     source: "sdk" | "devx";
     target: string;
     matchCandidates: string[];
+    /** Grupos de candidatos que precisam ser todos cobertos pelas regras, um por arquivo alterado. */
+    requiredCandidates?: string[][];
     summary: string;
     sessionRuleKey: string;
+    /** Chaves que precisam estar todas aprovadas na sessão. Padrão: só `sessionRuleKey`. */
+    sessionRuleKeys?: string[];
     sessionRuleLabel: string;
     details?: string[];
     managedApprovalRequired?: boolean;

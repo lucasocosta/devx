@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { redactSecrets } from "./redact.js";
 
 export interface ForEachItem {
   id: string;
@@ -22,6 +23,31 @@ export function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
+/** Forma em que o histórico guarda o texto, estável mesmo quando a ocultação de segredos é reaplicada. */
+export function persistedText(text: string): string {
+  for (let pass = 0; pass < 10; pass++) {
+    const masked = redactSecrets(text);
+    if (masked === text) break;
+    text = masked;
+  }
+  return text;
+}
+
+/** Hash dos exports de um item na forma persistida, para conferir igual em memória e após a leitura do histórico. */
+export function hashItemExports(exports: Record<string, string>): string {
+  return sha256Hex(JSON.stringify(
+    Object.fromEntries(Object.entries(exports).map(([key, value]) => [key, persistedText(value)])),
+  ));
+}
+
+/**
+ * Chave do checkpoint de um lote, sem as tentativas das etapas chamadoras, que
+ * recomeçam em 1 na retomada (`entrega#2/fluxo/lote` → `entrega/fluxo/lote`).
+ */
+export function forEachCheckpointKey(callPath: string): string {
+  return callPath.replace(/#\d+(?=\/|$)/g, "");
+}
+
 /**
  * Extrai JSON estrito de um artefato: aceita JSON puro OU um único bloco
  * cercado ```json ... ``` (sem ambiguidade). Rejeita múltiplos blocos ou texto livre.
@@ -35,11 +61,12 @@ function extractStrictJsonPayload(rawText: string, artifactKey: string): string 
     return trimmed;
   }
 
-  const fenceRe = /```json\s*\r?\n([\s\S]*?)```/gi;
-  const matches = [...trimmed.matchAll(fenceRe)];
-  if (matches.length === 1 && matches[0]![0] === trimmed) {
-    return matches[0]![1]!.trim();
+  // Strings JSON não têm quebra de linha crua: só uma cerca de verdade começa a linha dentro do bloco.
+  const fenced = /^```json\s*\r?\n([\s\S]*)```$/i.exec(trimmed);
+  if (fenced && !/^[^\S\n]*```/m.test(fenced[1]!)) {
+    return fenced[1]!.trim();
   }
+  const matches = [...trimmed.matchAll(/```json\s*\r?\n[\s\S]*?```/gi)];
   if (matches.length > 1) {
     throw new Error(
       `Artefato "${artifactKey}" usado em for_each contém múltiplos blocos \`\`\`json; forneça JSON estrito único.`,

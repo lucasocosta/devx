@@ -1,3 +1,6 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   AgentRegistry,
@@ -170,6 +173,36 @@ it("compartilha leituras simultâneas da mesma skill por etapa", async () => {
     expect(registry.getLoadEvents().filter((e) => e.stageId === stageId)).toHaveLength(1);
   }
   expect(registry.getDiskBodyReadCount()).toBe(1);
+});
+
+it("lê cada skill pelo nome anunciado, mesmo diferente da pasta, e só as permitidas", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "devx-skills-"));
+  try {
+    // "api" e "web" repetem um nome; "troca" usa como nome a pasta de outra skill.
+    for (const [id, name] of [["regras", "regras-do-time"], ["api", "servico"], ["web", "servico"], ["troca", "regras"], ["privada", "oculta"]]) {
+      await mkdir(path.join(dir, id!));
+      await writeFile(path.join(dir, id!, "SKILL.md"), `---\nname: ${name}\ndescription: d\n---\nCorpo de ${id}\n`);
+    }
+    const registry = new SkillRegistry([dir]);
+    const required = await registry.loadSkill("regras", { stageId: "s", trigger: "stage-required" });
+    const signal = { signal: new AbortController().signal };
+    for (const requiredSkills of [[], [required]]) {
+      const provider = registry.createScopedCopilotSkillProvider({
+        stageId: "s", allowedSkillIds: ["regras", "api", "web", "troca"], requiredSkills,
+      });
+      const read = async (name: string) => /Corpo de (.+)/.exec(await provider.readSkill(name, signal) ?? "")?.[1];
+      expect(await read("regras-do-time")).toBe("regras");
+      const listed = (await provider.listSkills(signal)).map((skill) => [skill.name, path.basename(skill.directory!)]);
+      expect(listed).toEqual([["regras-do-time", "regras"], ["servico", "api"], ["web", "web"], ["troca", "troca"]]);
+      for (const [name, folder] of listed) expect(await read(name!)).toBe(folder);
+      expect(await read("regras")).toBe("regras");
+      expect(await read("api")).toBe("api");
+      for (const name of ["oculta", "privada", "inexistente"]) expect(await provider.readSkill(name, signal)).toBeNull();
+    }
+    expect(registry.getLoadEvents().filter((e) => e.trigger === "runtime-on-demand").map((e) => e.id)).toContain("api");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 describe("Agnosticismo de stack e rigor de verificação nos ativos embutidos", () => {

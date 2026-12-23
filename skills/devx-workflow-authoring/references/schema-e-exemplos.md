@@ -16,7 +16,7 @@ Esta referência resume o contrato validado por `src/core/schemas.ts`, `src/core
 | `default_model` | string | não | Modelo padrão sugerido para este workflow |
 | `default_reasoning_effort` | `"low" \| "medium" \| "high" \| "xhigh"` | não | Esforço de raciocínio padrão |
 | `[artifacts]` | tabela `{ dir }` | não | Base em disco se houver `[artifacts]`, saída com caminho ou `mode = "file"` na árvore. Caso contrário, o fluxo pode ficar em memória. Padrão `.devx/specs/{{run_slug}}` |
-| `[routing]` | tabela `{ complexities, keywords?, priority? }` | não | **Omitir torna o workflow manual / sub-workflow** (não entra no roteamento `auto`). `complexities`: subconjunto não-vazio de `["simple", "standard", "complex"]` |
+| `[routing]` | tabela `{ complexities, keywords?, priority? }` | não | **Omitir torna o workflow manual / sub-workflow** (não entra no roteamento `auto`). `complexities`: subconjunto não-vazio de `["simple", "standard", "complex"]`. `keywords`: palavras ou frases inteiras; com cinco letras ou mais, a última também vale como radical |
 | `[dependencies]` | mapa `<id> = "<origem>"` | não (`{}`) | Dependências de sub-workflows (`"builtin:verify-and-test"`, `"github:org/repo//sub#v1.0.0"`, `"../outro-workflow"` em origem local). Chave deve coincidir com o `id` externo (aliases permitidos para `builtin:<id>`) |
 | `[budget]` | tabela | não | `max_ai_credits` positivo e/ou `max_calls` inteiro positivo para a execução raiz |
 | `[[stages]]` | array (mín. 1) | sim | Lista ordenada de etapas |

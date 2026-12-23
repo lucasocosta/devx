@@ -49,6 +49,7 @@ describe("P0.1: Parser seguro de STATUS e VERDICT", () => {
       "VERDICT: bad_plan",
       "```",
       "> VERDICT: fail",
+      "",
       "Achados analisados.",
       "**VERDICT: Patch**",
     ].join("\n");
@@ -383,4 +384,150 @@ it.each(["answer", "timeout", "active", "cancel", "throw", "abort"])("SDK pausa 
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("reconhece a cerca aberta na linha de um item de lista", () => {
+  for (const list of [
+    "- ```bash\n  npm test\n  ```", "1. ```\n   npm test\n   ```\n2. ```\n   npm run lint\n   ```", "10) ~~~\n    npm test\n    ~~~",
+    "- a\n  - ```\n    npm test\n    ```", "- ```\n  npm test", "* ```npm test```",
+  ]) {
+    expect(extractLegacyStatus(`${list}\nSTATUS: FAIL`), list).toBe("FAIL");
+    expect(extractLegacyStatus(`${list}\r\n\r\nSTATUS: FAIL`.replaceAll(/\r?\n/g, "\r\n")), list).toBe("FAIL");
+  }
+  expect(extractLegacyStatus("- ```\n  STATUS: FAIL\n\n  STATUS: FAIL\n  ```\nSTATUS: PASS")).toBe("PASS");
+});
+
+describe("cerca não encerrada dentro de um item de lista", () => {
+  it("termina com o item, pelas regras de CommonMark", () => {
+    for (const list of [
+      "- Testes:\n\n  ```bash\n  npm test\n",
+      "- Testes:\n  ~~~\n  npm test",
+      "1. Testes:\n   ```\n   npm test\n\n2. Lint: ok",
+      "10) Testes:\n\n    ```\n    npm test\n",
+      "- a\n  - b\n\n    ```bash\n    npm test\n  - c",
+      "-\tTestes:\n\n\t```\n\tnpm test\n",
+      // "b" continua o parágrafo do item, então a cerca ainda pertence a ele.
+      "- a\nb\n  ```\n  npm test",
+    ]) {
+      for (const end of ["\n", "\r\n"]) {
+        const text = `${list}\nSTATUS: FAIL\nVERDICT: patch`.replaceAll("\n", end);
+        expect(extractLegacyStatus(text), text).toBe("FAIL");
+        expect(extractStageVerdict(text)?.matched, text).toBe("patch");
+      }
+    }
+  });
+
+  it("não encerra blocos que não pertencem ao item", () => {
+    for (const list of [
+      "- a\n\nTexto:\n  ```\n  npm test", "2024. fim\n\n  ```\n  npm test", "- a\n***\n  ```\n  npm test", "-a\n  ```\n  npm test",
+    ]) {
+      expect(extractLegacyStatus(`${list}\nSTATUS: FAIL\n  \`\`\`\nSTATUS: PASS`), list).toBe("PASS");
+    }
+    // Uma cerca completa no item continua ocultando exemplos.
+    expect(extractLegacyStatus("- Exemplo:\n\n  ```\n  STATUS: FAIL\n\n  STATUS: FAIL\n  ```\n\nSTATUS: PASS")).toBe("PASS");
+  });
+
+  it("não perde uma falha quando o conteúdo do bloco está sem o recuo do item", () => {
+    const loose = (end: string) => `1. Rodei:\n   \`\`\`\nnpm test\n   \`\`\`\n${end}`;
+    expect(extractLegacyStatus(loose("STATUS: FAIL"))).toBe("FAIL");
+    expect(extractLegacyStatus(`${loose("2. Rodei:")}\n   \`\`\`\nnpm run lint\n   \`\`\`\nSTATUS: FAIL`)).toBe("FAIL");
+    expect(extractLegacyStatus("- ```\nnpm test\n```\nSTATUS: FAIL")).toBe("FAIL");
+    expect(extractLegacyStatus("- a\n  ```\n  npm test\nSTATUS: FAIL\n```\nfim")).toBe("FAIL");
+    expect(extractLegacyStatus("- a\n    ```\n    npm test\n  STATUS: FAIL")).toBe("FAIL");
+  });
+
+  it("não perde uma falha quando o conteúdo sem recuo tem outra cerca", () => {
+    for (const inner of ["~~~", "```diff"]) {
+      expect(extractLegacyStatus(`1. Rodei:\n   \`\`\`\nnpm test\n${inner}\n   \`\`\`\nSTATUS: FAIL`), inner).toBe("FAIL");
+    }
+    expect(extractLegacyStatus("- a\n  ```\n  npm test\n\n~~~\nSTATUS: FAIL\n~~~\n\nSTATUS: PASS")).toBe("PASS");
+  });
+
+  it("reconhece a cerca na linha de um item numerado logo abaixo de um parágrafo", () => {
+    for (const fence of ["```", "~~~"]) {
+      const text = `1. Rodei os testes:\n${fence}bash\nnpm test\n${fence}\nDois falharam.\n2. ${fence}bash\n   npm run lint\n   ${fence}\n\nSTATUS: FAIL\nVERDICT: patch`;
+      expect(extractLegacyStatus(text)).toBe("FAIL");
+      expect(extractStageVerdict(text)?.matched).toBe("patch");
+      expect(extractLegacyStatus(`Exemplo:\n2. ${fence}\n   STATUS: FAIL\n   ${fence}\nSTATUS: PASS`)).toBe("PASS");
+    }
+    // Sem cerca, a linha continua o parágrafo e não abre um item.
+    expect(extractLegacyStatus("Lançado em\n2024. fim\n  ```\n  npm test\nSTATUS: FAIL\n  ```\nSTATUS: PASS")).toBe("PASS");
+  });
+
+  it("aceita o veredito depois de um bloco do item fechado sem recuo", () => {
+    const text = (verdict: string) => `- Testes:\n  \`\`\`bash\n  npm test\n\`\`\`\n\n${verdict}`;
+    expect(extractStageVerdict(text("VERDICT: pass"))?.matched).toBe("pass");
+    expect(extractStageVerdict(text("VERDICT: patch"))?.matched).toBe("patch");
+    // Sem outra leitura que feche o bloco, o veredito continua sendo código.
+    expect(extractStageVerdict("- Testes:\n  ```bash\n  VERDICT: pass")).toBeUndefined();
+    expect(extractStageVerdict(text("VERDICT: patch\n\n```\nVERDICT: pass\n```"))).toBeUndefined();
+  });
+
+  it("recusa o veredito quando as leituras possíveis divergem", () => {
+    // O autor pode ter citado o veredito como saída de um comando.
+    expect(extractStageVerdict("1. Saída:\n   ```\nVERDICT: pass\n   ```\nNão aprovado.")).toBeUndefined();
+    // Com os blocos seguintes completos, só a leitura de CommonMark faz sentido.
+    expect(extractStageVerdict("- a\n  ```bash\n  npm test\n\n## Log\n```\nlog\n```\n\nVERDICT: patch")?.matched).toBe("patch");
+  });
+});
+
+it("não trata código inline de três crases como abertura de cerca", () => {
+  const body = (command: string) => `${command}\n2 testes falharam.\nSTATUS: FAIL\nVERDICT: patch`;
+  for (const command of ["```npm test```", "   ````npm test```` agora", "``` a ` b"]) {
+    expect(extractLegacyStatus(body(command)), command).toBe("FAIL");
+    expect(extractStageVerdict(body(command))?.matched, command).toBe("patch");
+  }
+  // Cercas reais, inclusive a de tis com crases na info string, continuam ocultando o conteúdo.
+  for (const opening of ["```", "```txt", "~~~", "~~~ a`b```"]) {
+    expect(extractLegacyStatus(body(opening)), opening).toBeUndefined();
+    expect(extractStageVerdict(body(opening)), opening).toBeUndefined();
+  }
+  // Dentro de um bloco aberto, a linha inline é conteúdo e não o encerra.
+  expect(extractLegacyStatus("```\n```npm test```\nSTATUS: FAIL\n```\nSTATUS: PASS")).toBe("PASS");
+});
+
+describe("linha sem \">\" que continua uma citação", () => {
+  const verdict = (text: string) => extractStageVerdict(text)?.matched;
+
+  it("não vale como veredito nem escolhe entre leituras diferentes", () => {
+    for (const quote of [
+      "> Exemplo de aprovação", ">Exemplo", "> > Exemplo", ">> Exemplo\n> ainda nela", "> - Exemplo", "> 2) Exemplo\n> texto", "- > Exemplo", "1. Lista\n   > Exemplo",
+      "> Exemplo\ncontinua", "> Exemplo\n\u00a0", "> ```\n> código\n> ```\n> Exemplo", "> - a\n>\n>   Exemplo", ">\tExemplo", "> `texto`", "> 1.5 texto", "> Exemplo\n===",
+    ]) {
+      for (const end of ["\n", "\r\n"]) {
+        const text = (...parts: string[]) => parts.join("\n").replaceAll("\n", end);
+        expect(verdict(text(quote, "VERDICT: go")), quote).toBeUndefined();
+        expect(verdict(text("VERDICT: block", "", quote, "VERDICT: go")), quote).toBeUndefined();
+        expect(verdict(text("VERDICT: go", "", quote, "**VERDICT: block**")), quote).toBeUndefined();
+        // As duas leituras concordam, ou o último marcador está fora da citação.
+        expect(verdict(text("VERDICT: go", "", quote, "VERDICT: Go")), quote).toBe("go");
+        expect(verdict(text(quote, "VERDICT: go", "", "VERDICT: block")), quote).toBe("block");
+        expect(verdict(text(quote, "", "VERDICT: go")), quote).toBe("go");
+
+        expect(extractLegacyStatus(text(quote, "STATUS: PASS")), quote).toBeUndefined();
+        expect(extractLegacyStatus(text(quote, "STATUS: FAIL")), quote).toBe("FAIL");
+        expect(extractLegacyStatus(text("STATUS: FAIL", "", quote, "STATUS: PASS")), quote).toBe("FAIL");
+        expect(extractLegacyStatus(text("STATUS: PASS", "", quote, "STATUS: FAIL")), quote).toBe("FAIL");
+        expect(extractLegacyStatus(text(quote, "STATUS: FAIL", "", "STATUS: PASS")), quote).toBe("PASS");
+      }
+    }
+  });
+
+  it("aceita o marcador quando a citação já terminou", () => {
+    for (const quote of [
+      "> Exemplo\n>", "> Exemplo\n> ", "> # Título", "> Título\n> ===", "> ***", "> ```\n> código", "> ```\n> código\n> ```", "> ~~~\n> a\n>\n> b", ">     código", "> -", ">",
+      "> Exemplo\n# Título", "> Exemplo\n***", "> Exemplo\n---", "> Exemplo\n```\ncódigo\n```", "- > Exemplo\n  >", "> > Exemplo\n> >", "> > Exemplo\n>",
+    ]) {
+      expect(verdict(`VERDICT: block\n\n${quote}\nVERDICT: go`), quote).toBe("go");
+      expect(extractLegacyStatus(`STATUS: FAIL\n\n${quote}\nSTATUS: PASS`), quote).toBe("PASS");
+    }
+    for (const marker of ["-", "*"]) expect(verdict(`> Exemplo\n${marker} VERDICT: go`), marker).toBe("go");
+    // O item encerra a citação, mesmo com outro número inicial, e o marcador continua o texto do item.
+    expect(verdict("> Exemplo\n2024) texto\nVERDICT: go")).toBe("go");
+  });
+
+  it("lê citações muito aninhadas sem estourar a pilha e na dúvida recusa", () => {
+    expect(verdict(`${">".repeat(100_000)} a\nVERDICT: go`)).toBeUndefined();
+    expect(verdict(`${"> - ".repeat(20_000)} a\nVERDICT: go`)).toBeUndefined();
+  });
 });

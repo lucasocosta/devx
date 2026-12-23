@@ -11,7 +11,7 @@ dir = ".devx/specs/{{run_slug}}"
 
 [routing]
 complexities = ["standard", "complex"]
-keywords = ["spec", "criar spec", "escrever spec", "especificar", "sdd", "especificação", "especificacao", "spec-driven", "spec kit", "speckit", "prd", "rfc"]
+keywords = ["spec", "specification", "criar spec", "escrever spec", "especificar", "sdd", "especificação", "especificacao", "spec-driven", "spec kit", "speckit", "prd", "rfc"]
 priority = 4
 
 [[stages]]

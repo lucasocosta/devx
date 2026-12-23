@@ -1,15 +1,18 @@
 import { redactSecrets, redactSecretsInPayload } from "./redact.js";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
+import { createRequire } from "node:module";
 import { constants, lstat, mkdir, open, readdir, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { readArtifactFileIfExists } from "./artifacts.js";
+import { decodeJsonl, encodeJsonl, sameJsonDocument } from "./jsonl.js";
 import { normalizeContextPath } from "./workspace-text.js";
-import { withFileLock } from "./file-lock.js";
+import { assertLockHeld, LockLostError, withFileLock } from "./file-lock.js";
 import { decisionLabels, optionalDecisionLabels, statusLabels } from "./labels.js";
-import { createExistingWorktreeContext, GitWorktreeSandbox, } from "../sandbox/git-worktree-sandbox.js";
+import { createExistingWorktreeContext, GitWorktreeSandbox, hasRecoverableBranch, } from "../sandbox/git-worktree-sandbox.js";
 import { accumulateUsage, createEmptyUsageMetrics, mergeUsageMetrics } from "./usage.js";
 export const SESSION_RECORD_VERSION = 1;
 const MAX_STAGE_TOOLS = 200;
@@ -19,10 +22,99 @@ const MAX_TOOL_ARGS_CHARS = 1_024;
 const MAX_STAGE_OUTPUT_CHARS = 131_072;
 const MAX_ARTIFACT_CONTENT_CHARS = 262_144;
 const MAX_SUMMARY_TASK_CHARS = 400;
+/** Conversões por posse da trava. Outros processos esperam no máximo 5 s para gravar. */
+const MIGRATION_BATCH = 50;
+/** Nome que atomicWrite dá ao arquivo antes de publicá-lo. */
+const TEMPORARY_FILE = /^(?:\.index-dirty|[a-zA-Z0-9_-]{3,80}\.jsonl?)\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/;
+/** Nome da cópia preservada quando os dois formatos da mesma sessão se contradizem. */
+const CONFLICT_FILE = /^[a-zA-Z0-9_-]{3,80}\.jsonl?\.[0-9a-f-]{36}\.conflict$/;
 export const SessionIdSchema = z
     .string()
     .regex(/^[a-zA-Z0-9_-]{3,80}$/, "ID de sessão inválido.")
     .refine((id) => id.toLowerCase() !== "index", "ID de sessão reservado.");
+function devxVersion() {
+    try {
+        return createRequire(import.meta.url)("../../package.json").version;
+    }
+    catch {
+        return "?"; // Código empacotado fora da estrutura do pacote.
+    }
+}
+/** Uma linha por etapa, passo, evento, artefato e decisão. O cabeçalho guarda os demais campos. */
+export const SESSION_JSONL = {
+    kind: "session",
+    fields: [
+        "stages", "stageRuns", "timeline", "artifacts", "artifactRecords",
+        "interventions", "userInputs", "permissionDecisions", "decisions",
+    ],
+};
+const INDEX_JSONL = { kind: "index", fields: ["sessions"] };
+// Identificadores e caminhos que o devx usa para localizar o projeto, a worktree e as etapas. A redação
+// tem falsos positivos, como uma pasta "sk-learn-classification-demo", e o valor alterado deixaria a
+// sessão inacessível. Texto livre e respostas humanas nunca entram aqui.
+const LIST = { "*": true };
+const FILES = { "*": { path: true } };
+const SCOPE = { stageId: true, callPath: true, rootStageId: true, parentStageKey: true };
+const REQUEST = { ...SCOPE, id: true, workflowId: true };
+const WORKTREE_REF = { originalRoot: true, worktreePath: true, branch: true };
+const SUMMARY_STRUCTURE = {
+    runId: true, resumedFromRunId: true, workingDirectory: true, workflowId: true,
+    resumableFromStage: true, worktree: WORKTREE_REF,
+};
+const WORKTREE_STRUCTURE = {
+    ...WORKTREE_REF, baseCommit: true, headCommit: true, pendingTree: true,
+    checkpoints: { "*": { ...SCOPE, beforeCommit: true, afterCommit: true, nestedGitDirs: LIST } },
+    finalDiffSummary: { files: { "*": { path: true, oldPath: true } } },
+};
+const RECORD_STRUCTURE = {
+    ...SUMMARY_STRUCTURE,
+    artifactsDir: true,
+    worktree: WORKTREE_STRUCTURE,
+    stages: { "*": { id: true, agent: true, mandatoryApprovals: { "*": { id: true, bypasses: LIST } } } },
+    stageRuns: { "*": {
+            ...SCOPE, key: true, agentId: true, childWorkflowId: true, verdictTarget: true, lastCompletedToolId: true,
+            requiredSkills: LIST, optionalSkills: LIST, invokedSkills: LIST, loadedSkills: { "*": { id: true } },
+            customTools: LIST, mcpServers: LIST, deliveredInputs: LIST,
+            subagents: { "*": { toolCallId: true, name: true } },
+            tools: { "*": { stageKey: true, stageId: true, agentId: true, toolCallId: true, toolName: true, mcpServer: true, fileEdits: FILES } },
+            producedArtifacts: { "*": { key: true, path: true, relativePath: true } },
+            forEachProgress: { failedItemId: true },
+            parallelBranches: { "*": { id: true, agentId: true, deliveredInputs: LIST } },
+        } },
+    timeline: { "*": { stageKey: true } },
+    pendingJump: { target: true, source: true },
+    pendingReviews: { "*": { path: { "*": { stage: true } } } },
+    artifactRecords: { "*": { key: true, path: true, relativePath: true, stageId: true } },
+    draftArtifacts: { "*": { key: true, relativePath: true, backupPath: true } },
+    attachments: { "*": { relativePath: true } },
+    projectContextSources: { "*": { relativePath: true } },
+    loadedAgents: LIST,
+    loadedSkills: LIST,
+    interventions: { "*": { stageId: true } },
+    userInputs: { "*": REQUEST },
+    permissionDecisions: { "*": REQUEST },
+    decisions: { "*": SCOPE },
+    forEachCheckpoints: { "*": { stageId: true, fingerprint: true, secretSources: LIST, completedItems: { "*": { id: true, exportsHash: true } } } },
+    usageKeys: LIST,
+    reusableSessions: { "*": { stageKey: true, sessionId: true, fingerprint: true } },
+    resumePoint: { fromStage: true, availableArtifacts: LIST, worktree: WORKTREE_STRUCTURE },
+};
+/** A sessão é o único caminho dos comandos `devx worktree` até as alterações ainda não aplicadas. */
+async function hasPendingWorktree({ worktree }, readState) {
+    if (!worktree || !["active", "kept"].includes(worktree.status))
+        return false;
+    try {
+        await lstat(worktree.worktreePath);
+        return true;
+    }
+    catch (error) {
+        // Outra falha não prova que a pasta foi removida.
+        if (!["ENOENT", "ENOTDIR"].includes(error.code ?? ""))
+            return true;
+        const state = await readState();
+        return Boolean(state && await hasRecoverableBranch(state));
+    }
+}
 const usageSchema = z.object({
     aiCredits: z.number().nonnegative(),
     aiCreditsReportedCalls: z.number().nonnegative(),
@@ -66,9 +158,13 @@ const summarySchema = sessionMetadata.extend({
 const recordSchema = sessionMetadata.extend({
     stages: z.array(z.object({
         id: z.string(), title: z.string(), status: z.string(),
+        mandatoryApprovals: z.array(z.object({ id: z.string(), bypasses: z.array(z.string()).optional() })).optional(),
         optional: z.boolean().optional(), optionalDefault: z.enum(["run", "skip"]).optional(),
     })),
     pendingJump: z.object({ target: z.string(), feedback: z.string(), source: z.string().optional() }).optional(),
+    pendingReviews: z.array(z.object({
+        path: z.array(z.object({ stage: z.string(), item: z.string().optional() })).min(1), feedback: z.string(),
+    })).optional(),
     stageRuns: z.array(z.object({
         key: z.string(), stageId: z.string(), stageTitle: z.string(), usage: usageSchema,
         tools: z.array(z.object({ toolName: z.string() })), toolCounts: z.object({ total: z.number(), error: z.number() }),
@@ -100,6 +196,9 @@ const recordSchema = sessionMetadata.extend({
     })).optional(),
     artifacts: z.record(z.string(), z.string()),
     artifactRecords: z.record(z.string(), z.object({ content: z.string(), path: z.string().optional(), relativePath: z.string().optional() })),
+    draftArtifacts: z.array(z.object({
+        key: z.string(), relativePath: z.string(), backupPath: z.string().optional(),
+    })).optional(),
     decisions: z.array(z.object({
         stageId: z.string(), timestamp: z.string(), callPath: z.string().optional(),
         kind: z.enum(["approval", "optional_stage"]).optional(),
@@ -140,6 +239,7 @@ const recordSchema = sessionMetadata.extend({
     forEachCheckpoints: z.record(z.string(), z.object({
         stageId: z.string(),
         fingerprint: z.string(),
+        secretSources: z.record(z.string(), z.string()).optional(),
         completedItems: z.array(z.object({
             id: z.string(),
             title: z.string().optional(),
@@ -176,6 +276,7 @@ const recordSchema = sessionMetadata.extend({
             deletions: z.number().int().nonnegative(),
             createdAt: z.string(),
             reverted: z.boolean().optional(),
+            nestedGitDirs: z.array(z.string()).optional(),
         })),
         finalDiffSummary: z.object({
             filesChanged: z.number().int().nonnegative(),
@@ -233,6 +334,24 @@ function parseTimestampMs(iso) {
 export function resolveSessionsDir(homeDir = os.homedir()) {
     return path.join(path.resolve(homeDir), ".devx", "sessions");
 }
+/** Texto dos pareceres para quem recebe o primeiro passo do caminho. `itemId` identifica o item desse passo. */
+export function describeReviews(reviews, itemId) {
+    return reviews.map(({ path, feedback }) => path.slice(path.length > 1 ? 1 : 0).reduceRight((text, step, idx) => {
+        const item = path.length > 1 ? path[idx].item : itemId;
+        return `Parecer pendente para a etapa "${step.stage}"${item ? ` do item "${item}"` : ""}:\n${text}`;
+    }, feedback)).join("\n\n");
+}
+/**
+ * Etapa cujos artefatos o destino do salto pendente também recebe: a que publicou os achados do veredito ou o
+ * próprio destino. Quem devolveu o trabalho por rejeição ou falha só tem versões antigas, que fariam o motor
+ * pular a etapa na retomada, junto com a aprovação dela.
+ */
+function jumpFindingsStage(record) {
+    const { source, target } = record.pendingJump ?? {};
+    if (!source || source === target)
+        return source;
+    return record.stageRuns.findLast(run => !run.parentStageKey && run.stageId === source)?.verdict ? source : undefined;
+}
 export function computeResumePoint(record) {
     if (record.status === "completed" || (record.worktree && record.worktree.status !== "active"))
         return undefined;
@@ -248,8 +367,9 @@ export function computeResumePoint(record) {
     const resumeIdx = jumpIdx >= 0 && jumpIdx <= targetIdx ? jumpIdx : targetIdx;
     const target = record.stages[resumeIdx];
     const priorStageIds = new Set(record.stages.slice(0, resumeIdx).map((s) => s.id));
-    if (jump?.target === target.id && jump.source)
-        priorStageIds.add(jump.source);
+    const findings = jumpFindingsStage(record);
+    if (jump?.target === target.id && findings)
+        priorStageIds.add(findings);
     const availableArtifacts = [];
     for (const [key, artifact] of Object.entries(record.artifactRecords ?? {})) {
         const hasContent = Boolean(artifact.content?.trim()) || Boolean(artifact.path) || Boolean(artifact.relativePath);
@@ -279,6 +399,37 @@ export function computeResumePoint(record) {
         reason,
         availableArtifacts,
     };
+}
+const isPrefix = (a = [], b = []) => a.length <= b.length && a.every((item, index) => isDeepStrictEqual(item, b[index]));
+/**
+ * Indica se `past` é um estado anterior da mesma execução, que `next` já contém. A data do arquivo não
+ * prova isso: uma cópia restaurada tem data nova e conteúdo antigo. As listas comparadas só crescem, e
+ * depois do fim da execução só a worktree muda. Na dúvida, a resposta é não.
+ */
+function isEarlierState(past, next) {
+    if (past.startedAt !== next.startedAt || past.workflowId !== next.workflowId || past.task !== next.task ||
+        past.durationMs > next.durationMs)
+        return false;
+    const [from, to] = [past.worktree, next.worktree];
+    if (from && (!to || from.worktreePath !== to.worktreePath || from.branch !== to.branch ||
+        from.checkpoints.length > to.checkpoints.length ||
+        (from.status !== to.status && from.status !== "active" && !(from.status === "kept" && to.status !== "active"))))
+        return false;
+    if (!["idle", "running", "awaiting_approval"].includes(past.status)) {
+        const rest = (record) => ({ ...record, worktree: undefined, resumePoint: undefined });
+        return isDeepStrictEqual(rest(past), rest(next));
+    }
+    return isPrefix(past.timeline, next.timeline) && isPrefix(past.decisions, next.decisions) &&
+        isPrefix(past.interventions, next.interventions) && isPrefix(past.userInputs, next.userInputs) &&
+        isPrefix(past.permissionDecisions, next.permissionDecisions) &&
+        // Um artefato só some quando o trabalho volta a uma etapa anterior, e então a execução avançou.
+        (next.timeline.length > past.timeline.length || next.pendingJump !== undefined ||
+            Object.keys(past.artifacts).every((key) => Object.hasOwn(next.artifacts, key))) && past.stageRuns.length <= next.stageRuns.length &&
+        past.stageRuns.every((run, index) => {
+            const later = next.stageRuns[index];
+            return run.key === later.key && run.startedAt === later.startedAt &&
+                (!run.finishedAt || (run.finishedAt === later.finishedAt && run.output === later.output));
+        });
 }
 export function summarizeSessionRecord(record) {
     const completedStages = record.stages.filter((s) => s.status === "completed" || s.status === "skipped").length;
@@ -375,9 +526,9 @@ export async function buildResumePlan(session, options = {}) {
     if (blocked)
         throw new Error(`A retomada não pode pular a aprovação obrigatória de "${blocked.id}".`);
     const priorStageIds = new Set(session.stages.slice(0, targetIdx).map((s) => s.id));
-    if (session.pendingJump?.target === fromStage && session.pendingJump.source) {
-        priorStageIds.add(session.pendingJump.source);
-    }
+    const findings = jumpFindingsStage(session);
+    if (session.pendingJump?.target === fromStage && findings)
+        priorStageIds.add(findings);
     const initialArtifacts = Object.create(null);
     const loadedArtifacts = [];
     const records = session.artifactRecords ?? {};
@@ -398,6 +549,17 @@ export async function buildResumePlan(session, options = {}) {
             : artifact.path
                 ? path.resolve(artifact.path)
                 : undefined;
+        const draft = session.draftArtifacts?.find(item => path.resolve(artifactBaseDir, item.relativePath) === candidatePath);
+        if (draft) {
+            // O arquivo em disco é um rascunho sem aprovação, a não ser que a cópia já tenha sido desfeita.
+            const approved = draft.backupPath
+                ? await readArtifactFileIfExists(path.resolve(artifactBaseDir, draft.backupPath), artifactBaseDir).catch(() => undefined)
+                : artifact.content;
+            if (approved?.trim()) {
+                loadSnapshot(key, approved);
+                continue;
+            }
+        }
         if (candidatePath) {
             // Apply the same containment, symlink and hardlink checks as the engine before reading.
             const disk = await readArtifactFileIfExists(candidatePath, artifactBaseDir).catch(() => undefined);
@@ -420,11 +582,16 @@ export async function buildResumePlan(session, options = {}) {
     const eligibleForEach = {};
     if (session.forEachCheckpoints) {
         for (const [stageId, checkpoint] of Object.entries(session.forEachCheckpoints)) {
-            if (stageId.split("#")[0] === fromStage && checkpoint.completedItems.length > 0) {
+            if (stageId.split(/[#/]/)[0] === fromStage && checkpoint.completedItems.length > 0) {
                 eligibleForEach[stageId] = structuredClone(checkpoint);
             }
         }
     }
+    const reviews = (session.pendingReviews ?? []).filter(({ path: [step] }) => session.stages.findIndex(stage => stage.id === step.stage) >= targetIdx);
+    const initialFeedback = [
+        session.pendingJump?.target === fromStage ? session.pendingJump.feedback : undefined,
+        describeReviews(reviews.filter(({ path: [step] }) => step.stage === fromStage)),
+    ].filter(Boolean).join("\n\n");
     return {
         sourceRunId: session.runId,
         initialUsageKeys: session.usageKeys?.slice(),
@@ -433,7 +600,8 @@ export async function buildResumePlan(session, options = {}) {
         ...(session.reusableSessions && Object.keys(session.reusableSessions).length > 0
             ? { initialReusableSessions: structuredClone(session.reusableSessions) }
             : {}),
-        ...(session.pendingJump?.target === fromStage ? { initialFeedback: session.pendingJump.feedback } : {}),
+        ...(initialFeedback ? { initialFeedback } : {}),
+        ...(reviews.length ? { initialPendingReviews: structuredClone(reviews) } : {}),
         automaticResume: !options.fromStage,
         workingDirectory: cwd,
         task: session.task,
@@ -473,6 +641,7 @@ export class SessionRecorder {
     timelineCounter = 0;
     pendingFlush;
     checkpointFailed = false;
+    saved;
     dirty = false;
     warned = false;
     constructor(store, meta) {
@@ -484,6 +653,10 @@ export class SessionRecorder {
     get currentRecord() {
         return this.record;
     }
+    /** A última gravação que chegou ao disco pode ser retomada. A worktree precisa estar no commit registrado nela. */
+    isResumableAt(headCommit) {
+        return this.saved !== undefined && this.saved.headCommit === headCommit;
+    }
     scheduleCheckpoint() {
         if (!this.record)
             return;
@@ -492,14 +665,27 @@ export class SessionRecorder {
             this.pendingFlush = this.writeCheckpoints();
     }
     async writeCheckpoints() {
+        // Eventos emitidos em sequência descrevem uma só mudança e vão na mesma gravação.
+        await Promise.resolve();
         // Coalesce events received during disk I/O instead of retaining one full copy per event.
+        let retried = false;
         while (this.dirty) {
             this.dirty = false;
             try {
-                await this.store.save(this.buildSnapshot());
+                const snapshot = this.buildSnapshot();
+                const headCommit = snapshot.worktree?.headCommit;
+                await this.store.save(snapshot);
                 this.checkpointFailed = false;
+                this.saved = { headCommit };
+                retried = false;
             }
             catch (error) {
+                // Só esta execução grava esta sessão: com a trava de volta, a gravação recomeça sobre o índice atual.
+                if (error instanceof LockLostError && !retried) {
+                    retried = true;
+                    this.dirty = true;
+                    continue;
+                }
                 this.checkpointFailed = true;
                 if (!this.warned)
                     console.warn("Não foi possível salvar o histórico da sessão.", error);
@@ -553,6 +739,7 @@ export class SessionRecorder {
                 this.stageGates.set(st.id, st.gate);
                 this.stageTitles.set(st.id, st.title);
             }
+            const fromIdx = event.stages.findIndex((s) => s.id === event.fromStage);
             this.record = {
                 version: SESSION_RECORD_VERSION,
                 runId: event.runId,
@@ -573,18 +760,21 @@ export class SessionRecorder {
                 ...(event.budget ? { budget: event.budget } : {}),
                 modelsUsed: [],
                 usageByModel: Object.create(null),
-                stages: event.stages.map((s) => ({
+                stages: event.stages.map((s, idx) => ({
                     id: s.id,
                     title: s.title,
                     agent: s.agent,
                     gate: s.gate,
                     gateAllowSkip: s.gateAllowSkip,
+                    ...(s.mandatoryApprovals ? { mandatoryApprovals: structuredClone(s.mandatoryApprovals) } : {}),
                     kind: s.kind,
                     ...(s.optional ? { optional: true, optionalDefault: s.optionalDefault } : {}),
-                    status: "pending",
+                    // Interrompida antes da primeira etapa, a sessão ainda deve continuar deste ponto, com o parecer dele.
+                    status: idx < fromIdx ? "skipped" : "pending",
                 })),
                 stageRuns: [],
                 ...(event.pendingJump ? { pendingJump: event.pendingJump } : {}),
+                ...(event.pendingReviews?.length ? { pendingReviews: structuredClone(event.pendingReviews) } : {}),
                 ...(event.userInputs?.length ? { userInputs: [...event.userInputs] } : {}),
                 ...(event.forEachCheckpoints && Object.keys(event.forEachCheckpoints).length > 0
                     ? { forEachCheckpoints: structuredClone(event.forEachCheckpoints) }
@@ -1019,6 +1209,15 @@ export class SessionRecorder {
                 this.scheduleCheckpoint();
                 break;
             }
+            case "reviews.updated": {
+                rec.pendingReviews = event.reviews.map(review => ({
+                    path: structuredClone(review.path), feedback: truncateText(review.feedback, MAX_STAGE_OUTPUT_CHARS),
+                }));
+                if (!rec.pendingReviews.length)
+                    delete rec.pendingReviews;
+                this.scheduleCheckpoint();
+                break;
+            }
             case "session.reusable_updated": {
                 if (event.entry) {
                     rec.reusableSessions ??= {};
@@ -1058,7 +1257,9 @@ export class SessionRecorder {
                         delete rec.artifacts[key];
                         delete rec.artifactRecords[key];
                     }
-                    rec.pendingJump = { target, source: event.result.stageId, feedback: truncateText(feedback, MAX_STAGE_OUTPUT_CHARS) };
+                    // Se o destino devolve o trabalho a si mesmo antes de atender um veredito, os achados do veredito continuam valendo.
+                    const findings = target === event.result.stageId && rec.pendingJump?.target === target ? jumpFindingsStage(rec) : undefined;
+                    rec.pendingJump = { target, source: findings ?? event.result.stageId, feedback: truncateText(feedback, MAX_STAGE_OUTPUT_CHARS) };
                 }
                 else if (!isChild && rec.pendingJump?.target === event.result.stageId && nextStatus !== "failed") {
                     delete rec.pendingJump;
@@ -1146,13 +1347,8 @@ export class SessionRecorder {
             }
             case "worktree.reverted": {
                 if (rec.worktree) {
+                    // Os artefatos só são registrados depois da aprovação, e a reversão descarta apenas trabalho não aprovado.
                     rec.worktree.headCommit = event.targetCommit;
-                    for (const [key, record] of Object.entries(rec.artifactRecords)) {
-                        if (record.stageId !== event.stageId || record.source === "preloaded")
-                            continue;
-                        delete rec.artifactRecords[key];
-                        delete rec.artifacts[key];
-                    }
                 }
                 this.pushTimelineEvent("decision", "reversão", `${event.stageId} revertida para ${event.targetCommit.slice(0, 8)}${event.reason ? ` (${event.reason})` : ""}`, event.timestamp);
                 this.scheduleCheckpoint();
@@ -1216,6 +1412,15 @@ export class SessionRecorder {
             }
         }
     }
+    setDraftArtifacts(drafts) {
+        if (!this.record)
+            return;
+        if (drafts.length)
+            this.record.draftArtifacts = drafts;
+        else
+            delete this.record.draftArtifacts;
+        this.scheduleCheckpoint();
+    }
     async finalizeOnError(error, aborted = false) {
         if (!this.record)
             return;
@@ -1270,37 +1475,57 @@ export class SessionStore {
     sessionsDir;
     homeDir;
     indexPath;
+    lockPath;
     writeQueue = Promise.resolve();
     constructor(options = {}) {
         this.homeDir = options.homeDir;
         this.sessionsDir = path.resolve(options.sessionsDir ?? resolveSessionsDir(options.homeDir));
-        this.indexPath = path.join(this.sessionsDir, "index.json");
+        this.indexPath = path.join(this.sessionsDir, "index.jsonl");
+        this.lockPath = path.join(this.sessionsDir, ".sessions.lock");
     }
     enqueue(fn) {
-        const next = this.writeQueue.catch(() => { }).then(() => withFileLock(path.join(this.sessionsDir, ".sessions.lock"), "histórico", fn));
+        const next = this.writeQueue.catch(() => { }).then(() => withFileLock(this.lockPath, "histórico", fn));
         this.writeQueue = next.catch(() => { });
         return next;
     }
-    sessionFilePath(runId) {
+    sessionFilePath(runId, ext = "jsonl") {
         const valid = SessionIdSchema.parse(runId);
-        return path.join(this.sessionsDir, `${valid}.json`);
+        return path.join(this.sessionsDir, `${valid}.${ext}`);
     }
-    async atomicWriteJson(targetPath, data) {
-        if (targetPath === this.indexPath)
-            data = redactSecretsInPayload(data);
+    async atomicWrite(targetPath, content, flush = false) {
         await mkdir(path.dirname(targetPath), { recursive: true });
         const tmpPath = `${targetPath}.${randomUUID()}.tmp`;
         try {
-            await writeFile(tmpPath, `${JSON.stringify(data, null, 2)}\n`, { flag: "wx", mode: 0o600 });
-            await rename(tmpPath, targetPath);
-            if (targetPath === this.indexPath)
-                await rm(path.join(this.sessionsDir, ".index-dirty"), { force: true });
+            await writeFile(tmpPath, content, { flag: "wx", mode: 0o600, flush });
+            // Quem assume a trava apaga os temporários antes de ler: se ela se perder depois desta consulta, a renomeação falha.
+            await assertLockHeld(this.lockPath);
+            await rename(tmpPath, targetPath).catch(async (error) => {
+                await assertLockHeld(this.lockPath);
+                throw error;
+            });
         }
         finally {
             await rm(tmpPath, { force: true }).catch(() => { });
         }
     }
-    async readJsonFile(file) {
+    async removeProtected(file) {
+        await assertLockHeld(this.lockPath);
+        await rm(file, { force: true });
+    }
+    async writeIndex({ sessions, unreadable }) {
+        const index = redactSecretsInPayload({ version: SESSION_RECORD_VERSION, sessions, ...(unreadable.length ? { unreadable } : {}) }, { sessions: { "*": SUMMARY_STRUCTURE }, unreadable: { "*": { runId: true } } });
+        await this.atomicWrite(this.indexPath, encodeJsonl(index, INDEX_JSONL));
+        await this.removeProtected(path.join(this.sessionsDir, ".index-dirty"));
+        await this.removeProtected(path.join(this.sessionsDir, "index.json"));
+    }
+    /**
+     * Obriga a refazer o índice se a gravação de um registro for interrompida. O marcador `.index-dirty`
+     * das versões até a 1.2.1 não basta: elas o removem ao publicar o próprio índice, em index.json.
+     */
+    async invalidateIndex() {
+        await this.atomicWrite(this.indexPath, "");
+    }
+    async readHistoryFile(file) {
         const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
         try {
             const stat = await handle.stat();
@@ -1312,10 +1537,123 @@ export class SessionStore {
             await handle.close();
         }
     }
+    /** Arquivos da sessão no disco, com a data de alteração. */
+    async statSession(runId) {
+        const modified = async (ext) => {
+            const stat = await lstat(this.sessionFilePath(runId, ext)).catch((error) => {
+                if (error.code === "ENOENT")
+                    return undefined;
+                throw error;
+            });
+            return stat?.isFile() ? stat.mtimeMs : undefined;
+        };
+        // O legado primeiro: se já foi removido, a cópia que o substitui existe.
+        const json = await modified("json");
+        return { json, jsonl: await modified("jsonl") };
+    }
+    /** Conteúdo validado ou o motivo da recusa. Falhas de E/S são lançadas: não provam que o arquivo é inválido. */
+    async readFormat(runId, ext) {
+        try {
+            const raw = await this.readHistoryFile(this.sessionFilePath(runId, ext));
+            const record = (ext === "json" ? JSON.parse(raw) : decodeJsonl(raw, SESSION_JSONL));
+            return recordSchema.safeParse(record).success && record.runId === runId ? { record } : {};
+        }
+        catch (error) {
+            if (error.code)
+                throw error;
+            return { error };
+        }
+    }
+    /**
+     * Registro que vale para a sessão. `undefined` indica registro ausente ou fora do contrato.
+     *
+     * Os dois formatos só coexistem após uma conversão interrompida, se uma versão antiga do devx gravou
+     * depois da conversão ou se uma cópia foi restaurada. Vale o estado que contém o outro ou, se um deles
+     * é inválido, o válido. Se os dois se contradizem, vale o mais recente, e `conflict` indica o outro.
+     */
+    async readRecord(runId) {
+        const files = await this.statSession(runId);
+        if (files.json === undefined && files.jsonl === undefined)
+            return undefined;
+        let json = {};
+        let jsonl = {};
+        try {
+            if (files.json !== undefined)
+                json = await this.readFormat(runId, "json");
+            if (files.jsonl !== undefined)
+                jsonl = await this.readFormat(runId, "jsonl");
+        }
+        catch (error) {
+            // Outro processo concluiu a conversão depois de statSession.
+            if (files.json !== undefined && error.code === "ENOENT")
+                return this.readRecord(runId);
+            throw error;
+        }
+        if (!json.record || !jsonl.record) {
+            const conflict = files.json === undefined || files.jsonl === undefined ? {} : { conflict: json.record ? "jsonl" : "json" };
+            if (json.record)
+                return { record: json.record, legacy: true, ...conflict };
+            if (jsonl.record)
+                return { record: jsonl.record, legacy: false, ...conflict };
+            const error = jsonl.error ?? json.error;
+            if (error)
+                throw error;
+            return undefined;
+        }
+        const current = { record: jsonl.record, legacy: false };
+        const legacy = { record: json.record, legacy: true };
+        if (sameJsonDocument(json.record, jsonl.record))
+            return current;
+        const superseded = isEarlierState(json.record, jsonl.record);
+        if (superseded !== isEarlierState(jsonl.record, json.record))
+            return superseded ? current : legacy;
+        const newer = files.json > files.jsonl;
+        // Dois momentos da mesma etapa em andamento não se contradizem.
+        if (superseded)
+            return newer ? legacy : current;
+        return newer ? { ...legacy, conflict: "jsonl" } : { ...current, conflict: "json" };
+    }
+    /** IDs presentes no disco, em qualquer formato. */
+    async sessionIdsOnDisk() {
+        const all = new Set();
+        const legacy = [];
+        let dirty = false;
+        let entries;
+        try {
+            entries = await readdir(this.sessionsDir, { withFileTypes: true });
+        }
+        catch (error) {
+            if (error.code === "ENOENT")
+                return { all, legacy, dirty };
+            throw error;
+        }
+        for (const entry of entries) {
+            if (entry.name === ".index-dirty")
+                dirty = true;
+            const match = /^(.+)\.(jsonl?)$/.exec(entry.name);
+            if (!match || !entry.isFile() || !SessionIdSchema.safeParse(match[1]).success)
+                continue;
+            all.add(match[1]);
+            if (match[2] === "json")
+                legacy.push(match[1]);
+        }
+        return { all, legacy, dirty };
+    }
+    /**
+     * Muda se um dos arquivos da sessão for alterado, trocado ou tiver as permissões ajustadas. A versão
+     * entra porque outra pode aceitar um registro que esta recusa.
+     */
+    async fileSignature(runId) {
+        const parts = await Promise.all(["jsonl", "json"].map(async (ext) => {
+            const stat = await lstat(this.sessionFilePath(runId, ext)).catch(() => undefined);
+            return stat ? `${stat.ino}:${stat.size}:${stat.ctimeMs}` : "-";
+        }));
+        return [devxVersion(), ...parts].join("/");
+    }
     async cachedIndex() {
         try {
-            const parsed = JSON.parse(await this.readJsonFile(this.indexPath));
-            if (parsed?.version !== SESSION_RECORD_VERSION || !Array.isArray(parsed.sessions))
+            const parsed = decodeJsonl(await this.readHistoryFile(this.indexPath), INDEX_JSONL);
+            if (parsed.version !== SESSION_RECORD_VERSION || !Array.isArray(parsed.sessions))
                 return;
             const ids = new Set();
             for (const item of parsed.sessions) {
@@ -1324,21 +1662,140 @@ export class SessionStore {
                 ids.add(item.runId);
             }
             // A crash between the record rename/removal and index publication leaves stale membership.
-            for (const file of await readdir(this.sessionsDir, { withFileTypes: true })) {
-                if (file.name === ".index-dirty")
+            // A legacy record is either pending conversion or newer than its converted copy.
+            const disk = await this.sessionIdsOnDisk();
+            if (disk.dirty)
+                return;
+            const unreadable = parsed.unreadable ?? [];
+            const skipped = new Set();
+            for (const { runId, signature } of unreadable) {
+                if (ids.has(runId) || !signature || await this.fileSignature(runId) !== signature)
                     return;
-                if (!file.isFile() || !file.name.endsWith(".json"))
-                    continue;
-                const id = file.name.slice(0, -5);
-                if (SessionIdSchema.safeParse(id).success && !ids.delete(id))
-                    return;
+                skipped.add(runId);
             }
-            if (!ids.size)
-                return parsed.sessions;
+            if (disk.legacy.some((id) => !skipped.has(id)) || disk.all.size !== ids.size + skipped.size)
+                return;
+            for (const id of disk.all)
+                if (!ids.has(id) && !skipped.has(id))
+                    return;
+            return { sessions: parsed.sessions, unreadable };
         }
         catch {
             // Missing, unreadable or malformed cache. Individual records are authoritative.
         }
+    }
+    /**
+     * Converte `<runId>.json` em `<runId>.jsonl`. O original só é removido depois que a cópia
+     * gravada é relida e comparada com ele. Registros inválidos ou ilegíveis ficam intactos.
+     * Se já existe um `.jsonl`, a cópia preterida só é removida se for igual ou um estado anterior
+     * da que vale. Senão, ela é renomeada, sai do histórico e é excluída com a sessão.
+     * Nenhum valor muda: a redação tem falsos positivos e o original não estaria mais disponível.
+     */
+    async migrateLegacy(options = {}) {
+        await this.writeQueue.catch(() => { });
+        if (options.dryRun)
+            return this.migrateLegacyUnsafe(true);
+        // Sem nada a converter, não cria o diretório nem a trava.
+        if (!(await this.sessionIdsOnDisk()).legacy.length)
+            return { dryRun: false, migrated: [], failed: [] };
+        const migrated = [];
+        const conflicts = [];
+        while (true) {
+            const batch = await this.enqueue(async () => {
+                await this.removeTemporaryFilesUnsafe();
+                return this.migrateLegacyUnsafe();
+            });
+            migrated.push(...batch.migrated);
+            conflicts.push(...batch.conflicts ?? []);
+            if (batch.migrated.length < MIGRATION_BATCH) {
+                await this.enqueue(async () => this.writeIndex(await this.readIndexUnsafe()));
+                return { ...batch, migrated, ...(conflicts.length ? { conflicts } : {}) };
+            }
+            // Dá a vez a quem consulta a trava em intervalos de 40 ms.
+            await new Promise((done) => setTimeout(done, 80));
+        }
+    }
+    async migrateLegacyUnsafe(dryRun = false, only) {
+        const report = { dryRun, migrated: [], failed: [] };
+        let invalidated = false;
+        for (const id of only ? [only] : (await this.sessionIdsOnDisk()).legacy) {
+            // O restante continua legível e será convertido no próximo lote.
+            if (!dryRun && report.migrated.length >= MIGRATION_BATCH)
+                break;
+            const legacyFile = this.sessionFilePath(id, "json");
+            try {
+                const source = await this.readRecord(id);
+                if (!source)
+                    throw new Error("Registro fora do contrato de sessão.");
+                const content = encodeJsonl(source.record, SESSION_JSONL);
+                if (!sameJsonDocument(decodeJsonl(content, SESSION_JSONL), source.record))
+                    throw new Error("Conversão divergente.");
+                const conflict = source.conflict && `${id}.${source.conflict}`;
+                if (dryRun && conflict)
+                    (report.conflicts ??= []).push({ file: conflict });
+                if (!dryRun) {
+                    // O índice pode já ter um resumo antigo deste ID. Se a operação parar aqui, ele não pode continuar valendo.
+                    if (!invalidated)
+                        await this.invalidateIndex();
+                    invalidated = true;
+                    if (conflict)
+                        (report.conflicts ??= []).push({ file: conflict, keptAs: await this.setAside(conflict) });
+                    // O flush evita remover o original antes de a cópia chegar ao disco.
+                    if (source.legacy)
+                        await this.atomicWrite(this.sessionFilePath(id), content, true);
+                    const written = decodeJsonl(await this.readHistoryFile(this.sessionFilePath(id)), SESSION_JSONL);
+                    if (!sameJsonDocument(written, source.record)) {
+                        throw new Error("A cópia gravada diverge do original.");
+                    }
+                    if (source.conflict !== "json")
+                        await this.removeProtected(legacyFile);
+                }
+                report.migrated.push(id);
+            }
+            catch (error) {
+                if (error instanceof LockLostError)
+                    throw error;
+                // SyntaxError inclui um trecho do arquivo, que pode ser sensível.
+                const reason = error instanceof SyntaxError ? "JSON inválido." : error instanceof Error ? error.message : String(error);
+                report.failed.push({ file: path.basename(legacyFile), reason });
+            }
+        }
+        return report;
+    }
+    hasPendingWorktree(session) {
+        return hasPendingWorktree(session, async () => (await this.readRecord(session.runId))?.record.worktree);
+    }
+    /** Tira um arquivo do histórico sem apagar o conteúdo. */
+    async setAside(name) {
+        const keptAs = `${name}.${randomUUID()}.conflict`;
+        await assertLockHeld(this.lockPath);
+        try {
+            await rename(path.join(this.sessionsDir, name), path.join(this.sessionsDir, keptAs));
+            return keptAs;
+        }
+        catch (error) {
+            if (error.code === "ENOENT")
+                return undefined;
+            throw error;
+        }
+    }
+    /** Nomes das cópias preservadas por `setAside`. Não altera arquivos. */
+    async listConflicts() {
+        const names = await readdir(this.sessionsDir).catch((error) => {
+            if (error.code === "ENOENT")
+                return [];
+            throw error;
+        });
+        return names.filter((name) => CONFLICT_FILE.test(name)).sort();
+    }
+    /** As cópias preservadas saem primeiro: uma interrupção não as deixa sem a sessão. */
+    async removeSessionFiles(runId, conflicts) {
+        for (const name of conflicts) {
+            if (name.startsWith(`${runId}.`))
+                await this.removeProtected(path.join(this.sessionsDir, name));
+        }
+        await this.removeProtected(this.sessionFilePath(runId, "json"));
+        await this.removeProtected(this.sessionFilePath(runId));
     }
     /** Read-only preflight. Unlike list(), never silently repair a damaged index. */
     async inspectIndex(workingDirectory) {
@@ -1353,80 +1810,98 @@ export class SessionStore {
             throw error;
         }
         const entries = await readdir(this.sessionsDir);
-        if (!entries.some(name => name.endsWith(".json") || name === ".index-dirty"))
+        if (!entries.some(name => name.endsWith(".jsonl") || name === ".index-dirty"))
             return 0;
         const index = await this.cachedIndex();
         if (!index)
             throw new Error("Índice de sessões ausente, inválido ou desatualizado.");
         const target = normalizeWorkingDirectory(workingDirectory);
-        return index.filter(item => normalizeWorkingDirectory(item.workingDirectory) === target).length;
+        return index.sessions.filter(item => normalizeWorkingDirectory(item.workingDirectory) === target).length;
     }
+    /** IDs dos registros que não podem ser lidos. Não altera arquivos. */
+    async listUnreadable() {
+        await this.writeQueue.catch(() => { });
+        const { unreadable } = await this.cachedIndex() ?? await this.rebuildIndexFromDiskUnsafe();
+        return unreadable.map((item) => item.runId).sort();
+    }
+    /** Restos de gravações interrompidas, que podem guardar uma sessão inteira. Só quem tem a trava grava. */
+    async removeTemporaryFilesUnsafe() {
+        for (const entry of await readdir(this.sessionsDir, { withFileTypes: true })) {
+            if (!entry.isFile() || !TEMPORARY_FILE.test(entry.name))
+                continue;
+            await assertLockHeld(this.lockPath);
+            await rm(path.join(this.sessionsDir, entry.name), { force: true }).catch(() => { });
+        }
+    }
+    /** Exige a trava de gravação: também converte registros legados e remove arquivos temporários. */
     async readIndexUnsafe() {
-        return (await this.cachedIndex()) ?? this.rebuildIndexFromDiskUnsafe();
+        await this.removeTemporaryFilesUnsafe();
+        const cached = await this.cachedIndex();
+        if (cached)
+            return cached;
+        await this.migrateLegacyUnsafe();
+        return this.rebuildIndexFromDiskUnsafe();
     }
     async rebuildIndexFromDiskUnsafe() {
-        let entries;
-        try {
-            entries = await readdir(this.sessionsDir);
-        }
-        catch (error) {
-            if (error.code === "ENOENT")
-                return [];
-            throw error;
-        }
-        const summaries = [];
-        for (const file of entries) {
-            if (!file.endsWith(".json") || file === "index.json")
-                continue;
+        const sessions = [];
+        const unreadable = [];
+        for (const runId of (await this.sessionIdsOnDisk()).all) {
+            // Antes da leitura: se o arquivo mudar durante ela, a assinatura fica desatualizada.
+            let signature = await this.fileSignature(runId);
             try {
-                const id = file.slice(0, -5);
-                if (!SessionIdSchema.safeParse(id).success)
+                const found = await this.readRecord(runId);
+                const summary = found && summarizeSessionRecord(found.record);
+                if (summarySchema.safeParse(summary).success) {
+                    sessions.push(summary);
                     continue;
-                const raw = await this.readJsonFile(path.join(this.sessionsDir, file));
-                const parsed = JSON.parse(raw);
-                if (recordSchema.safeParse(parsed).success && parsed.runId === id) {
-                    summaries.push(summarizeSessionRecord(parsed));
                 }
             }
-            catch {
-                // Skip unreadable or partial files
+            catch (error) {
+                const { code } = error;
+                const denied = code === "EACCES" && process.platform !== "win32";
+                if (code && !denied)
+                    signature = "";
             }
+            // Arquivos parciais ou inválidos ficam onde estão, para exame ou exclusão explícita.
+            unreadable.push({ runId, signature });
         }
-        summaries.sort((a, b) => parseTimestampMs(b.startedAt) - parseTimestampMs(a.startedAt));
-        return summaries;
+        sessions.sort((a, b) => parseTimestampMs(b.startedAt) - parseTimestampMs(a.startedAt));
+        return { sessions, unreadable };
     }
     createRecorder(meta) {
         return new SessionRecorder(this, meta);
     }
     async save(record) {
         SessionIdSchema.parse(record.runId);
-        record = redactSecretsInPayload(record);
+        record = redactSecretsInPayload(record, RECORD_STRUCTURE);
         const summary = summarizeSessionRecord(record);
         await this.enqueue(async () => {
-            const current = await this.readIndexUnsafe();
+            const { sessions, unreadable } = await this.readIndexUnsafe();
+            // Com muitos registros legados, o desta sessão pode ter ficado para outro lote.
+            if ((await this.statSession(record.runId)).json !== undefined)
+                await this.migrateLegacyUnsafe(false, record.runId);
             // Updating an existing run leaves membership unchanged if publication is interrupted.
-            if (current.some((s) => s.runId === record.runId)) {
-                await this.atomicWriteJson(path.join(this.sessionsDir, ".index-dirty"), record.runId);
+            if ([...sessions, ...unreadable].some((s) => s.runId === record.runId)) {
+                await this.invalidateIndex();
             }
-            await this.atomicWriteJson(this.sessionFilePath(record.runId), record);
-            const filtered = current.filter((item) => item.runId !== summary.runId);
+            await this.atomicWrite(this.sessionFilePath(record.runId), encodeJsonl(record, SESSION_JSONL));
+            // Só resta um legado se ele não pôde ser convertido.
+            await this.setAside(`${record.runId}.json`);
+            const filtered = sessions.filter((item) => item.runId !== summary.runId);
             filtered.unshift(summary);
             filtered.sort((a, b) => parseTimestampMs(b.startedAt) - parseTimestampMs(a.startedAt));
-            await this.atomicWriteJson(this.indexPath, {
-                version: SESSION_RECORD_VERSION,
-                sessions: filtered,
-            });
+            await this.writeIndex({ sessions: filtered, unreadable: unreadable.filter((item) => item.runId !== summary.runId) });
         });
     }
     async list(options = {}) {
         await this.writeQueue.catch(() => { });
-        let allSessions = await this.cachedIndex();
-        if (!allSessions) {
+        let index = await this.cachedIndex();
+        if (!index) {
             // Recheck under the writer lock to avoid publishing over a newer checkpoint.
-            allSessions = await this.enqueue(async () => {
-                const sessions = await this.readIndexUnsafe();
-                await this.atomicWriteJson(this.indexPath, { version: SESSION_RECORD_VERSION, sessions });
-                return sessions;
+            index = await this.enqueue(async () => {
+                const current = await this.readIndexUnsafe();
+                await this.writeIndex(current);
+                return current;
             }).catch(() => this.rebuildIndexFromDiskUnsafe());
         }
         const targetDir = !options.all && options.workingDirectory
@@ -1435,7 +1910,7 @@ export class SessionStore {
         const cutoffMs = typeof options.days === "number" && options.days > 0
             ? Date.now() - options.days * 24 * 60 * 60 * 1000
             : undefined;
-        let result = allSessions.filter((s) => {
+        let result = index.sessions.filter((s) => {
             if (targetDir && normalizeWorkingDirectory(s.workingDirectory) !== targetDir)
                 return false;
             if (options.status && s.status !== options.status)
@@ -1460,7 +1935,8 @@ export class SessionStore {
             return undefined;
         if (SessionIdSchema.safeParse(trimmed).success) {
             try {
-                if ((await lstat(this.sessionFilePath(trimmed))).isFile())
+                const { json, jsonl } = await this.statSession(trimmed);
+                if (json !== undefined || jsonl !== undefined)
                     return trimmed;
             }
             catch {
@@ -1493,9 +1969,8 @@ export class SessionStore {
         if (!resolvedId)
             return undefined;
         try {
-            const raw = await this.readJsonFile(this.sessionFilePath(resolvedId));
-            const parsed = JSON.parse(raw);
-            if (!recordSchema.safeParse(parsed).success || parsed.runId !== resolvedId)
+            const parsed = (await this.readRecord(resolvedId))?.record;
+            if (!parsed)
                 return undefined;
             // v1.0.0–1.0.1 kept the blocked verdict on the stage, without a pending jump.
             const last = parsed.stageRuns.at(-1);
@@ -1590,11 +2065,13 @@ export class SessionStore {
             byModel,
         };
     }
+    /** De um registro ilegível só se conhece o ID. */
     async delete(runIdOrPrefix) {
         if (!runIdOrPrefix.trim())
             throw new Error("Informe um ID de sessão.");
         return this.enqueue(async () => {
-            const current = await this.readIndexUnsafe();
+            const { sessions, unreadable } = await this.readIndexUnsafe();
+            const current = [...sessions, ...unreadable.map(({ runId }) => ({ runId }))];
             const lower = runIdOrPrefix.trim().toLowerCase();
             const exact = current.find((s) => s.runId === runIdOrPrefix.trim());
             let target = exact;
@@ -1615,18 +2092,19 @@ export class SessionStore {
             if (!target) {
                 throw new Error(`Sessão "${runIdOrPrefix}" não encontrada no histórico.`);
             }
-            await rm(this.sessionFilePath(target.runId), { force: true });
-            const next = current.filter((s) => s.runId !== target.runId);
-            await this.atomicWriteJson(this.indexPath, {
-                version: SESSION_RECORD_VERSION,
-                sessions: next,
-            });
+            if (await this.hasPendingWorktree(target)) {
+                throw new Error(`A sessão "${target.runId}" ainda tem alterações na worktree ${target.worktree.worktreePath} ou na branch ${target.worktree.branch}. ` +
+                    `Antes de excluir, execute \`devx worktree apply ${target.runId}\` ou \`devx worktree discard ${target.runId}\`.`);
+            }
+            await this.removeSessionFiles(target.runId, await this.listConflicts());
+            const others = (item) => item.runId !== target.runId;
+            await this.writeIndex({ sessions: sessions.filter(others), unreadable: unreadable.filter(others) });
             return target;
         });
     }
     async prune(options = {}) {
         return this.enqueue(async () => {
-            const current = await this.readIndexUnsafe();
+            const { sessions: current, unreadable } = await this.readIndexUnsafe();
             const targetDir = !options.all && options.workingDirectory
                 ? normalizeWorkingDirectory(options.workingDirectory)
                 : undefined;
@@ -1647,20 +2125,24 @@ export class SessionStore {
             });
             const removed = [];
             const kept = [];
+            const keptWorktrees = [];
+            const conflicts = await this.listConflicts();
             for (const item of current) {
-                if (toRemoveIds.has(item.runId)) {
-                    await rm(this.sessionFilePath(item.runId), { force: true });
+                const selected = toRemoveIds.has(item.runId);
+                if (selected && await this.hasPendingWorktree(item)) {
+                    keptWorktrees.push(item);
+                    kept.push(item);
+                }
+                else if (selected) {
+                    await this.removeSessionFiles(item.runId, conflicts);
                     removed.push(item);
                 }
                 else {
                     kept.push(item);
                 }
             }
-            await this.atomicWriteJson(this.indexPath, {
-                version: SESSION_RECORD_VERSION,
-                sessions: kept,
-            });
-            return { removed, remaining: kept.length };
+            await this.writeIndex({ sessions: kept, unreadable });
+            return { removed, keptWorktrees, remaining: kept.length };
         });
     }
 }

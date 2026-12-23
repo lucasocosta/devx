@@ -5,7 +5,8 @@ import { accumulateUsage, createEmptyUsageMetrics, formatAiCreditsBadge } from "
 import React, { useCallback, useEffect, useMemo, useLayoutEffect, useRef, useState } from "react";
 import stringWidth from "string-width";
 import type { ReasoningEffort } from "../core/schemas.js";
-import { Box, Text, useApp, useInput, useStdin, useStdout, type Key } from "ink";
+import { Box, useApp, useInput, useStdin, useStdout, type Key } from "ink";
+import { Text } from "./components/Text.js";
 import type { WorkflowEngine, WorkflowRunOptions } from "../core/workflow-engine.js";
 import {
   buildResumePlan,
@@ -43,6 +44,7 @@ import { FALLBACK_COPILOT_MODELS } from "../runtime/copilot-runtime.js";
 import { feedLayout, frameHeight, eraseLast, useTerminalSize, type ModalInput } from "./input.js";
 import {
   activeStageIndex,
+  appendTimelineItem,
   buildFeedRows,
   computeStagePipelineHitRegions,
   stagePipelineWidth,
@@ -87,11 +89,15 @@ import {
   type TuiWorkflowStagePreview,
   type TuiWorkflowSummary,
 } from "./components/ComposeView.js";
-import { InteractiveComposer, type SentNoteInfo } from "./components/InteractiveComposer.js";
+import { HeldDraft, InteractiveComposer, type SentNoteInfo } from "./components/InteractiveComposer.js";
 import { ModelPicker } from "./components/ModelPicker.js";
 import { SessionHistoryModal } from "./components/SessionHistoryModal.js";
 
 export type { TuiWorkflowStagePreview, TuiWorkflowSummary };
+
+// Quem estava digitando quando um pedido abriu não pode respondê-lo sem perceber.
+const RECENT_TYPING_MS = 1000;
+const IGNORED_TYPING_MS = 400;
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -126,6 +132,8 @@ export interface HarnessAppProps {
   fullScreen?: boolean;
   onComplete?: (state: WorkflowRunState) => void;
   onError?: (error: Error) => void;
+  /** Ctrl+C durante uma execução, antes de fechar a TUI ou de abortar pelo pedido de permissão. */
+  onInterrupt?: () => void;
 }
 
 export function parseAutopilotCommand(raw: string): "toggle" | "on" | "off" | null {
@@ -137,7 +145,7 @@ export function parseAutopilotCommand(raw: string): "toggle" | "on" | "off" | nu
 }
 
 function summarizeMessageText(content: string): string | undefined {
-  const cleaned = content
+  const cleaned = sanitizeTerminalDiffText(content)
     .split("\n")
     .map((l) => l.trim().replace(/^#+\s*/, ""))
     .find((l) => l.length > 0);
@@ -161,6 +169,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   fullScreen = false,
   onComplete,
   onError,
+  onInterrupt,
 }) => {
   const { exit } = useApp();
   const { stdout } = useStdout();
@@ -231,9 +240,13 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const modalInput: ModalInput = useRef(null);
   const modalMouse = useRef<ModalMouseHandler | null>(null);
   const runController = useRef<AbortController | null>(null);
+  /** Execução cancelada no login MCP: a TUI continua aberta e mostra o resultado. */
+  const cancelledAtLogin = useRef<AbortController | null>(null);
   const saveVersion = useRef(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [liveUsage, setSessionUsage] = useState<UsageMetrics>(() => createEmptyUsageMetrics());
+  // O teto vale por execução; o total acima soma todas as tarefas abertas nesta TUI.
+  const [runUsage, setRunUsage] = useState<UsageMetrics>(() => createEmptyUsageMetrics());
   const [liveBudget, setLiveBudget] = useState<RunBudget | undefined>(() =>
     runOptions.maxAiCredits !== undefined || runOptions.maxCalls !== undefined
       ? {
@@ -247,6 +260,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [viewingHistorySession, setViewingHistorySession] = useState<SessionRecord | null>(null);
   const sessionUsage = viewingHistorySession?.usage ?? liveUsage;
   const sessionBudget = viewingHistorySession ? viewingHistorySession.budget : liveBudget;
+  const displayedUsage = !viewingHistorySession && liveBudget ? runUsage : sessionUsage;
   const [modelsCatalog, setModelsCatalog] = useState<RuntimeModelInfo[]>(
     availableModels && availableModels.length > 0 ? availableModels : FALLBACK_COPILOT_MODELS,
   );
@@ -258,9 +272,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [pendingUserInput, setPendingUserInput] = useState<UserInputRequest | null>(null);
   const [pendingElicitation, setPendingElicitation] = useState<ElicitationRequest | null>(null);
   const [pendingPermission, setPendingPermission] = useState<PermissionPromptRequest | null>(null);
-  const [login, setLogin] = useState<{server:string; origin:string; confirm?:()=>void} | null>(null);
-  const loginRef = useRef(login);
-  loginRef.current = login;
+  /** Logins ainda sem conclusão. Sem `confirm`, o navegador já foi aberto. */
+  const [logins, setLogins] = useState<Array<{server:string; origin:string; confirm?:()=>void}>>([]);
   const [pendingShellAuth, setPendingShellAuth] = useState<ShellAuthRequest | null>(null);
   const [autopilotEnabled, setAutopilotEnabled] = useState<boolean>(
     () => runOptions.permissions?.mode === "approve-all",
@@ -377,7 +390,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     stages.length,
     detailRows,
     termColumns || 80,
-    sessionUsage,
+    displayedUsage,
     sessionBudget,
     activeStageIndex(stages),
   );
@@ -424,6 +437,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   useEffect(
     () => () => {
       saveVersion.current++;
+      cancelledAtLogin.current = null;
       runController.current?.abort();
       worktreeFinalizeResolverRef.current?.({ action: "keep" });
       worktreeFinalizeResolverRef.current = null;
@@ -553,7 +567,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       meta?: string,
     ) => {
       const id = `ev-${++entryCounterRef.current}`;
-      setTimeline((prev) => [...prev.slice(-199), { kind: "event", id, entryKind, label, detail, meta }]);
+      setTimeline((prev) => appendTimelineItem(prev, { kind: "event", id, entryKind, label, detail, meta }));
     },
     [],
   );
@@ -858,6 +872,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         initialUsageKeys?: string[];
         initialReusableSessions?: WorkflowRunOptions["initialReusableSessions"];
         initialFeedback?: string;
+        initialPendingReviews?: WorkflowRunOptions["initialPendingReviews"];
         initialArtifacts?: WorkflowRunOptions["initialArtifacts"];
         complexityOverride?: TaskComplexity;
         resumedFromRunId?: string;
@@ -928,6 +943,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           workingDirectory: extra?.workingDirectory ?? runOptions.workingDirectory,
           complexityOverride: extra?.complexityOverride ?? runOptions.complexityOverride,
           initialFeedback: extra?.initialFeedback ?? (firstRun ? runOptions.initialFeedback : undefined),
+          initialPendingReviews: extra?.initialPendingReviews ?? (firstRun ? runOptions.initialPendingReviews : undefined),
           initialUserInputs: extra?.initialUserInputs ?? (firstRun ? runOptions.initialUserInputs : undefined),
           initialForEachCheckpoints:
             extra?.initialForEachCheckpoints ?? (firstRun ? runOptions.initialForEachCheckpoints : undefined),
@@ -1085,14 +1101,20 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           mcpLoginHandler: async (server, origin, signal) => {
             if (signal.aborted) return false;
             return new Promise<boolean>((resolve) => {
+              const waiting = { server, origin };
+              const asking = {
+                ...waiting,
+                confirm: () => {
+                  setLogins((current) => current.map((item) => (item === asking ? waiting : item)));
+                  resolve(true);
+                },
+              };
+              // O login de um ramo paralelo não fecha o pedido aberto por outro.
               signal.addEventListener("abort", () => {
-                setLogin(null);
+                setLogins((current) => current.filter((item) => item !== asking && item !== waiting));
                 resolve(false);
-              }, { once:true });
-              setLogin({server,origin,confirm:()=>{
-                setLogin({server,origin});
-                resolve(true);
-              }});
+              }, { once: true });
+              setLogins((current) => [...current, asking]);
             });
           },
           shellAuthHandler: runOptions.autoApprove
@@ -1134,13 +1156,13 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
               },
         })
         .then((finalState) => {
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted && cancelledAtLogin.current !== controller) return;
           setNowMs(Date.now());
           setMode("finished");
           onComplete?.(finalState);
         })
         .catch((err: unknown) => {
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted && cancelledAtLogin.current !== controller) return;
           setStreamingText("");
           setActiveAgent(undefined);
           gateResolverRef.current = null;
@@ -1181,9 +1203,11 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             queued.resolve({ action: "cancel" });
           }
           setPendingShellAuth(null);
-          const error = err instanceof Error ? err : new Error(String(err));
+          const cancelled = controller.signal.aborted;
+          const error = cancelled ? new Error("Execução cancelada no login MCP.")
+            : err instanceof Error ? err : new Error(String(err));
           setErrorMessage(error.message);
-          setStatus("failed");
+          setStatus(cancelled ? "aborted" : "failed");
           setNowMs(Date.now());
           setMode("finished");
           onError?.(error);
@@ -1363,6 +1387,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         initialForEachCheckpoints: plan.initialForEachCheckpoints,
         initialUsageKeys: plan.initialUsageKeys,
         initialReusableSessions: plan.initialReusableSessions,
+        initialPendingReviews: plan.initialPendingReviews,
         initialFeedback: [plan.initialFeedback, guidance].filter(Boolean).join("\n\n") || undefined,
         complexityOverride: plan.complexityOverride,
         resumedFromRunId: plan.resumedFromRunId,
@@ -1375,15 +1400,117 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const resumeHistoricalSessionRef = useRef(resumeHistoricalSession);
   resumeHistoricalSessionRef.current = resumeHistoricalSession;
 
+  const otherPrompt = pendingShellAuth ?? pendingPermission ?? pendingElicitation ?? pendingUserInput
+    ?? pendingGate ?? pendingWorktreeFinalize;
+  const askingLogin = logins.find((item) => item.confirm);
+  const activePromptRef = useRef<typeof askingLogin | typeof otherPrompt>(null);
+  // Quem chegou antes continua na tela: a tecla de um pedido não pode responder ao outro.
+  const activePrompt = askingLogin && (!otherPrompt || activePromptRef.current === askingLogin) ? askingLogin : otherPrompt;
+  activePromptRef.current = activePrompt;
+  // A espera pelo navegador só ocupa a tela sem outro pedido aberto.
+  const waitingLogin = logins.findLast((item) => !item.confirm);
+  const login = !activePrompt ? waitingLogin : activePrompt === askingLogin ? askingLogin : undefined;
+  const loginRef = useRef(login);
+  loginRef.current = login;
+  // O rascunho aberto quando um pedido chega fica com o teclado até Enter ou Esc.
+  const [draftHold, setDraftHold] = useState(false);
+  const draftHoldRef = useRef(draftHold);
+  const lastTyping = useRef({ at: 0, onlyEnter: false });
+  const ignoredTyping = useRef({ until: 0, onlyEnter: false });
+  const lastPromptAt = useRef(0);
+  // Fora da execução, Enter inicia a tarefa e já encerra a digitação.
+  const noteTyping = useCallback(() => {
+    if (modeRef.current === "running") lastTyping.current = { at: Date.now(), onlyEnter: false };
+  }, []);
+  useLayoutEffect(() => {
+    if (activePrompt && composerInputRef.current) draftHoldRef.current = true;
+    else if (!activePrompt) draftHoldRef.current = false;
+    if (activePrompt && Date.now() - lastTyping.current.at < RECENT_TYPING_MS) {
+      ignoredTyping.current = { until: Date.now() + IGNORED_TYPING_MS, onlyEnter: lastTyping.current.onlyEnter };
+    }
+    setDraftHold(draftHoldRef.current);
+    // Um Esc repetido no pedido que acabou de sair não pode cancelar a execução na tela de espera.
+    if (activePrompt) lastPromptAt.current = loginRef.current ? 0 : Infinity;
+    else if (lastPromptAt.current === Infinity) lastPromptAt.current = Date.now();
+  }, [activePrompt]);
+
+  /** Edita a mensagem ao vivo. Retorna `true` quando Enter ou Esc encerra o rascunho. */
+  const editLiveDraft = useCallback((input: string, key: Key): boolean => {
+    if (key.escape) {
+      composerInputRef.current = "";
+      setComposerInput("");
+      return true;
+    }
+    if (key.return) {
+      const msg = composerInputRef.current.trim();
+      composerInputRef.current = "";
+      setComposerInput("");
+      if (!msg) return true;
+      const autopilotCmd = parseAutopilotCommand(msg);
+      if (autopilotCmd) {
+        lastTyping.current.onlyEnter = true;
+        setAutopilotStateRef.current(
+          autopilotCmd === "toggle" ? !autopilotEnabledRef.current : autopilotCmd === "on",
+        );
+        return true;
+      }
+      setLastSentNote({ text: msg });
+      void engine.intervene(msg).catch((error: unknown) => {
+        setErrorMessage(error instanceof Error ? error.message : String(error));
+      });
+      return true;
+    }
+    if (key.backspace || key.delete) {
+      composerInputRef.current = eraseLast(composerInputRef.current);
+      setComposerInput(composerInputRef.current);
+    } else if (!key.ctrl && !key.meta && !key.tab && input) {
+      composerInputRef.current += input;
+      setComposerInput(composerInputRef.current);
+    }
+    return false;
+  }, [engine]);
+
   const handleGlobalInput = useCallback(
     (input: string, key: Key) => {
-      if(loginRef.current) {
-        if(key.escape || (key.ctrl && input==="c")) runController.current?.abort();
-        else if(key.return) loginRef.current.confirm?.();
+      const interrupt = key.ctrl && input === "c";
+      const notifyInterrupt = () => {
+        if (modeRef.current === "running") onInterrupt?.();
+      };
+      if (pendingElicitationRef.current && interrupt) {
+        notifyInterrupt();
+        exit();
         return;
       }
-      if (pendingElicitationRef.current && key.ctrl && input === "c") {
-        runController.current?.abort();
+      if (!activePromptRef.current) {
+        noteTyping();
+      } else if (!interrupt && (pendingShellAuthRef.current || !(key.ctrl && input.toLowerCase() === "y"))) {
+        const ignored = ignoredTyping.current;
+        if (draftHoldRef.current) {
+          if (editLiveDraft(input, key)) {
+            draftHoldRef.current = false;
+            setDraftHold(false);
+            ignoredTyping.current = { until: Date.now() + IGNORED_TYPING_MS, onlyEnter: false };
+          }
+          return;
+        }
+        if (Date.now() < ignored.until && (key.return || !ignored.onlyEnter)) {
+          ignored.until = Date.now() + IGNORED_TYPING_MS;
+          return;
+        }
+      }
+      if (loginRef.current) {
+        if (interrupt) {
+          notifyInterrupt();
+          exit();
+        } else if (key.escape) {
+          if (!loginRef.current.confirm && Date.now() - lastPromptAt.current < IGNORED_TYPING_MS) return;
+          cancelledAtLogin.current = runController.current;
+          runController.current?.abort();
+        } else if (key.return && loginRef.current.confirm) {
+          // O pedido seguinte abre logo depois e não pode receber um Enter repetido.
+          lastTyping.current = { at: Date.now(), onlyEnter: true };
+          loginRef.current.confirm();
+        }
         return;
       }
       // Segurança: ShellAuthPrompt captura todas as teclas para nunca vazar entrada no campo de senha.
@@ -1396,11 +1523,12 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         setAutopilotStateRef.current(!autopilotEnabledRef.current);
         return;
       }
+      if (interrupt) notifyInterrupt();
       if (pendingPermissionRef.current || pendingElicitationRef.current) {
         modalInput.current?.(input, key);
         return;
       }
-      if (key.ctrl && input === "c") {
+      if (interrupt) {
         exit();
         return;
       }
@@ -1767,59 +1895,30 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       }
 
       // Running mode: always-visible interactive composer (type directly + Enter)
-      if (key.escape) {
-        composerInputRef.current = "";
-        setComposerInput("");
-        return;
-      }
-      if (key.return) {
-        const msg = composerInputRef.current.trim();
-        if (msg) {
-          const autopilotCmd = parseAutopilotCommand(msg);
-          if (autopilotCmd) {
-            composerInputRef.current = "";
-            setComposerInput("");
-            setAutopilotStateRef.current(
-              autopilotCmd === "toggle" ? !autopilotEnabledRef.current : autopilotCmd === "on",
-            );
-            return;
-          }
-          setLastSentNote({ text: msg });
-          void engine.intervene(msg).catch((error: unknown) => {
-            setErrorMessage(error instanceof Error ? error.message : String(error));
-          });
-          composerInputRef.current = "";
-          setComposerInput("");
-        } else if (activeTabRef.current === "feed") {
-          const rows = feedRowsRef.current;
-          const selected =
-            rows.find((r) => r.id === selectedRowIdRef.current) ??
-            [...rows].reverse().find((r): r is Extract<FeedRow, { kind: "stage" }> => r.kind === "stage");
-          if (selected?.kind === "stage") {
-            selectedRowIdRef.current = selected.id;
-            setSelectedRowId(selected.id);
-            toggleStageExpanded(selected.stageKey);
-          } else if (selected?.kind === "tool") {
-            toggleToolExpanded(selected.id);
-          }
+      if (key.return && !composerInputRef.current.trim()) {
+        if (activeTabRef.current !== "feed") return;
+        const rows = feedRowsRef.current;
+        const selected =
+          rows.find((r) => r.id === selectedRowIdRef.current) ??
+          [...rows].reverse().find((r): r is Extract<FeedRow, { kind: "stage" }> => r.kind === "stage");
+        if (selected?.kind === "stage") {
+          selectedRowIdRef.current = selected.id;
+          setSelectedRowId(selected.id);
+          toggleStageExpanded(selected.stageKey);
+        } else if (selected?.kind === "tool") {
+          toggleToolExpanded(selected.id);
         }
         return;
       }
-      if (key.backspace || key.delete) {
-        composerInputRef.current = eraseLast(composerInputRef.current);
-        setComposerInput(composerInputRef.current);
-        return;
-      }
-      if (!key.ctrl && !key.meta && input) {
-        composerInputRef.current += input;
-        setComposerInput(composerInputRef.current);
-      }
+      editLiveDraft(input, key);
     },
     [
-      engine,
+      editLiveDraft,
+      noteTyping,
       ensureRowVisible,
       exit,
       interactiveLoop,
+      onInterrupt,
       openAgentModalForStageKey,
       sessionStore,
       toggleStageExpanded,
@@ -1830,7 +1929,14 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const mouseInput = useMemo(() => createMouseInput(handleGlobalInput, handleMouseEvent),
     [handleGlobalInput, handleMouseEvent]);
   useEffect(() => mouseInput.dispose, [mouseInput]);
-  useInput(mouseInput.handle);
+  const handleRawInput = useCallback((input: string, key: Key) => {
+    // O Esc sozinho chega ao tratador com atraso; o momento da digitação é este.
+    if (key.escape && !activePromptRef.current) noteTyping();
+    // Vários Ctrl+C lidos de uma vez, comuns com a máquina ocupada, chegam ao Ink como texto.
+    if (/^\x03+$/.test(input)) mouseInput.handle("c", { ...key, ctrl: true });
+    else mouseInput.handle(input, key);
+  }, [mouseInput, noteTyping]);
+  useInput(handleRawInput);
   // Ink 5 discards End in useInput, so read just that key before normalization.
   const { internal_eventEmitter } = useStdin();
   useEffect(() => {
@@ -1856,6 +1962,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           setWorkflowName(event.workflowName);
           setComplexity(event.complexity);
           setLiveBudget(event.budget);
+          setRunUsage(createEmptyUsageMetrics());
           setWorktreeBranch(event.worktree?.branch);
           setStatus("running");
           setProjectContextSources(event.projectContextSources ?? []);
@@ -1933,7 +2040,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           }
           setStageRuns((prev) => ({ ...prev, [stageKey]: record }));
           const tlId = `tl-${++entryCounterRef.current}`;
-          setTimeline((prev) => [...prev.slice(-199), { kind: "stage", id: tlId, stageKey }]);
+          setTimeline((prev) => appendTimelineItem(prev, { kind: "stage", id: tlId, stageKey }));
           break;
         }
 
@@ -2301,6 +2408,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             seenUsage.current.add(id);
           }
           setSessionUsage((prev) => accumulateUsage(prev, event));
+          setRunUsage((prev) => accumulateUsage(prev, event));
           const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
           if (stageKey) {
             setStageRuns((prev) => {
@@ -2358,7 +2466,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
 
         case "permission.resolved": {
           const id = `ev-${++entryCounterRef.current}`;
-          setTimeline((prev) => [...prev.slice(-199), { kind: "permission", id, record: event.record }]);
+          setTimeline((prev) => appendTimelineItem(prev, { kind: "permission", id, record: event.record }));
           break;
         }
 
@@ -2661,13 +2769,19 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         ...(bounded && mouseEnabled ? { height: frameHeight(termRows), overflow: "hidden" as const } : {}),
       };
 
-  if(login) return (
-    <Box flexDirection="column" {...rootBoxProps}>
-      <Text bold>Autenticação MCP · {login.server}</Text>
-      <Text>{login.origin}</Text>
-      <Text>{login.confirm ? "[Enter] Abrir navegador" : "Conclua o login no navegador…"} · [Esc] Cancelar execução</Text>
-    </Box>
-  );
+  const promptNotice = (text: string) => draftHold
+    ? <HeldDraft value={composerInput} />
+    : <Text dimColor wrap="truncate-end">{!login && waitingLogin ? `Login MCP · ${waitingLogin.server} no navegador · ` : ""}{text}</Text>;
+
+  if (login) {
+    return (
+      <Box flexDirection="column" {...rootBoxProps}>
+        <Text bold>Autenticação MCP · {login.server}</Text>
+        <Text>{login.origin}</Text>
+        {promptNotice(`${login.confirm ? "[Enter] Abrir navegador" : "Conclua o login no navegador…"} · [Esc] Cancelar execução`)}
+      </Box>
+    );
+  }
 
   if (pendingShellAuth) {
     return (
@@ -2685,9 +2799,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             </Text>
           </Box>
         </Box>
-        <Text dimColor wrap="truncate-end">
-          Autenticação de shell solicitada pelo comando (resposta enviada apenas ao processo)
-        </Text>
+        {promptNotice("Autenticação de shell solicitada pelo comando (resposta enviada apenas ao processo)")}
         <Box
           flexDirection="column"
           flexGrow={isFullScreen ? 1 : 0}
@@ -2696,6 +2808,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         >
           <ShellAuthPrompt
             key={pendingShellAuth.id}
+            paused={draftHold}
             modalInput={modalInput}
             request={pendingShellAuth}
             onResolve={handleResolveShellAuth}
@@ -2721,9 +2834,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             </Text>
           </Box>
         </Box>
-        <Text dimColor wrap="truncate-end">
-          {pendingPermission.managedApprovalRequired ? "Confirmação humana obrigatória" : "Confirmação de permissão"}
-        </Text>
+        {promptNotice(pendingPermission.managedApprovalRequired ? "Confirmação humana obrigatória" : "Confirmação de permissão")}
         <Box
           flexDirection="column"
           flexGrow={isFullScreen ? 1 : 0}
@@ -2761,9 +2872,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             </Text>
           </Box>
         </Box>
-        <Text dimColor wrap="truncate-end">
-          Formulário estruturado do agente (preencha para continuar na mesma sessão)
-        </Text>
+        {promptNotice("Formulário estruturado do agente (preencha para continuar na mesma sessão)")}
         <Box
           flexDirection="column"
           flexGrow={isFullScreen ? 1 : 0}
@@ -2796,9 +2905,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             </Text>
           </Box>
         </Box>
-        <Text dimColor wrap="truncate-end">
-          Pergunta interativa do agente (responda para continuar na mesma sessão)
-        </Text>
+        {promptNotice("Pergunta interativa do agente (responda para continuar na mesma sessão)")}
         <Box
           flexDirection="column"
           flexGrow={isFullScreen ? 1 : 0}
@@ -2831,11 +2938,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             </Text>
           </Box>
         </Box>
-        <Text dimColor wrap="truncate-end">
-          {pendingGate.kind === "optional_stage"
-            ? "Etapa opcional (custo zero se pulada — nenhum agente/skill carregado)"
-            : `Sob demanda: ${pendingGate.loadedSkills.join(", ")}`}
-        </Text>
+        {promptNotice(pendingGate.kind === "optional_stage"
+          ? "Etapa opcional (custo zero se pulada — nenhum agente/skill carregado)"
+          : `Sob demanda: ${pendingGate.loadedSkills.join(", ")}`)}
         <Box
           flexDirection="column"
           flexGrow={isFullScreen ? 1 : 0}
@@ -2855,7 +2960,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   }
 
   if (pendingWorktreeFinalize) {
-    const wtRows = Math.max(1, (termRows || 24) - (pendingWorktreeFinalize.lastApplyError ? 13 : 10));
+    const wtRows = Math.max(1, (termRows || 24) - 10 - (draftHold ? 1 : 0));
     return (
       <Box flexDirection="column" {...rootBoxProps}>
         <Box justifyContent="space-between" gap={2}>
@@ -2870,6 +2975,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             </Text>
           </Box>
         </Box>
+        {draftHold ? <HeldDraft value={composerInput} /> : null}
         <Box
           flexDirection="column"
           flexGrow={isFullScreen ? 1 : 0}
@@ -2912,7 +3018,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         status={status}
         task={activeTask || taskDraft || "(aguardando tarefa do desenvolvedor)"}
         elapsedSeconds={mode === "compose" ? undefined : elapsedSeconds}
-        usage={sessionUsage}
+        usage={displayedUsage}
         budget={sessionBudget}
         attachmentsCount={viewingHistorySession ? (viewingHistorySession.attachments?.length ?? 0) : attachments.length}
         worktreeBranch={viewingHistorySession ? viewingHistorySession.worktree?.branch : worktreeBranch}
@@ -3027,7 +3133,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             spinnerFrame={SPINNER_FRAMES[spinnerIdx]}
             nowMs={nowMs}
             showDetails={showDetails}
-            usage={sessionUsage}
+            usage={displayedUsage}
             budget={sessionBudget}
           />
 

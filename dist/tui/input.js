@@ -1,5 +1,5 @@
 import { useInput, useStdout } from "ink";
-import { useLayoutEffect, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 const segmenter = new Intl.Segmenter("pt-BR", { granularity: "grapheme" });
 export function eraseLast(value) {
     const last = segmenter.segment(value).containing(value.length - 1);
@@ -31,6 +31,22 @@ export function useModalInput(handler, target) {
         target.current = handler;
         return () => { target.current = null; };
     }, [handler, target]);
+}
+const PASTE_GAP_MS = 150;
+/**
+ * Atalhos de uma tecla não podem ser acionados pelo resto de um texto colado.
+ * Um bloco com vários caracteres suspende as teclas até a entrada parar.
+ */
+export function usePasteGuard() {
+    const until = useRef(0);
+    return useCallback((input, key) => {
+        const now = Date.now();
+        const pasted = !key.ctrl && !key.meta && Array.from(input).length > 1;
+        if (!pasted && now >= until.current)
+            return false;
+        until.current = now + PASTE_GAP_MS;
+        return true;
+    }, []);
 }
 // Ink 5 clears the terminal for frames >= stdout.rows. Its normal renderer
 // appends one newline, so keep the last physical row for the cursor.

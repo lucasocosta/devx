@@ -47,15 +47,21 @@ export async function renderTui(view: (finish: () => void) => React.ReactElement
     process.exitCode = 143;
     instance?.unmount();
   };
+  const hangup = () => {
+    process.exitCode = 129;
+    instance?.unmount();
+  };
   try {
     instance = render(view(finish), { exitOnCtrlC });
     process.on("SIGINT", interrupt);
     process.on("SIGTERM", terminate);
+    process.on("SIGHUP", hangup);
     await instance.waitUntilExit();
   } finally {
     clearTimeout(timer);
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", terminate);
+    process.off("SIGHUP", hangup);
     if (fullScreen) {
       writeMouseTracking(false);
     }
@@ -82,6 +88,7 @@ export async function runHarnessTui(options: {
   const stayOpen = options.interactiveLoop ?? !options.runOptions.task;
   let resolvedState: WorkflowRunState | undefined;
   let failure: Error | undefined;
+  let interrupted = false;
   await renderTui(
     (finish) => <HarnessApp
       engine={options.engine}
@@ -100,16 +107,25 @@ export async function runHarnessTui(options: {
       onComplete={(state) => {
         failure = undefined;
         resolvedState = state;
-        if (!stayOpen) finish();
+        if (stayOpen) interrupted = false;
+        else finish();
       }}
       onError={(err) => {
         failure = err;
-        if (!stayOpen) finish();
+        if (stayOpen) interrupted = false;
+        else finish();
+      }}
+      onInterrupt={() => {
+        // O resultado de uma tarefa anterior da mesma TUI não responde pela execução interrompida.
+        failure = undefined;
+        resolvedState = undefined;
+        interrupted = true;
       }}
     />,
     useFullScreen,
     false, // HarnessApp handles Ctrl+C so a credential prompt can cancel independently.
   );
+  if (interrupted && resolvedState?.status !== "completed") process.exitCode ??= 130;
   if (failure) throw failure;
   return resolvedState;
 }

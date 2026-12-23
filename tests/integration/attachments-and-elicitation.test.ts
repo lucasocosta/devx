@@ -10,6 +10,7 @@ import {
   LocalScriptExecutor,
   MockAgentRuntime,
   RecordReplayRuntime,
+  parseCassette,
   resolveRunAttachments,
   SessionStore,
   type ElicitationSchema, type StageRunRequest,
@@ -358,7 +359,7 @@ gate = "none"
 
   it("grava e reproduz elicitation e metadados de anexo (sem base64) no cassette v3 sem reabrir prompts", async () => {
     await writeFile(path.join(tmpDir, "img.png"), VALID_PNG);
-    const cassettePath = path.join(tmpDir, "cassette.json");
+    const cassettePath = path.join(tmpDir, "cassette.jsonl");
     await writeFile(
       path.join(tmpDir, ".devx", "workflows", "rec-el.toml"),
       `
@@ -420,11 +421,11 @@ gate = "none"
     expect(cassetteRaw).not.toContain(token);
     expect(cassetteRaw).not.toContain(outro);
     expect(cassetteRaw).not.toContain(VALID_PNG.toString("base64"));
-    const cassette = JSON.parse(cassetteRaw) as { version: number; interactions: Array<{ attachments?: unknown[] }> };
+    const cassette = parseCassette(cassetteRaw) as { version: number; interactions: Array<{ attachments?: unknown[] }> };
     expect(cassette.version).toBe(3);
     expect(cassette.interactions[0]?.attachments).toHaveLength(1);
 
-    const broken = JSON.parse(cassetteRaw);
+    const broken = parseCassette(cassetteRaw);
     broken.interactions[0].response.userInputs = [];
     const brokenPath = cassettePath + ".incompleto";
     await writeFile(brokenPath, JSON.stringify(broken));
@@ -583,5 +584,5 @@ console.log(JSON.stringify({ status: state.status, userInputs: state.userInputs 
     expect(eofRes.stdout).toContain('"status":"failed"');
     expect(eofRes.stdout).not.toContain('"action":"accept"');
     expect((await runChild("decline\n")).stdout).toContain('"action":"decline"');
-  });
+  }, 30_000); // Abre o devx três vezes.
 });

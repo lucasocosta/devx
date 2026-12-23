@@ -17,6 +17,19 @@ export interface CassetteFile {
     recordedAt: string;
     interactions: RecordedStageInteraction[];
 }
+export declare function serializeCassette(cassette: CassetteFile): string;
+/** Aceita JSON Lines e o documento JSON único gravado até a v1.2.1. */
+export declare function parseCassette(raw: string): CassetteFile;
+/**
+ * Converte um cassette JSON em um novo arquivo `.jsonl` ao lado do original, que é preservado.
+ * O conteúdo não muda. A cópia é relida e comparada com o original antes de retornar.
+ */
+export declare function migrateCassette(file: string, options?: {
+    dryRun?: boolean;
+}): Promise<{
+    source: string;
+    target: string;
+}>;
 export interface RecordReplayRuntimeOptions {
     mode: "record" | "replay";
     cassettePath: string;
@@ -25,7 +38,7 @@ export interface RecordReplayRuntimeOptions {
 /**
  * Record & Replay cassette runtime:
  * - In "record" mode, delegates to a real runtime (e.g., CopilotSdkRuntime) and saves
- *   all streaming events + responses into a JSON cassette file.
+ *   all streaming events + responses into a JSON Lines cassette file.
  * - In "replay" mode, replays recorded stages offline in milliseconds with zero network/LLM cost.
  */
 export declare class RecordReplayRuntime implements AgentRuntime {
@@ -36,6 +49,8 @@ export declare class RecordReplayRuntime implements AgentRuntime {
     private readonly innerRuntime?;
     private recordedInteractions;
     private inFlightRecordKeys;
+    /** Credenciais obtidas em qualquer etapa: uma etapa seguinte também pode repeti-las. */
+    private readonly obtainedSecrets;
     private replayMap;
     private loaded;
     private replayVersion?;
@@ -45,4 +60,5 @@ export declare class RecordReplayRuntime implements AgentRuntime {
     steer(targetKey: string, prompt: string): Promise<boolean>;
     executeStage(request: StageRunRequest): Promise<StageRunResponse>;
     stop(): Promise<void>;
+    private saveCassette;
 }

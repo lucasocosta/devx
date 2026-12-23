@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MockAgentRuntime,
   RecordReplayRuntime,
+  parseCassette,
   SessionStore,
   WorkflowStore,
   buildResumePlan,
@@ -383,7 +384,7 @@ key = "parecer_cobertura"
       },
     });
 
-    const cassettePath = path.join(workingDirectory, "parallel-cassette.json");
+    const cassettePath = path.join(workingDirectory, "parallel-cassette.jsonl");
     const recordRuntime = new RecordReplayRuntime({ mode: "record", cassettePath, innerRuntime: runtime });
     const sessionStore = new SessionStore({ homeDir });
     const harness = createHarness({ workingDirectory, homeDir, runtime: recordRuntime, sessionStore });
@@ -574,7 +575,7 @@ key = "code_notes"
       },
     });
 
-    const cassettePath = path.join(workingDirectory, "reuse-cassette.json");
+    const cassettePath = path.join(workingDirectory, "reuse-cassette.jsonl");
     const recordRuntime = new RecordReplayRuntime({ mode: "record", cassettePath, innerRuntime });
     const sessionStore = new SessionStore({ homeDir });
     const harness = createHarness({ workingDirectory, homeDir, runtime: recordRuntime, sessionStore });
@@ -601,7 +602,7 @@ key = "code_notes"
     expect(detail).toContain("entradas entregues: code_notes");
 
     // Cassette v3 NÃO guarda sdkSessionId real
-    const cassette = JSON.parse(await readFile(cassettePath, "utf8"));
+    const cassette = parseCassette(await readFile(cassettePath, "utf8"));
     expect(JSON.stringify(cassette)).not.toContain("private-session-id");
     expect(JSON.stringify(cassette)).not.toContain("mock-session-");
     expect(state.usage?.calls).toBe(7);
@@ -779,14 +780,14 @@ prompt_template = "{{task}}"
       agentId: req.agent.id, content: `Resposta: ${secret}` });
     return { output: `Resposta: ${secret}` };
   } } });
-  const cassettePath = path.join(workingDirectory, "cassette.json");
+  const cassettePath = path.join(workingDirectory, "cassette.jsonl");
   const runtime = new RecordReplayRuntime({ mode: "record", cassettePath, innerRuntime });
   const harness = createHarness({ workingDirectory, homeDir, runtime });
   const state = await harness.engine.run({ task: "Teste", workingDirectory, workflowId: "cassette-redact" });
   expect(state.status).toBe("completed");
   const raw = await readFile(cassettePath, "utf8");
   expect(raw).not.toContain(secret);
-  const cassette = JSON.parse(raw);
+  const cassette = parseCassette(raw);
   expect(cassette.interactions[0]?.response.output).toBe("Resposta: [REDACTED]");
   expect(cassette.interactions[0]?.events.find((e: { type: string }) => e.type === "agent.message")?.content)
     .toBe("Resposta: [REDACTED]");

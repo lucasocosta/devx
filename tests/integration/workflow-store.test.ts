@@ -1,4 +1,5 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile, stat, utimes } from "node:fs/promises";
 import os from "node:os";
 import { pathToFileURL } from "node:url";
@@ -633,6 +634,112 @@ it("recupera trava abandonada sem tomar trava antiga de processo ativo", async (
   await done;
   expect(Object.keys((await store.readLock()).roots)).toEqual(["a", "b"]);
   expect(await readdir(store.devxHomeDir)).toEqual(["store", "workflows.lock.toml"]);
+});
+
+it("mantém o store utilizável quando um ID instalado passa a ser embutido", async () => {
+  const homeDir = await makeTempDir("devx-embutido-");
+  const old = new WorkflowStore({ homeDir, reservedBuiltinIds: new Set(["quick-fix"]) });
+  await old.add(await bundle(homeDir, "workflow-author"));
+  await old.add(await bundle(homeDir, "usa-author", parent("workflow-author")));
+  await old.add(await bundle(homeDir, "outro"));
+
+  const harness = createHarness({ workingDirectory: homeDir, homeDir, mock: true });
+  const { workflowRegistry: registry, workflowStore: store } = harness;
+  const conflicts = async () => (await store.list()).filter((n) => n.builtinConflict).map((n) => n.id).sort();
+  expect(await conflicts()).toEqual(["usa-author", "workflow-author"]);
+
+  // O embutido prevalece, e só as raízes sem conflito entram no catálogo.
+  await registry.discover();
+  expect(registry.getEntry("workflow-author")).toMatchObject({ sourceKind: "builtin" });
+  expect(registry.getEntry("outro")?.sourceKind).toBe("installed");
+  expect(registry.getEntry("usa-author")).toBeUndefined();
+  await expect(registry.selectWorkflow("x", { workflowId: "usa-author" })).rejects.toThrow(/devx workflow remove usa-author/);
+
+  const storeCheck = async () => (await runDoctor({ ...harness, workingDirectory: homeDir })).checks.find((c) => c.id === "workflows.store")!;
+  expect(await storeCheck()).toMatchObject({ status: "warn", details: ["usa-author", "workflow-author"],
+    hint: expect.stringContaining("`devx workflow remove workflow-author`") });
+
+  expect((await store.update()).map((r) => r.id)).toEqual(["outro"]);
+  await expect(store.update("workflow-author")).rejects.toThrow(/devx workflow remove workflow-author/);
+  await expect(store.update("usa-author")).rejects.toThrow(/reservado/);
+  await expect(store.add(path.join(homeDir, "workflow-author"), { force: true })).rejects.toThrow(/reservado/);
+  expect((await store.add(await bundle(homeDir, "novo"))).id).toBe("novo");
+
+  expect((await store.remove("outro")).removedId).toBe("outro");
+  expect((await store.remove("workflow-author")).stillReferencedBy).toEqual(["usa-author"]);
+  expect((await store.remove("usa-author")).removedId).toBe("usa-author");
+  expect(await conflicts()).toEqual([]);
+  expect(await storeCheck()).toMatchObject({ status: "ok" });
+});
+
+it("o doctor indica comandos que recuperam workflows ausentes e alterados", async () => {
+  const homeDir = await makeTempDir("devx-dica-");
+  const harness = createHarness({ workingDirectory: homeDir, homeDir, mock: true });
+  const { workflowStore: store } = harness;
+  await bundle(homeDir, "folha");
+  // Duas raízes dependem do conteúdo alterado: remover só uma não libera a pasta.
+  for (const id of ["a", "b"]) await store.add(await bundle(homeDir, id, parent("folha")));
+  await store.add(await bundle(homeDir, "c"));
+  const entry = async (id: string) => (await store.list()).find((n) => n.id === id)!;
+  await writeFile(path.join((await entry("folha")).storePath, "extra.txt"), "alterado");
+  await rm((await entry("c")).storePath, { recursive: true });
+
+  const storeCheck = async () => (await runDoctor({ ...harness, workingDirectory: homeDir })).checks.find((c) => c.id === "workflows.store")!;
+  const check = await storeCheck();
+  expect(check).toMatchObject({ status: "error", details: ["c", "folha"] });
+  const commands = [...check.hint!.matchAll(/`devx workflow (\w+) "?([^"`]+)"?`/g)].map((m) => [m[1], m[2]] as const);
+  expect(commands).toEqual([
+    ["update", "c"], ["remove", "a"], ["remove", "b"], ["add", (await entry("a")).source], ["add", (await entry("b")).source],
+  ]);
+  for (const [action, target] of commands) await store[action as "add" | "update" | "remove"](target);
+  expect(await storeCheck()).toMatchObject({ status: "ok" });
+  expect((await store.list()).filter((n) => n.isRoot).map((n) => n.id)).toEqual(["a", "b", "c"]);
+});
+
+it("instala logo depois de uma instalação interrompida", async () => {
+  const homeDir = await makeTempDir("devx-interrompido-");
+  const source = await bundle(homeDir, "a");
+  // Uma origem que nunca responde: o processo é interrompido com a trava em mãos.
+  const script = `
+    import { WorkflowStore } from ${JSON.stringify(pathToFileURL(path.resolve("src/index.ts")).href)};
+    const store = new WorkflowStore({ homeDir: process.argv[1] });
+    store.resolveGraphTransaction = () => { console.log("instalando"); return new Promise(() => setInterval(() => {}, 1000)); };
+    await store.add(process.argv[2]);`;
+  const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script, homeDir, source],
+    { stdio: ["ignore", "pipe", "inherit"] });
+  await once(child.stdout, "data");
+  const store = new WorkflowStore({ homeDir });
+  expect(await readdir(store.devxHomeDir)).toContain(".workflows.lock");
+  child.kill("SIGINT");
+  await once(child, "close");
+  const started = performance.now();
+  expect((await store.add(source)).id).toBe("a");
+  expect(performance.now() - started).toBeLessThan(4_000);
+  expect(await readdir(store.devxHomeDir)).toEqual(["store", "workflows.lock.toml"]);
+}, 30_000);
+
+it("remove as cópias de instalações interrompidas, sem tocar em outras pastas nem em instalações em andamento", async () => {
+  const homeDir = await makeTempDir("devx-copias-");
+  const store = new WorkflowStore({ homeDir });
+  const storeDir = path.join(store.devxHomeDir, "store");
+  const orphans = async () => (await readdir(storeDir)).filter((name) => name.startsWith("."));
+  const interrupt = async () => {
+    const dir = await mkdtemp(path.join(storeDir, ".tmp-"));
+    await writeFile(path.join(dir, "workflow.toml"), "");
+  };
+  await mkdir(path.join(storeDir, ".tmp-do-usuario"), { recursive: true });
+  await interrupt();
+  await store.add(await bundle(homeDir, "a"));
+  expect(await orphans()).toEqual([".tmp-do-usuario"]);
+  await interrupt();
+  await store.update();
+  expect(await orphans()).toEqual([".tmp-do-usuario"]);
+
+  await interrupt();
+  const sources = await Promise.all(["b", "c", "d", "e"].map((id) => bundle(homeDir, id)));
+  await Promise.all([...sources.map((source) => new WorkflowStore({ homeDir }).add(source)), new WorkflowStore({ homeDir }).remove("a")]);
+  expect((await store.list()).map((item) => [item.id, item.missing])).toEqual(["b", "c", "d", "e"].map((id) => [id, undefined]));
+  expect(await orphans()).toEqual([".tmp-do-usuario"]);
 });
 
 it("valida refs, subpastas e URLs SSH", () => {

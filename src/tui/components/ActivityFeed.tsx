@@ -1,5 +1,6 @@
 import React from "react";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "./Text.js";
 import type { FeedRow } from "../feed-model.js";
 import type { StageStatus } from "../../core/types.js";
 

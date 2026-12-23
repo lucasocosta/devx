@@ -8,6 +8,8 @@ import {
   buildResumePlan,
   MockAgentRuntime,
   RecordReplayRuntime,
+  parseCassette,
+  serializeCassette,
   SessionStore,
   WorkflowStore,
   createHarness,
@@ -318,7 +320,7 @@ required = true
       },
     );
 
-    const cassettePath = path.join(workingDirectory, "qa-cassette.json");
+    const cassettePath = path.join(workingDirectory, "qa-cassette.jsonl");
     let planPromptReceived = "";
 
     const innerRuntime = new MockAgentRuntime({
@@ -399,7 +401,7 @@ required = true
     expect(autoFail.stageResults[0]?.error).toContain("ask_user");
 
     // Replay reproduz sem reabrir prompt de usuário
-    const cassetteJson = JSON.parse(await readFile(cassettePath, "utf8"));
+    const cassetteJson = parseCassette(await readFile(cassettePath, "utf8"));
     expect(cassetteJson.version).toBe(3);
     expect(cassetteJson.interactions[0].response.userInputs).toEqual(saved?.userInputs);
     expect(cassetteJson.interactions[0].events.filter((event: { type: string }) => event.type === "user_input.resolved")).toHaveLength(1);
@@ -432,7 +434,7 @@ prompt_template = "{{user_inputs}}"
       it.key = it.key.replace("entrevista-ask-user:", "entrevista-ask-user-replay:");
       it.workflowId = "entrevista-ask-user-replay";
     });
-    await writeFile(cassettePath, JSON.stringify(cassetteJson, null, 2), "utf8");
+    await writeFile(cassettePath, serializeCassette(cassetteJson), "utf8");
 
     const replayHarness = createHarness({ workingDirectory, homeDir, runtime: replayRuntime });
     const replayed = await replayHarness.engine.run({
