@@ -14,6 +14,7 @@ import {
   type StageRunRequest,
   type WorkflowRunState,
 } from "../../src/index.js";
+import { loadHistoryKey } from "../../src/core/history-key.js";
 
 const tempDirs: string[] = [];
 afterEach(async () => {
@@ -411,6 +412,19 @@ it("guarda a chave do histórico fora das sessões, e só quando há segredos", 
   expect(await readdir(path.join(t.homeDir, ".devx", "sessions"))).not.toContain("history.key");
   await t.run(comLista(chave("b")));
   expect(await readFile(file)).toEqual(key);
+});
+
+it("processos que criam a chave do histórico ao mesmo tempo ficam com a mesma", async () => {
+  const { homeDir } = await setup({ item: ITEM, principal: fluxo("principal", lote(1)) });
+  const keys = await Promise.all(Array.from({ length: 6 }, () => loadHistoryKey(homeDir)));
+  const folder = path.join(homeDir, ".devx");
+  for (const key of keys) expect(key).toEqual(await readFile(path.join(folder, "history.key")));
+  expect((await readdir(folder)).filter(name => name.startsWith("history.key"))).toEqual(["history.key"]);
+
+  await writeFile(path.join(folder, "history.key"), "corrompida");
+  const renewed = await loadHistoryKey(homeDir);
+  expect(renewed).toHaveLength(32);
+  expect(await loadHistoryKey(homeDir)).toEqual(renewed);
 });
 
 it("sem histórico, uma nova tentativa com os mesmos segredos também reaproveita os itens", async () => {
