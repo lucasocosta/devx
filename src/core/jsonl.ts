@@ -79,6 +79,11 @@ export function decodeJsonl(text: string, layout: JsonlLayout): unknown {
   }
 
   const doc = first.data;
+  // Itens no cabeçalho não entram na contagem do marcador final.
+  for (const name of layout.fields) {
+    const value = Object.hasOwn(doc, name) ? doc[name] : undefined;
+    if (typeof value === "object" && value !== null && Object.keys(value).length) throw fail(0);
+  }
   for (let index = 1; index < last; index++) {
     const { type, key, data } = parsed[index]!;
     const target = typeof type === "string" && layout.fields.includes(type) && Object.hasOwn(doc, type)

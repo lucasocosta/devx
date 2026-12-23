@@ -77,6 +77,9 @@ it("recusa envelopes fora do contrato sem expor o conteúdo", () => {
     `${head.replace('"format":1', '"format":2')}\n{"type":"end","lines":1}`,
     `${head.replace('"doc"', '"index"')}\n{"type":"end","lines":1}`,
     `${head}\n\n{"type":"end","lines":2}`,
+    `${head.replace("[]", '["SEGREDO"]')}\n{"type":"end","lines":1}`,
+    `${head.replace('"map":{}', '"map":{"a":"SEGREDO"}')}\n{"type":"end","lines":1}`,
+    `${head.replace('"map":{}', '"map":{"a":1}')}\n{"type":"map","key":"b","data":2}\n{"type":"end","lines":2}`,
     "", "null", "{}",
   ];
   for (const text of bad) {
