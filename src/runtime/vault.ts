@@ -151,9 +151,9 @@ function withHelper<T>(
  */
 export function openVault(service: string, account: string, options: VaultOptions = {}) {
   const split = (options.platform ?? process.platform) === "win32";
-  const run = <T>(signal: AbortSignal | undefined, operation: (store: Entry) => Promise<T>) =>
+  const run = <T>(signal: AbortSignal | undefined, operation: (store: Entry) => Promise<T>, published?: () => void) =>
     withHelper(service, signal, options, (entry) =>
-      operation(split ? windowsMcpStore((suffix) => entry(account + suffix)) : entry(account)));
+      operation(split ? windowsMcpStore((suffix) => entry(account + suffix), published) : entry(account)));
   return {
     getPassword: (signal?: AbortSignal) => run(signal, async (store) => {
       if (!split) return store.getPassword();
@@ -170,7 +170,12 @@ export function openVault(service: string, account: string, options: VaultOption
       // Um logout interrompido deixou só o índice. O próximo login grava outra e remove as partes restantes.
       return null;
     }),
-    setPassword: (value: string, signal?: AbortSignal) => run(signal, (store) => store.setPassword(value)),
+    setPassword: async (value: string, signal?: AbortSignal) => {
+      let published = false;
+      await run(signal, (store) => store.setPassword(value), () => { published = true; }).catch((error) => {
+        if (!published) throw error;
+      });
+    },
     deleteCredential: (signal?: AbortSignal) => run(signal, (store) => store.deleteCredential()),
   };
 }

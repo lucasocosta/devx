@@ -134,6 +134,18 @@ it("no Windows, só a falta de uma parte conta como falta de credencial, e a lei
   await expect(vault.getPassword()).rejects.toThrow(TypeError);
 });
 
+it("no Windows, o fim do processo auxiliar durante a limpeza não informa que a credencial nova não foi salva", async () => {
+  const { root, file } = await library(`${limited}
+    exports.Entry.prototype.deleteCredential = () => process.kill(process.pid, "SIGKILL");`);
+  const vault = openVault("servico", "conta", { library: file, platform: "win32" });
+  await vault.setPassword("x".repeat(3_000));
+  await vault.setPassword("nova");
+  expect(await vault.getPassword()).toBe("nova");
+  expect(JSON.parse(await readFile(path.join(root, "dados"), "utf8")).conta).toBe("nova");
+  await vault.setPassword("x".repeat(3_000));
+  await expect(vault.deleteCredential()).rejects.toThrow("interrompido");
+});
+
 it("um cofre que bloqueia a própria thread não trava o devx, respeita o limite e o cancelamento", async () => {
   const { root, file } = await library(`
     exports.Entry = class {

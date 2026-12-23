@@ -9,7 +9,8 @@ const LIMIT = 1280;
 /** Existe o índice, mas falta uma das partes. */
 export class IncompleteCredentialError extends Error {}
 
-export function windowsMcpStore(entry: (suffix: string) => Entry): Entry {
+/** `published` é chamada quando uma credencial gravada passa a valer. Uma falha posterior não a desfaz. */
+export function windowsMcpStore(entry: (suffix: string) => Entry, published?: () => void): Entry {
   const root = entry("");
   function parts(value: string | null) {
     const match = /^parts:([a-f0-9-]{36}):(\d{1,4})$/.exec(value ?? "");
@@ -56,7 +57,9 @@ export function windowsMcpStore(entry: (suffix: string) => Entry): Entry {
           throw error;
         }
       }
-      await remove(old);
+      published?.();
+      // A credencial nova já vale: uma parte antiga que não saiu só ocupa espaço.
+      await Promise.allSettled(old.map(item => item.deleteCredential()));
     },
     async deleteCredential() {
       await remove(parts(await root.getPassword()));
