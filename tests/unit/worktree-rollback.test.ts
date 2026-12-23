@@ -6,11 +6,15 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GitWorktreeSandbox } from "../../src/index.js";
 
-type Operation = "copyFile" | "unlink" | "symlink" | "rename" | "rm" | "lstat";
+type Operation = "copyFile" | "unlink" | "symlink" | "rename" | "rm" | "lstat" | "readFile";
 // Falha uma operação de arquivo, ou executa uma ação de outro programa antes dela.
 const disk = vi.hoisted((): {
   fails?: (name: string, target: string) => boolean;
   before?: { name: string; target: (file: string) => boolean; action: () => Promise<unknown> };
+  /** Troca o caminho recebido, para imitar um disco que não diferencia maiúsculas. */
+  resolve?: (file: string) => string;
+  /** Troca o destino lido de um link. */
+  link?: (target: string) => string;
 } => ({}));
 vi.mock("node:fs/promises", async (original) => {
   const fs = await original<typeof import("node:fs/promises")>();
@@ -23,11 +27,16 @@ vi.mock("node:fs/promises", async (original) => {
       await before.action();
     }
     if (disk.fails?.(name, target)) throw Object.assign(new Error(`EIO: i/o error, ${name} '${target}'`), { code: "EIO" });
-    return (fs[name] as (...all: unknown[]) => Promise<unknown>)(...args);
+    const paths = args.map(arg => typeof arg === "string" && name !== "symlink" ? disk.resolve?.(arg) ?? arg : arg);
+    return (fs[name] as (...all: unknown[]) => Promise<unknown>)(...paths);
   };
   const wrapped = {
     copyFile: wrap("copyFile", 1), symlink: wrap("symlink", 1), rename: wrap("rename", 1),
-    unlink: wrap("unlink", 0), rm: wrap("rm", 0), lstat: wrap("lstat", 0),
+    unlink: wrap("unlink", 0), rm: wrap("rm", 0), lstat: wrap("lstat", 0), readFile: wrap("readFile", 0),
+    readlink: async (file: string) => {
+      const target = await fs.readlink(file);
+      return disk.link?.(target) ?? target;
+    },
   };
   return { ...fs, ...wrapped, default: { ...fs, ...wrapped } };
 });
@@ -48,6 +57,9 @@ beforeEach(async () => {
 afterEach(async () => {
   disk.fails = undefined;
   disk.before = undefined;
+  disk.resolve = undefined;
+  disk.link = undefined;
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   await rm(home, { recursive: true, force: true, maxRetries: 5 });
 });
@@ -279,6 +291,96 @@ describe("edição externa durante a aplicação", () => {
     expect((await lstat(outside)).mode & 0o777).toBe(0o711);
     expect(await read("a.txt")).toBe("a\n");
     expect(await kept()).toHaveLength(1);
+  });
+});
+
+describe("o que o patch gravou não conta como edição", () => {
+  const lines = Array.from({ length: 30 }, (_, i) => `linha ${i}\n`).join("");
+
+  it("quando o projeto avançou depois da criação da worktree", async () => {
+    const { repo, sandbox, context, lock, blockCleanup, change, afterPatch, read } = await prepare(repo => writeFile(path.join(repo, "longo.txt"), lines));
+    await change({ ...changes, "longo.txt": `${lines}fim\n` });
+    await blockCleanup();
+    await writeFile(path.join(repo, "longo.txt"), `início\n${lines}`);
+    git(repo, "commit", "-qam", "avanço");
+    const { reason } = await sandbox.applyToOriginal(context);
+    expect(reason).toContain("bloqueada pelo Git");
+    expect(reason).not.toContain("ficaram como estão");
+    expect(await read("longo.txt")).toBe(`início\n${lines}`);
+    expect(git(repo, "status", "--porcelain")).toBe("");
+    expect(await readdir(tmp)).toEqual([]);
+
+    // Uma edição de verdade continua sendo mantida.
+    afterPatch(() => writeFile(path.join(repo, "longo.txt"), `início\n${lines}fim\neditado\n`));
+    const second = await sandbox.applyToOriginal(context);
+    expect(second.reason).toContain("ficaram como estão: longo.txt.");
+    expect(await read("longo.txt")).toBe(`início\n${lines}fim\neditado\n`);
+    expect(await readFile(path.join((await kept())[0]!, "longo.txt"), "utf8")).toBe(`início\n${lines}`);
+
+    git(repo, "checkout", "-q", "--", ".");
+    await rm(lock);
+    expect(await sandbox.applyToOriginal(context)).toEqual({ applied: true });
+    expect(await read("longo.txt")).toBe(`início\n${lines}fim\n`);
+  });
+
+  it("nem o arquivo que já voltou ao conteúdo anterior por outro nome ou programa", async () => {
+    const { repo, sandbox, context, blockCleanup, change, read } = await prepare();
+    await change(changes);
+    await blockCleanup();
+    disk.before = { name: "copyFile", target: file => file === path.join(repo, "a.txt"), action: () => writeFile(path.join(repo, "b.txt"), base["b.txt"]!) };
+    const { reason } = await sandbox.applyToOriginal(context);
+    expect(disk.before).toBeUndefined();
+    expect(reason).not.toContain("Não foi possível desfazer");
+    expect([await read("a.txt"), await read("b.txt")]).toEqual(["a\n", "b\n"]);
+    expect(await kept()).toEqual([]);
+  });
+
+  it("quando o patch retira o atributo com que o Git gravou os arquivos", async () => {
+    const { repo, sandbox, context, dir, blockCleanup } = await prepare(repo =>
+      writeFile(path.join(repo, ".gitattributes"), "*.u16 text working-tree-encoding=UTF-16LE eol=lf\n"));
+    await writeFile(path.join(dir, ".gitattributes"), "# nada\n");
+    await writeFile(path.join(dir, "novo.u16"), "novo\n");
+    await blockCleanup();
+    let written: Buffer | undefined;
+    disk.before = {
+      name: "unlink", target: file => file === path.join(repo, ".gitattributes"),
+      action: async () => { written = await readFile(path.join(repo, "novo.u16")); },
+    };
+    const { reason } = await sandbox.applyToOriginal(context);
+    expect(written).toEqual(Buffer.from("novo\n", "utf16le"));
+    expect(reason).not.toContain("ficaram como estão");
+    expect(git(repo, "status", "--porcelain")).toBe("");
+    expect(await kept()).toEqual([]);
+  });
+
+  it.runIf(posix)("quando o Windows devolve o destino de um link com barras invertidas", async () => {
+    const { repo, sandbox, context, dir, blockCleanup, afterPatch } = await prepare();
+    await symlink("d/c.txt", path.join(dir, "link"));
+    await blockCleanup();
+    afterPatch(async () => {
+      vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+      disk.link = target => target.replaceAll("/", "\\");
+    });
+    const { reason } = await sandbox.applyToOriginal(context);
+    expect(reason).not.toContain("ficaram como estão");
+    expect(git(repo, "status", "--porcelain")).toBe("");
+    expect(await kept()).toEqual([]);
+  });
+});
+
+describe.runIf(process.platform === "linux")("nomes que só diferem em maiúsculas", () => {
+  it("cada arquivo volta com o próprio conteúdo se a pasta temporária não os diferencia", async () => {
+    const { repo, sandbox, context, blockCleanup, change, read } = await prepare(async repo => {
+      await writeFile(path.join(repo, "LEIA"), "maiúsculas\n");
+      await writeFile(path.join(repo, "leia"), "minúsculas\n");
+    });
+    await change({ LEIA: "1\n", leia: "2\n" });
+    await blockCleanup();
+    // Só as cópias ficam em um disco assim.
+    disk.resolve = file => path.basename(path.dirname(file)).startsWith("devx-apply-") ? path.join(path.dirname(file), path.basename(file).toLowerCase()) : file;
+    await sandbox.applyToOriginal(context);
+    expect([await read("LEIA"), await read("leia")]).toEqual(["maiúsculas\n", "minúsculas\n"]);
+    expect(git(repo, "status", "--porcelain")).toBe("");
   });
 });
 

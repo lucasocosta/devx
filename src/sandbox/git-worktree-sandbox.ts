@@ -115,10 +115,10 @@ async function runGit(
   };
 }
 
-async function applyPatch(cwd: string, patch: Buffer, check: boolean) {
+async function applyPatch(cwd: string, patch: Buffer, args: string[] = [], index?: string) {
   return new Promise<{ code: number; stderr: string }>((resolve) => {
-    const child = execFile("git", [...gitDefaults, "apply", ...(check ? ["--check"] : []), "--whitespace=nowarn", "-"],
-      { cwd, env: buildCleanGitEnv(), encoding: "utf8", maxBuffer: GIT_MAX_BUFFER },
+    const child = execFile("git", [...gitDefaults, "apply", ...args, "--whitespace=nowarn", "-"],
+      { cwd, env: { ...buildCleanGitEnv(), ...(index ? { GIT_INDEX_FILE: index } : {}) }, encoding: "utf8", maxBuffer: GIT_MAX_BUFFER },
       (error, _, stderr) => resolve({ code: error ? 1 : 0, stderr: sanitizeTerminalDiffText(stderr) }));
     child.stdin?.on("error", () => {}); // O Git pode fechar o pipe antes de consumir um patch inválido.
     child.stdin?.end(patch);
@@ -462,15 +462,46 @@ async function isEmptiedByPatch(root: string, name: string, deleted: Set<string>
   return entries.length > 0;
 }
 
-interface PatchTarget {
+interface PatchChange {
   name: string;
-  file: string;
   /** Modo e conteúdo que o patch grava; sem eles, o patch exclui o arquivo. */
   mode?: string;
   oid?: string;
+}
+
+interface PatchTarget extends PatchChange {
+  file: string;
   /** Arquivo ou link que existia antes do patch, copiado em `backup`. */
   original?: Stats;
   backup: string;
+}
+
+/** Mudanças entre dois commits ou, com um índice, entre um commit e ele. */
+async function listChanges(cwd: string, revisions: string[], index?: string): Promise<PatchChange[]> {
+  const fields = (await runGit([...diffArgs, "--no-renames", "--raw", "--no-abbrev", "-z", ...revisions, "--"], cwd, { index })).stdout.split("\0");
+  const changes: PatchChange[] = [];
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    const [, mode, , oid, kind] = fields[i]!.split(" ");
+    changes.push(kind === "D" ? { name: fields[i + 1]! } : { name: fields[i + 1]!, mode, oid });
+  }
+  return changes;
+}
+
+/** O que o patch grava. Se o projeto avançou depois da criação da worktree, o resultado não é o da branch. */
+async function listPatchChanges(wt: SessionWorktreeState, patch: Buffer): Promise<PatchChange[]> {
+  const root = wt.originalRoot;
+  const changes = await listChanges(wt.worktreePath, [wt.baseCommit, wt.headCommit]);
+  if (await treeOf(root) === await treeOf(root, wt.baseCommit)) return changes;
+  const dir = await mkdtemp(path.join(os.tmpdir(), "devx-index-"));
+  try {
+    const index = path.join(dir, "index");
+    await runGit(["read-tree", "HEAD"], root, { index });
+    if ((await applyPatch(root, patch, ["--cached"], index)).code !== 0) return changes;
+    const written = new Map((await listChanges(root, ["--cached", "HEAD"], index)).map(change => [change.name, change.oid]));
+    return changes.map(change => change.oid ? { ...change, oid: written.get(change.name) ?? change.oid } : change);
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+  }
 }
 
 const readTarget = async (file: string, info: Stats) => info.isSymbolicLink() ? Buffer.from(await readlink(file)) : readFile(file);
@@ -489,11 +520,21 @@ async function isOriginal(target: PatchTarget, current: Stats): Promise<boolean>
  * O Git pode gravar conforme os atributos e filtros do projeto, e uma falha dele pode deixar um arquivo pela metade.
  */
 async function isFromPatch(wt: SessionWorktreeState, { name, file, mode, oid }: PatchTarget, current: Stats, partial: boolean): Promise<boolean> {
-  if (!oid || (current.isSymbolicLink() ? mode !== "120000" : !current.isFile())) return false;
-  const plain = (content: Buffer) => content.toString("latin1").replaceAll("\r\n", "\n");
-  const content = plain(await readTarget(file, current));
-  for (const args of [["blob", oid], ["--filters", `${wt.headCommit}:${name}`]]) {
-    const written = await execFileAsync("git", [...gitDefaults, "cat-file", ...args],
+  const link = current.isSymbolicLink();
+  if (!oid || (link ? mode !== "120000" : !current.isFile())) return false;
+  const data = await readTarget(file, current);
+  if (createHash(oid.length === 64 ? "sha256" : "sha1").update(`blob ${data.length}\0`).update(data).digest("hex") === oid) return true;
+  const plain = (value: Buffer) => {
+    const text = value.toString("latin1").replaceAll("\r\n", "\n");
+    // No Windows, o Git grava o destino do link com barras invertidas.
+    return link && process.platform === "win32" ? text.replaceAll("\\", "/") : text;
+  };
+  const content = plain(data);
+  const filtered = ["cat-file", "--filters", `--path=${name}`, oid];
+  // O próprio patch pode mudar os atributos: valem os de antes ou os de depois. O Git anterior ao 2.41 só consulta os atuais.
+  const sources = [["cat-file", "blob", oid], ...(link ? [] : [["--attr-source=HEAD", ...filtered], [`--attr-source=${wt.headCommit}`, ...filtered], filtered])];
+  for (const args of sources) {
+    const written = await execFileAsync("git", [...gitDefaults, ...args],
       { cwd: wt.originalRoot, env: buildCleanGitEnv(), encoding: "buffer", maxBuffer: Infinity }).then(({ stdout }) => plain(stdout), () => undefined);
     if (written !== undefined && (partial ? written.startsWith(content) : written === content)) return true;
   }
@@ -556,9 +597,16 @@ async function undoPatch(
   for (const folder of oldDirs.keys()) {
     if (!lost && await hasPlainParents(root, folder).catch(() => false)) await mkdir(path.join(root, folder), { mode: 0o700 }).catch(() => {});
   }
-  for (const { name, file, original, backup } of missing) {
+  for (const target of missing) {
+    const { name, file, original, backup } = target;
     await step(name, async () => {
       if (!await hasPlainParents(root, name)) throw new Error("a pasta não existe mais ou é um link");
+      // Onde maiúsculas não diferenciam nomes, outro nome do patch pode já ter devolvido este arquivo.
+      const current = await inspectPath(file);
+      if (current && await isOriginal(target, current)) {
+        if (current.isFile() && current.mode !== original!.mode) await chmod(file, original!.mode);
+        return;
+      }
       if (original!.isSymbolicLink()) return symlink(await readlink(backup).catch(() => readFile(backup, "utf8")), file);
       await copyFile(backup, file, constants.COPYFILE_EXCL);
       await chmod(file, original!.mode);
@@ -578,17 +626,10 @@ async function undoPatch(
  * Falhas de escrita podem ocorrer mesmo após --check. Guarde apenas os destinos do patch, e só apague as
  * cópias quando nada mais depender delas. `operation` chama `written` quando o Git termina de gravar.
  */
-async function protectPatchTargets<T>(wt: SessionWorktreeState, operation: (written: () => void) => Promise<T>): Promise<T> {
+async function protectPatchTargets<T>(wt: SessionWorktreeState, patch: Buffer, operation: (written: () => void) => Promise<T>): Promise<T> {
   const root = wt.originalRoot;
-  const status = (await runGit([...diffArgs, "--no-renames", "--raw", "--no-abbrev", "-z", wt.baseCommit, wt.headCommit, "--"], wt.worktreePath)).stdout.split("\0");
-  const deleted = new Set<string>();
-  const changes: Array<{ name: string; mode?: string; oid?: string }> = [];
-  for (let i = 0; i + 1 < status.length; i += 2) {
-    const name = status[i + 1]!;
-    const [, mode, , oid, kind] = status[i]!.split(" ");
-    if (kind === "D") deleted.add(name);
-    changes.push(kind === "D" ? { name } : { name, mode, oid });
-  }
+  const changes = await listPatchChanges(wt, patch);
+  const deleted = new Set(changes.filter(change => !change.oid).map(change => change.name));
   changes.sort((a, b) => a.name < b.name ? -1 : 1); // "a" vem antes de "a/b".
   const dir = await mkdtemp(path.join(os.tmpdir(), "devx-apply-"));
   const targets: PatchTarget[] = [];
@@ -626,7 +667,9 @@ async function protectPatchTargets<T>(wt: SessionWorktreeState, operation: (writ
         throw new Error("Destino do patch incompatível.");
       }
       const original = info?.isDirectory() ? undefined : info;
-      const backup = path.join(dir, name);
+      let backup = path.join(dir, name);
+      // A pasta temporária pode não diferenciar maiúsculas, e o projeto sim: uma cópia não pode substituir outra.
+      if (original && await inspectPath(backup)) backup = path.join(dir, `mesmo-nome-${targets.length}`, name);
       if (original) await mkdir(path.dirname(backup), { recursive: true });
       if (original?.isFile()) await copyFile(file, backup);
       if (original?.isSymbolicLink()) {
@@ -1453,7 +1496,7 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     }
 
     // Dry-run check first so we never leave partial changes on conflict.
-    const checkRes = await applyPatch(wt.originalRoot, patch, true);
+    const checkRes = await applyPatch(wt.originalRoot, patch, ["--check"]);
     if (checkRes.code !== 0) {
       const conflicts = parseApplyConflicts(checkRes.stderr);
       return {
@@ -1468,9 +1511,9 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     let conflicts: string[] | undefined;
     let lost: LockLostError | undefined;
     try {
-      await protectPatchTargets(wt, async (written) => {
+      await protectPatchTargets(wt, patch, async (written) => {
         await assertLockHeld();
-        const result = await applyPatch(wt.originalRoot, patch, false);
+        const result = await applyPatch(wt.originalRoot, patch);
         if (result.code !== 0) {
           conflicts = parseApplyConflicts(result.stderr);
           throw new Error("O Git não conseguiu gravar o patch.");
