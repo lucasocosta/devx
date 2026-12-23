@@ -127,7 +127,7 @@ export function serializeCassette(cassette: CassetteFile): string {
   return encodeJsonl(cassette, CASSETTE_JSONL);
 }
 
-/** Aceita JSON Lines e o documento JSON único gravado até a v1.1.0. */
+/** Aceita JSON Lines e o documento JSON único gravado até a v1.2.1. */
 export function parseCassette(raw: string): CassetteFile {
   return (isJsonl(raw, CASSETTE_JSONL) ? decodeJsonl(raw, CASSETTE_JSONL) : JSON.parse(raw)) as CassetteFile;
 }

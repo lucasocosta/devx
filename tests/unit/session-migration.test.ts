@@ -207,7 +207,9 @@ describe("migração do histórico JSON para JSON Lines", () => {
     const harness = createHarness({ homeDir: home, workingDirectory: home, mock: true });
     const check = async () => (await runDoctor({ ...harness, workingDirectory: home, mock: true }))
       .checks.find((c) => c.id === "sessions.store");
-    expect(await check()).toMatchObject({ status: "ok", message: expect.stringContaining("devx history migrate") });
+    expect(await check()).toMatchObject({
+      status: "ok", message: expect.stringContaining("devx history migrate"), hint: expect.stringContaining("Copie a pasta"),
+    });
     expect(await files()).toEqual(["run-a1.json"]);
     await writeFile(path.join(dir, "run-ruim.json"), "{");
     expect((await check())?.status).toBe("warn");

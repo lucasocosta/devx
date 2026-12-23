@@ -895,11 +895,15 @@ export async function runDoctor(deps: RunDoctorDependencies): Promise<DoctorRepo
         category: "sessions",
         id: "sessions.store",
         label: "Histórico de sessões",
+        // A conversão é automática e as sessões continuam legíveis: não há problema a resolver.
         status: "ok",
         message: legacy.migrated.length
           ? `${legacy.migrated.length} sessão(ões) em JSON serão convertidas para JSON Lines no próximo uso do histórico ou com \`devx history migrate\` em ${deps.sessionStore.sessionsDir}`
           : `${sessions} sessão(ões) registrada(s) para este projeto em ${deps.sessionStore.sessionsDir}`,
         ...(conflicts.length ? { details: conflicts.map((name) => `Cópia divergente preservada: ${name}`) } : {}),
+        ...(legacy.migrated.length ? {
+          hint: "Versões até a 1.2.1 não leem sessões convertidas. Copie a pasta antes se precisar voltar de versão.",
+        } : {}),
       });
     } catch {
       checks.push({

@@ -378,7 +378,7 @@ async function hasPendingWorktree(
   }
 }
 
-/** Resultado da conversão do histórico JSON (até a v1.1.0) para JSON Lines. */
+/** Resultado da conversão do histórico JSON (até a v1.2.1) para JSON Lines. */
 export interface SessionMigrationReport {
   dryRun: boolean;
   /** Sessões convertidas ou, com `dryRun`, prontas para converter. */

@@ -186,13 +186,15 @@ Sessões, índice e cassettes usam o mesmo envelope, definido em `src/core/jsonl
 
 A primeira linha traz os metadados e indica quais listas e mapas existem. Cada item ocupa uma linha, na ordem original: etapas, passos, eventos, artefatos e decisões nas sessões, resumos no índice e etapas gravadas nos cassettes. A última linha registra quantas a antecedem, e a leitura recusa arquivos truncados. O arquivo é regravado por inteiro a cada checkpoint, pois o estado das etapas muda durante a execução. Assim, `grep '"type":"decisions"'` ou `jq -c 'select(.type == "stageRuns") | .data'` funcionam sem carregar o documento todo.
 
-Registros JSON da v1.1.0 ou anterior são convertidos sob a trava do histórico, em lotes de 50, ou de uma vez com `devx history migrate`. A cópia é sincronizada com o disco, relida e comparada com o original antes da remoção dele. O índice é reconstruído a partir dos registros convertidos.
+Registros JSON da v1.2.1 ou anterior são convertidos sob a trava do histórico, em lotes de 50, ou de uma vez com `devx history migrate`. A cópia é sincronizada com o disco, relida e comparada com o original antes da remoção dele. O índice é reconstruído a partir dos registros convertidos.
 
 Os dois formatos da mesma sessão só coexistem após uma conversão interrompida, se uma versão antiga do devx gravou depois da conversão ou se uma cópia foi restaurada. O devx lê e valida os dois arquivos:
 
 - Se forem iguais, ou se um for um estado anterior do outro, vale o estado mais avançado, qualquer que seja a data dos arquivos, e o outro é removido.
 - Se um deles for inválido, vale o válido. Se os dois se contradisserem, vale o de data mais recente. Nesses casos, o outro é preservado como `<arquivo>.<uuid>.conflict`, fora do histórico. `history migrate` informa o nome, em `conflicts` com `--json`, e `devx doctor` lista essas cópias. `history delete` e `history prune` as excluem junto com a sessão.
 - Se um deles não puder ser lido por falha de acesso ou de disco, ou se os dois forem inválidos, nada muda, e o `devx doctor` mostra o ID.
+
+O `devx doctor` informa as conversões pendentes sem marcar um aviso, pois elas são automáticas e as sessões continuam legíveis.
 
 As métricas somam o uso registrado por sessão e por modelo. O par `sourceSessionId` e `usageId` identifica chamadas repetidas. A taxa de sucesso considera apenas sessões concluídas, abortadas ou com falha. Gravações reais com `--record` entram nos totais. Simulações com `--mock` e reproduções com `--replay` exigem `history stats --include-simulated`.
 
