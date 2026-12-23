@@ -1198,9 +1198,11 @@ export class WorkflowEngine {
           relativePath: formatRelativeArtifactPath(file, sandboxCtx.workingDirectory),
           ...(backupFile ? { backupPath: formatRelativeArtifactPath(backupFile, sandboxCtx.workingDirectory) } : {}),
         })));
-        // Sem este registro, uma queda faria a retomada tomar o rascunho por aprovado. Se nenhuma sessão
-        // chegou ao disco, não há o que retomar, e a falha segue como aviso.
-        const required = drafts.length > 0 && Boolean(previous || recorder?.resumable);
+        // Sem este registro, uma queda faria a retomada tomar o rascunho por aprovado. Se nenhuma sessão pode ser
+        // retomada, por não ter chegado ao disco ou por estar atrás da worktree, a falha segue como aviso.
+        const headCommit = sandboxCtx.worktree?.headCommit;
+        const required = drafts.length > 0 &&
+          Boolean(recorder?.isResumableAt(headCommit) || previous && previous.worktree?.headCommit === headCommit);
         await recorder?.flush(required).catch(cause => {
           const files = drafts.map(({ file }) => `"${formatRelativeArtifactPath(file, sandboxCtx.workingDirectory)}"`).join(", ");
           throw new Error(`Não foi possível gravar o histórico antes de refazer ${files}. O conteúdo aprovado foi mantido. ` +

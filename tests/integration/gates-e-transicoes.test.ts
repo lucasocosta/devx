@@ -563,6 +563,45 @@ it("falha de gravação do histórico segue como aviso quando nenhum arquivo apr
   }
 });
 
+it("--worktree: sem gravar o registro do rascunho, a execução só para se a sessão puder ser retomada", async () => {
+  for (const behind of [false, true]) {
+    const { engine, scripts, runtime, homeDir, sessionStore, base } = await worktreeSetup(specFlow("capture"));
+    let version = 0;
+    scripts.spec = () => ({ output: `v${++version}` });
+    const disk = fillDisk(sessionStore!);
+    if (!behind) {
+      // Falha somente a gravação do rascunho: o commit da etapa anterior já está no histórico.
+      const save = sessionStore!.save.bind(sessionStore);
+      sessionStore!.save = record => {
+        if (record.draftArtifacts) return Promise.reject(new Error("ENOSPC"));
+        return save(record);
+      };
+    }
+    let runId = "";
+    engine.subscribe(event => { if (event.type === "workflow.started") runId = event.runId; });
+    const reply = answers({ action: "approve" }, again);
+    const run = engine.run({ ...base, approvalHandler: async request => {
+      // O commit de "plan" vem depois desta resposta e fica fora do histórico.
+      if (behind && request.stageId === "plan") disk.full = true;
+      return reply();
+    } });
+    if (behind) {
+      expect((await run).status).toBe("completed");
+      expect(version).toBe(2);
+      continue;
+    }
+    await expect(run).rejects.toThrow(/foi mantido/);
+    expect(version).toBe(1);
+    const plan = await buildResumePlan((await sessionStore!.get(runId))!, { homeDir });
+    expect(plan.fromStage).toBe("spec");
+    runtime.calls.length = 0;
+    const resumed = await engine.run({ ...plan, recordHistory: false, approvalHandler: answers(),
+      sandboxOverride: new GitWorktreeSandbox({ homeDir, existingWorktree: plan.worktree }) });
+    expect(resumed.status).toBe("completed");
+    expect(runtime.calls.map(call => call.stageId)).toEqual(["spec", "plan"]);
+  }
+});
+
 it("a versão aprovada continua protegida em uma cadeia de retomadas da mesma etapa", async () => {
   const { engine, base, read, seen, sessionStore } = await specSetup("capture");
   const next = async (runId: string, before?: () => Promise<unknown>) => engine.run({

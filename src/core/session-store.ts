@@ -1056,7 +1056,7 @@ export class SessionRecorder {
   private timelineCounter = 0;
   private pendingFlush?: Promise<void>;
   private checkpointFailed = false;
-  private saved = false;
+  private saved?: { headCommit?: string };
   private dirty = false;
   private warned = false;
 
@@ -1074,9 +1074,9 @@ export class SessionRecorder {
     return this.record;
   }
 
-  /** Alguma gravação desta sessão chegou ao disco, e portanto ela pode ser retomada. */
-  get resumable(): boolean {
-    return this.saved;
+  /** A última gravação que chegou ao disco pode ser retomada. A worktree precisa estar no commit registrado nela. */
+  isResumableAt(headCommit?: string): boolean {
+    return this.saved !== undefined && this.saved.headCommit === headCommit;
   }
 
   private scheduleCheckpoint(): void {
@@ -1093,9 +1093,11 @@ export class SessionRecorder {
     while (this.dirty) {
       this.dirty = false;
       try {
-        await this.store.save(this.buildSnapshot());
+        const snapshot = this.buildSnapshot();
+        const headCommit = snapshot.worktree?.headCommit;
+        await this.store.save(snapshot);
         this.checkpointFailed = false;
-        this.saved = true;
+        this.saved = { headCommit };
         retried = false;
       } catch (error) {
         // Só esta execução grava esta sessão: com a trava de volta, a gravação recomeça sobre o índice atual.
