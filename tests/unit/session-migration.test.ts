@@ -262,8 +262,11 @@ describe("os dois formatos da mesma sessão", () => {
 
     // O doctor lista a cópia sem aviso, e nada volta a ser relatado como pendente.
     const harness = createHarness({ homeDir: home, workingDirectory: home, mock: true });
-    const check = (await runDoctor({ ...harness, workingDirectory: home, mock: true })).checks.find((c) => c.id === "sessions.store");
-    expect(check).toMatchObject({ status: "ok", details: [expect.stringContaining(kept!)] });
+    const check = async () => (await runDoctor({ ...harness, workingDirectory: home, mock: true })).checks.find((c) => c.id === "sessions.store");
+    expect(await check()).toMatchObject({ status: "ok", details: [expect.stringContaining(kept!)] });
+    await writeFile(path.join(dir, "run-ruim.jsonl"), "{");
+    expect(await check()).toMatchObject({ status: "warn", details: ["run-ruim", expect.stringContaining(kept!)] });
+    await rm(path.join(dir, "run-ruim.jsonl"));
     expect(await store.migrateLegacy()).toEqual({ dryRun: false, migrated: [], failed: [] });
     // Excluir a sessão também exclui a cópia.
     await store.delete("run-a1");

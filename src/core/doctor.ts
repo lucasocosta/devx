@@ -881,7 +881,7 @@ export async function runDoctor(deps: RunDoctorDependencies): Promise<DoctorRepo
       const legacy = await deps.sessionStore.migrateLegacy({ dryRun: true });
       const unreadable = await deps.sessionStore.listUnreadable();
       if (legacy.failed.length && !unreadable.length) throw new Error("Registros legados inválidos.");
-      const conflicts = await deps.sessionStore.listConflicts();
+      const conflicts = (await deps.sessionStore.listConflicts()).map((name) => `Cópia divergente preservada: ${name}`);
       const sessions = legacy.migrated.length || unreadable.length ? 0 : await deps.sessionStore.inspectIndex(cwd);
       checks.push(unreadable.length ? {
         category: "sessions",
@@ -889,7 +889,7 @@ export async function runDoctor(deps: RunDoctorDependencies): Promise<DoctorRepo
         label: "Histórico de sessões",
         status: "warn",
         message: `${unreadable.length} registro(s) de sessão não podem ser lidos e ficam fora do histórico. Nenhum foi excluído.`,
-        details: unreadable,
+        details: [...unreadable, ...conflicts],
         hint: `Verifique os arquivos em ${deps.sessionStore.sessionsDir} ou exclua com \`devx history delete <id>\`.`,
       } : {
         category: "sessions",
@@ -900,7 +900,7 @@ export async function runDoctor(deps: RunDoctorDependencies): Promise<DoctorRepo
         message: legacy.migrated.length
           ? `${legacy.migrated.length} sessão(ões) em JSON serão convertidas para JSON Lines no próximo uso do histórico ou com \`devx history migrate\` em ${deps.sessionStore.sessionsDir}`
           : `${sessions} sessão(ões) registrada(s) para este projeto em ${deps.sessionStore.sessionsDir}`,
-        ...(conflicts.length ? { details: conflicts.map((name) => `Cópia divergente preservada: ${name}`) } : {}),
+        ...(conflicts.length ? { details: conflicts } : {}),
         ...(legacy.migrated.length ? {
           hint: "Versões até a 1.2.1 não leem sessões convertidas. Copie a pasta antes se precisar voltar de versão.",
         } : {}),
