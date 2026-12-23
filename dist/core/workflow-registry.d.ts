@@ -29,7 +29,11 @@ export interface WorkflowReferenceValidationResult {
 export interface MandatoryApproval {
     /** Caminho legível desde a etapa inspecionada, como "aprovar › decidir". */
     path: string;
-    stageId: string;
+    /** Mesmo lugar no formato do histórico, sem tentativas nem itens de lote, como "aprovar/filho/decidir". */
+    callPath: string;
+    stage: WorkflowDefinition["stages"][number];
+    /** O que permite concluir a etapa inspecionada sem abrir esta aprovação: etapas opcionais e vereditos "complete" anteriores. */
+    bypasses: string[];
     /** Sub-workflow que declara a aprovação. Ausente quando ela é da própria etapa. */
     workflowId?: string;
 }

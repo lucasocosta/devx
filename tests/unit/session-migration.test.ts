@@ -236,6 +236,7 @@ describe("os dois formatos da mesma sessão", () => {
     ["divergente e mais antigo", "jsonl", () => session("run-a1", { status: "aborted" }), "jsonl", "json"],
     ["divergente e mais recente", "json", () => session("run-a1", { status: "aborted" }), "json", "jsonl"],
     ["divergente só em um artefato", "jsonl", () => session("run-a1", { artifacts: { plan: "outro" } }), "jsonl", "json"],
+    ["em andamento com um artefato que falta na outra", "jsonl", () => session("run-a1", { status: "running", artifacts: { plan: "p", extra: "e" } }), "jsonl", "json"],
     ["truncado e mais antigo", "jsonl", () => "SEGREDO {", "jsonl", "json"],
     ["truncado e mais recente", "json", () => "SEGREDO {", "jsonl", "json"],
     ["de outra sessão", "json", () => session("run-outra"), "jsonl", "json"],

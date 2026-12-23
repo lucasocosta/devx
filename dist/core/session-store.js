@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { constants, lstat, mkdir, open, readdir, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { readArtifactFileIfExists } from "./artifacts.js";
 import { decodeJsonl, encodeJsonl, sameJsonDocument } from "./jsonl.js";
@@ -25,6 +26,8 @@ const MAX_SUMMARY_TASK_CHARS = 400;
 const MIGRATION_BATCH = 50;
 /** Nome que atomicWrite dá ao arquivo antes de publicá-lo. */
 const TEMPORARY_FILE = /^(?:\.index-dirty|[a-zA-Z0-9_-]{3,80}\.jsonl?)\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/;
+/** Nome da cópia preservada quando os dois formatos da mesma sessão se contradizem. */
+const CONFLICT_FILE = /^[a-zA-Z0-9_-]{3,80}\.jsonl?\.[0-9a-f-]{36}\.conflict$/;
 export const SessionIdSchema = z
     .string()
     .regex(/^[a-zA-Z0-9_-]{3,80}$/, "ID de sessão inválido.")
@@ -67,7 +70,7 @@ const RECORD_STRUCTURE = {
     ...SUMMARY_STRUCTURE,
     artifactsDir: true,
     worktree: WORKTREE_STRUCTURE,
-    stages: { "*": { id: true, agent: true } },
+    stages: { "*": { id: true, agent: true, mandatoryApprovals: { "*": { id: true, bypasses: LIST } } } },
     stageRuns: { "*": {
             ...SCOPE, key: true, agentId: true, childWorkflowId: true, verdictTarget: true, lastCompletedToolId: true,
             requiredSkills: LIST, optionalSkills: LIST, invokedSkills: LIST, loadedSkills: { "*": { id: true } },
@@ -91,7 +94,7 @@ const RECORD_STRUCTURE = {
     userInputs: { "*": REQUEST },
     permissionDecisions: { "*": REQUEST },
     decisions: { "*": SCOPE },
-    forEachCheckpoints: { "*": { stageId: true, fingerprint: true, completedItems: { "*": { id: true, exportsHash: true } } } },
+    forEachCheckpoints: { "*": { stageId: true, fingerprint: true, secretSources: LIST, completedItems: { "*": { id: true, exportsHash: true } } } },
     usageKeys: LIST,
     reusableSessions: { "*": { stageKey: true, sessionId: true, fingerprint: true } },
     resumePoint: { fromStage: true, availableArtifacts: LIST, worktree: WORKTREE_STRUCTURE },
@@ -155,6 +158,7 @@ const summarySchema = sessionMetadata.extend({
 const recordSchema = sessionMetadata.extend({
     stages: z.array(z.object({
         id: z.string(), title: z.string(), status: z.string(),
+        mandatoryApprovals: z.array(z.object({ id: z.string(), bypasses: z.array(z.string()).optional() })).optional(),
         optional: z.boolean().optional(), optionalDefault: z.enum(["run", "skip"]).optional(),
     })),
     pendingJump: z.object({ target: z.string(), feedback: z.string(), source: z.string().optional() }).optional(),
@@ -235,6 +239,7 @@ const recordSchema = sessionMetadata.extend({
     forEachCheckpoints: z.record(z.string(), z.object({
         stageId: z.string(),
         fingerprint: z.string(),
+        secretSources: z.record(z.string(), z.string()).optional(),
         completedItems: z.array(z.object({
             id: z.string(),
             title: z.string().optional(),
@@ -394,6 +399,35 @@ export function computeResumePoint(record) {
         reason,
         availableArtifacts,
     };
+}
+const isPrefix = (a = [], b = []) => a.length <= b.length && a.every((item, index) => isDeepStrictEqual(item, b[index]));
+/**
+ * Indica se `past` é um estado anterior da mesma execução, que `next` já contém. A data do arquivo não
+ * prova isso: uma cópia restaurada tem data nova e conteúdo antigo. As listas comparadas só crescem, e
+ * depois do fim da execução só a worktree muda. Na dúvida, a resposta é não.
+ */
+function isEarlierState(past, next) {
+    if (past.startedAt !== next.startedAt || past.workflowId !== next.workflowId || past.task !== next.task ||
+        past.durationMs > next.durationMs)
+        return false;
+    const [from, to] = [past.worktree, next.worktree];
+    if (from && (!to || from.worktreePath !== to.worktreePath || from.branch !== to.branch ||
+        from.checkpoints.length > to.checkpoints.length ||
+        (from.status !== to.status && from.status !== "active" && !(from.status === "kept" && to.status !== "active"))))
+        return false;
+    if (!["idle", "running", "awaiting_approval"].includes(past.status)) {
+        const rest = (record) => ({ ...record, worktree: undefined, resumePoint: undefined });
+        return isDeepStrictEqual(rest(past), rest(next));
+    }
+    return isPrefix(past.timeline, next.timeline) && isPrefix(past.decisions, next.decisions) &&
+        isPrefix(past.interventions, next.interventions) && isPrefix(past.userInputs, next.userInputs) &&
+        isPrefix(past.permissionDecisions, next.permissionDecisions) &&
+        Object.keys(past.artifacts).every((key) => Object.hasOwn(next.artifacts, key)) && past.stageRuns.length <= next.stageRuns.length &&
+        past.stageRuns.every((run, index) => {
+            const later = next.stageRuns[index];
+            return run.key === later.key && run.startedAt === later.startedAt &&
+                (!run.finishedAt || (run.finishedAt === later.finishedAt && run.output === later.output));
+        });
 }
 export function summarizeSessionRecord(record) {
     const completedStages = record.stages.filter((s) => s.status === "completed" || s.status === "skipped").length;
@@ -605,6 +639,7 @@ export class SessionRecorder {
     timelineCounter = 0;
     pendingFlush;
     checkpointFailed = false;
+    saved;
     dirty = false;
     warned = false;
     constructor(store, meta) {
@@ -615,6 +650,10 @@ export class SessionRecorder {
     }
     get currentRecord() {
         return this.record;
+    }
+    /** A última gravação que chegou ao disco pode ser retomada. A worktree precisa estar no commit registrado nela. */
+    isResumableAt(headCommit) {
+        return this.saved !== undefined && this.saved.headCommit === headCommit;
     }
     scheduleCheckpoint() {
         if (!this.record)
@@ -631,8 +670,11 @@ export class SessionRecorder {
         while (this.dirty) {
             this.dirty = false;
             try {
-                await this.store.save(this.buildSnapshot());
+                const snapshot = this.buildSnapshot();
+                const headCommit = snapshot.worktree?.headCommit;
+                await this.store.save(snapshot);
                 this.checkpointFailed = false;
+                this.saved = { headCommit };
                 retried = false;
             }
             catch (error) {
@@ -722,6 +764,7 @@ export class SessionRecorder {
                     agent: s.agent,
                     gate: s.gate,
                     gateAllowSkip: s.gateAllowSkip,
+                    ...(s.mandatoryApprovals ? { mandatoryApprovals: structuredClone(s.mandatoryApprovals) } : {}),
                     kind: s.kind,
                     ...(s.optional ? { optional: true, optionalDefault: s.optionalDefault } : {}),
                     // Interrompida antes da primeira etapa, a sessão ainda deve continuar deste ponto, com o parecer dele.
@@ -1473,6 +1516,13 @@ export class SessionStore {
         await this.removeProtected(path.join(this.sessionsDir, ".index-dirty"));
         await this.removeProtected(path.join(this.sessionsDir, "index.json"));
     }
+    /**
+     * Obriga a refazer o índice se a gravação de um registro for interrompida. O marcador `.index-dirty`
+     * das versões até a 1.2.1 não basta: elas o removem ao publicar o próprio índice, em index.json.
+     */
+    async invalidateIndex() {
+        await this.atomicWrite(this.indexPath, "");
+    }
     async readHistoryFile(file) {
         const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
         try {
@@ -1485,47 +1535,77 @@ export class SessionStore {
             await handle.close();
         }
     }
-    /**
-     * Arquivo que vale para a sessão. Os dois formatos só coexistem após uma interrupção entre
-     * a gravação e a remoção do legado, ou se uma versão antiga do devx gravou depois da conversão.
-     */
-    async locateSession(runId) {
-        const stats = async (file) => {
-            const stat = await lstat(file).catch((error) => {
+    /** Arquivos da sessão no disco, com a data de alteração. */
+    async statSession(runId) {
+        const modified = async (ext) => {
+            const stat = await lstat(this.sessionFilePath(runId, ext)).catch((error) => {
                 if (error.code === "ENOENT")
                     return undefined;
                 throw error;
             });
-            return stat?.isFile() ? stat : undefined;
+            return stat?.isFile() ? stat.mtimeMs : undefined;
         };
-        const file = this.sessionFilePath(runId);
-        const legacyFile = this.sessionFilePath(runId, "json");
         // O legado primeiro: se já foi removido, a cópia que o substitui existe.
-        const legacy = await stats(legacyFile);
-        const current = await stats(file);
-        if (legacy && (!current || legacy.mtimeMs > current.mtimeMs))
-            return { file: legacyFile, legacy: true };
-        return current ? { file, legacy: false } : undefined;
+        const json = await modified("json");
+        return { json, jsonl: await modified("jsonl") };
     }
-    /** Conteúdo validado. `undefined` indica registro ausente ou fora do contrato. */
-    async readRecord(runId) {
-        const located = await this.locateSession(runId);
-        if (!located)
-            return undefined;
-        let raw;
+    /** Conteúdo validado ou o motivo da recusa. Falhas de E/S são lançadas: não provam que o arquivo é inválido. */
+    async readFormat(runId, ext) {
         try {
-            raw = await this.readHistoryFile(located.file);
+            const raw = await this.readHistoryFile(this.sessionFilePath(runId, ext));
+            const record = (ext === "json" ? JSON.parse(raw) : decodeJsonl(raw, SESSION_JSONL));
+            return recordSchema.safeParse(record).success && record.runId === runId ? { record } : {};
         }
         catch (error) {
-            // Outro processo concluiu a conversão depois de locateSession.
-            if (located.legacy && error.code === "ENOENT")
+            if (error.code)
+                throw error;
+            return { error };
+        }
+    }
+    /**
+     * Registro que vale para a sessão. `undefined` indica registro ausente ou fora do contrato.
+     *
+     * Os dois formatos só coexistem após uma conversão interrompida, se uma versão antiga do devx gravou
+     * depois da conversão ou se uma cópia foi restaurada. Vale o estado que contém o outro ou, se um deles
+     * é inválido, o válido. Se os dois se contradizem, vale o mais recente, e `conflict` indica o outro.
+     */
+    async readRecord(runId) {
+        const files = await this.statSession(runId);
+        if (files.json === undefined && files.jsonl === undefined)
+            return undefined;
+        let json = {};
+        let jsonl = {};
+        try {
+            if (files.json !== undefined)
+                json = await this.readFormat(runId, "json");
+            if (files.jsonl !== undefined)
+                jsonl = await this.readFormat(runId, "jsonl");
+        }
+        catch (error) {
+            // Outro processo concluiu a conversão depois de statSession.
+            if (files.json !== undefined && error.code === "ENOENT")
                 return this.readRecord(runId);
             throw error;
         }
-        const record = (located.legacy ? JSON.parse(raw) : decodeJsonl(raw, SESSION_JSONL));
-        if (!recordSchema.safeParse(record).success || record.runId !== runId)
+        if (!json.record || !jsonl.record) {
+            const conflict = files.json === undefined || files.jsonl === undefined ? {} : { conflict: json.record ? "jsonl" : "json" };
+            if (json.record)
+                return { record: json.record, legacy: true, ...conflict };
+            if (jsonl.record)
+                return { record: jsonl.record, legacy: false, ...conflict };
+            const error = jsonl.error ?? json.error;
+            if (error)
+                throw error;
             return undefined;
-        return { record, legacy: located.legacy };
+        }
+        const current = { record: jsonl.record, legacy: false };
+        const legacy = { record: json.record, legacy: true };
+        if (sameJsonDocument(json.record, jsonl.record))
+            return current;
+        const superseded = isEarlierState(json.record, jsonl.record);
+        if (superseded !== isEarlierState(jsonl.record, json.record))
+            return superseded ? current : legacy;
+        return files.json > files.jsonl ? { ...legacy, conflict: "jsonl" } : { ...current, conflict: "json" };
     }
     /** IDs presentes no disco, em qualquer formato. */
     async sessionIdsOnDisk() {
@@ -1601,6 +1681,8 @@ export class SessionStore {
     /**
      * Converte `<runId>.json` em `<runId>.jsonl`. O original só é removido depois que a cópia
      * gravada é relida e comparada com ele. Registros inválidos ou ilegíveis ficam intactos.
+     * Se já existe um `.jsonl`, a cópia preterida só é removida se for igual ou um estado anterior
+     * da que vale. Senão, ela é renomeada, sai do histórico e é excluída com a sessão.
      * Nenhum valor muda: a redação tem falsos positivos e o original não estaria mais disponível.
      */
     async migrateLegacy(options = {}) {
@@ -1611,23 +1693,26 @@ export class SessionStore {
         if (!(await this.sessionIdsOnDisk()).legacy.length)
             return { dryRun: false, migrated: [], failed: [] };
         const migrated = [];
+        const conflicts = [];
         while (true) {
             const batch = await this.enqueue(async () => {
                 await this.removeTemporaryFilesUnsafe();
                 return this.migrateLegacyUnsafe();
             });
             migrated.push(...batch.migrated);
+            conflicts.push(...batch.conflicts ?? []);
             if (batch.migrated.length < MIGRATION_BATCH) {
                 await this.enqueue(async () => this.writeIndex(await this.readIndexUnsafe()));
-                return { ...batch, migrated };
+                return { ...batch, migrated, ...(conflicts.length ? { conflicts } : {}) };
             }
             // Dá a vez a quem consulta a trava em intervalos de 40 ms.
             await new Promise((done) => setTimeout(done, 80));
         }
     }
-    async migrateLegacyUnsafe(dryRun = false) {
+    async migrateLegacyUnsafe(dryRun = false, only) {
         const report = { dryRun, migrated: [], failed: [] };
-        for (const id of (await this.sessionIdsOnDisk()).legacy) {
+        let invalidated = false;
+        for (const id of only ? [only] : (await this.sessionIdsOnDisk()).legacy) {
             // O restante continua legível e será convertido no próximo lote.
             if (!dryRun && report.migrated.length >= MIGRATION_BATCH)
                 break;
@@ -1639,7 +1724,16 @@ export class SessionStore {
                 const content = encodeJsonl(source.record, SESSION_JSONL);
                 if (!sameJsonDocument(decodeJsonl(content, SESSION_JSONL), source.record))
                     throw new Error("Conversão divergente.");
+                const conflict = source.conflict && `${id}.${source.conflict}`;
+                if (dryRun && conflict)
+                    (report.conflicts ??= []).push({ file: conflict });
                 if (!dryRun) {
+                    // O índice pode já ter um resumo antigo deste ID. Se a operação parar aqui, ele não pode continuar valendo.
+                    if (!invalidated)
+                        await this.invalidateIndex();
+                    invalidated = true;
+                    if (conflict)
+                        (report.conflicts ??= []).push({ file: conflict, keptAs: await this.setAside(conflict) });
                     // O flush evita remover o original antes de a cópia chegar ao disco.
                     if (source.legacy)
                         await this.atomicWrite(this.sessionFilePath(id), content, true);
@@ -1647,7 +1741,8 @@ export class SessionStore {
                     if (!sameJsonDocument(written, source.record)) {
                         throw new Error("A cópia gravada diverge do original.");
                     }
-                    await this.removeProtected(legacyFile);
+                    if (source.conflict !== "json")
+                        await this.removeProtected(legacyFile);
                 }
                 report.migrated.push(id);
             }
@@ -1664,7 +1759,35 @@ export class SessionStore {
     hasPendingWorktree(session) {
         return hasPendingWorktree(session, async () => (await this.readRecord(session.runId))?.record.worktree);
     }
-    async removeSessionFiles(runId) {
+    /** Tira um arquivo do histórico sem apagar o conteúdo. */
+    async setAside(name) {
+        const keptAs = `${name}.${randomUUID()}.conflict`;
+        await assertLockHeld(this.lockPath);
+        try {
+            await rename(path.join(this.sessionsDir, name), path.join(this.sessionsDir, keptAs));
+            return keptAs;
+        }
+        catch (error) {
+            if (error.code === "ENOENT")
+                return undefined;
+            throw error;
+        }
+    }
+    /** Nomes das cópias preservadas por `setAside`. Não altera arquivos. */
+    async listConflicts() {
+        const names = await readdir(this.sessionsDir).catch((error) => {
+            if (error.code === "ENOENT")
+                return [];
+            throw error;
+        });
+        return names.filter((name) => CONFLICT_FILE.test(name)).sort();
+    }
+    /** As cópias preservadas saem primeiro: uma interrupção não as deixa sem a sessão. */
+    async removeSessionFiles(runId, conflicts) {
+        for (const name of conflicts) {
+            if (name.startsWith(`${runId}.`))
+                await this.removeProtected(path.join(this.sessionsDir, name));
+        }
         await this.removeProtected(this.sessionFilePath(runId, "json"));
         await this.removeProtected(this.sessionFilePath(runId));
     }
@@ -1748,12 +1871,16 @@ export class SessionStore {
         const summary = summarizeSessionRecord(record);
         await this.enqueue(async () => {
             const { sessions, unreadable } = await this.readIndexUnsafe();
+            // Com muitos registros legados, o desta sessão pode ter ficado para outro lote.
+            if ((await this.statSession(record.runId)).json !== undefined)
+                await this.migrateLegacyUnsafe(false, record.runId);
             // Updating an existing run leaves membership unchanged if publication is interrupted.
             if ([...sessions, ...unreadable].some((s) => s.runId === record.runId)) {
-                await this.atomicWrite(path.join(this.sessionsDir, ".index-dirty"), record.runId);
+                await this.invalidateIndex();
             }
             await this.atomicWrite(this.sessionFilePath(record.runId), encodeJsonl(record, SESSION_JSONL));
-            await this.removeProtected(this.sessionFilePath(record.runId, "json"));
+            // Só resta um legado se ele não pôde ser convertido.
+            await this.setAside(`${record.runId}.json`);
             const filtered = sessions.filter((item) => item.runId !== summary.runId);
             filtered.unshift(summary);
             filtered.sort((a, b) => parseTimestampMs(b.startedAt) - parseTimestampMs(a.startedAt));
@@ -1802,7 +1929,8 @@ export class SessionStore {
             return undefined;
         if (SessionIdSchema.safeParse(trimmed).success) {
             try {
-                if (await this.locateSession(trimmed))
+                const { json, jsonl } = await this.statSession(trimmed);
+                if (json !== undefined || jsonl !== undefined)
                     return trimmed;
             }
             catch {
@@ -1962,7 +2090,7 @@ export class SessionStore {
                 throw new Error(`A sessão "${target.runId}" ainda tem alterações na worktree ${target.worktree.worktreePath} ou na branch ${target.worktree.branch}. ` +
                     `Antes de excluir, execute \`devx worktree apply ${target.runId}\` ou \`devx worktree discard ${target.runId}\`.`);
             }
-            await this.removeSessionFiles(target.runId);
+            await this.removeSessionFiles(target.runId, await this.listConflicts());
             const others = (item) => item.runId !== target.runId;
             await this.writeIndex({ sessions: sessions.filter(others), unreadable: unreadable.filter(others) });
             return target;
@@ -1992,6 +2120,7 @@ export class SessionStore {
             const removed = [];
             const kept = [];
             const keptWorktrees = [];
+            const conflicts = await this.listConflicts();
             for (const item of current) {
                 const selected = toRemoveIds.has(item.runId);
                 if (selected && await this.hasPendingWorktree(item)) {
@@ -1999,7 +2128,7 @@ export class SessionStore {
                     kept.push(item);
                 }
                 else if (selected) {
-                    await this.removeSessionFiles(item.runId);
+                    await this.removeSessionFiles(item.runId, conflicts);
                     removed.push(item);
                 }
                 else {

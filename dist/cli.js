@@ -1281,7 +1281,7 @@ export async function runCli(argv) {
                 }
             }
             if (parsed.json) {
-                console.log(JSON.stringify({ dryRun: Boolean(parsed.dryRun), migrated, failed }, null, 2));
+                console.log(JSON.stringify({ dryRun: Boolean(parsed.dryRun), migrated, failed, ...(report?.conflicts ? { conflicts: report.conflicts } : {}) }, null, 2));
             }
             else {
                 const noun = files.length ? "cassette(s)" : "sessão(ões)";
@@ -1294,6 +1294,9 @@ export async function runCli(argv) {
                 if (files.length)
                     for (const target of migrated)
                         print(`  ${target}`);
+                for (const item of report?.conflicts ?? []) {
+                    print(`! ${item.file}: difere da cópia que vale para a sessão e ${item.keptAs ? `foi preservado como ${item.keptAs}` : "será preservado com outro nome"}.`);
+                }
                 for (const item of failed) {
                     printError(`✗ ${item.file}: ${item.reason} Arquivo mantido.`);
                 }

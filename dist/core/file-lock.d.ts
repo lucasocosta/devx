@@ -8,4 +8,8 @@ export declare class LockLostError extends Error {
  * Sem `lockPath`, confere todas as travas em posse da operação atual.
  */
 export declare function assertLockHeld(lockPath?: string): Promise<void>;
-export declare function withFileLock<T>(lockPath: string, label: string, operation: () => Promise<T>): Promise<T>;
+/** `signal` só cancela a espera: depois de obtida a trava, é a operação que trata o cancelamento. */
+export declare function withFileLock<T>(lockPath: string, label: string, operation: () => Promise<T>, { signal, waitMs }?: {
+    signal?: AbortSignal;
+    waitMs?: number;
+}): Promise<T>;

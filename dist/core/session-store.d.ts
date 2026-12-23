@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { type JsonlLayout } from "./jsonl.js";
-import type { ArtifactRecord, ContextWindowUsage, ForEachStageCheckpoint, GateAction, GateKind, GateMode, OptionalStageDefault, PendingReview, HarnessEvent, InterventionDelivery, ProducedArtifactRef, ProjectContextSourceRef, ReusableSessionEntry, RunAttachmentMetadata, RunBudget, SessionReuseMode, SessionWorktreeState, StageExecutionKind, StageExecutionResult, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, PermissionDecisionRecord, UserInputRecord, WorkflowRunState, WorktreeStatus } from "./types.js";
+import type { ArtifactRecord, ContextWindowUsage, ForEachStageCheckpoint, GateAction, GateKind, GateMode, OptionalStageDefault, PendingReview, HarnessEvent, InterventionDelivery, ProducedArtifactRef, ProjectContextSourceRef, ReusableSessionEntry, RunAttachmentMetadata, RunBudget, SessionReuseMode, SessionWorktreeState, StageExecutionKind, StageExecutionResult, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, PermissionDecisionRecord, RecordedApproval, UserInputRecord, WorkflowRunState, WorktreeStatus } from "./types.js";
 export declare const SESSION_RECORD_VERSION = 1;
 export declare const SessionIdSchema: z.ZodString;
 export interface SessionStageSummary {
@@ -9,6 +9,8 @@ export interface SessionStageSummary {
     agent: string;
     gate: GateMode;
     gateAllowSkip?: boolean;
+    /** Identidade de cada aprovação obrigatória da etapa e dos sub-workflows dela. Ausente em sessões de versões anteriores. */
+    mandatoryApprovals?: RecordedApproval[];
     kind?: StageExecutionKind;
     optional?: boolean;
     optionalDefault?: OptionalStageDefault;
@@ -223,7 +225,7 @@ export interface SessionSummary {
 }
 /** Uma linha por etapa, passo, evento, artefato e decisão. O cabeçalho guarda os demais campos. */
 export declare const SESSION_JSONL: JsonlLayout;
-/** Resultado da conversão do histórico JSON (até a v1.1.0) para JSON Lines. */
+/** Resultado da conversão do histórico JSON (até a v1.2.1) para JSON Lines. */
 export interface SessionMigrationReport {
     dryRun: boolean;
     /** Sessões convertidas ou, com `dryRun`, prontas para converter. */
@@ -232,6 +234,11 @@ export interface SessionMigrationReport {
     failed: Array<{
         file: string;
         reason: string;
+    }>;
+    /** Cópias que se contradizem com a que vale para a sessão. `keptAs` é o nome da cópia preservada. */
+    conflicts?: Array<{
+        file: string;
+        keptAs?: string;
     }>;
 }
 export interface ListSessionsOptions {
@@ -347,6 +354,7 @@ export declare class SessionRecorder {
     private timelineCounter;
     private pendingFlush?;
     private checkpointFailed;
+    private saved?;
     private dirty;
     private warned;
     constructor(store: SessionStore, meta: {
@@ -355,6 +363,8 @@ export declare class SessionRecorder {
         sandboxKind: string;
     });
     get currentRecord(): SessionRecord | null;
+    /** A última gravação que chegou ao disco pode ser retomada. A worktree precisa estar no commit registrado nela. */
+    isResumableAt(headCommit?: string): boolean;
     private scheduleCheckpoint;
     private writeCheckpoints;
     private buildSnapshot;
@@ -380,13 +390,23 @@ export declare class SessionStore {
     private atomicWrite;
     private removeProtected;
     private writeIndex;
-    private readHistoryFile;
     /**
-     * Arquivo que vale para a sessão. Os dois formatos só coexistem após uma interrupção entre
-     * a gravação e a remoção do legado, ou se uma versão antiga do devx gravou depois da conversão.
+     * Obriga a refazer o índice se a gravação de um registro for interrompida. O marcador `.index-dirty`
+     * das versões até a 1.2.1 não basta: elas o removem ao publicar o próprio índice, em index.json.
      */
-    private locateSession;
-    /** Conteúdo validado. `undefined` indica registro ausente ou fora do contrato. */
+    private invalidateIndex;
+    private readHistoryFile;
+    /** Arquivos da sessão no disco, com a data de alteração. */
+    private statSession;
+    /** Conteúdo validado ou o motivo da recusa. Falhas de E/S são lançadas: não provam que o arquivo é inválido. */
+    private readFormat;
+    /**
+     * Registro que vale para a sessão. `undefined` indica registro ausente ou fora do contrato.
+     *
+     * Os dois formatos só coexistem após uma conversão interrompida, se uma versão antiga do devx gravou
+     * depois da conversão ou se uma cópia foi restaurada. Vale o estado que contém o outro ou, se um deles
+     * é inválido, o válido. Se os dois se contradizem, vale o mais recente, e `conflict` indica o outro.
+     */
     private readRecord;
     /** IDs presentes no disco, em qualquer formato. */
     private sessionIdsOnDisk;
@@ -399,6 +419,8 @@ export declare class SessionStore {
     /**
      * Converte `<runId>.json` em `<runId>.jsonl`. O original só é removido depois que a cópia
      * gravada é relida e comparada com ele. Registros inválidos ou ilegíveis ficam intactos.
+     * Se já existe um `.jsonl`, a cópia preterida só é removida se for igual ou um estado anterior
+     * da que vale. Senão, ela é renomeada, sai do histórico e é excluída com a sessão.
      * Nenhum valor muda: a redação tem falsos positivos e o original não estaria mais disponível.
      */
     migrateLegacy(options?: {
@@ -406,6 +428,11 @@ export declare class SessionStore {
     }): Promise<SessionMigrationReport>;
     private migrateLegacyUnsafe;
     private hasPendingWorktree;
+    /** Tira um arquivo do histórico sem apagar o conteúdo. */
+    private setAside;
+    /** Nomes das cópias preservadas por `setAside`. Não altera arquivos. */
+    listConflicts(): Promise<string[]>;
+    /** As cópias preservadas saem primeiro: uma interrupção não as deixa sem a sessão. */
     private removeSessionFiles;
     /** Read-only preflight. Unlike list(), never silently repair a damaged index. */
     inspectIndex(workingDirectory: string): Promise<number>;

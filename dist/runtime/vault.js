@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
-import { windowsMcpStore } from "./windows-mcp-store.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { IncompleteCredentialError, windowsMcpStore } from "./windows-mcp-store.js";
 /** Inclui o tempo para a pessoa desbloquear o cofre. */
 const VAULT_TIMEOUT_MS = 60_000;
 /** Um cofre que já esgotou o tempo não atrasa de novo cada etapa da mesma execução. */
@@ -33,6 +34,15 @@ process.once("message", (workerData) => {
 });`;
 /** Código de saída de um processo encerrado por Ctrl+C no Windows (STATUS_CONTROL_C_EXIT). */
 const WINDOWS_CTRL_C = 0xc000013a;
+/**
+ * Vezes em que um auxiliar morto por Ctrl+C ao nascer é refeito, com pausa crescente a cada RESTART_BURST. As
+ * outras são imediatas: logo depois de um sinal é quando há mais tempo até o próximo.
+ */
+const MAX_RESTARTS = 40;
+const RESTART_BURST = 5;
+const RESTART_PAUSE_MS = 2;
+/** Pausa entre as leituras de uma credencial em troca por outro processo. */
+const REREAD_PAUSE_MS = 50;
 class VaultRefusal extends Error {
 }
 let mute = false;
@@ -47,12 +57,15 @@ function withHelper(service, signal, options, operation) {
         const pending = new Map();
         let ended;
         let requests = 0;
+        let restarts = 0;
+        let restart;
         let child;
         const settle = (reason, finish) => {
             if (ended)
                 return;
             ended = { reason };
             clearTimeout(timer);
+            clearTimeout(restart);
             signal?.removeEventListener("abort", abort);
             child?.kill("SIGKILL");
             if (child?.connected)
@@ -88,8 +101,12 @@ function withHelper(service, signal, options, operation) {
             child.on("error", fail);
             child.once("exit", (code, killedBy) => {
                 // O auxiliar ignora o Ctrl+C desde que começa: morrer por ele é ter nascido durante um, sem executar nada.
-                if ((killedBy === "SIGINT" || code === WINDOWS_CTRL_C) && !ended)
-                    launch();
+                if ((killedBy === "SIGINT" || code === WINDOWS_CTRL_C) && !ended && restarts < MAX_RESTARTS) {
+                    if (++restarts % RESTART_BURST)
+                        launch();
+                    else
+                        restart = setTimeout(launch, restarts * RESTART_PAUSE_MS);
+                }
                 else
                     fail(new Error("O acesso ao cofre foi interrompido."));
             });
@@ -130,26 +147,34 @@ function withHelper(service, signal, options, operation) {
  */
 export function openVault(service, account, options = {}) {
     const split = (options.platform ?? process.platform) === "win32";
-    const run = (signal, operation) => withHelper(service, signal, options, (entry) => operation(split ? windowsMcpStore((suffix) => entry(account + suffix)) : entry(account)));
+    const run = (signal, operation, published) => withHelper(service, signal, options, (entry) => operation(split ? windowsMcpStore((suffix) => entry(account + suffix), published) : entry(account)));
     return {
         getPassword: (signal) => run(signal, async (store) => {
             if (!split)
                 return store.getPassword();
             for (let attempt = 0; attempt < 3; attempt++) {
+                if (attempt)
+                    await delay(REREAD_PAUSE_MS);
                 try {
                     return await store.getPassword();
                 }
                 catch (error) {
-                    // Uma recusa é erro: tratá-la como falta de credencial esconderia um cofre indisponível.
-                    if (error instanceof VaultRefusal)
+                    // Qualquer outro erro, tratado como falta de credencial, esconderia um cofre indisponível.
+                    if (!(error instanceof IncompleteCredentialError))
                         throw error;
-                    // Falta uma parte: outro processo pode ter trocado a credencial entre a leitura do índice e a das partes.
+                    // Outro processo pode ter trocado a credencial entre a leitura do índice e a das partes.
                 }
             }
             // Um logout interrompido deixou só o índice. O próximo login grava outra e remove as partes restantes.
             return null;
         }),
-        setPassword: (value, signal) => run(signal, (store) => store.setPassword(value)),
+        setPassword: async (value, signal) => {
+            let published = false;
+            await run(signal, (store) => store.setPassword(value), () => { published = true; }).catch((error) => {
+                if (!published)
+                    throw error;
+            });
+        },
         deleteCredential: (signal) => run(signal, (store) => store.deleteCredential()),
     };
 }

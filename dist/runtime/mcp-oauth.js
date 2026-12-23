@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { readFile } from "node:fs/promises";
+import { rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolveMcpServerForSdk } from "../core/mcp-registry.js";
-import { isLiveProcess, withFileLock } from "../core/file-lock.js";
+import { assertLockHeld, LockLostError, withFileLock } from "../core/file-lock.js";
 class LoginError extends Error {
 }
 const vaultError = () => new LoginError("Cofre de credenciais do sistema indisponível. Verifique o acesso ao cofre.");
@@ -19,48 +19,79 @@ async function vault(key) {
 }
 // Um cofre à espera de desbloqueio pode nunca responder.
 const interruptible = (signal, operation) => new Promise((resolve, reject) => {
-    operation.then(resolve, reject);
+    const abort = () => reject(signal.reason);
     if (signal.aborted)
-        reject(signal.reason);
+        abort();
     else
-        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        signal.addEventListener("abort", abort, { once: true });
+    operation.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
 });
 /** Prazo, depois do cancelamento, para concluir uma renovação já enviada ao servidor. */
 const COMMIT_GRACE_MS = 2_000;
+/** Prazo para uma falha passageira da trava, como a falta de descritores de arquivo. */
+const LOCK_RETRY_MS = 2_000;
+const lockFile = (key) => path.join(os.homedir(), ".devx", "locks", `mcp-${key}.lock`);
+/**
+ * Verdadeiro se o sistema não deixa criar arquivos onde fica a trava. O erro dela não basta para saber: no
+ * Windows, EPERM também é uma trava em exclusão. Disco cheio ou falha de leitura não contam, pois outro
+ * processo pode ter criado a trava antes.
+ */
+async function cannotLock(lock) {
+    try {
+        // A pasta existente mais próxima: a criação recursiva informa ENOENT em um disco somente leitura.
+        let dir = path.dirname(lock);
+        let found;
+        while (!(found = await stat(dir).catch((error) => { if (error.code !== "ENOENT")
+            throw error; }))) {
+            if (dir === path.dirname(dir))
+                return true;
+            dir = path.dirname(dir);
+        }
+        if (!found.isDirectory())
+            return true;
+        const probe = path.join(dir, `.devx-${randomUUID()}`);
+        await writeFile(probe, "", { flag: "wx", mode: 0o600 });
+        await rm(probe, { force: true }).catch(() => { });
+        return false;
+    }
+    catch (error) {
+        return ["EROFS", "EACCES", "EPERM", "ENOTDIR"].includes(error.code ?? "");
+    }
+}
 /**
  * Um processo por vez altera cada credencial. Nunca envolve a espera pelo navegador. O cancelamento
- * interrompe a espera pela trava; depois de obtida, é a operação que o trata.
+ * interrompe a espera pela trava; depois de obtida, é a operação que o trata. `locked` só é falso se não há
+ * onde criar a trava, como em uma pasta pessoal somente leitura: resta à operação reler o cofre.
  */
 async function exclusive(key, signal, operation) {
-    const lock = path.join(os.homedir(), ".devx", "locks", `mcp-${key}.lock`);
+    const lock = lockFile(key);
+    let retryUntil;
     while (true) {
-        // withFileLock não é cancelável: a espera por um dono ativo fica aqui, e o abandono, com ela.
-        for (const end = Date.now() + 30_000; Date.now() < end; await delay(50, undefined, { signal })) {
-            const pid = await readFile(lock, "utf8").then((data) => JSON.parse(data).pid).catch(() => undefined);
-            if (!isLiveProcess(pid))
-                break;
-        }
-        signal.throwIfAborted();
         let acquired = false;
+        const started = Date.now();
         try {
-            return await new Promise((resolve, reject) => {
-                withFileLock(lock, "credencial MCP", async () => {
-                    signal.throwIfAborted();
-                    acquired = true;
-                    return operation();
-                }).then(resolve, reject);
-                signal.addEventListener("abort", () => { if (!acquired)
-                    reject(signal.reason); }, { once: true });
-            });
+            return await withFileLock(lock, "credencial MCP", async () => {
+                signal.throwIfAborted();
+                acquired = true;
+                return operation(true);
+            }, { signal, waitMs: Infinity });
         }
         catch (error) {
-            signal.throwIfAborted();
             if (acquired)
                 throw error;
-            // Sem onde criar a trava, como em uma pasta pessoal somente leitura, resta reler o cofre após a recusa.
-            if (error.code)
-                return operation();
+            signal.throwIfAborted();
+            const { code, message } = error;
+            if (code && (await cannotLock(lock)))
+                return operation(false);
+            // Uma tentativa longa esperou o dono da trava, e a falha é outra. No Windows, uma trava ocupada também
+            // demora a falhar, mas já teve ali o próprio prazo.
+            const waited = Date.now() - started > LOCK_RETRY_MS && !["EPERM", "EACCES", "EBUSY"].includes(code ?? "");
+            if (waited || !retryUntil)
+                retryUntil = Date.now() + LOCK_RETRY_MS;
+            if (!code || Date.now() >= retryUntil)
+                throw new LoginError(`Não foi possível usar a trava da credencial MCP em ${lock} (${code ?? message}). Corrija o problema e tente novamente.`);
         }
+        await delay(100, undefined, { signal });
     }
 }
 function safeUrl(url, loopback) {
@@ -127,14 +158,15 @@ export async function authorize(id, url, options = {}) {
     safeUrl(url, local);
     const key = credentialKey(id, url);
     const store = options.store ?? (await vault(key));
-    const read = async () => {
-        signal.throwIfAborted();
-        return JSON.parse((await interruptible(signal, store.getPassword(signal))) ?? "{}");
+    const read = async (limit = signal) => {
+        limit.throwIfAborted();
+        return JSON.parse((await interruptible(limit, store.getPassword(limit))) ?? "{}");
+    };
+    const unsaved = () => {
+        throw new LoginError("O MCP aceitou o login, mas o devx não conseguiu salvar a credencial no cofre do sistema.");
     };
     const save = async (value) => {
-        await interruptible(commit.signal, store.setPassword(JSON.stringify(value), commit.signal)).catch(() => {
-            throw new LoginError("O MCP aceitou o login, mas o devx não conseguiu salvar a credencial no cofre do sistema.");
-        });
+        await interruptible(commit.signal, store.setPassword(JSON.stringify(value), commit.signal)).catch(unsaved);
     };
     let grant = {};
     let readable = false;
@@ -196,12 +228,36 @@ export async function authorize(id, url, options = {}) {
         response_types: ["code"],
         token_endpoint_auth_method: "none",
     });
+    /** Credencial que o servidor já trocou pela de `grant`. */
+    let rotated;
+    /**
+     * Grava a credencial trocada. Sem trava, ou depois de perdê-la, só o faz se o cofre ainda tiver a que foi
+     * renovada: outro processo pode tê-la apagado ou gravado uma mais nova, que então prevalece.
+     */
+    async function settle(locked, reclaimed) {
+        const held = () => assertLockHeld(lockFile(key)).then(() => locked, (error) => {
+            if (error instanceof LockLostError)
+                throw error;
+            return false;
+        });
+        if (reclaimed || !(await held())) {
+            const stored = await read(commit.signal).catch(unsaved);
+            if (JSON.stringify(stored) !== JSON.stringify(grant)) {
+                const token = stored.tokens?.access_token;
+                return token && !(await unauthorized(token)) ? token : undefined;
+            }
+            await held();
+        }
+        await save(rotated);
+        const token = rotated.tokens.access_token;
+        return (await unauthorized(token)) ? undefined : token;
+    }
     /**
      * Renova sem abrir o navegador nem registrar cliente. Um token de renovação rotativo vale uma única vez:
      * outro processo pode tê-lo usado antes da trava ou, sem trava, como até a v1.2.1, durante a renovação.
      * Retorna `undefined` se for preciso um novo login.
      */
-    async function renew(params) {
+    async function renew(params, locked) {
         const { auth } = await import("@modelcontextprotocol/sdk/client/auth.js");
         const { OAuthError } = await import("@modelcontextprotocol/sdk/server/auth/errors.js");
         const renewedElsewhere = async () => {
@@ -242,14 +298,26 @@ export async function authorize(id, url, options = {}) {
             invalidateCredentials: refuse,
             redirectToAuthorization: refuse,
         };
+        let lost;
         try {
             await auth(provider, {
                 ...params,
-                fetchFn: (input, init) => request(input, init, init?.method === "POST" ? commit.signal : signal),
+                fetchFn: async (input, init) => {
+                    if (init?.method !== "POST")
+                        return request(input, init);
+                    // Quem assumiu a trava pode já ter usado o token de renovação.
+                    await assertLockHeld(lockFile(key)).catch((reason) => {
+                        lost = { reason };
+                        throw reason;
+                    });
+                    return request(input, init, commit.signal);
+                },
             });
         }
         catch (error) {
             signal.throwIfAborted();
+            if (lost)
+                throw lost.reason;
             for (const wait of [0, 1000]) {
                 await delay(wait, undefined, { signal });
                 const token = await renewedElsewhere();
@@ -261,9 +329,20 @@ export async function authorize(id, url, options = {}) {
             throw error;
         }
         // Antes de qualquer outra chamada: o token anterior pode já não valer.
-        await save(next);
-        const token = next.tokens.access_token;
-        return (await unauthorized(token)) ? undefined : token;
+        rotated = next;
+        return settle(locked, false);
+    }
+    /** Se este processo perder a trava por ficar suspenso, retoma do ponto em que parou, com a trava de novo. */
+    async function renewExclusively(params) {
+        while (true) {
+            try {
+                return await exclusive(key, rotated ? commit.signal : signal, (locked) => rotated ? settle(locked, true) : renew(params, locked));
+            }
+            catch (error) {
+                if (!(error instanceof LockLostError))
+                    throw error;
+            }
+        }
     }
     let listener;
     try {
@@ -277,7 +356,7 @@ export async function authorize(id, url, options = {}) {
         const { resourceMetadataUrl, scope } = extractWWWAuthenticateParams(response);
         const params = { serverUrl: url, scope, resourceMetadataUrl, fetchFn: (input, init) => request(input, init) };
         if (grant.tokens?.refresh_token) {
-            const renewed = await exclusive(key, signal, () => renew(params));
+            const renewed = await renewExclusively(params);
             if (renewed)
                 return renewed;
         }
@@ -379,8 +458,9 @@ export async function mcpCommand(registry, args) {
         const key = credentialKey(id, url);
         const store = await vault(key);
         // Uma renovação em andamento gravaria a credencial de volta.
-        const removed = await exclusive(key, AbortSignal.timeout(180_000), () => store.deleteCredential()).catch(() => {
-            throw vaultError();
+        const signal = AbortSignal.timeout(180_000);
+        const removed = await exclusive(key, signal, () => interruptible(signal, store.deleteCredential(signal))).catch((error) => {
+            throw error instanceof LoginError ? error : vaultError();
         });
         console.log(removed ? "Credencial local removida." : "Nenhuma credencial local.");
         return;

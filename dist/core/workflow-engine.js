@@ -1,4 +1,4 @@
-import { redactSecrets } from "./redact.js";
+import { redactSecrets, redactSecretsInPayload } from "./redact.js";
 import { lstat, mkdir, rm } from "node:fs/promises";
 import { stripVTControlCharacters } from "node:util";
 import path from "node:path";
@@ -8,10 +8,11 @@ import { formatElicitationActionLabel, formatElicitationAnswerSummary, normalize
 import { budgetUsage, accumulateUsage, createEmptyUsageMetrics, formatPtBrNumber, mergeUsageMetrics } from "./usage.js";
 import { findMissingRequiredSections, formatRelativeArtifactPath, readArtifactBytesIfExists, readArtifactFileIfExists, publishParallelArtifacts, resolveWorkspaceArtifactPath, slugifyTask, writeWorkspaceArtifact, } from "./artifacts.js";
 import { PublishedFiles, restoreApprovedFile } from "./published-files.js";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { ArtifactKeySchema, READ_ONLY_BUILTIN_TOOLS } from "./schemas.js";
-import { RESERVED_TRANSITION_TARGETS, chooseDefaultMockVerdict, extractLegacyStatus, stripNonDirectiveLines, extractStageVerdict, } from "./verdict.js";
+import { RESERVED_TRANSITION_TARGETS, chooseDefaultMockVerdict, extractLegacyStatus, stripNonDirectiveLines, extractStageVerdict, possibleVerdicts, } from "./verdict.js";
 import { aggregateForEachOutputs, computeForEachFingerprint, forEachCheckpointKey, formatCompletedItemsSummary, hashItemExports, parseAndOrderForEachItems, persistedText, sha256Hex, } from "./for-each.js";
+import { keyedDigest, loadHistoryKey } from "./history-key.js";
 import { createSdkPermissionHandler, evaluatePermissionRequest, PermissionSessionMemory, SecretFilter, resolvePermissionPolicy, resolveSandboxConfig, sanitizePermissionText, } from "./permissions.js";
 import { MAX_WORKFLOW_DEPTH } from "./workflow-registry.js";
 import { BlockedScriptExecutor, LocalScriptExecutor, MockScriptExecutor } from "./script-executor.js";
@@ -144,7 +145,7 @@ export function renderPromptTemplate(template, context) {
     if (context.verdictHint && context.verdictHint.values.length > 0) {
         const fieldPrefix = `${context.verdictHint.field}:`;
         if (!template.toUpperCase().includes(fieldPrefix.toUpperCase())) {
-            rendered += `\n\n## Veredito Esperado\nEncerre sua resposta com uma linha isolada no formato \`${context.verdictHint.field}: <valor>\` usando um dos valores válidos: ${context.verdictHint.values.join(", ")}.`;
+            rendered += `\n\n## Veredito Esperado\nEncerre sua resposta com uma linha isolada, depois de uma linha em branco, no formato \`${context.verdictHint.field}: <valor>\` usando um dos valores válidos: ${context.verdictHint.values.join(", ")}.`;
         }
     }
     return rendered.trim();
@@ -256,6 +257,17 @@ export class WorkflowEngine {
         }
     }
     running = false;
+    memoryKey = randomBytes(32);
+    storedKey;
+    /** Resumo das entradas que ainda contêm segredos. As lidas do histórico já vêm mascaradas e ficam de fora. */
+    async digestSecretSources(sources, resumed = {}) {
+        const secret = Object.entries(sources).filter(([, text]) => persistedText(text) !== text);
+        if (!secret.length)
+            return {};
+        const stored = this.activeRecorder || Object.values(resumed).some(checkpoint => checkpoint.secretSources);
+        const key = stored ? await (this.storedKey ??= loadHistoryKey(this.homeDir)) : this.memoryKey;
+        return Object.fromEntries(secret.map(([name, text]) => [name, keyedDigest(key, name, text)]));
+    }
     async run(options) {
         if (this.running)
             throw new Error("Já existe uma execução em andamento.");
@@ -373,28 +385,58 @@ export class WorkflowEngine {
         }
     }
     /** Confere na sessão retomada se a aprovação obrigatória da etapa já foi decidida. */
-    async wasApprovalSettled(session, stageId, approval) {
-        const visited = new Set();
-        for (let current = session; current && !visited.has(current.runId);) {
-            visited.add(current.runId);
-            const prior = current.stages.find(stage => stage.id === stageId);
+    async wasApprovalSettled(session, stage, approval) {
+        for await (const current of this.resumeChain(session)) {
+            if (current.workflowId !== session.workflowId || current.complexity !== session.complexity)
+                return false;
+            const prior = current.stages.find(item => item.id === stage.id);
             if (!prior || (prior.status !== "completed" && prior.status !== "skipped"))
                 return false;
-            if (prior.gateAllowSkip === false)
-                return true;
-            if (!approval.workflowId)
-                return false;
-            // Até a v1.1.0 a sessão não marcava a aprovação do sub-workflow. Exija a decisão registrada.
-            if (prior.status === "completed") {
-                return current.decisions.some(decision => decision.action === "approve" && decision.kind !== "optional_stage" &&
-                    decision.stageId === approval.stageId && decision.callPath?.startsWith(`${stageId}#`) &&
-                    decision.callPath.split("/").at(-2) === approval.workflowId);
+            if (prior.mandatoryApprovals) {
+                const recorded = prior.mandatoryApprovals.find(({ id }) => id === approvalIdentity(approval));
+                if (!recorded)
+                    return false;
+                // A sessão só conclui a etapa depois de pedir a aprovação, a não ser que o fluxo a dispense. Se ele
+                // já não a dispensa do mesmo modo, exija a decisão registrada.
+                if (recorded.bypasses?.every(item => approval.bypasses.includes(item)) ?? true)
+                    return true;
+                if (prior.status === "completed")
+                    return this.hasRecordedApproval(current, approval);
+                continue;
             }
-            const parent = current.resumedFromRunId
-                ? await this.sessionStore?.get(current.resumedFromRunId) : undefined;
-            current = parent?.workflowId === session.workflowId && parent.complexity === session.complexity ? parent : undefined;
+            if (prior.kind && prior.kind !== stage.kind)
+                return false;
+            // Em um sub-workflow, a marcação antiga não diz qual aprovação havia. Exija a decisão registrada.
+            if (stage.kind !== "workflow")
+                return prior.gateAllowSkip === false;
+            if (prior.status === "completed")
+                return this.hasRecordedApproval(current, approval);
         }
         return false;
+    }
+    /** Procura a decisão tomada nesta mesma aprovação e, se ela fica em um lote, em todos os itens dele. */
+    async hasRecordedApproval(session, approval) {
+        const place = (callPath) => forEachCheckpointKey(callPath).replace(/\/item\[[^/]*\]/g, "");
+        const batch = session.stageRuns.findLast(run => run.status === "completed" && run.forEachProgress &&
+            approval.callPath.startsWith(`${place(run.callPath ?? run.stageId)}/`))?.forEachProgress;
+        const decided = new Map();
+        for await (const current of this.resumeChain(session)) {
+            if (current.workflowId !== session.workflowId || current.complexity !== session.complexity)
+                break;
+            const latest = new Map();
+            for (const { kind, action, stageId, callPath = stageId } of current.decisions) {
+                if (kind !== "optional_stage" && place(callPath) === approval.callPath)
+                    latest.set(forEachCheckpointKey(callPath), action);
+            }
+            for (const [key, action] of latest)
+                if (!decided.has(key))
+                    decided.set(key, action);
+            // Itens reaproveitados foram decididos em sessões anteriores.
+            if (!batch?.reused || decided.size >= batch.total)
+                break;
+        }
+        return (batch ? decided.size >= batch.total : decided.has(approval.callPath)) &&
+            [...decided.values()].every(action => action === "approve");
     }
     async executeSelection(options, selection, workflowEntry, enrichedTask, runId, startedAt) {
         const workflow = selection.workflow;
@@ -490,8 +532,9 @@ export class WorkflowEngine {
             for (const item of workflow.stages.slice(0, targetIdx)) {
                 for (const approval of this.workflowRegistry.findMandatoryApprovals(workflowEntry, [item], [selection.complexity])) {
                     if (previous?.workflowId !== workflow.id || previous.complexity !== selection.complexity ||
-                        !(await this.wasApprovalSettled(previous, item.id, approval))) {
-                        throw new Error(`--from-stage não pode pular a aprovação obrigatória "${approval.path}".`);
+                        !(await this.wasApprovalSettled(previous, item, approval))) {
+                        throw new Error(`--from-stage não pode pular a aprovação obrigatória "${approval.path}". ` +
+                            `Para que ela seja pedida, comece por --from-stage ${item.id}.`);
                     }
                 }
             }
@@ -798,23 +841,28 @@ export class WorkflowEngine {
                 ...(resolvedBudget ? { budget: resolvedBudget } : {}),
                 ...(state.attachments ? { attachments: state.attachments } : {}),
                 ...(state.projectContextSources ? { projectContextSources: state.projectContextSources } : {}),
-                stages: workflow.stages.map((s) => ({
-                    id: s.id,
-                    title: s.title,
-                    agent: s.kind === "script"
-                        ? "script"
-                        : s.kind === "workflow"
-                            ? (s.workflow ?? "workflow")
-                            : s.kind === "parallel"
-                                ? "parallel"
-                                : (s.agent ?? "agent"),
-                    gate: s.gate,
+                stages: workflow.stages.map((s) => {
                     // Inclui as aprovações dos sub-workflows, para que a retomada também as reconheça.
-                    gateAllowSkip: s.gate_allow_skip &&
-                        !this.workflowRegistry.findMandatoryApprovals(workflowEntry, [s], [selection.complexity]).length,
-                    kind: s.kind,
-                    ...(s.optional ? { optional: true, optionalDefault: s.optional_default ?? "skip" } : {}),
-                })),
+                    const approvals = this.workflowRegistry.findMandatoryApprovals(workflowEntry, [s], [selection.complexity]);
+                    return {
+                        id: s.id,
+                        title: s.title,
+                        agent: s.kind === "script"
+                            ? "script"
+                            : s.kind === "workflow"
+                                ? (s.workflow ?? "workflow")
+                                : s.kind === "parallel"
+                                    ? "parallel"
+                                    : (s.agent ?? "agent"),
+                        gate: s.gate,
+                        gateAllowSkip: s.gate_allow_skip && !approvals.length,
+                        mandatoryApprovals: approvals.map(approval => ({
+                            id: approvalIdentity(approval), ...(approval.bypasses.length ? { bypasses: approval.bypasses } : {}),
+                        })),
+                        kind: s.kind,
+                        ...(s.optional ? { optional: true, optionalDefault: s.optional_default ?? "skip" } : {}),
+                    };
+                }),
             });
             for (const item of preloadedEvents) {
                 this.emit({
@@ -844,12 +892,22 @@ export class WorkflowEngine {
                 }
             }
             const publishedFiles = new PublishedFiles(sandboxCtx.workingDirectory, async (drafts) => {
-                this.activeRecorder?.setDraftArtifacts(drafts.map(({ file, key, backupFile }) => ({
+                const recorder = this.activeRecorder;
+                recorder?.setDraftArtifacts(drafts.map(({ file, key, backupFile }) => ({
                     key,
                     relativePath: formatRelativeArtifactPath(file, sandboxCtx.workingDirectory),
                     ...(backupFile ? { backupPath: formatRelativeArtifactPath(backupFile, sandboxCtx.workingDirectory) } : {}),
                 })));
-                await this.activeRecorder?.flush();
+                // Sem este registro, uma queda faria a retomada tomar o rascunho por aprovado. Se nenhuma sessão pode ser
+                // retomada, por não ter chegado ao disco ou por estar atrás da worktree, a falha segue como aviso.
+                const headCommit = sandboxCtx.worktree?.headCommit;
+                const required = drafts.length > 0 &&
+                    Boolean(recorder?.isResumableAt(headCommit) || previous && previous.worktree?.headCommit === headCommit);
+                await recorder?.flush(required).catch(cause => {
+                    const files = drafts.map(({ file }) => `"${formatRelativeArtifactPath(file, sandboxCtx.workingDirectory)}"`).join(", ");
+                    throw new Error(`Não foi possível gravar o histórico antes de refazer ${files}. O conteúdo aprovado foi mantido. ` +
+                        "Verifique o espaço em disco e retome a execução.", { cause });
+                });
             });
             // Uma retomada só carrega os artefatos das etapas anteriores à inicial. Os que ela vai refazer
             // podem ter sido aprovados em qualquer sessão da cadeia.
@@ -2120,9 +2178,14 @@ export class WorkflowEngine {
                                 items: listItems,
                                 parentInputs: Object.fromEntries(Object.entries(baseChildArtifacts).map(([key, content]) => [key, persistedText(content)])),
                             });
+                            const secretSources = await this.digestSecretSources({
+                                task: shared.enrichedTask, list: rawList,
+                                ...Object.fromEntries(Object.entries(baseChildArtifacts).map(([key, content]) => [`input:${key}`, content])),
+                            }, options.initialForEachCheckpoints);
                             const forEachKey = batchKey(stage.id);
                             const existingCheckpoint = shared.forEachCheckpoints.get(forEachKey);
-                            const reusableCompleted = existingCheckpoint && existingCheckpoint.fingerprint === fingerprint
+                            const reusableCompleted = existingCheckpoint && existingCheckpoint.fingerprint === fingerprint &&
+                                Object.entries(secretSources).every(([name, digest]) => existingCheckpoint.secretSources?.[name] === digest)
                                 ? existingCheckpoint.completedItems
                                 : [];
                             const completedById = new Map();
@@ -2143,6 +2206,7 @@ export class WorkflowEngine {
                                 const checkpoint = {
                                     stageId: stage.id,
                                     fingerprint,
+                                    ...(Object.keys(secretSources).length ? { secretSources } : {}),
                                     completedItems: orderedItems
                                         .filter((it) => completedById.has(it.id))
                                         .map((it) => completedById.get(it.id)),
@@ -3908,7 +3972,10 @@ export class WorkflowEngine {
                         }
                         changed ||= item.content !== updated;
                         const marker = verdictMarker(updated);
-                        const markerEdited = marker !== undefined && marker !== verdictMarker(item.content);
+                        const known = possibleVerdicts(item.content, stageVerdictField).add(verdictMarker(verdictText) ?? "");
+                        // Um marcador novo em trecho ambíguo não é aceito, mas também não pode ser ignorado.
+                        const markerEdited = marker !== undefined ? marker !== verdictMarker(item.content)
+                            : [...possibleVerdicts(updated, stageVerdictField)].some(value => !known.has(value));
                         item.content = updated;
                         if (item.source === "stage-capture" || (stage.kind === "agent" && producedArtifacts.length === 1)) {
                             runtimeResponse.output = updated;
@@ -3943,7 +4010,7 @@ export class WorkflowEngine {
                     if (!extracted) {
                         return {
                             ok: false,
-                            error: `Veredito ausente na etapa "${stage.id}". Inclua uma linha isolada "${stageVerdictField}: <valor>" usando: ${stageVerdictKeys.join(", ")}.`,
+                            error: `Veredito ausente na etapa "${stage.id}". Inclua uma linha isolada "${stageVerdictField}: <valor>", depois de uma linha em branco, usando: ${stageVerdictKeys.join(", ")}.`,
                         };
                     }
                     if (!extracted.matched) {
@@ -4673,6 +4740,19 @@ function checkBudgetExceeded(shared) {
         return `Orçamento excedido: ${usage.calls} ${usage.calls === 1 ? "chamada realizada" : "chamadas realizadas"} >= limite de ${budget.maxCalls} ${budget.maxCalls === 1 ? "chamada" : "chamadas"}.`;
     }
     return undefined;
+}
+/**
+ * Identifica o que é aprovado: o lugar na árvore e, em sub-workflows, o trabalho que a etapa define.
+ * Títulos, modelos e limites ficam de fora, para que ajustá-los não peça a aprovação outra vez.
+ */
+function approvalIdentity({ callPath, workflowId, stage }) {
+    const { kind, agent, workflow, for_each, prompt_template, inputs, outputs, artifact_key, gate, gate_message, on } = stage;
+    const run = ({ command, script, args }) => ({ command, script, args });
+    return sha256Hex(JSON.stringify([callPath, kind, workflowId || kind === "workflow" ? redactSecretsInPayload({
+            ...run(stage), agent, workflow, for_each, prompt_template, inputs, outputs, artifact_key, gate, gate_message, on,
+            before: stage.before.map(run), after: stage.after.map(run),
+            branches: stage.branches.map(item => [item.id, item.agent, item.prompt_template, item.inputs, item.outputs]),
+        }) : null]));
 }
 async function waitForApproval(handler, request, signal) {
     if (!signal)

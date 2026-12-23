@@ -393,9 +393,20 @@ export interface ForEachCompletedItemCheckpoint {
     exportsHash?: string;
     completedAt: string;
 }
+/** Aprovação obrigatória declarada por uma etapa quando a sessão começou. */
+export interface RecordedApproval {
+    id: string;
+    /** O que permitia concluir a etapa sem abrir a aprovação. */
+    bypasses?: string[];
+}
 export interface ForEachStageCheckpoint {
     stageId: string;
     fingerprint: string;
+    /**
+     * Resumo com chave local de cada entrada que continha segredos. O fingerprint usa o texto já mascarado e
+     * sozinho não distingue um segredo de outro.
+     */
+    secretSources?: Record<string, string>;
     completedItems: ForEachCompletedItemCheckpoint[];
 }
 export interface ReusableSessionEntry {
@@ -562,6 +573,7 @@ export type HarnessEvent = {
         agent: string;
         gate: GateMode;
         gateAllowSkip?: boolean;
+        mandatoryApprovals?: RecordedApproval[];
         kind?: StageExecutionKind;
         optional?: boolean;
         optionalDefault?: OptionalStageDefault;

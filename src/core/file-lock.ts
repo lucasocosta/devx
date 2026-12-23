@@ -25,7 +25,7 @@ interface LockOwner { pid?: number; host?: string; ns?: string; start?: string }
 
 /**
  * Onde os PIDs deste processo valem. Contêineres, máquinas virtuais e o WSL podem ter o mesmo nome de
- * máquina, mas cada um numera os próprios processos. Sempre gravado: sem ele, a trava é do devx 1.1.0.
+ * máquina, mas cada um numera os próprios processos. Sempre gravado: sem ele, a trava é de uma versão até a 1.2.1.
  */
 const PID_SPACE = (() => {
   try {

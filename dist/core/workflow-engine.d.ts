@@ -168,6 +168,10 @@ export declare class WorkflowEngine {
     intervene(message: string): Promise<InterventionDelivery | undefined>;
     private emit;
     private running;
+    private readonly memoryKey;
+    private storedKey?;
+    /** Resumo das entradas que ainda contêm segredos. As lidas do histórico já vêm mascaradas e ficam de fora. */
+    private digestSecretSources;
     run(options: WorkflowRunOptions): Promise<WorkflowRunState>;
     /** A sessão e as que ela retomou, da mais recente para a mais antiga, enquanto estiverem no histórico. */
     private resumeChain;
@@ -185,6 +189,8 @@ export declare class WorkflowEngine {
     private runWorkflow;
     /** Confere na sessão retomada se a aprovação obrigatória da etapa já foi decidida. */
     private wasApprovalSettled;
+    /** Procura a decisão tomada nesta mesma aprovação e, se ela fica em um lote, em todos os itens dele. */
+    private hasRecordedApproval;
     private executeSelection;
     private executeWorkflowFrame;
     private draftCopyPath;

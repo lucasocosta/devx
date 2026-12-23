@@ -10,6 +10,8 @@ const LOCK_STALE_MS = 60_000;
 const LOCK_RENEW_MS = 15_000;
 /** O primeiro da fila consulta a trava sem folga: versões até a 1.2.1 não conhecem a fila e a retomam em seguida. */
 const FIRST_POLL_MS = 2;
+/** Depois de LOCK_WAIT_MS, só espera quem pediu um prazo maior: o dono demora, e a pressa só gastaria CPU. */
+const LONG_WAIT_POLL_MS = 50;
 /** Quem está mais atrás consulta menos: com muitos processos, só as consultas já ocupariam a máquina. */
 const QUEUE_POLL_MS = 5;
 const QUEUE_POLL_MAX_MS = 100;
@@ -19,7 +21,7 @@ const TICKET_RENEW_MS = 200;
 const TICKET_STALL_MS = 1_000;
 /**
  * Onde os PIDs deste processo valem. Contêineres, máquinas virtuais e o WSL podem ter o mesmo nome de
- * máquina, mas cada um numera os próprios processos. Sempre gravado: sem ele, a trava é do devx 1.1.0.
+ * máquina, mas cada um numera os próprios processos. Sempre gravado: sem ele, a trava é de uma versão até a 1.2.1.
  */
 const PID_SPACE = (() => {
     try {
@@ -102,6 +104,28 @@ async function claim(lockPath, owner, ticket) {
 async function release(lockPath, owner) {
     if (await readFile(lockPath, "utf8").catch(() => null) === owner) {
         await rm(lockPath, { force: true }).catch(() => { });
+    }
+}
+/**
+ * Renova a trava só se ainda for deste dono: renovar a de quem a assumiu impediria descartá-la se ele for
+ * encerrado. Quem a assume cria outro arquivo, então a data muda pelo mesmo arquivo aberto que foi lido.
+ */
+async function renew(lockPath, owner) {
+    // No Windows, mudar a data exige abrir também para escrita.
+    const handle = await open(lockPath, "r+").catch(() => undefined);
+    if (!handle)
+        return;
+    try {
+        if (await handle.readFile("utf8") !== owner)
+            return;
+        const now = new Date();
+        await handle.utimes(now, now);
+    }
+    catch {
+        // Uma falha passageira não encerra a operação; a próxima renovação tenta de novo.
+    }
+    finally {
+        await handle.close().catch(() => { });
     }
 }
 async function inspect(lockPath) {
@@ -263,8 +287,8 @@ export async function assertLockHeld(lockPath) {
     for (let lease = leases.getStore(); lease; lease = lease.outer) {
         if (lease.released || (lockPath !== undefined && lease.lockPath !== lockPath))
             continue;
-        const now = new Date();
-        await utimes(lease.lockPath, now, now).catch(() => { });
+        await renew(lease.lockPath, lease.owner);
+        // Depois de renovar: outro processo pode ter assumido a trava entre as duas operações.
         const current = await readFile(lease.lockPath, "utf8").catch((err) => {
             if (errorCode(err) === "ENOENT")
                 return undefined;
@@ -274,9 +298,12 @@ export async function assertLockHeld(lockPath) {
             throw new LockLostError(lease.label);
     }
 }
-export async function withFileLock(lockPath, label, operation) {
+/** `signal` só cancela a espera: depois de obtida a trava, é a operação que trata o cancelamento. */
+export async function withFileLock(lockPath, label, operation, { signal, waitMs = LOCK_WAIT_MS } = {}) {
     await mkdir(path.dirname(lockPath), { recursive: true, mode: 0o700 });
-    const deadline = Date.now() + LOCK_WAIT_MS;
+    const deadline = Date.now() + waitMs;
+    const longWait = Date.now() + LOCK_WAIT_MS;
+    let busyUntil = longWait;
     const token = randomUUID();
     const owner = JSON.stringify({
         pid: process.pid, host: os.hostname(), ns: PID_SPACE, start: processStat(process.pid).start,
@@ -286,6 +313,7 @@ export async function withFileLock(lockPath, label, operation) {
     let inspectAt = 0;
     try {
         while (true) {
+            signal?.throwIfAborted();
             await queue.enter();
             const ahead = await queue.ahead();
             if (!ahead) {
@@ -294,8 +322,10 @@ export async function withFileLock(lockPath, label, operation) {
                     break;
                 }
                 catch (err) {
-                    const transient = process.platform === "win32" && isBusy(err) && Date.now() < deadline;
-                    if (errorCode(err) !== "EEXIST" && !transient)
+                    const transient = process.platform === "win32" && isBusy(err) && Date.now() < Math.min(busyUntil, deadline);
+                    if (errorCode(err) === "EEXIST")
+                        busyUntil = Date.now() + LOCK_WAIT_MS;
+                    else if (!transient)
                         throw err;
                 }
                 if (performance.now() >= inspectAt) {
@@ -322,7 +352,8 @@ export async function withFileLock(lockPath, label, operation) {
             if (Date.now() >= deadline) {
                 throw new Error(`Outra operação de ${label} já está em andamento (trava em ${lockPath}). Tente novamente.`);
             }
-            await new Promise((r) => setTimeout(r, ahead ? Math.min(ahead * QUEUE_POLL_MS, QUEUE_POLL_MAX_MS) : FIRST_POLL_MS));
+            const poll = Date.now() < longWait ? FIRST_POLL_MS : LONG_WAIT_POLL_MS;
+            await new Promise((r) => setTimeout(r, ahead ? Math.min(ahead * QUEUE_POLL_MS, QUEUE_POLL_MAX_MS) : poll));
         }
     }
     finally {
@@ -332,13 +363,7 @@ export async function withFileLock(lockPath, label, operation) {
     while (outer?.released)
         outer = outer.outer;
     const lease = { lockPath, label, owner, released: false, outer };
-    const renewal = setInterval(async () => {
-        // Renovar a trava de quem a assumiu impediria descartá-la se ele for encerrado.
-        if (await readFile(lockPath, "utf8").catch(() => null) !== owner)
-            return;
-        const now = new Date();
-        await utimes(lockPath, now, now).catch(() => { });
-    }, LOCK_RENEW_MS);
+    const renewal = setInterval(() => renew(lockPath, owner), LOCK_RENEW_MS);
     renewal.unref();
     try {
         return await leases.run(lease, operation);

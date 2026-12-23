@@ -795,7 +795,8 @@ function isEarlierState(past: SessionRecord, next: SessionRecord): boolean {
   }
   return isPrefix(past.timeline, next.timeline) && isPrefix(past.decisions, next.decisions) &&
     isPrefix(past.interventions, next.interventions) && isPrefix(past.userInputs, next.userInputs) &&
-    isPrefix(past.permissionDecisions, next.permissionDecisions) && past.stageRuns.length <= next.stageRuns.length &&
+    isPrefix(past.permissionDecisions, next.permissionDecisions) &&
+    Object.keys(past.artifacts).every((key) => Object.hasOwn(next.artifacts, key)) && past.stageRuns.length <= next.stageRuns.length &&
     past.stageRuns.every((run, index) => {
       const later = next.stageRuns[index]!;
       return run.key === later.key && run.startedAt === later.startedAt &&

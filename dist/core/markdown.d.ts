@@ -1,6 +1,8 @@
 export interface FenceReading {
     /** Linhas fora de blocos cercados. */
     lines: string[];
+    /** `lines` sem as que continuam o parágrafo de uma citação, mesmo não começando por ">". */
+    unquoted: string[];
     /** Uma cerca ficou aberta até o fim do texto. */
     open: boolean;
     /** `lines` inclui o conteúdo de cercas sem fechamento. */

@@ -18,7 +18,7 @@ export interface CassetteFile {
     interactions: RecordedStageInteraction[];
 }
 export declare function serializeCassette(cassette: CassetteFile): string;
-/** Aceita JSON Lines e o documento JSON único gravado até a v1.1.0. */
+/** Aceita JSON Lines e o documento JSON único gravado até a v1.2.1. */
 export declare function parseCassette(raw: string): CassetteFile;
 /**
  * Converte um cassette JSON em um novo arquivo `.jsonl` ao lado do original, que é preservado.
