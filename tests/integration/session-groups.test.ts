@@ -2,13 +2,13 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { createHarness, MockAgentRuntime, WorkflowStore, type StageRunRequest } from "../../src/index.js";
+import { buildCopilotSessionOptions, createHarness, MockAgentRuntime, WorkflowStore, type StageRunRequest } from "../../src/index.js";
 
 const dirs: string[] = [];
 afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
-async function fixture(toml: string, id = "groups") {
+async function fixture(toml: string, id = "groups", files: Record<string, string> = {}) {
   const base = await mkdtemp(path.join(os.tmpdir(), "devx-groups-"));
   dirs.push(base);
   const homeDir = path.join(base, "home");
@@ -19,6 +19,11 @@ async function fixture(toml: string, id = "groups") {
     path.join(pkg, "workflow.toml"),
     `id = "${id}"\nname = "Groups"\ndescription = "Session isolation"\n${toml}`,
   );
+  for (const [name, content] of Object.entries(files)) {
+    const file = path.join(pkg, name);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, content);
+  }
   await new WorkflowStore({ homeDir }).add(pkg);
   return { homeDir, workingDirectory, workflowId: id, task: "Exercise groups" };
 }
@@ -171,4 +176,50 @@ it("discards the group after reverting a later stage", async () => {
   expect(runtime.calls).toHaveLength(3);
   expect(runtime.calls[1]?.resumeSessionId).toBeTruthy();
   expect(runtime.calls[2]?.resumeSessionId).toBeUndefined();
+});
+
+it("usa o catálogo nos prompts de etapas, subagentes e branches preservando IDs na telemetria", async () => {
+  const branch = (id: string) => `
+[[stages.branches]]
+id = "${id}"
+title = "${id}"
+agent = "reviewer"
+prompt_template = "{{task}}"
+skills = ["first", "second"]
+optional_skills = ["opt"]
+[[stages.branches.outputs]]
+key = "${id}"
+path = "{{artifacts_dir}}/${id}.md"
+mode = "capture"
+`;
+  const opts = await fixture(
+    stage("optional", 'optional_skills = ["opt"]') +
+    stage("readonly", 'read_only = true\nskills = ["first", "second"]') +
+    stage("grouped", 'session_group = "main"\nskills = ["first", "second"]\nsubagents = ["helper"]') +
+    `[[stages]]
+id = "parallel"
+title = "Parallel"
+kind = "parallel"
+concurrency = 2
+${branch("left")}${branch("right")}`, "catalog", {
+      "skills/first/SKILL.md": "---\nname: alias\n---\nA",
+      "skills/second/SKILL.md": "---\nname: ALIAS\n---\nB",
+      "skills/opt/SKILL.md": "---\nname: invoke-me\n---\nC",
+      "agents/helper.toml": 'id = "helper"\nname = "Helper"\nrole = "helper"\ndescription = "Help"\nprompt = "Help"\ndefault_skills = ["opt"]',
+    },
+  );
+  const runtime = new MockAgentRuntime({ scripts: { optional: { invokeSkills: ["invoke-me"] } } });
+  const state = await createHarness({ ...opts, runtime }).engine.run(opts);
+  expect(state.status).toBe("completed");
+  const [optional, readonly, grouped, left, right] = runtime.calls;
+  for (const call of [optional!, left!, right!]) {
+    expect(call.optionalSkillIds).toEqual(["invoke-me"]);
+    expect(buildCopilotSessionOptions(call, {}).systemMessage?.content).toContain("skill: invoke-me.");
+  }
+  for (const call of [readonly!, grouped!, left!, right!]) {
+    expect(call.requiredSkills.map(skill => skill.metadata.name)).toEqual(["alias", "second"]);
+  }
+  for (const call of [readonly!, grouped!]) expect(call.prompt).toContain("Skill obrigatória second:\nB");
+  expect(grouped!.subagents[0]!.default_skills).toEqual(["invoke-me"]);
+  expect(new Set(state.loadHistory.filter(e => e.kind === "skill").map(e => e.id))).toEqual(new Set(["first", "second", "opt"]));
 });

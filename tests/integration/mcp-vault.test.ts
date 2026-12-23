@@ -289,3 +289,16 @@ it.runIf(process.platform !== "win32")("Ctrl+C do terminal não interrompe uma g
   expect(String(result).trim()).toBe("gravou");
   expect(await readFile(path.join(root, "gravado"), "utf8")).toBe("novo");
 }, 20_000);
+
+it("o worker só devolve códigos de erro conhecidos e nunca a mensagem da biblioteca", async () => {
+  const { file } = await library(`
+    exports.Entry = class {
+      setPassword(value) { throw Object.assign(new Error("tempoSECRET"), { code: value }); }
+    };`);
+  const vault = openVault("servico", "conta", { library: file, platform: "linux" });
+  for (const code of ["EACCES", "ERR_DLOPEN_FAILED", "TOKEN_PRIVADO", "eacces"]) {
+    const error = await vault.setPassword(code).catch(reason => reason);
+    expect(error.message).toBe("O cofre recusou a operação.");
+    expect(error.code).toBe(["EACCES", "ERR_DLOPEN_FAILED"].includes(code) ? code : undefined);
+  }
+});

@@ -1,12 +1,17 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createRequire } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
-import { IncompleteCredentialError, windowsMcpStore } from "./windows-mcp-store.js";
+import { CredentialTooLargeError, IncompleteCredentialError, windowsMcpStore } from "./windows-mcp-store.js";
 
 /** Inclui o tempo para a pessoa desbloquear o cofre. */
 const VAULT_TIMEOUT_MS = 60_000;
 /** Um cofre que já esgotou o tempo não atrasa de novo cada etapa da mesma execução. */
 const MUTE_VAULT_TIMEOUT_MS = 5_000;
+
+const safeCodes = [
+  "EACCES", "EPERM", "EROFS", "ENOSPC", "EMFILE", "ENOENT", "EBUSY",
+  "ERR_DLOPEN_FAILED", "MODULE_NOT_FOUND", "ERR_MODULE_NOT_FOUND",
+];
 
 const WORKER = `
 const { parentPort, workerData } = require("node:worker_threads");
@@ -16,7 +21,7 @@ parentPort.on("message", ({ id, account, method, args }) => {
     const entry = new Entry(workerData.service, account);
     parentPort.postMessage({ id, value: entry[method](...args) });
   } catch (error) {
-    const code = error && typeof error.code === "string" && /^[A-Z0-9_]{2,40}$/i.test(error.code) ? error.code : undefined;
+    const code = ${JSON.stringify(safeCodes)}.find(candidate => candidate === error?.code);
     parentPort.postMessage({ id, failed: true, ...(code ? { code } : {}) });
   }
 });`;
@@ -56,6 +61,20 @@ const RESTART_PAUSE_MS = 2;
 const REREAD_PAUSE_MS = 50;
 
 class VaultRefusal extends Error {}
+class VaultTimeout extends Error {}
+class VaultInterrupted extends Error {}
+
+/** Só devolve texto definido aqui, mesmo quando a origem do erro é externa. */
+export function vaultFailureDetail(error: unknown): string | undefined {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (code && safeCodes.includes(code)) return code;
+  if (error instanceof VaultRefusal) return "o cofre recusou a operação";
+  if (error instanceof VaultTimeout) return "o cofre não respondeu a tempo";
+  if (error instanceof VaultInterrupted) return "acesso ao cofre interrompido";
+  if (error instanceof IncompleteCredentialError) return "credencial incompleta";
+  if (error instanceof CredentialTooLargeError) return "credencial muito grande";
+  return undefined;
+}
 
 let mute = false;
 
@@ -92,7 +111,7 @@ function withHelper<T>(
     const abort = () => fail(signal!.reason);
     const timer = setTimeout(() => {
       mute = true;
-      fail(new Error("O cofre não respondeu a tempo."));
+      fail(new VaultTimeout("O cofre não respondeu a tempo."));
     }, options.timeoutMs ?? (mute ? MUTE_VAULT_TIMEOUT_MS : VAULT_TIMEOUT_MS));
     signal?.addEventListener("abort", abort, { once: true });
     // Uma falha de envio significa que o auxiliar morreu, e "exit" diz como.
@@ -116,7 +135,7 @@ function withHelper<T>(
         if ((killedBy === "SIGINT" || code === WINDOWS_CTRL_C) && !ended && restarts < MAX_RESTARTS) {
           if (++restarts % RESTART_BURST) launch();
           else restart = setTimeout(launch, restarts * RESTART_PAUSE_MS);
-        } else fail(new Error("O acesso ao cofre foi interrompido."));
+        } else fail(new VaultInterrupted("O acesso ao cofre foi interrompido."));
       });
       child.on("message", ({ id, value, failed, code }: Reply) => {
         mute = false;

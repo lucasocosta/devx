@@ -1,256 +1,109 @@
 import { readResourceDirectory } from "./resource-directory.js";
 import { open, lstat, readFile, stat } from "node:fs/promises";
 import path from "node:path";
+import { parse as parseYaml } from "yaml";
 import { SkillMetadataSchema } from "./schemas.js";
-/**
- * Parses a SKILL.md document with optional YAML-style frontmatter (`--- ... ---`).
- * Supports simple key: value and YAML arrays (`[a, b]` or `- item`) without extra dependencies.
- */
-export function parseSkillMarkdown(rawContent, fallbackName) {
-    const normalized = rawContent.replace(/\r\n/g, "\n");
-    const lines = normalized.split("\n");
-    if (lines[0]?.trim() !== "---") {
-        const firstHeading = lines.find((line) => line.startsWith("# "))?.slice(2).trim();
-        const metadata = SkillMetadataSchema.parse({
-            name: fallbackName,
-            description: firstHeading || `Skill ${fallbackName}`,
-            tags: [],
-        });
-        return { metadata, body: normalized.trim() };
-    }
-    let closingIdx = -1;
-    for (let i = 1; i < lines.length; i++) {
-        if (lines[i]?.trim() === "---") {
-            closingIdx = i;
-            break;
-        }
-    }
-    if (closingIdx === -1) {
-        throw new Error(`Cabeçalho não encerrado na skill "${fallbackName}"`);
-    }
-    const frontmatterLines = lines.slice(1, closingIdx);
-    const body = lines.slice(closingIdx + 1).join("\n").trim();
-    const parsedMap = parseSimpleYamlFrontmatter(frontmatterLines);
-    const rawAllowed = parsedMap["allowed-tools"] ?? parsedMap["allowed_tools"];
-    const allowedTools = Array.isArray(rawAllowed)
-        ? rawAllowed
-        : typeof rawAllowed === "string"
-            ? rawAllowed
-                .split(/[,\s]+/)
-                .map((item) => item.trim())
-                .filter(Boolean)
-            : undefined;
-    const rawTags = parsedMap["tags"];
-    const tags = Array.isArray(rawTags)
-        ? rawTags
-        : typeof rawTags === "string"
-            ? rawTags
-                .split(",")
-                .map((item) => item.trim())
-                .filter(Boolean)
-            : [];
-    const rawArgumentHint = parsedMap["argument-hint"] ?? parsedMap["argument_hint"] ?? parsedMap["argumentHint"];
-    const argumentHint = typeof rawArgumentHint === "string" && rawArgumentHint.trim()
-        ? rawArgumentHint.trim()
-        : undefined;
-    const userInvocable = parseFrontmatterBoolean(parsedMap["user-invocable"] ?? parsedMap["user_invocable"] ?? parsedMap["userInvocable"]);
-    const disableModelInvocation = parseFrontmatterBoolean(parsedMap["disable-model-invocation"] ??
-        parsedMap["disable_model_invocation"] ??
-        parsedMap["disableModelInvocation"]);
-    const rawName = parsedMap["name"];
-    const rawDescription = parsedMap["description"];
-    const metadata = SkillMetadataSchema.parse({
-        name: typeof rawName === "string" && rawName.trim() ? rawName.trim() : fallbackName,
-        description: typeof rawDescription === "string" && rawDescription.trim()
-            ? rawDescription.trim()
-            : `Skill ${fallbackName}`,
-        tags,
-        allowed_tools: allowedTools,
-        argument_hint: argumentHint,
-        user_invocable: userInvocable,
-        disable_model_invocation: disableModelInvocation,
-    });
-    return { metadata, body };
-}
-function parseFrontmatterBoolean(value) {
-    if (typeof value !== "string")
-        return undefined;
-    const lower = value.trim().toLowerCase();
-    if (lower === "true")
-        return true;
-    if (lower === "false")
-        return false;
-    return undefined;
-}
-function parseSimpleYamlFrontmatter(lines) {
-    const result = {};
-    let currentArrayKey = null;
-    let blockScalar = null;
-    let foldedScalarKey = null;
-    const flushBlockScalar = () => {
-        if (!blockScalar)
-            return;
-        const { key, style, chomp, lines: rawLines } = blockScalar;
-        let end = rawLines.length;
-        while (end > 0 && rawLines[end - 1] === "")
-            end -= 1;
-        const trimmed = chomp === "+" ? rawLines : rawLines.slice(0, end);
-        let text;
-        if (style === "|") {
-            text = trimmed.join("\n");
-        }
-        else {
-            const parts = [];
-            let paragraph = [];
-            for (const item of trimmed) {
-                if (item === "") {
-                    if (paragraph.length) {
-                        parts.push(paragraph.join(" "));
-                        paragraph = [];
-                    }
-                    parts.push("");
-                }
-                else {
-                    paragraph.push(item);
-                }
-            }
-            if (paragraph.length)
-                parts.push(paragraph.join(" "));
-            text = parts.join("\n");
-        }
-        result[key] = text.trim();
-        blockScalar = null;
-    };
-    for (const rawLine of lines) {
-        const indent = rawLine.length - rawLine.trimStart().length;
-        const line = rawLine.trim();
-        if (blockScalar) {
-            if (!line) {
-                blockScalar.lines.push("");
-                continue;
-            }
-            if (indent > 0 && (blockScalar.baseIndent === null || indent >= blockScalar.baseIndent)) {
-                blockScalar.baseIndent ??= indent;
-                blockScalar.lines.push(rawLine.slice(blockScalar.baseIndent));
-                continue;
-            }
-            flushBlockScalar();
-        }
-        if (!line || line.startsWith("#"))
-            continue;
-        if (line.startsWith("- ") && currentArrayKey) {
-            const existing = result[currentArrayKey];
-            const item = stripQuotes(line.slice(2).trim());
-            if (Array.isArray(existing)) {
-                existing.push(item);
-            }
-            else {
-                result[currentArrayKey] = [item];
-            }
-            continue;
-        }
-        if (indent > 0 && foldedScalarKey && typeof result[foldedScalarKey] === "string") {
-            result[foldedScalarKey] = `${result[foldedScalarKey]} ${line}`.trim();
-            continue;
-        }
-        const colonIdx = line.indexOf(":");
-        if (colonIdx === -1)
-            continue;
-        const key = line.slice(0, colonIdx).trim();
-        const rawVal = line.slice(colonIdx + 1).trim();
-        foldedScalarKey = null;
-        if (rawVal === "") {
-            currentArrayKey = key;
-            result[key] = [];
-            continue;
-        }
-        currentArrayKey = null;
-        const blockMatch = /^([>|])([-+])?$/.exec(rawVal);
-        if (blockMatch) {
-            blockScalar = {
-                key,
-                style: blockMatch[1],
-                chomp: blockMatch[2] ?? "",
-                baseIndent: null,
-                lines: [],
-            };
-            continue;
-        }
-        if (rawVal.startsWith("[") && rawVal.endsWith("]")) {
-            const inner = rawVal.slice(1, -1).trim();
-            result[key] = inner
-                ? inner
-                    .split(",")
-                    .map((part) => stripQuotes(part.trim()))
-                    .filter(Boolean)
-                : [];
-        }
-        else {
-            result[key] = stripQuotes(rawVal);
-            if (!rawVal.startsWith('"') && !rawVal.startsWith("'")) {
-                foldedScalarKey = key;
-            }
-        }
-    }
-    flushBlockScalar();
-    return result;
-}
-function stripQuotes(value) {
-    if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
-        try {
-            const parsed = JSON.parse(value);
-            if (typeof parsed === "string")
-                return parsed;
-        }
-        catch {
-            // Fallback to raw slice for non-JSON double-quoted YAML escapes.
-        }
-        return value.slice(1, -1);
-    }
-    if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) {
-        return value.slice(1, -1).replaceAll("''", "'");
-    }
-    return value;
-}
 const FRONTMATTER_INITIAL_BYTES = 2048;
 const FRONTMATTER_MAX_BYTES = 65_536;
-/**
- * Reads only the frontmatter header (starting at 2KB and growing up to 64KB if needed)
- * to build a lightweight descriptor without reading the full SKILL.md body into memory.
- */
+const delimiter = /^---[ \t]*$/;
+function parseFrontmatterBoolean(value, key) {
+    if (value === undefined)
+        return undefined;
+    if (typeof value === "string" && /^(true|false)$/i.test(value))
+        return value.toLowerCase() === "true";
+    throw new Error(`Valor inválido para ${key}: esperado true ou false.`);
+}
+/** O esquema failsafe mantém os escalares como texto. Não expandimos aliases. */
+function parseHeader(header, fallbackName) {
+    const fields = parseYaml(header, { schema: "failsafe", mapAsMap: true, maxAliasCount: 0 }) ?? new Map();
+    if (!(fields instanceof Map))
+        throw new Error(`Cabeçalho inválido na skill "${fallbackName}"`);
+    const field = (...keys) => {
+        const present = keys.filter(key => fields.has(key));
+        if (present.length > 1)
+            throw new Error(`Campo de skill repetido: ${present.join(", ")}`);
+        return present.length ? fields.get(present[0]) : undefined;
+    };
+    const list = (value, separator) => typeof value === "string" ? value.split(separator).map(item => item.trim()).filter(Boolean) : value;
+    return SkillMetadataSchema.parse({
+        name: field("name") ?? fallbackName,
+        description: field("description") ?? `Skill ${fallbackName}`,
+        tags: list(field("tags"), /,/),
+        allowed_tools: list(field("allowed-tools", "allowed_tools"), /[,\s]+/),
+        argument_hint: field("argument-hint", "argument_hint", "argumentHint"),
+        user_invocable: parseFrontmatterBoolean(field("user-invocable", "user_invocable", "userInvocable"), "user-invocable"),
+        disable_model_invocation: parseFrontmatterBoolean(field("disable-model-invocation", "disable_model_invocation", "disableModelInvocation"), "disable-model-invocation"),
+    });
+}
+/** Só reconhece delimitadores em linhas completas, na coluna zero. Mantém CRLF na contagem de bytes. */
+function headerBounds(text, eof, id) {
+    const first = text.indexOf("\n");
+    if (first < 0 && !eof) {
+        // Um corpo longo sem quebras não está sujeito ao limite do cabeçalho.
+        return "---".startsWith(text) || delimiter.test(text.replace(/\r$/, "")) ? undefined : null;
+    }
+    if (!delimiter.test((first < 0 ? text : text.slice(0, first)).replace(/\r$/, "")))
+        return null;
+    for (let start = first < 0 ? text.length : first + 1; start < text.length;) {
+        const newline = text.indexOf("\n", start);
+        if (newline < 0 && !eof)
+            break;
+        const end = newline < 0 ? text.length : newline;
+        if (delimiter.test(text.slice(start, end).replace(/\r$/, ""))) {
+            const after = newline < 0 ? end : end + 1;
+            if (Buffer.byteLength(text.slice(0, after)) > FRONTMATTER_MAX_BYTES)
+                break;
+            return { header: text.slice(first + 1, start), after };
+        }
+        start = end + 1;
+    }
+    if (Buffer.byteLength(text) >= FRONTMATTER_MAX_BYTES) {
+        throw new Error(`Cabeçalho da skill "${id}" excede o limite de 64 KiB.`);
+    }
+    if (eof)
+        throw new Error(`Cabeçalho não encerrado na skill "${id}"`);
+    return undefined;
+}
+export function parseSkillMarkdown(rawContent, fallbackName) {
+    const bounds = headerBounds(rawContent, true, fallbackName);
+    const body = rawContent.slice(bounds?.after ?? 0).replace(/\r\n/g, "\n").trim();
+    const metadata = bounds
+        ? parseHeader(bounds.header, fallbackName)
+        : SkillMetadataSchema.parse({
+            name: fallbackName,
+            description: body.match(/^# (.+)$/m)?.[1]?.trim() || `Skill ${fallbackName}`,
+        });
+    return { metadata, body };
+}
+/** Lê o cabeçalho em blocos crescentes sem carregar o corpo para o catálogo. */
 async function readFrontmatterOnly(filePath, fallbackName) {
     const handle = await open(filePath, "r");
     try {
         const chunks = [];
-        let totalBytes = 0;
-        let chunkSize = FRONTMATTER_INITIAL_BYTES;
-        let head = "";
-        while (totalBytes < FRONTMATTER_MAX_BYTES) {
-            const toRead = Math.min(chunkSize, FRONTMATTER_MAX_BYTES - totalBytes);
-            const buffer = Buffer.alloc(toRead);
-            const { bytesRead } = await handle.read(buffer, 0, toRead, totalBytes);
-            if (bytesRead === 0)
-                break;
+        let total = 0;
+        let size = FRONTMATTER_INITIAL_BYTES;
+        while (true) {
+            const buffer = Buffer.alloc(Math.min(size, FRONTMATTER_MAX_BYTES - total));
+            const { bytesRead } = await handle.read(buffer, 0, buffer.length, total);
             chunks.push(buffer.subarray(0, bytesRead));
-            totalBytes += bytesRead;
-            head = Buffer.concat(chunks, totalBytes).toString("utf8").replace(/\r\n/g, "\n");
-            const lines = head.split("\n");
-            if (lines[0]?.trim() !== "---")
-                break;
-            const closingIdx = lines.slice(1).findIndex((l) => l.trim() === "---");
-            if (closingIdx !== -1) {
-                const snippet = lines.slice(0, closingIdx + 2).join("\n");
-                return parseSkillMarkdown(snippet, fallbackName).metadata;
+            total += bytesRead;
+            const eof = !bytesRead || (total === FRONTMATTER_MAX_BYTES && (await handle.stat()).size === total);
+            const text = Buffer.concat(chunks, total).toString("utf8");
+            const bounds = headerBounds(text, eof, fallbackName);
+            if (bounds)
+                return parseHeader(bounds.header, fallbackName);
+            if (bounds === null) {
+                // Não publique um título cortado no meio de um caractere UTF-8.
+                const partialHeading = !eof && /(?:^|\n)# [^\n]*$/.test(text);
+                if (!partialHeading || total === FRONTMATTER_MAX_BYTES) {
+                    const complete = partialHeading ? text.slice(0, text.lastIndexOf("\n") + 1) : text;
+                    return parseSkillMarkdown(complete, fallbackName).metadata;
+                }
             }
-            chunkSize = Math.min(chunkSize * 2, 16_384);
+            if (total === FRONTMATTER_MAX_BYTES)
+                throw new Error(`Cabeçalho da skill "${fallbackName}" excede 64 KiB.`);
+            size = Math.min(size * 2, 16_384);
         }
-        const lines = head.split("\n");
-        const heading = lines.find((line) => line.startsWith("# "))?.slice(2).trim();
-        return SkillMetadataSchema.parse({
-            name: fallbackName,
-            description: heading || `Skill ${fallbackName}`,
-            tags: [],
-        });
     }
     finally {
         await handle.close();
@@ -278,7 +131,7 @@ function buildSkillProviderDescriptor(name, meta, directory) {
  * be a contradiction — including when folder names differ from frontmatter `name`, when YAML
  * formatting differs, or when external skills declare extra/future frontmatter fields.
  */
-function renderSkillForProvider(descriptor, skill) {
+function renderSkillForProvider(descriptor, body, tools) {
     const lines = [
         "---",
         `name: ${JSON.stringify(descriptor.name)}`,
@@ -293,17 +146,24 @@ function renderSkillForProvider(descriptor, skill) {
     if (descriptor.argumentHint !== undefined) {
         lines.push(`argument-hint: ${JSON.stringify(descriptor.argumentHint)}`);
     }
-    if (skill.metadata.allowed_tools?.length) {
-        lines.push(`allowed-tools: [${skill.metadata.allowed_tools.map((tool) => JSON.stringify(tool)).join(", ")}]`);
+    if (tools) {
+        lines.push(`allowed-tools: [${tools.map((tool) => JSON.stringify(tool)).join(", ")}]`);
     }
     lines.push("---", "");
-    return `${lines.join("\n")}${skill.body}\n`;
+    return `${lines.join("\n")}${body}\n`;
+}
+function namesOf(catalog) {
+    return new Map(Array.from(catalog, ([id, entry]) => [id, entry.descriptor.name]));
+}
+function missing(error) {
+    return error?.code === "ENOENT";
 }
 export class SkillRegistry {
     privateDir;
     directories;
     index = new Map();
     descriptorCache = new Map();
+    pendingReads = new Map();
     loadedCache = new Map();
     loadEvents = [];
     discovered = false;
@@ -395,7 +255,8 @@ export class SkillRegistry {
             throw new Error(`Skill desconhecida "${id}". Skills disponíveis: ${this.listAvailableIds().join(", ") || "(nenhuma)"}`);
         }
         const metadata = await readFrontmatterOnly(entry.filePath, entry.id);
-        this.descriptorCache.set(id, metadata);
+        if (this.index.get(id) === entry && !this.loadedCache.has(id))
+            this.descriptorCache.set(id, metadata);
         return metadata;
     }
     /**
@@ -407,39 +268,20 @@ export class SkillRegistry {
         if (!entry) {
             throw new Error(`Skill desconhecida "${id}". Skills disponíveis: ${this.listAvailableIds().join(", ") || "(nenhuma)"}`);
         }
-        const cached = this.loadedCache.get(id);
-        if (cached) {
-            const event = {
-                kind: "skill",
-                id,
-                stageId: context.stageId,
-                trigger: context.trigger,
-                fromCache: true,
-                sourcePath: entry.filePath,
-                timestamp: new Date().toISOString(),
-            };
-            this.loadEvents.push(event);
-            context.onLoaded?.(event);
-            return cached;
+        // Branches paralelas compartilham a leitura, mas cada etapa conserva seu evento.
+        const cached = this.loadedCache.get(id) ?? this.pendingReads.get(entry);
+        let read = cached;
+        if (!read) {
+            read = this.readBody(entry).finally(() => this.pendingReads.delete(entry));
+            this.pendingReads.set(entry, read);
         }
-        const rawContent = await readFile(entry.filePath, "utf8");
-        this.diskBodyReads += 1;
-        const { metadata, body } = parseSkillMarkdown(rawContent, entry.id);
-        const loaded = {
-            metadata,
-            body,
-            rawContent,
-            directory: entry.directory,
-            filePath: entry.filePath,
-        };
-        this.descriptorCache.set(id, metadata);
-        this.loadedCache.set(id, loaded);
+        const loaded = await read;
         const event = {
             kind: "skill",
             id,
             stageId: context.stageId,
             trigger: context.trigger,
-            fromCache: false,
+            fromCache: !!cached,
             sourcePath: entry.filePath,
             timestamp: new Date().toISOString(),
         };
@@ -447,104 +289,94 @@ export class SkillRegistry {
         context.onLoaded?.(event);
         return loaded;
     }
-    /**
-     * Computes the unique (case-insensitive) announced name for each skill folder ID
-     * within a stage's allowed skill set. Uses the frontmatter `name` unless it collides
-     * with another allowed folder ID or an earlier announced name.
-     */
-    async resolveAnnouncedSkillNames(allowedSkillIds) {
+    async readBody(entry) {
+        const rawContent = await readFile(entry.filePath, "utf8");
+        this.diskBodyReads += 1;
+        const { metadata, body } = parseSkillMarkdown(rawContent, entry.id);
+        const loaded = { metadata, body, rawContent, directory: entry.directory, filePath: entry.filePath };
+        if (this.index.get(entry.id) === entry) {
+            this.descriptorCache.set(entry.id, metadata);
+            this.loadedCache.set(entry.id, loaded);
+        }
+        return loaded;
+    }
+    /** Ignora entradas ausentes, mas não mascara erros de validação nem IDs ambíguos. */
+    async catalog(allowedSkillIds) {
         await this.ensureDiscovered();
-        const ids = [...new Set(allowedSkillIds)].filter((item) => this.index.has(item));
-        const allowedLower = new Set(ids.map((item) => item.toLowerCase()));
-        const byId = new Map();
-        const usedLower = new Set();
+        const ids = [...new Set(allowedSkillIds)];
+        const reserved = new Set(ids.map(id => id.toLowerCase()));
+        const folders = new Set();
+        const used = new Set();
+        const catalog = new Map();
         for (const id of ids) {
-            const meta = await this.getDescriptor(id).catch(() => undefined);
+            const entry = this.index.get(id);
+            if (!entry)
+                continue;
+            const meta = await this.getDescriptor(id).catch(error => {
+                if (!missing(error))
+                    throw error;
+            });
             if (!meta)
                 continue;
-            const nameLower = meta.name.toLowerCase();
-            const collidesOtherFolder = allowedLower.has(nameLower) && nameLower !== id.toLowerCase();
-            const chosen = collidesOtherFolder || usedLower.has(nameLower) ? id : meta.name;
-            usedLower.add(chosen.toLowerCase());
-            byId.set(id, chosen);
+            const folder = id.toLowerCase();
+            if (folders.has(folder))
+                throw new Error(`Pastas de skill ambíguas ao ignorar maiúsculas: "${id}".`);
+            folders.add(folder);
+            const key = meta.name.toLowerCase();
+            const name = used.has(key) || (reserved.has(key) && key !== folder)
+                ? SkillMetadataSchema.shape.name.parse(id)
+                : meta.name;
+            const lower = name.toLowerCase();
+            if (used.has(lower) || (reserved.has(lower) && lower !== folder)) {
+                throw new Error(`Nome de skill ambíguo: "${name}".`);
+            }
+            used.add(lower);
+            catalog.set(id, {
+                descriptor: buildSkillProviderDescriptor(name, meta, entry.directory),
+                tools: meta.allowed_tools?.slice(),
+            });
         }
-        return byId;
+        return catalog;
     }
-    /**
-     * Builds a Microsoft Copilot SDK 2.0 SkillProvider scoped strictly to the skills
-     * allowed for a specific workflow stage.
-     *
-     * - `listSkills()` returns lightweight descriptors without loading full skill bodies.
-     * - `readSkill(name)` loads the full SKILL.md on demand when the agent/model invokes it,
-     *   accepting either the announced name (case-insensitive) or the folder ID, and renders
-     *   canonical frontmatter guaranteed to match the catalog descriptor.
-     */
+    async resolveAnnouncedSkillNames(allowedSkillIds) {
+        return namesOf(await this.catalog(allowedSkillIds));
+    }
+    /** Um único catálogo por sessão, compartilhado entre prompts, listagem e leituras concorrentes. */
     createScopedCopilotSkillProvider(options) {
-        const allowedIds = [...new Set(options.allowedSkillIds)];
-        const allowedSet = new Set(allowedIds);
-        const allowedLower = new Set(allowedIds.map((item) => item.toLowerCase()));
+        const ids = [...options.allowedSkillIds];
+        let snapshot;
+        const catalog = () => snapshot ??= this.catalog(ids);
         const reads = new Map();
         for (const skill of options.requiredSkills ?? []) {
             reads.set(path.basename(skill.directory), Promise.resolve(skill));
         }
-        // Nome anunciado -> pasta. Garante unicidade ignorando caixa (contrato do Copilot SDK).
-        const announce = async (ids) => {
-            const announced = [];
-            const usedLower = new Set();
-            for (const id of ids) {
-                const meta = await this.getDescriptor(id);
-                const nameLower = meta.name.toLowerCase();
-                const collidesOtherFolder = allowedLower.has(nameLower) && nameLower !== id.toLowerCase();
-                const chosen = collidesOtherFolder || usedLower.has(nameLower) ? id : meta.name;
-                usedLower.add(chosen.toLowerCase());
-                announced.push({ name: chosen, id, meta });
-            }
-            return announced;
-        };
-        const resolveTarget = async (requested) => {
-            const readable = [];
-            for (const id of allowedSet) {
-                // Uma skill ilegível não impede a leitura das outras.
-                if (this.index.has(id) && await this.getDescriptor(id).catch(() => undefined))
-                    readable.push(id);
-            }
-            const announced = await announce(readable);
-            const requestedLower = requested.toLowerCase();
-            const byAnnounced = announced.find((item) => item.name.toLowerCase() === requestedLower);
-            if (byAnnounced)
-                return { name: byAnnounced.name, id: byAnnounced.id };
-            if (allowedSet.has(requested) && this.index.has(requested)) {
-                const byFolder = announced.find((item) => item.id === requested);
-                return { name: byFolder?.name ?? requested, id: requested };
-            }
-            return undefined;
-        };
         return {
-            listSkills: async () => {
-                await this.ensureDiscovered();
-                const announced = await announce(allowedIds.filter((item) => this.index.has(item)));
-                return announced.map(({ name, id, meta }) => buildSkillProviderDescriptor(name, meta, this.index.get(id).directory));
-            },
+            announcedNames: async () => namesOf(await catalog()),
+            listSkills: async () => Array.from((await catalog()).values(), entry => ({ ...entry.descriptor })),
             readSkill: async (name) => {
-                await this.ensureDiscovered();
-                const target = await resolveTarget(name);
-                if (!target)
+                const entries = await catalog();
+                const lower = name.toLowerCase();
+                const id = entries.has(name) ? name : [...entries].find(([, item]) => item.descriptor.name.toLowerCase() === lower)?.[0];
+                if (!id)
                     return null;
-                let read = reads.get(target.id);
+                const entry = entries.get(id);
+                let read = reads.get(id);
                 if (!read) {
-                    read = this.loadSkill(target.id, {
+                    read = this.loadSkill(id, {
                         stageId: options.stageId,
                         trigger: "runtime-on-demand",
                         onLoaded: options.onLoaded,
-                    }).catch((error) => {
-                        reads.delete(target.id);
+                    }).catch(error => {
+                        reads.delete(id);
                         throw error;
                     });
-                    reads.set(target.id, read);
+                    reads.set(id, read);
                 }
-                const skill = await read;
-                const descriptor = buildSkillProviderDescriptor(target.name, skill.metadata, skill.directory);
-                return renderSkillForProvider(descriptor, skill);
+                const skill = await read.catch(error => {
+                    if (!missing(error))
+                        throw error;
+                });
+                return skill ? renderSkillForProvider(entry.descriptor, skill.body, entry.tools) : null;
             },
         };
     }

@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolveMcpServerForSdk } from "../core/mcp-registry.js";
+import { vaultFailureDetail } from "./vault.js";
 import { assertLockHeld, LockLostError, withFileLock } from "../core/file-lock.js";
 class LoginError extends Error {
 }
@@ -163,12 +164,7 @@ export async function authorize(id, url, options = {}) {
         return JSON.parse((await interruptible(limit, store.getPassword(limit))) ?? "{}");
     };
     const unsaved = (error) => {
-        const rawCode = error?.code;
-        const code = typeof rawCode === "string" && /^[A-Z0-9_]{2,40}$/i.test(rawCode) ? rawCode : undefined;
-        const detail = code ??
-            (error instanceof Error && /tempo|interrompido|recusou|muito grande|incompleta/i.test(error.message)
-                ? error.message.replace(/\.$/, "")
-                : undefined);
+        const detail = vaultFailureDetail(error);
         throw new LoginError(`O MCP aceitou o login, mas o devx não conseguiu salvar a credencial no cofre do sistema${detail ? ` (${detail})` : ""}.`);
     };
     const save = async (value) => {
@@ -247,7 +243,10 @@ export async function authorize(id, url, options = {}) {
             return false;
         });
         if (reclaimed || !(await held())) {
-            const stored = await read(commit.signal).catch(unsaved);
+            const stored = await read(commit.signal).catch((error) => {
+                const detail = vaultFailureDetail(error);
+                throw new LoginError(`Falha ao reler a credencial MCP do cofre do sistema${detail ? ` (${detail})` : ""}.`);
+            });
             if (JSON.stringify(stored) !== JSON.stringify(grant)) {
                 const token = stored.tokens?.access_token;
                 return token && !(await unauthorized(token)) ? token : undefined;

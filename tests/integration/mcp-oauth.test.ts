@@ -114,9 +114,15 @@ it("autentica MCP com PKCE, rejeita state errado, reutiliza e renova a credencia
     await expect(authorize("demo", endpoint, { store: full, browser, prompt: async () => true })).rejects.toThrow(
       /aceitou o login, mas o devx não conseguiu salvar.*\(EACCES\)/,
     );
-    await expect(authorize("demo", endpoint, { store: full, browser, prompt: async () => true })).rejects.not.toThrow(
-      "segredo-privado",
-    );
+    for (const error of [
+      new Error("cofre recusou segredo-privado"),
+      Object.assign(new Error("tempo: segredo-privado"), { code: "TOKEN_PRIVADO" }),
+      new SyntaxError("tempoSECRET"),
+    ]) {
+      const failing = { ...store, setPassword: async () => { throw error; } };
+      await expect(authorize("demo", endpoint, { store: failing, browser, prompt: async () => true }))
+        .rejects.toThrow(/^O MCP aceitou o login, mas o devx não conseguiu salvar a credencial no cofre do sistema\.$/);
+    }
     logins = 0;
     expect(await authorize("demo", endpoint, { store, browser, prompt: async () => true })).toBe("first");
     expect(await authorize("demo", endpoint, { store })).toBe("first");

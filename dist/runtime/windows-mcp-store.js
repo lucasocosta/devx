@@ -4,6 +4,8 @@ const LIMIT = 1280;
 /** Existe o índice, mas falta uma das partes. */
 export class IncompleteCredentialError extends Error {
 }
+export class CredentialTooLargeError extends Error {
+}
 /** `published` é chamada quando uma credencial gravada passa a valer. Uma falha posterior não a desfaz. */
 export function windowsMcpStore(entry, published) {
     const root = entry("");
@@ -42,7 +44,7 @@ export function windowsMcpStore(entry, published) {
                 const encoded = Buffer.from(value).toString("base64");
                 const count = Math.ceil(encoded.length / LIMIT);
                 if (count > 9999)
-                    throw new Error("Credencial MCP muito grande.");
+                    throw new CredentialTooLargeError("Credencial MCP muito grande.");
                 const index = `parts:${randomUUID()}:${count}`;
                 const items = parts(index);
                 try {

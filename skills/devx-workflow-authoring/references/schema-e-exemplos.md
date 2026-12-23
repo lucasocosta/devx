@@ -133,7 +133,7 @@ Analise o repositório e produza o artefato solicitado em português do Brasil (
 ```
 
 ### Skill (`skills/<id>/SKILL.md`)
-O cabeçalho é opcional no devx. Para portabilidade, use YAML simples com nome e descrição em uma linha cada e feche nos primeiros 2048 bytes para descoberta. O parser também aceita listas com itens iniciados por `- ` e `allowed_tools` como alias. Não use escalares multilinha. `allowed-tools` é metadado, não impõe permissões no devx.
+O cabeçalho YAML é opcional. Abra e feche com `---` na coluna zero dentro dos primeiros 64 KiB (65.536 bytes em UTF-8, incluindo os delimitadores). Use um nome de até 64 caracteres em uma linha, sem controles. O nome padrão é o da pasta. Para descrições multilinha, `>` dobra parágrafos e `|` preserva quebras. O sufixo `-` remove quebras finais e `+` as conserva. São aceitos comentários fora de aspas, listas em bloco e listas como `["a,b", view]`. Use `true` ou `false` em `user-invocable` e `disable-model-invocation`. O campo `allowed-tools` (alias `allowed_tools`) é metadado e não impõe permissões no devx.
 ```markdown
 ---
 name: regras-do-time

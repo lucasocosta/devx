@@ -128,7 +128,7 @@ export interface StageRunRequest {
    */
   requiredSkills: LoadedSkill[];
   /**
-   * Optional skill IDs exposed via the lazy SkillProvider so the model can invoke them on demand.
+   * Optional invocation names announced by the scoped SkillProvider. Load events retain folder IDs.
    */
   optionalSkillIds: string[];
   /**

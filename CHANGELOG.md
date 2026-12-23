@@ -3,6 +3,14 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [2.0.2] - 2026-12-23
+
+### Corrigido
+
+- **Parser YAML seguro para frontmatter de skills:** `SKILL.md` passa a usar `yaml` (`schema: "failsafe"`, aliases desativados), exigindo delimitadores `---` na coluna zero, suportando comentários inline, blocos `>`/`|` (inclusive com `---` indentado) e listas com vírgulas entre aspas ou vazias (`allowed-tools: []`), validando booleanos explicitamente e tratando corretamente limites de chunk/64 KiB em UTF-8.
+- **Unicidade e consistência do `SkillProvider`:** unifica a resolução de nomes anunciados entre catálogo, leitura e prompts (inclusive skills opcionais, `read_only`, `session_group` e branches paralelas), rejeita pastas ambíguas ignorando caixa (`Foo` vs `foo`), fixa descritores por sessão e bloqueia caracteres de controle em `SkillMetadataSchema.name`.
+- **Isolamento de erro no cofre MCP:** substitui heurística sobre `error.message` por mapeamento estrito de classes internas e allowlist de códigos de erro conhecidos, separando falhas de leitura e gravação e impedindo qualquer vazamento de conteúdo sensível.
+
 ## [2.0.1] - 2026-12-23
 
 ### Corrigido

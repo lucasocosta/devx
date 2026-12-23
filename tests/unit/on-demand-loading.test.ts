@@ -215,7 +215,7 @@ it("propaga argumentHint, userInvocable e disableModelInvocation e garante front
       [
         "---",
         "name: jira-issue",
-        "description: >",
+        "description: >-",
         "  Analisa e resume issues do Jira",
         "  com foco em critérios de aceite.",
         'argument-hint: "<chave-da-issue>"',

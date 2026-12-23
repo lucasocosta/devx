@@ -438,3 +438,14 @@ it("nada fica preso ao cancelamento depois que o cofre responde", async () => {
   expect(limit?.aborted).toBe(false);
   expect(getEventListeners(limit!, "abort")).toEqual([]);
 });
+
+it("distingue falha de releitura sem divulgar o trecho inválido do JSON do cofre", async () => {
+  const store = memoryStore();
+  const server = await strictServer({ refresh: async () => { store.secret = "tempoSECRET"; } });
+  await authorize("demo", server.endpoint, { store, browser, prompt: async () => true });
+  expire(server);
+  failure.readOnly = true;
+  await expect(authorize("demo", server.endpoint, { store }))
+    .rejects.toThrow(/^Falha ao reler a credencial MCP do cofre do sistema\.$/);
+  expect(store.secret).toBe("tempoSECRET");
+});

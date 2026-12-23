@@ -9,6 +9,7 @@ import type { OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.
 import type { OAuthClientInformationMixed, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
 import type { McpRegistry } from "../core/mcp-registry.js";
 import { resolveMcpServerForSdk } from "../core/mcp-registry.js";
+import { vaultFailureDetail } from "./vault.js";
 import { assertLockHeld, LockLostError, withFileLock } from "../core/file-lock.js";
 
 export type LoginPrompt = (server: string, origin: string, signal: AbortSignal) => Promise<boolean>;
@@ -185,13 +186,8 @@ export async function authorize(id: string, url: URL, options: Options = {}): Pr
     limit.throwIfAborted();
     return JSON.parse((await interruptible(limit, store.getPassword(limit))) ?? "{}");
   };
-  const unsaved = (error?: unknown) => {
-    const rawCode = (error as NodeJS.ErrnoException | undefined)?.code;
-    const code = typeof rawCode === "string" && /^[A-Z0-9_]{2,40}$/i.test(rawCode) ? rawCode : undefined;
-    const detail = code ??
-      (error instanceof Error && /tempo|interrompido|recusou|muito grande|incompleta/i.test(error.message)
-        ? error.message.replace(/\.$/, "")
-        : undefined);
+  const unsaved = (error: unknown) => {
+    const detail = vaultFailureDetail(error);
     throw new LoginError(
       `O MCP aceitou o login, mas o devx não conseguiu salvar a credencial no cofre do sistema${detail ? ` (${detail})` : ""}.`,
     );
@@ -265,7 +261,10 @@ export async function authorize(id: string, url: URL, options: Options = {}): Pr
       return false;
     });
     if (reclaimed || !(await held())) {
-      const stored = await read(commit.signal).catch(unsaved);
+      const stored = await read(commit.signal).catch((error) => {
+        const detail = vaultFailureDetail(error);
+        throw new LoginError(`Falha ao reler a credencial MCP do cofre do sistema${detail ? ` (${detail})` : ""}.`);
+      });
       if (JSON.stringify(stored) !== JSON.stringify(grant)) {
         const token = stored.tokens?.access_token;
         return token && !(await unauthorized(token)) ? token : undefined;
