@@ -647,8 +647,15 @@ export class WorkflowEngine {
       if (current.workflowId !== session.workflowId || current.complexity !== session.complexity) return false;
       const prior = current.stages.find(item => item.id === stage.id);
       if (!prior || (prior.status !== "completed" && prior.status !== "skipped")) return false;
-      // A sessão só conclui a etapa depois de pedir as aprovações que ela declarava ao começar.
-      if (prior.mandatoryApprovals) return prior.mandatoryApprovals.includes(approvalIdentity(approval));
+      if (prior.mandatoryApprovals) {
+        const recorded = prior.mandatoryApprovals.find(({ id }) => id === approvalIdentity(approval));
+        if (!recorded) return false;
+        // A sessão só conclui a etapa depois de pedir a aprovação, a não ser que o fluxo a dispense. Se ele
+        // já não a dispensa do mesmo modo, exija a decisão registrada.
+        if (recorded.bypasses?.every(item => approval.bypasses.includes(item)) ?? true) return true;
+        if (prior.status === "completed") return this.hasRecordedApproval(current, approval);
+        continue;
+      }
       if (prior.kind && prior.kind !== stage.kind) return false;
       // Em um sub-workflow, a marcação antiga não diz qual aprovação havia. Exija a decisão registrada.
       if (stage.kind !== "workflow") return prior.gateAllowSkip === false;
@@ -1144,7 +1151,9 @@ export class WorkflowEngine {
                     : (s.agent ?? "agent"),
             gate: s.gate,
             gateAllowSkip: s.gate_allow_skip && !approvals.length,
-            mandatoryApprovals: approvals.map(approvalIdentity),
+            mandatoryApprovals: approvals.map(approval => ({
+              id: approvalIdentity(approval), ...(approval.bypasses.length ? { bypasses: approval.bypasses } : {}),
+            })),
             kind: s.kind,
             ...(s.optional ? { optional: true, optionalDefault: s.optional_default ?? "skip" } : {}),
           };
@@ -5337,10 +5346,12 @@ interface WorkflowFrameResult {
  * Títulos, modelos e limites ficam de fora, para que ajustá-los não peça a aprovação outra vez.
  */
 function approvalIdentity({ callPath, workflowId, stage }: MandatoryApproval): string {
-  const { kind, agent, workflow, command, script, for_each, branches, prompt_template, inputs, outputs, artifact_key } = stage;
-  const { gate, gate_message, on } = stage;
+  const { kind, agent, workflow, for_each, prompt_template, inputs, outputs, artifact_key, gate, gate_message, on } = stage;
+  const run = ({ command, script, args }: Pick<typeof stage, "command" | "script" | "args">) => ({ command, script, args });
   return sha256Hex(JSON.stringify([callPath, kind, workflowId || kind === "workflow" ? redactSecretsInPayload({
-    agent, workflow, command, script, for_each, branches, prompt_template, inputs, outputs, artifact_key, gate, gate_message, on,
+    ...run(stage), agent, workflow, for_each, prompt_template, inputs, outputs, artifact_key, gate, gate_message, on,
+    before: stage.before.map(run), after: stage.after.map(run),
+    branches: stage.branches.map(item => [item.id, item.agent, item.prompt_template, item.inputs, item.outputs]),
   }) : null]));
 }
 

@@ -42,6 +42,7 @@ import type {
   ToolFileEdit,
   UsageMetrics,
   PermissionDecisionRecord,
+  RecordedApproval,
   UserInputRecord,
   WorkflowRunState,
   WorktreeStatus,
@@ -76,7 +77,7 @@ export interface SessionStageSummary {
   gate: GateMode;
   gateAllowSkip?: boolean;
   /** Identidade de cada aprovação obrigatória da etapa e dos sub-workflows dela. Ausente em sessões de versões anteriores. */
-  mandatoryApprovals?: string[];
+  mandatoryApprovals?: RecordedApproval[];
   kind?: StageExecutionKind;
   optional?: boolean;
   optionalDefault?: OptionalStageDefault;
@@ -333,7 +334,7 @@ const RECORD_STRUCTURE: KeepFields = {
   ...SUMMARY_STRUCTURE,
   artifactsDir: true,
   worktree: WORKTREE_STRUCTURE,
-  stages: { "*": { id: true, agent: true } },
+  stages: { "*": { id: true, agent: true, mandatoryApprovals: { "*": { id: true, bypasses: LIST } } } },
   stageRuns: { "*": {
     ...SCOPE, key: true, agentId: true, childWorkflowId: true, verdictTarget: true, lastCompletedToolId: true,
     requiredSkills: LIST, optionalSkills: LIST, invokedSkills: LIST, loadedSkills: { "*": { id: true } },
@@ -436,7 +437,8 @@ const summarySchema = sessionMetadata.extend({
 
 const recordSchema = sessionMetadata.extend({
   stages: z.array(z.object({
-    id: z.string(), title: z.string(), status: z.string(), mandatoryApprovals: z.array(z.string()).optional(),
+    id: z.string(), title: z.string(), status: z.string(), 
+    mandatoryApprovals: z.array(z.object({ id: z.string(), bypasses: z.array(z.string()).optional() })).optional(),
     optional: z.boolean().optional(), optionalDefault: z.enum(["run", "skip"]).optional(),
   })),
   pendingJump: z.object({ target: z.string(), feedback: z.string(), source: z.string().optional() }).optional(),
@@ -1194,7 +1196,7 @@ export class SessionRecorder {
           agent: s.agent,
           gate: s.gate,
           gateAllowSkip: s.gateAllowSkip,
-          ...(s.mandatoryApprovals ? { mandatoryApprovals: [...s.mandatoryApprovals] } : {}),
+          ...(s.mandatoryApprovals ? { mandatoryApprovals: structuredClone(s.mandatoryApprovals) } : {}),
           kind: s.kind,
           ...(s.optional ? { optional: true, optionalDefault: s.optionalDefault } : {}),
           // Interrompida antes da primeira etapa, a sessão ainda deve continuar deste ponto, com o parecer dele.

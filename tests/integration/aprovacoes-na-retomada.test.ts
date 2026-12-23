@@ -198,6 +198,63 @@ it("não repete a aprovação que o veredito dispensou ou cuja etapa opcional fo
   expect(t.asked).toEqual([]);
 });
 
+const opcional = 'optional = true\noptional_default = "skip"';
+it.each<[string, Record<string, string>, Record<string, string>]>([
+  ["a etapa pai deixou de ser opcional", { p: call("aprovar", "filho", opcional) + agent("deploy") }, { p: base.p }],
+  ["a etapa aprovada deixou de ser opcional", { neto: agent("fazer") + agent("decidir", `${GATE}\n${opcional}`) }, { neto: base.neto }],
+  ["uma etapa anterior deixou de encerrar o sub-workflow",
+    { neto: agent("fazer", '[stages.on]\nok = "complete"\nduvida = "next"') + agent("decidir", GATE) }, { neto: base.neto }],
+])("pede a aprovação que a sessão pôde dispensar, mas agora não pode: %s", async (_, before, after) => {
+  // Sem gates = "skip", para que a etapa opcional interna também seja oferecida.
+  const inherit = (flows: Record<string, string>) =>
+    Object.fromEntries(Object.entries(flows).map(([id, body]) => [id, body.replaceAll('gates = "skip"\n', "")]));
+  const t = await setup(inherit({ ...base, ...before }));
+  t.scripts.fazer = { output: "VERDICT: ok" };
+  const first = await t.run({ approvalHandler: undefined, autoApprove: true });
+  const second = (await t.resume(first)).runId;
+  expect(t.asked).toEqual([]);
+  // Se ela chegou a ser pedida, a decisão continua valendo.
+  t.scripts.fazer = { output: "VERDICT: duvida" };
+  const approved = await t.run();
+  expect(t.asked).toContain("decidir");
+  await t.edit(inherit(after));
+  for (const runId of [first, second]) await expect(t.resume(runId)).rejects.toThrow('"aprovar › interno › decidir"');
+  expect((await t.resume(approved)).stageStatuses.deploy).toBe("failed");
+  expect(t.asked).toEqual([]);
+});
+
+it("uma aprovação já dada continua valendo se a etapa passa a ser opcional", async () => {
+  const t = await setup(base);
+  const first = await t.run();
+  await t.edit({ neto: agent("fazer") + agent("decidir", `${GATE}\n${opcional}`) });
+  expect((await t.resume(first)).stageStatuses.deploy).toBe("failed");
+  expect(t.asked).toEqual([]);
+});
+
+it("pede de novo a aprovação de um comando cujos argumentos ou hooks mudaram", async () => {
+  const comando = (args: string, hook: string) => `[[stages]]
+id = "decidir"
+title = "decidir"
+kind = "script"
+command = ["node", "-e", "0"]
+args = ["${args}"]
+${GATE}
+[[stages.after]]
+name = "conferir"
+command = ["node", "-e", "0"]
+args = ["${hook}"]
+`;
+  const t = await setup({ ...base, neto: comando("teste", "a") });
+  const first = await t.run();
+  expect(t.asked).toEqual(["decidir"]);
+  expect((await t.resume(first)).stageStatuses.deploy).toBe("failed");
+  expect(t.asked).toEqual([]);
+  for (const neto of [comando("producao", "a"), comando("teste", "b")]) {
+    await t.edit({ neto });
+    await expect(t.resume(first)).rejects.toThrow('"aprovar › interno › decidir"');
+  }
+});
+
 it("etapas da raiz continuam valendo pela marcação, sem comparar o conteúdo", async () => {
   const t = await setup({ p: agent("plano", GATE) + agent("deploy") });
   const first = await t.run();

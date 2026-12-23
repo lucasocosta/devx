@@ -48,6 +48,8 @@ export interface MandatoryApproval {
   /** Mesmo lugar no formato do histórico, sem tentativas nem itens de lote, como "aprovar/filho/decidir". */
   callPath: string;
   stage: WorkflowDefinition["stages"][number];
+  /** O que permite concluir a etapa inspecionada sem abrir esta aprovação: etapas opcionais e vereditos "complete" anteriores. */
+  bypasses: string[];
   /** Sub-workflow que declara a aprovação. Ausente quando ela é da própria etapa. */
   workflowId?: string;
 }
@@ -570,16 +572,22 @@ export class WorkflowRegistry {
     ancestors: readonly string[] = [],
   ): MandatoryApproval[] {
     const found: MandatoryApproval[] = [];
+    const endings: string[] = [];
     for (const stage of stages) {
       const active = complexities.filter(level => !stage.when_complexity?.length || stage.when_complexity.includes(level));
       if (!active.length) continue;
-      if (!stage.gate_allow_skip) found.push({ path: stage.id, callPath: stage.id, stage });
+      // Na raiz, "complete" encerra a execução e deixa pendentes as etapas seguintes.
+      const bypasses = [...(ancestors.length ? endings : []), ...(stage.optional ? [stage.id] : [])];
+      endings.push(...Object.entries(stage.on ?? {})
+        .filter(([, target]) => target.trim() === "complete").map(([verdict]) => `${stage.id}=${verdict}`));
+      if (!stage.gate_allow_skip) found.push({ path: stage.id, callPath: stage.id, stage, bypasses });
       const child = stage.kind === "workflow" ? this.resolveChildWorkflowEntry(entry, stage.workflow!) : undefined;
       const key = child && (child.nodeKey ?? child.filePath ?? child.workflow.id);
       if (!child || !key || ancestors.includes(key) || ancestors.length >= MAX_WORKFLOW_DEPTH) continue;
       for (const nested of this.findMandatoryApprovals(child, child.workflow.stages, active, [...ancestors, key])) {
         found.push({ workflowId: child.workflow.id, ...nested, path: `${stage.id} › ${nested.path}`,
-          callPath: `${stage.id}/${child.workflow.id}/${nested.callPath}` });
+          callPath: `${stage.id}/${child.workflow.id}/${nested.callPath}`,
+          bypasses: [...bypasses, ...nested.bypasses.map(place => `${stage.id}/${child.workflow.id}/${place}`)] });
       }
     }
     return found;

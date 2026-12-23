@@ -489,6 +489,13 @@ export interface ForEachCompletedItemCheckpoint {
   completedAt: string;
 }
 
+/** Aprovação obrigatória declarada por uma etapa quando a sessão começou. */
+export interface RecordedApproval {
+  id: string;
+  /** O que permitia concluir a etapa sem abrir a aprovação. */
+  bypasses?: string[];
+}
+
 export interface ForEachStageCheckpoint {
   stageId: string;
   fingerprint: string;
@@ -671,7 +678,7 @@ export type HarnessEvent =
         agent: string;
         gate: GateMode;
         gateAllowSkip?: boolean;
-        mandatoryApprovals?: string[];
+        mandatoryApprovals?: RecordedApproval[];
         kind?: StageExecutionKind;
         optional?: boolean;
         optionalDefault?: OptionalStageDefault;
