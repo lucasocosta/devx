@@ -413,6 +413,26 @@ it("guarda a chave do histórico fora das sessões, e só quando há segredos", 
   expect(await readFile(file)).toEqual(key);
 });
 
+it("sem histórico, uma nova tentativa com os mesmos segredos também reaproveita os itens", async () => {
+  const t = await setup({ item: ITEM, principal: fluxo("principal", lote(2)) }, quebraB());
+  expect((await t.run(comLista(chave("a")), { recordHistory: false })).status).toBe("completed");
+  expect(t.executados).toEqual(["a", "b", "b"]);
+  await expect(stat(path.join(t.homeDir, ".devx", "history.key"))).rejects.toThrow(/ENOENT/);
+});
+
+it("uma retomada sem histórico próprio também confere os segredos da sessão anterior", async () => {
+  for (const [segunda, esperados] of [["a", ["b"]], ["b", ["a", "b"]]] as const) {
+    const t = await setup({ item: ITEM, principal: fluxo("principal", lote(1)) }, quebraB());
+    const alvo = path.join(t.cwd, "itens.json");
+    await writeFile(alvo, comLista(chave("a")));
+    const state = await t.run(undefined, { initialArtifacts: { itens: { path: "itens.json" } } });
+    await writeFile(alvo, comLista(chave(segunda)));
+    t.limpar();
+    expect((await t.resume(state, { recordHistory: false })).status).toBe("completed");
+    expect(t.executados).toEqual(esperados);
+  }
+});
+
 const revisao = (extra: string) => `[[stages]]
 id = "revisar"
 title = "Revisar"

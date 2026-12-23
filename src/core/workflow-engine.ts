@@ -512,10 +512,13 @@ export class WorkflowEngine {
   private storedKey?: Promise<Buffer>;
 
   /** Resumo das entradas que ainda contêm segredos. As lidas do histórico já vêm mascaradas e ficam de fora. */
-  private async digestSecretSources(sources: Record<string, string>): Promise<Record<string, string>> {
+  private async digestSecretSources(
+    sources: Record<string, string>, resumed: WorkflowRunOptions["initialForEachCheckpoints"] = {},
+  ): Promise<Record<string, string>> {
     const secret = Object.entries(sources).filter(([, text]) => persistedText(text) !== text);
     if (!secret.length) return {};
-    const key = this.activeRecorder ? await (this.storedKey ??= loadHistoryKey(this.homeDir)) : this.memoryKey;
+    const stored = this.activeRecorder || Object.values(resumed).some(checkpoint => checkpoint.secretSources);
+    const key = stored ? await (this.storedKey ??= loadHistoryKey(this.homeDir)) : this.memoryKey;
     return Object.fromEntries(secret.map(([name, text]) => [name, keyedDigest(key, name, text)]));
   }
 
@@ -2594,7 +2597,7 @@ export class WorkflowEngine {
               const secretSources = await this.digestSecretSources({
                 task: shared.enrichedTask, list: rawList,
                 ...Object.fromEntries(Object.entries(baseChildArtifacts).map(([key, content]) => [`input:${key}`, content])),
-              });
+              }, options.initialForEachCheckpoints);
               const forEachKey = batchKey(stage.id);
               const existingCheckpoint = shared.forEachCheckpoints.get(forEachKey);
               const reusableCompleted =
