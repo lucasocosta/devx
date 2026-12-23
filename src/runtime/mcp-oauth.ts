@@ -87,6 +87,7 @@ async function exclusive<T>(key: string, signal: AbortSignal, operation: (locked
   let retryUntil: number | undefined;
   while (true) {
     let acquired = false;
+    const started = Date.now();
     try {
       return await withFileLock(lock, "credencial MCP", async () => {
         signal.throwIfAborted();
@@ -98,7 +99,10 @@ async function exclusive<T>(key: string, signal: AbortSignal, operation: (locked
       signal.throwIfAborted();
       const { code, message } = error as NodeJS.ErrnoException;
       if (code && (await cannotLock(lock))) return operation(false);
-      retryUntil ??= Date.now() + LOCK_RETRY_MS;
+      // Uma tentativa longa esperou o dono da trava, e a falha é outra. No Windows, uma trava ocupada também
+      // demora a falhar, mas já teve ali o próprio prazo.
+      const waited = Date.now() - started > LOCK_RETRY_MS && !["EPERM", "EACCES", "EBUSY"].includes(code ?? "");
+      if (waited || !retryUntil) retryUntil = Date.now() + LOCK_RETRY_MS;
       if (!code || Date.now() >= retryUntil)
         throw new LoginError(
           `Não foi possível usar a trava da credencial MCP em ${lock} (${code ?? message}). Corrija o problema e tente novamente.`,

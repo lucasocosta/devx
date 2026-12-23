@@ -322,6 +322,22 @@ it("não renova sem trava quando o sistema falha ao criá-la, e insiste se a fal
   expect(server.state.refreshedBy).toHaveLength(3);
 });
 
+it("uma falha passageira depois de esperar outro dono tem o próprio prazo", async () => {
+  const { server, lock, renew } = await expired();
+  let renewal: Promise<unknown> | undefined;
+  await withFileLock(lock, "teste", async () => {
+    Object.assign(failure, { code: "EMFILE", times: 2 });
+    renewal = renew();
+    await vi.waitFor(async () => expect(await readdir(`${lock}.queue`)).toHaveLength(1), 5_000);
+    await new Promise((resolve) => setTimeout(resolve, 2_200));
+    // A ligação da senha e a criação direta da trava.
+    failure.times = 2;
+    await vi.waitFor(() => expect(failure.times).toBe(0), 5_000);
+  });
+  expect(await renewal).toBe(server.state.access);
+  expect(server.state.refreshedBy).toHaveLength(1);
+});
+
 it("uma trava inválida falha na hora, sem renovar", async () => {
   const { server, lock, renew } = await expired();
   await mkdir(lock);
