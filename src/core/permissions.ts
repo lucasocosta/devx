@@ -242,15 +242,21 @@ function canonicalPath(candidate: string, workingDirectory: string): string {
   return rel === undefined ? absolute : path.join(realRoot(root), rel);
 }
 
-/** Compara só a grafia: um link que leva a outro lugar, dentro ou fora do projeto, é outro arquivo. */
+/** Prefixo de caminho longo do Windows, que não muda o arquivo. */
+function withoutLongPrefix(file: string): string {
+  return process.platform === "win32" ? file.replace(/^\\\\\?\\(?:(?=[a-z]:\\)|UNC(?=\\))/i, prefix => prefix.length > 4 ? "\\" : "") : file;
+}
+
+/** Iguala só a grafia: um link que leva a outro lugar, dentro ou fora do projeto, é outro arquivo. */
+function pathIdentity(file: string, workingDirectory: string): string {
+  const full = canonicalPath(withoutLongPrefix(file), workingDirectory);
+  if (process.platform === "win32") return full.toLowerCase();
+  // Pastas que o macOS sempre mantém em /private.
+  return process.platform === "darwin" ? full.replace(/^\/private(?=\/(?:tmp|var|etc)(?:\/|$))/, "") : full;
+}
+
 function isSamePath(a: string, b: string, workingDirectory: string): boolean {
-  const spelling = (value: string) => {
-    // Prefixo de caminho longo do Windows e pastas que o macOS sempre mantém em /private.
-    const full = canonicalPath(process.platform === "win32" ? value.replace(/^\\\\\?\\(?=[a-z]:\\)/i, "") : value, workingDirectory);
-    return process.platform === "darwin" ? full.replace(/^\/private(?=\/(?:tmp|var|etc)(?:\/|$))/, "") : full;
-  };
-  // No Windows, `relative` também ignora maiúsculas e minúsculas.
-  return path.relative(spelling(a), spelling(b)) === "";
+  return pathIdentity(a, workingDirectory) === pathIdentity(b, workingDirectory);
 }
 
 /**
@@ -526,11 +532,11 @@ function describeShellPaths(
   cleanPath: (value: string) => string,
 ): string[] {
   const details: string[] = [];
-  const cwd = request.resolvedWorkingDirectory || workingDirectory;
+  const cwd = withoutLongPrefix(request.resolvedWorkingDirectory || workingDirectory);
   if (!isSamePath(cwd, workingDirectory, workingDirectory)) {
     details.push(`Executa na pasta "${cleanPath(normalizeMatchPath(cwd, workingDirectory))}"`);
   }
-  const inside = (file: string) => relativeInside(realRoot(workingDirectory), canonicalPath(file, workingDirectory)) !== undefined;
+  const inside = (file: string) => relativeInside(realRoot(workingDirectory), canonicalPath(withoutLongPrefix(file), workingDirectory)) !== undefined;
   for (const [file, resolved] of Object.entries(request.resolvedPaths ?? {})) {
     // "~" e variáveis são expandidos pelo shell e já aparecem no comando.
     if (!resolved || /^[~$%]/.test(file)) continue;
@@ -598,11 +604,12 @@ export function describeSdkPermissionRequest(
         const id = canonicalPath(file ?? "", workingDirectory);
         files.set(id, [...(files.get(id) ?? []), file, normalizeMatchPath(file, workingDirectory)]);
       }
-      const same = (a: string, b: string) => isSamePath(a, b, workingDirectory);
-      const isDeleted = (file: string) => (request.fileEdits ?? []).some(edit => edit.before?.path && !edit.after && same(edit.before.path, file));
-      const others = [...files].filter(([id]) => !targetPaths.some(file => same(file ?? "", id)))
-        .map(([id, names]) => `Também ${isDeleted(id) ? "apaga" : "altera"} "${cleanPath(names[1] || names[0]!)}"`);
-      const elsewhere = request.resolvedPath && !same(request.resolvedPath, request.fileName ?? "")
+      const identity = (file: string) => pathIdentity(file, workingDirectory);
+      const deleted = new Set((request.fileEdits ?? []).flatMap(edit => edit.before?.path && !edit.after ? identity(edit.before.path) : []));
+      const targets = new Set(targetPaths.map(file => identity(file ?? "")));
+      const others = [...files].filter(([id]) => !targets.has(identity(id)))
+        .map(([id, names]) => `Também ${deleted.has(identity(id)) ? "apaga" : "altera"} "${cleanPath(names[1] || names[0]!)}"`);
+      const elsewhere = request.resolvedPath && !isSamePath(request.resolvedPath, request.fileName ?? "", workingDirectory)
         ? [`Grava de fato em "${cleanPath(normalizeMatchPath(request.resolvedPath, workingDirectory))}"`] : [];
       const dirs = [...new Set([...files.values()].map(names => path.posix.dirname(names[1]!) || "."))];
       const [dir] = dirs as [string];
@@ -620,7 +627,7 @@ export function describeSdkPermissionRequest(
         sessionRuleLabel: `escrita em ${dirs.map(name => `"${cleanPath(name)}"`).join(", ")}`,
         details: [
           ...elsewhere,
-          ...(targetPaths.some(file => isDeleted(file ?? "")) ? ["Apaga o arquivo"] : []),
+          ...([...targets].some(file => deleted.has(file)) ? ["Apaga o arquivo"] : []),
           ...others,
           ...(request.intention ? [clean(request.intention)] : []),
           ...sandboxExit,
@@ -634,6 +641,8 @@ export function describeSdkPermissionRequest(
     case "shell": {
       const cmd = sanitizePermissionText(request.fullCommandText || "(comando)", redact);
       const candidates = [request.fullCommandText];
+      // A aprovação de sessão não vale para o mesmo texto em outra pasta nem por outro link.
+      const reach = describeShellPaths(request, workingDirectory, value => value);
       return {
         category: "shell",
         source: "sdk",
@@ -641,7 +650,7 @@ export function describeSdkPermissionRequest(
         matchCandidates: candidates,
         summary: `Executar shell: ${cmd}`,
         noSession: request.canOfferSessionApproval === false,
-        sessionRuleKey: `sdk:shell:${request.fullCommandText}`,
+        sessionRuleKey: reach.length ? `sdk:shell-em:${JSON.stringify([request.fullCommandText, ...reach])}` : `sdk:shell:${request.fullCommandText}`,
         sessionRuleLabel: `este comando shell exato`,
         details: [
           ...describeShellPaths(request, workingDirectory, cleanPath),
@@ -734,6 +743,7 @@ export function describeSdkPermissionRequest(
         sessionRuleKey: `sdk:memory:${action}`,
         sessionRuleLabel: `operações de memória (${action})`,
         details: [
+          ...(request.direction ? [request.direction === "downvote" ? "Voto contra a memória" : "Voto a favor da memória"] : []),
           ...(request.scope === "user" ? ["Vale para o usuário, não só para este repositório"] : []),
           ...(request.fact ? [clean(request.fact)] : []),
         ],

@@ -488,6 +488,10 @@ describe("alcance real do pedido", () => {
     for (const resolved of [at("SRC", "A.ts"), `\\\\?\\${at("src", "a.ts")}`, at("src", "a.ts").replace(/^\w/, drive => drive.toLowerCase())]) {
       expect(await details(write("src/a.ts", resolved, { fileEdits: [{ after: file(resolved) }] })), resolved).toEqual(["editar"]);
     }
+    expect(await details({ kind: "read", path: "\\\\srv\\pasta\\a", resolvedPath: "\\\\?\\UNC\\srv\\pasta\\a", intention: "" })).toEqual([]);
+    const long = (file: string) => `\\\\?\\${file}`;
+    expect(await details({ ...shell("type a atalho"), resolvedWorkingDirectory: long(root), resolvedPaths: { a: long(at("a")), atalho: long(outside("b")) } }))
+      .toEqual([expect.stringMatching(/^"atalho" leva para fora do projeto: /), "testar"]);
   });
 
   it.skipIf(process.platform === "win32")("ignora só no macOS o prefixo /private das pastas temporárias", async () => {
@@ -534,9 +538,32 @@ describe("alcance real do pedido", () => {
       .toEqual([`"atalho" leva para fora do projeto: "${shown(away)}"`, "testar"]);
   });
 
+  it("não reaproveita a aprovação de sessão do mesmo comando em outra pasta ou por outro link", async () => {
+    const memory = new PermissionSessionMemory();
+    let prompts = 0;
+    const handler = createSdkPermissionHandler({
+      policy: resolvePermissionPolicy({ mode: "ask" }, root), memory, interactive: true,
+      context: { workflowId: "w", stageId: "s", stageTitle: "S", agentId: "a", attempt: 1 },
+      handler: () => { prompts++; return { action: "approve_session" as const }; },
+    });
+    const run = async (extra: object) => {
+      const before = prompts;
+      await handler({ ...shell("rm -rf *"), ...extra } as unknown as PermissionRequest, { sessionId: "s" });
+      return prompts > before;
+    };
+    expect(await run({ resolvedWorkingDirectory: at("build") })).toBe(true);
+    expect(await run({ resolvedWorkingDirectory: at("build") })).toBe(false);
+    expect(await run({ resolvedWorkingDirectory: root })).toBe(true);
+    expect(await run({})).toBe(false);
+    expect(await run({ resolvedPaths: { a: at("a") } })).toBe(false);
+    expect(await run({ resolvedPaths: { a: outside("a") } })).toBe(true);
+  });
+
   it("mostra o alcance de memória, workflows, extensões e tipos desconhecidos", async () => {
     expect(await details({ kind: "memory", action: "store", fact: "usa pnpm", scope: "user" })).toEqual(["Vale para o usuário, não só para este repositório", "usa pnpm"]);
     expect(await details({ kind: "memory", action: "store", fact: "usa pnpm", scope: "repository" })).toEqual(["usa pnpm"]);
+    expect(await details({ kind: "memory", action: "vote", direction: "downvote", fact: "usa pnpm" })).toEqual(["Voto contra a memória", "usa pnpm"]);
+    expect(await details({ kind: "memory", action: "vote", direction: "upvote", fact: "usa pnpm" })).toEqual(["Voto a favor da memória", "usa pnpm"]);
     expect(await details({ kind: "workflow", name: "w", operation: "run", description: "", phases: [], approvalKey: "k", canPersistApproval: false, maxAiCredits: 10, args: { a: 1 } }))
       .toEqual(["Limites: créditos de IA: 10; subagentes: sem limite; subagentes simultâneos: sem limite; segundos: sem limite", 'Argumentos: {"a":1}']);
     expect(await details({ kind: "extension-env-access", extensionName: "x", environmentVariables: ["GITHUB_TOKEN", "NPM_TOKEN"] }))
