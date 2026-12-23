@@ -23,7 +23,7 @@ import {
   type ArtifactPathContext,
 } from "./artifacts.js";
 import { PublishedFiles, restoreApprovedFile } from "./published-files.js";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { ArtifactKeySchema, READ_ONLY_BUILTIN_TOOLS } from "./schemas.js";
 import {
   RESERVED_TRANSITION_TARGETS,
@@ -44,6 +44,7 @@ import {
   sha256Hex,
   type ForEachItemOutput,
 } from "./for-each.js";
+import { keyedDigest, loadHistoryKey } from "./history-key.js";
 import type { AgentRegistry } from "./agent-registry.js";
 import type {
   AgentDefinition,
@@ -506,6 +507,17 @@ export class WorkflowEngine {
   }
 
   private running = false;
+
+  private readonly memoryKey = randomBytes(32);
+  private storedKey?: Promise<Buffer>;
+
+  /** Resumo das entradas que ainda contêm segredos. As lidas do histórico já vêm mascaradas e ficam de fora. */
+  private async digestSecretSources(sources: Record<string, string>): Promise<Record<string, string>> {
+    const secret = Object.entries(sources).filter(([, text]) => persistedText(text) !== text);
+    if (!secret.length) return {};
+    const key = this.activeRecorder ? await (this.storedKey ??= loadHistoryKey(this.homeDir)) : this.memoryKey;
+    return Object.fromEntries(secret.map(([name, text]) => [name, keyedDigest(key, name, text)]));
+  }
 
   async run(options: WorkflowRunOptions): Promise<WorkflowRunState> {
     if (this.running) throw new Error("Já existe uma execução em andamento.");
@@ -2570,10 +2582,15 @@ export class WorkflowEngine {
                   Object.entries(baseChildArtifacts).map(([key, content]) => [key, persistedText(content)]),
                 ),
               });
+              const secretSources = await this.digestSecretSources({
+                task: shared.enrichedTask, list: rawList,
+                ...Object.fromEntries(Object.entries(baseChildArtifacts).map(([key, content]) => [`input:${key}`, content])),
+              });
               const forEachKey = batchKey(stage.id);
               const existingCheckpoint = shared.forEachCheckpoints.get(forEachKey);
               const reusableCompleted =
-                existingCheckpoint && existingCheckpoint.fingerprint === fingerprint
+                existingCheckpoint && existingCheckpoint.fingerprint === fingerprint &&
+                  Object.entries(secretSources).every(([name, digest]) => existingCheckpoint.secretSources?.[name] === digest)
                   ? existingCheckpoint.completedItems
                   : [];
               const completedById = new Map<string, ForEachCompletedItemCheckpoint>();
@@ -2594,6 +2611,7 @@ export class WorkflowEngine {
                 const checkpoint: ForEachStageCheckpoint = {
                   stageId: stage.id,
                   fingerprint,
+                  ...(Object.keys(secretSources).length ? { secretSources } : {}),
                   completedItems: orderedItems
                     .filter((it) => completedById.has(it.id))
                     .map((it) => completedById.get(it.id)!),

@@ -357,7 +357,7 @@ const RECORD_STRUCTURE: KeepFields = {
   userInputs: { "*": REQUEST },
   permissionDecisions: { "*": REQUEST },
   decisions: { "*": SCOPE },
-  forEachCheckpoints: { "*": { stageId: true, fingerprint: true, completedItems: { "*": { id: true, exportsHash: true } } } },
+  forEachCheckpoints: { "*": { stageId: true, fingerprint: true, secretSources: LIST, completedItems: { "*": { id: true, exportsHash: true } } } },
   usageKeys: LIST,
   reusableSessions: { "*": { stageKey: true, sessionId: true, fingerprint: true } },
   resumePoint: { fromStage: true, availableArtifacts: LIST, worktree: WORKTREE_STRUCTURE },
@@ -517,6 +517,7 @@ const recordSchema = sessionMetadata.extend({
   forEachCheckpoints: z.record(z.string(), z.object({
     stageId: z.string(),
     fingerprint: z.string(),
+    secretSources: z.record(z.string(), z.string()).optional(),
     completedItems: z.array(z.object({
       id: z.string(),
       title: z.string().optional(),

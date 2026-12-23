@@ -492,6 +492,11 @@ export interface ForEachCompletedItemCheckpoint {
 export interface ForEachStageCheckpoint {
   stageId: string;
   fingerprint: string;
+  /**
+   * Resumo com chave local de cada entrada que continha segredos. O fingerprint usa o texto já mascarado e
+   * sozinho não distingue um segredo de outro.
+   */
+  secretSources?: Record<string, string>;
   completedItems: ForEachCompletedItemCheckpoint[];
 }
 

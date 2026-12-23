@@ -1,4 +1,5 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -100,15 +101,17 @@ async function setup(flows: Record<string, string>, fazer?: (id: string, n: numb
   } };
   const runtime = new MockAgentRuntime({ scripts: agentes });
   const sessionStore = new SessionStore({ homeDir });
-  const { engine } = createHarness({ workingDirectory: cwd, homeDir, runtime, sessionStore,
-    scriptExecutor: new MockScriptExecutor(scripts) });
+  const abrir = () => createHarness({ workingDirectory: cwd, homeDir, runtime, sessionStore,
+    scriptExecutor: new MockScriptExecutor(scripts) }).engine;
+  const engine = abrir();
   const run = (itens = '["a","b","c"]', opts: Partial<Parameters<typeof engine.run>[0]> = {}) => engine.run({
     task: "Rodar lote", workingDirectory: cwd, workflowId: "principal", autoApprove: true,
     initialArtifacts: { itens: { content: itens } }, ...opts });
+  // Em outro motor, como em um novo comando.
   const resume = async (state: WorkflowRunState, opts: Partial<Parameters<typeof engine.run>[0]> = {}) =>
-    engine.run({ ...await buildResumePlan((await sessionStore.get(state.runId))!, { homeDir }), autoApprove: true, ...opts });
+    abrir().run({ ...await buildResumePlan((await sessionStore.get(state.runId))!, { homeDir }), autoApprove: true, ...opts });
   const limpar = () => { executados.length = 0; prompts.length = 0; };
-  return { engine, sessionStore, scripts: agentes, executados, prompts, run, resume, limpar };
+  return { engine, sessionStore, scripts: agentes, executados, prompts, run, resume, limpar, cwd, homeDir };
 }
 const progresso = (state: WorkflowRunState) =>
   state.stageResults.filter(r => r.stageId === "lote").map(r => r.forEachProgress?.reused);
@@ -336,6 +339,78 @@ it("reaproveita os itens mesmo quando o histórico oculta segredos nas saídas, 
   expect(terceira.status).toBe("completed");
   expect(t.executados).toEqual(["T3"]);
   expect(progresso(terceira)).toEqual([2]);
+});
+
+const chave = (letra: string) => `sk-${letra.repeat(24)}`;
+const segredos: Record<string, [string, string]> = {
+  "um token": [chave("a"), chave("b")],
+  "uma senha fraca em URL": ["https://ana:1234@exemplo.dev", "https://ana:4321@exemplo.dev"],
+};
+const comLista = (segredo: string) => JSON.stringify([{ id: "a", nota: segredo }, { id: "b" }]);
+const quebraB = () => {
+  let falhas = 0;
+  return (id: string) => id === "b" && ++falhas === 1 ? undefined : `Feito ${id}`;
+};
+
+for (const [nome, [antes, depois]] of Object.entries(segredos)) {
+  it.each([
+    ["sem mudança", antes, ["b"]],
+    ["com outro segredo", depois, ["a", "b"]],
+  ])(`uma nova tentativa distingue listas que só diferem em ${nome} (%s)`, async (_, segunda, esperados) => {
+    const plano = `[[stages]]\nid = "plano"\ntitle = "Plano"\nagent = "planner"\nprompt_template = "Planeje"\n[[stages.outputs]]\nkey = "itens"\n`;
+    const t = await setup({
+      item: ITEM,
+      meio: fluxo("meio", plano + lote(1)),
+      principal: fluxo("principal", pai("entrega", 2), `meio = "../pkg-meio"`),
+    }, quebraB());
+    let planos = 0;
+    t.scripts.plano = () => ({ output: comLista(++planos === 1 ? antes : segunda) });
+    expect((await t.run()).status).toBe("completed");
+    expect(t.executados).toEqual(["a", "b", ...esperados]);
+  });
+
+  it.each(["lista", "entrada"])(`a retomada distingue ${nome} alterado no arquivo da %s, sem gravá-lo`, async origem => {
+    const arquivo = (segredo: string) => origem === "lista" ? comLista(segredo) : `Use ${segredo}`;
+    const executar = async (mudar: (t: Awaited<ReturnType<typeof setup>>, alvo: string) => Promise<unknown>) => {
+      const t = await setup({ item: ITEM, principal: fluxo("principal", lote(1, `[[stages.inputs]]\nkey = "guia"\n${SAIDA}`)) }, quebraB());
+      const alvo = path.join(t.cwd, "entrada.txt");
+      await writeFile(alvo, arquivo(antes));
+      const state = await t.run(undefined, { initialArtifacts: origem === "lista"
+        ? { itens: { path: "entrada.txt" }, guia: { content: "guia" } }
+        : { itens: { content: comLista("nada") }, guia: { path: "entrada.txt" } } });
+      expect(state.status).toBe("failed");
+      const texto = JSON.stringify(await t.sessionStore.get(state.runId));
+      const simples = (valor: string) => createHash("sha256").update(valor).digest("hex");
+      for (const valor of [antes, simples(antes), simples(arquivo(antes))]) expect(texto).not.toContain(valor);
+      await mudar(t, alvo);
+      t.limpar();
+      expect((await t.resume(state)).status).toBe("completed");
+      return t.executados;
+    };
+    expect(await executar(async () => {})).toEqual(["b"]);
+    expect(await executar((_, alvo) => writeFile(alvo, arquivo(depois)))).toEqual(["a", "b"]);
+    // Sem como provar que o segredo é o mesmo, o lote é refeito.
+    expect(await executar(t => rm(path.join(t.homeDir, ".devx", "history.key")))).toEqual(["a", "b"]);
+    expect(await executar(async t => {
+      const record = (await t.sessionStore.get((await t.sessionStore.list({ workingDirectory: t.cwd }))[0]!.runId))!;
+      delete record.forEachCheckpoints!.lote!.secretSources;
+      await t.sessionStore.save(record);
+    })).toEqual(["a", "b"]);
+  });
+}
+
+it("guarda a chave do histórico fora das sessões, e só quando há segredos", async () => {
+  const t = await setup({ item: ITEM, principal: fluxo("principal", lote(1)) }, quebraB());
+  const file = path.join(t.homeDir, ".devx", "history.key");
+  await t.run(comLista("nada"));
+  await expect(stat(file)).rejects.toThrow(/ENOENT/);
+  await t.run(comLista(chave("a")));
+  const key = await readFile(file);
+  expect(key).toHaveLength(32);
+  if (process.platform !== "win32") expect((await stat(file)).mode & 0o777).toBe(0o600);
+  expect(await readdir(path.join(t.homeDir, ".devx", "sessions"))).not.toContain("history.key");
+  await t.run(comLista(chave("b")));
+  expect(await readFile(file)).toEqual(key);
 });
 
 const revisao = (extra: string) => `[[stages]]
