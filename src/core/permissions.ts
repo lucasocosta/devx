@@ -242,6 +242,17 @@ function canonicalPath(candidate: string, workingDirectory: string): string {
   return rel === undefined ? absolute : path.join(realRoot(root), rel);
 }
 
+/** Compara só a grafia: um link que leva a outro lugar, dentro ou fora do projeto, é outro arquivo. */
+function isSamePath(a: string, b: string, workingDirectory: string): boolean {
+  const spelling = (value: string) => {
+    // Prefixo de caminho longo do Windows e pastas que o macOS sempre mantém em /private.
+    const full = canonicalPath(process.platform === "win32" ? value.replace(/^\\\\\?\\(?=[a-z]:\\)/i, "") : value, workingDirectory);
+    return process.platform === "darwin" ? full.replace(/^\/private(?=\/(?:tmp|var|etc)(?:\/|$))/, "") : full;
+  };
+  // No Windows, `relative` também ignora maiúsculas e minúsculas.
+  return path.relative(spelling(a), spelling(b)) === "";
+}
+
 /**
  * Checks whether `candidatePath` resolves inside `workingDirectory` (or equals it).
  */
@@ -483,6 +494,53 @@ function describeArgs(label: string, args: unknown, redact?: (value: string) => 
   return shown === "{}" ? [] : [`${label}: ${shown}`];
 }
 
+/** O que o pedido muda no sandbox. O devx só responde ao pedido: não aplica a liberação de um único caminho. */
+function describeSandboxEscalation(
+  request: PermissionRequest,
+  clean: (value: string) => string,
+  cleanPath: (value: string) => string,
+): string[] {
+  const { requestSandboxBypass, requestSandboxBypassReason, requestSandboxPermissive, sandboxPathGrant: grant } =
+    request as Partial<Extract<PermissionRequest, { kind: "shell" }>>;
+  const reason = requestSandboxBypassReason ? `: ${clean(requestSandboxBypassReason)}` : "";
+  const details: string[] = [];
+  if (requestSandboxPermissive) {
+    details.push(`Solicita repetir a ação no sandbox sem bloquear arquivos nem processos; só a política de rede continua valendo${reason}`);
+  } else if (requestSandboxBypass) {
+    details.push(`Solicita saída do sandbox${reason}`);
+  }
+  if (grant) {
+    const denied = grant.deniedPath ?? grant.path;
+    const through = grant.path && grant.path !== denied ? `, a liberar por "${cleanPath(grant.path)}"` : "";
+    details.push(`Caminho bloqueado pelo sandbox: "${cleanPath(denied)}" (${grant.access === "read" ? "leitura" : "leitura e escrita"}${through}). ` +
+      "Aprovar libera a ação inteira, não só esse caminho");
+    if (grant.rerunMayRepeatSideEffects) details.push("A nova execução pode repetir o que o comando já fez");
+  }
+  return details;
+}
+
+/** Pasta e links que o texto do comando não revela. */
+function describeShellPaths(
+  request: Extract<PermissionRequest, { kind: "shell" }>,
+  workingDirectory: string,
+  cleanPath: (value: string) => string,
+): string[] {
+  const details: string[] = [];
+  const cwd = request.resolvedWorkingDirectory || workingDirectory;
+  if (!isSamePath(cwd, workingDirectory, workingDirectory)) {
+    details.push(`Executa na pasta "${cleanPath(normalizeMatchPath(cwd, workingDirectory))}"`);
+  }
+  const inside = (file: string) => relativeInside(realRoot(workingDirectory), canonicalPath(file, workingDirectory)) !== undefined;
+  for (const [file, resolved] of Object.entries(request.resolvedPaths ?? {})) {
+    // "~" e variáveis são expandidos pelo shell e já aparecem no comando.
+    if (!resolved || /^[~$%]/.test(file)) continue;
+    if (inside(path.resolve(cwd, file)) && !inside(resolved)) {
+      details.push(`"${cleanPath(file)}" leva para fora do projeto: "${cleanPath(normalizeMatchPath(resolved, workingDirectory))}"`);
+    }
+  }
+  return details;
+}
+
 export function describeSdkPermissionRequest(
   request: PermissionRequest,
   invocation: SdkPermissionInvocation,
@@ -501,9 +559,7 @@ export function describeSdkPermissionRequest(
     ("requestSandboxPermissive" in request && request.requestSandboxPermissive) ||
     ("sandboxPathGrant" in request && request.sandboxPathGrant));
 
-  const sandboxExit = "requestSandboxBypass" in request && request.requestSandboxBypass
-    ? [`Solicita saída do sandbox${request.requestSandboxBypassReason ? `: ${clean(request.requestSandboxBypassReason)}` : ""}`]
-    : [];
+  const sandboxExit = describeSandboxEscalation(request, clean, cleanPath);
 
   switch (request.kind) {
     case "read": {
@@ -520,7 +576,12 @@ export function describeSdkPermissionRequest(
         summary: `Ler "${target}"`,
         sessionRuleKey: `sdk:read:${path.dirname(rel) || "."}`,
         sessionRuleLabel: `leitura em "${cleanPath(path.dirname(rel) || ".")}"`,
-        details: [...(request.intention ? [clean(request.intention)] : []), ...sandboxExit],
+        details: [
+          ...(isSamePath(resolvedPath ?? "", request.path ?? "", workingDirectory) ? [] :
+            [`Lê de fato "${cleanPath(normalizeMatchPath(resolvedPath, workingDirectory))}"`]),
+          ...(request.intention ? [clean(request.intention)] : []),
+          ...sandboxExit,
+        ],
         managedApprovalRequired,
         requireOnce: !withinWorkspace,
         withinWorkspaceRead: withinWorkspace,
@@ -537,8 +598,12 @@ export function describeSdkPermissionRequest(
         const id = canonicalPath(file ?? "", workingDirectory);
         files.set(id, [...(files.get(id) ?? []), file, normalizeMatchPath(file, workingDirectory)]);
       }
-      const shown = new Set(targetPaths.map(file => canonicalPath(file ?? "", workingDirectory)));
-      const others = [...files].filter(([id]) => !shown.has(id)).map(([, names]) => cleanPath(names[1] || names[0]!));
+      const same = (a: string, b: string) => isSamePath(a, b, workingDirectory);
+      const isDeleted = (file: string) => (request.fileEdits ?? []).some(edit => edit.before?.path && !edit.after && same(edit.before.path, file));
+      const others = [...files].filter(([id]) => !targetPaths.some(file => same(file ?? "", id)))
+        .map(([id, names]) => `Também ${isDeleted(id) ? "apaga" : "altera"} "${cleanPath(names[1] || names[0]!)}"`);
+      const elsewhere = request.resolvedPath && !same(request.resolvedPath, request.fileName ?? "")
+        ? [`Grava de fato em "${cleanPath(normalizeMatchPath(request.resolvedPath, workingDirectory))}"`] : [];
       const dirs = [...new Set([...files.values()].map(names => path.posix.dirname(names[1]!) || "."))];
       const [dir] = dirs as [string];
       return {
@@ -554,7 +619,9 @@ export function describeSdkPermissionRequest(
         sessionRuleKeys: dirs.map(name => `sdk:write:${name}`),
         sessionRuleLabel: `escrita em ${dirs.map(name => `"${cleanPath(name)}"`).join(", ")}`,
         details: [
-          ...others.map(file => `Também altera "${file}"`),
+          ...elsewhere,
+          ...(targetPaths.some(file => isDeleted(file ?? "")) ? ["Apaga o arquivo"] : []),
+          ...others,
           ...(request.intention ? [clean(request.intention)] : []),
           ...sandboxExit,
         ].filter(Boolean),
@@ -577,6 +644,7 @@ export function describeSdkPermissionRequest(
         sessionRuleKey: `sdk:shell:${request.fullCommandText}`,
         sessionRuleLabel: `este comando shell exato`,
         details: [
+          ...describeShellPaths(request, workingDirectory, cleanPath),
           ...(request.intention ? [clean(request.intention)] : []),
           ...(request.warning ? [`Aviso: ${clean(request.warning)}`] : []),
           ...sandboxExit,
@@ -665,7 +733,10 @@ export function describeSdkPermissionRequest(
         summary: `Operação de memória do agente (${action})`,
         sessionRuleKey: `sdk:memory:${action}`,
         sessionRuleLabel: `operações de memória (${action})`,
-        details: request.fact ? [clean(request.fact)] : undefined,
+        details: [
+          ...(request.scope === "user" ? ["Vale para o usuário, não só para este repositório"] : []),
+          ...(request.fact ? [clean(request.fact)] : []),
+        ],
         managedApprovalRequired,
       };
     }
@@ -679,7 +750,16 @@ export function describeSdkPermissionRequest(
       return {
         category: "other", source: "sdk", target, matchCandidates: [],
         summary: target, sessionRuleKey: target, sessionRuleLabel: target,
-        details: "args" in request ? describeArgs("Argumentos", request.args, redact) : undefined,
+        details: [
+          ...(request.kind === "extension-env-access" ? [`Variáveis de ambiente: ${(request.environmentVariables ?? []).map(clean).join(", ")}`] : []),
+          ...(request.kind === "extension-launch" && request.capabilities?.length ? [`Capacidades: ${request.capabilities.map(clean).join(", ")}`] : []),
+          ...(request.kind === "workflow" && request.operation === "run" ? [
+            `Limites: ${([["créditos de IA", request.maxAiCredits], ["subagentes", request.maxTotalSubagents],
+              ["subagentes simultâneos", request.maxConcurrentSubagents], ["segundos", request.timeoutSeconds]] as const)
+              .map(([name, limit]) => `${name}: ${limit ?? "sem limite"}`).join("; ")}`,
+          ] : []),
+          ...("args" in request ? describeArgs("Argumentos", request.args, redact) : []),
+        ],
         managedApprovalRequired, requireOnce: true,
       };
     }
@@ -693,6 +773,7 @@ export function describeSdkPermissionRequest(
         summary: `Executar ação protegida (${kind})`,
         sessionRuleKey: `sdk:other:${kind}`,
         sessionRuleLabel: kind,
+        details: describeArgs("Dados do pedido", { ...(request as object), kind: undefined, toolCallId: undefined }, redact),
         managedApprovalRequired: true,
       };
     }

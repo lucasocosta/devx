@@ -1,4 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { PermissionRequest } from "@microsoft/copilot-sdk";
 import {
   createSdkPermissionHandler,
@@ -10,11 +13,11 @@ import {
   type PermissionPromptRequest,
 } from "../../src/index.js";
 
-async function ask(request: object, redact?: (value: string) => string) {
+async function ask(request: object, redact?: (value: string) => string, workingDirectory = "/workspace/repo") {
   const prompts: PermissionPromptRequest[] = [];
   const records: PermissionDecisionRecord[] = [];
   await createSdkPermissionHandler({
-    policy: resolvePermissionPolicy({ mode: "ask" }, "/workspace/repo"),
+    policy: resolvePermissionPolicy({ mode: "ask" }, workingDirectory),
     memory: new PermissionSessionMemory(),
     context: { workflowId: "w", stageId: "s", stageTitle: "S", agentId: "a", attempt: 1 },
     interactive: true, redact,
@@ -431,5 +434,116 @@ describe("SecretFilter e variáveis de env", () => {
         { id: "test", stageId: "test", answer: "[oculto]", fields: { id: "[oculto]" } }] });
     expect(secrets.payload({ data: { toolCallId: "test", arguments: { toolCallId: "test" }, accounting: { usageId: "test" } } }))
       .toEqual({ data: { toolCallId: "test", arguments: { toolCallId: "[oculto]" }, accounting: { usageId: "test" } } });
+  });
+});
+
+describe("alcance real do pedido", () => {
+  const root = path.resolve("/workspace/repo");
+  const at = (...parts: string[]) => path.join(root, ...parts);
+  const outside = (...parts: string[]) => path.resolve("/fora", ...parts);
+  const details = async (request: object, workingDirectory = root, redact?: (value: string) => string) =>
+    (await ask(request, redact, workingDirectory)).prompt.details ?? [];
+  const write = (fileName: string, resolvedPath?: string, extra: object = {}) =>
+    ({ kind: "write", fileName, resolvedPath, intention: "editar", diff: "", canOfferSessionApproval: true, ...extra });
+  const file = (name: string) => ({ path: name, content: "" });
+
+  it("mostra o arquivo real quando ele difere do pedido", async () => {
+    expect(await details(write("notas.md", at("src", "a.ts")))).toEqual(['Grava de fato em "src/a.ts"', "editar"]);
+    const real = outside("chaves");
+    const shown = real.split(path.sep).join("/");
+    expect(await details(write(at("notas.md"), real, { fileEdits: [{ before: file(real), after: file(real) }] })))
+      .toEqual([`Grava de fato em "${shown}"`, "editar"]);
+    expect(await details(write("notas.md", real, { fileEdits: [{ after: file(at("docs", "x.md")) }] })))
+      .toEqual([`Grava de fato em "${shown}"`, 'Também altera "docs/x.md"', "editar"]);
+    expect(await details({ kind: "read", path: outside("a"), resolvedPath: real, intention: "" })).toEqual([`Lê de fato "${shown}"`]);
+    // O caminho passa pelos mesmos filtros dos outros textos.
+    expect(await details(write("notas.md", outside("segredo-x")), root, text => text.replaceAll("segredo-x", "[oculto]")))
+      .toEqual([expect.stringMatching(/^Grava de fato em ".*\[oculto\]"$/), "editar"]);
+  });
+
+  it("não repete o caminho quando só a grafia difere", async () => {
+    for (const [name, resolved] of [["src/a.ts", at("src", "a.ts")], [at("src", "a.ts"), at("src", "a.ts")], ["./src/../src/a.ts", at("src", "a.ts")], ["src/a.ts", undefined]] as const) {
+      expect(await details(write(name, resolved, { fileEdits: [{ before: file(at("src", "a.ts")), after: file(at("src", "a.ts")) }] })), name).toEqual(["editar"]);
+    }
+    for (const resolved of [outside("a"), undefined]) {
+      expect(await details({ kind: "read", path: path.relative(root, outside("a")), resolvedPath: resolved, intention: "" })).toEqual([]);
+    }
+  });
+
+  it("compara pela raiz real, mas mostra os links abaixo dela", async () => {
+    const base = await realpath(await mkdtemp(path.join(os.tmpdir(), "devx-alcance-")));
+    onTestFinished(() => rm(base, { recursive: true, force: true }));
+    const real = path.join(base, "real");
+    const link = path.join(base, "link");
+    await mkdir(path.join(real, "src"), { recursive: true });
+    await symlink(real, link, "junction");
+    await symlink(path.join(real, "src"), path.join(real, "interno"), "junction");
+    expect(await details(write(path.join(link, "src", "a.ts"), path.join(real, "src", "a.ts")), link)).toEqual(["editar"]);
+    expect(await details(write("src/a.ts", path.join(real, "src", "a.ts")), link)).toEqual(["editar"]);
+    expect(await details({ ...shell("ls"), resolvedWorkingDirectory: real, resolvedPaths: { "src": path.join(real, "src") } }, link)).toEqual(["testar"]);
+    expect(await details(write("interno/a.ts", path.join(real, "src", "a.ts")), link)).toEqual(['Grava de fato em "src/a.ts"', "editar"]);
+  });
+
+  it.runIf(process.platform === "win32")("ignora caixa e prefixo de caminho longo no Windows", async () => {
+    for (const resolved of [at("SRC", "A.ts"), `\\\\?\\${at("src", "a.ts")}`, at("src", "a.ts").replace(/^\w/, drive => drive.toLowerCase())]) {
+      expect(await details(write("src/a.ts", resolved, { fileEdits: [{ after: file(resolved) }] })), resolved).toEqual(["editar"]);
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("ignora só no macOS o prefixo /private das pastas temporárias", async () => {
+    const request = write("/tmp/a.txt", "/private/tmp/a.txt");
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    try {
+      Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+      expect(await details(request)).toEqual(["editar"]);
+      Object.defineProperty(process, "platform", { ...platform, value: "linux" });
+      expect(await details(request)).toEqual(['Grava de fato em "/private/tmp/a.txt"', "editar"]);
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+  });
+
+  it("informa a exclusão de arquivos", async () => {
+    expect(await details(write("a.ts", undefined, { fileEdits: [{ before: file(at("a.ts")) }, { before: file(at("b.ts")) }, { before: file(at("c.ts")), after: file(at("d.ts")) }] })))
+      .toEqual(["Apaga o arquivo", 'Também apaga "b.ts"', 'Também altera "c.ts"', 'Também altera "d.ts"', "editar"]);
+  });
+
+  it("explica cada pedido que afrouxa o sandbox", async () => {
+    const permissive = "Solicita repetir a ação no sandbox sem bloquear arquivos nem processos; só a política de rede continua valendo";
+    const blocked = (name: string, access: string) => `Caminho bloqueado pelo sandbox: "${name}" (${access}). Aprovar libera a ação inteira, não só esse caminho`;
+    // Uma nova tentativa permissiva continua no sandbox: não é uma saída dele.
+    expect(await details({ ...shell("make"), requestSandboxBypass: true, requestSandboxPermissive: true, requestSandboxBypassReason: "escrita negada" }))
+      .toEqual(["testar", `${permissive}: escrita negada`]);
+    expect(await details({ ...shell("make"), requestSandboxPermissive: true })).toEqual(["testar", permissive]);
+    expect(await details({ ...shell("make"), requestSandboxBypass: true, sandboxPathGrant: { access: "readWrite", path: "/cache", rerunMayRepeatSideEffects: true } }))
+      .toEqual(["testar", "Solicita saída do sandbox", blocked("/cache", "leitura e escrita"), "A nova execução pode repetir o que o comando já fez"]);
+    for (const request of [write("a.ts"), { kind: "read", path: "a.ts", intention: "editar" }]) {
+      const { prompt } = await ask({ ...request, requestSandboxBypass: true, sandboxPathGrant: { access: "read", path: "/etc", deniedPath: "/etc/hosts" } });
+      expect(prompt.details).toEqual(["editar", "Solicita saída do sandbox", blocked("/etc/hosts", 'leitura, a liberar por "/etc"')]);
+      expect(prompt).toMatchObject({ managedApprovalRequired: true, noSession: true });
+    }
+    expect(await details({ ...shell("make"), requestSandboxBypass: false, requestSandboxPermissive: false })).toEqual(["testar"]);
+  });
+
+  it("mostra a pasta e os links que o comando de shell não revela", async () => {
+    const away = outside("dados");
+    const shown = (value: string) => value.split(path.sep).join("/");
+    expect(await details({ ...shell("rm -rf *"), resolvedWorkingDirectory: away })).toEqual([`Executa na pasta "${shown(away)}"`, "testar"]);
+    expect(await details({ ...shell("ls"), resolvedWorkingDirectory: at("src"), resolvedPaths: { "../a": at("a") } })).toEqual(['Executa na pasta "src"', "testar"]);
+    expect(await details({ ...shell("cat atalho"), resolvedWorkingDirectory: root, resolvedPaths: { atalho: away, "src/a.ts": at("src", "a.ts"), "~/x": away, [away]: away, vazio: undefined } }))
+      .toEqual([`"atalho" leva para fora do projeto: "${shown(away)}"`, "testar"]);
+  });
+
+  it("mostra o alcance de memória, workflows, extensões e tipos desconhecidos", async () => {
+    expect(await details({ kind: "memory", action: "store", fact: "usa pnpm", scope: "user" })).toEqual(["Vale para o usuário, não só para este repositório", "usa pnpm"]);
+    expect(await details({ kind: "memory", action: "store", fact: "usa pnpm", scope: "repository" })).toEqual(["usa pnpm"]);
+    expect(await details({ kind: "workflow", name: "w", operation: "run", description: "", phases: [], approvalKey: "k", canPersistApproval: false, maxAiCredits: 10, args: { a: 1 } }))
+      .toEqual(["Limites: créditos de IA: 10; subagentes: sem limite; subagentes simultâneos: sem limite; segundos: sem limite", 'Argumentos: {"a":1}']);
+    expect(await details({ kind: "extension-env-access", extensionName: "x", environmentVariables: ["GITHUB_TOKEN", "NPM_TOKEN"] }))
+      .toEqual(["Variáveis de ambiente: GITHUB_TOKEN, NPM_TOKEN"]);
+    expect(await details({ kind: "extension-launch", extensionName: "x", capabilities: ["handle permission requests"] }))
+      .toEqual(["Capacidades: handle permission requests"]);
+    expect(await details({ kind: "extension-launch", extensionName: "x" })).toEqual([]);
+    expect(await details({ kind: "novo", alvo: "/etc", password: "hunter22", toolCallId: "t" })).toEqual(['Dados do pedido: {"alvo":"/etc","password":"[oculto]"}']);
   });
 });
