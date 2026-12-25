@@ -241,6 +241,22 @@ export class McpRegistry {
     return [...this.discoveryErrors];
   }
 
+  getSourceInfo(id: string): { kind: "config" | "file"; path: string } | undefined {
+    const source = this.discoveredSources.get(id);
+    if (!source) return undefined;
+    return source.kind === "file"
+      ? { kind: "file", path: source.filePath }
+      : { kind: "config", path: source.sourcePath };
+  }
+
+  getWorkingDirectory(): string {
+    return this.workingDirectory;
+  }
+
+  getHomeDir(): string {
+    return this.homeDir;
+  }
+
   async loadServer(id: string, context: McpLoadContext): Promise<McpServerDefinition> {
     await this.ensureDiscovered();
     const source = this.discoveredSources.get(id);

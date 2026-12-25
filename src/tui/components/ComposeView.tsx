@@ -180,6 +180,8 @@ export interface ComposeViewProps {
   loadedCount?: number;
   availableAgentsCount: number;
   availableSkillsCount: number;
+  availableMcpCount?: number;
+  hasMcpManager?: boolean;
   initialArtifacts?: Record<string, string | { path?: string; content?: string }>;
   attachments?: RunAttachmentMetadata[];
   attachmentNote?: { text: string; isError?: boolean } | null;
@@ -229,6 +231,8 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   loadedCount = 0,
   availableAgentsCount,
   availableSkillsCount,
+  availableMcpCount = 0,
+  hasMcpManager = false,
   initialArtifacts,
   attachments = [],
   attachmentNote,
@@ -467,7 +471,16 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         <Box marginTop={initialArtifacts || fromStage ? 0 : 1} justifyContent="space-between" gap={2}>
           <Text dimColor wrap="truncate-end">
             Catálogo sob demanda: <Text color="white">{availableAgentsCount} agentes</Text> ·{" "}
-            <Text color="white">{availableSkillsCount} skills</Text> descobertos
+            <Text color="white">{availableSkillsCount} skills</Text>
+            {hasMcpManager || availableMcpCount > 0 ? (
+              <>
+                {" · "}
+                <Text color={availableMcpCount > 0 ? "cyan" : "white"}>
+                  {availableMcpCount} {availableMcpCount === 1 ? "MCP" : "MCPs"}
+                </Text>
+              </>
+            ) : null}{" "}
+            descobertos
           </Text>
           <Box flexShrink={0}><Text color="green">{loadedCount} carregados em memória</Text></Box>
         </Box>
@@ -509,6 +522,11 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
           <Text wrap="truncate-end">
             <Text bold color="magenta">[Ctrl+P]</Text>{shortFooter ? null : <Text dimColor> Modelo</Text>}
           </Text>
+          {hasMcpManager ? (
+            <Text wrap="truncate-end">
+              <Text bold color="cyan">[Ctrl+K]</Text>{shortFooter ? null : <Text dimColor> MCPs</Text>}
+            </Text>
+          ) : null}
           <Text wrap="truncate-end">
             <Text bold color={autopilotEnabled ? "yellow" : "cyan"}>[Ctrl+Y]</Text>
             <Text color={autopilotEnabled ? "yellow" : undefined} dimColor={!autopilotEnabled}>

@@ -63,6 +63,8 @@ export interface ComposeViewProps {
     loadedCount?: number;
     availableAgentsCount: number;
     availableSkillsCount: number;
+    availableMcpCount?: number;
+    hasMcpManager?: boolean;
     initialArtifacts?: Record<string, string | {
         path?: string;
         content?: string;

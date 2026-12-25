@@ -2,7 +2,7 @@ import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
 import { useTerminalSize } from "../input.js";
 import { Box } from "ink";
 import { Text } from "./Text.js";
-export const InteractiveComposer = ({ mode, value, interactiveLoop = false, lastSentNote, hasArtifacts = false, activeTab = "feed", showDetails = false, mouseEnabled = true, autopilotEnabled = false, hasHistory = false, canResume = false, resumeAdjustment, historySession = null, }) => {
+export const InteractiveComposer = ({ mode, value, interactiveLoop = false, lastSentNote, hasArtifacts = false, activeTab = "feed", showDetails = false, mouseEnabled = true, autopilotEnabled = false, hasHistory = false, hasMcpManager = false, canResume = false, resumeAdjustment, historySession = null, }) => {
     const isTyping = value.length > 0;
     const { columns } = useTerminalSize();
     const pilot = `[Ctrl+Y] Piloto:${autopilotEnabled ? "on" : "off"}`;
@@ -21,7 +21,7 @@ export const InteractiveComposer = ({ mode, value, interactiveLoop = false, last
                                             ? `Retomar em "${historySession.resumableFromStage}" com novas tentativas ou digitar nova tarefa...`
                                             : "Digite uma nova tarefa direto aqui, ou [Ctrl+N] / [Esc]..." }))] })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: compact
                         ? `${pilot}  ${mouse}  [Ctrl+N] Início  [Esc] Sair`
-                        : `[Enter] ${isTyping ? "Rodar" : "Abrir"} · [Ctrl+O] Agente${historySession?.resumableFromStage ? " · [Ctrl+R] Retomar" : ""}${hasHistory ? " · [Ctrl+L] Histórico" : ""} · [Ctrl+N] Início · [Esc] Sair${hasArtifacts ? " · [Tab]" : ""} · ${pilot} · ${mouse}` })] }));
+                        : `[Enter] ${isTyping ? "Rodar" : "Abrir"} · [Ctrl+O] Agente${historySession?.resumableFromStage ? " · [Ctrl+R] Retomar" : ""}${hasHistory ? " · [Ctrl+L] Histórico" : ""}${hasMcpManager ? " · [Ctrl+K] MCPs" : ""} · [Ctrl+N] Início · [Esc] Sair${hasArtifacts ? " · [Tab]" : ""} · ${pilot} · ${mouse}` })] }));
     }
     return (_jsxs(Box, { flexDirection: "column", flexShrink: 0, marginTop: 1, width: "100%", children: [_jsxs(Box, { flexDirection: "column", borderStyle: "round", borderColor: isTyping ? "cyan" : "gray", paddingX: 1, width: "100%", children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsx(Text, { bold: true, color: isTyping ? "cyan" : "white", dimColor: !isTyping, wrap: "truncate-end", children: "\u25B8 Comunica\u00E7\u00E3o / Ajustes ao vivo" }) }), _jsx(Box, { flexShrink: 0, children: _jsx(Text, { dimColor: true, children: isTyping
                                         ? "Enter envia ao vivo ou enfileira · Esc limpa"

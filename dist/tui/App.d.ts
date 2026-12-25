@@ -5,10 +5,15 @@ import { type SessionStore } from "../core/session-store.js";
 import type { WorkflowRunState } from "../core/types.js";
 import type { RuntimeModelInfo } from "../runtime/agent-runtime.js";
 import { type TuiWorkflowStagePreview, type TuiWorkflowSummary } from "./components/ComposeView.js";
+import { type McpManagerOperations } from "./components/McpManagerModal.js";
+import type { McpRegistry } from "../core/mcp-registry.js";
 export type { TuiWorkflowStagePreview, TuiWorkflowSummary };
 export interface HarnessAppProps {
     engine: WorkflowEngine;
     sessionStore?: SessionStore;
+    mcpRegistry?: McpRegistry;
+    mcpManagerOps?: Partial<McpManagerOperations>;
+    appVersion?: string;
     runOptions: Omit<WorkflowRunOptions, "approvalHandler" | "userInputHandler" | "permissionHandler" | "shellAuthHandler" | "task"> & {
         task?: string;
     };
@@ -17,6 +22,7 @@ export interface HarnessAppProps {
     availableWorkflows?: TuiWorkflowSummary[];
     availableAgentsCount?: number;
     availableSkillsCount?: number;
+    availableMcpCount?: number;
     availableModels?: RuntimeModelInfo[];
     loadModels?: () => Promise<RuntimeModelInfo[]>;
     onSaveDefaultModel?: (modelId: string | null, effort?: ReasoningEffort) => Promise<void | {

@@ -20,6 +20,7 @@ export interface InteractiveComposerProps {
   mouseEnabled?: boolean;
   autopilotEnabled?: boolean;
   hasHistory?: boolean;
+  hasMcpManager?: boolean;
   canResume?: boolean;
   resumeAdjustment?: string | null;
   historySession?: {
@@ -39,6 +40,7 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
   mouseEnabled = true,
   autopilotEnabled = false,
   hasHistory = false,
+  hasMcpManager = false,
   canResume = false,
   resumeAdjustment,
   historySession = null,
@@ -100,7 +102,7 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
         <Text dimColor wrap="truncate-end">
           {compact
             ? `${pilot}  ${mouse}  [Ctrl+N] Início  [Esc] Sair`
-            : `[Enter] ${isTyping ? "Rodar" : "Abrir"} · [Ctrl+O] Agente${historySession?.resumableFromStage ? " · [Ctrl+R] Retomar" : ""}${hasHistory ? " · [Ctrl+L] Histórico" : ""} · [Ctrl+N] Início · [Esc] Sair${hasArtifacts ? " · [Tab]" : ""} · ${pilot} · ${mouse}`}
+            : `[Enter] ${isTyping ? "Rodar" : "Abrir"} · [Ctrl+O] Agente${historySession?.resumableFromStage ? " · [Ctrl+R] Retomar" : ""}${hasHistory ? " · [Ctrl+L] Histórico" : ""}${hasMcpManager ? " · [Ctrl+K] MCPs" : ""} · [Ctrl+N] Início · [Esc] Sair${hasArtifacts ? " · [Tab]" : ""} · ${pilot} · ${mouse}`}
         </Text>
       </Box>
     );

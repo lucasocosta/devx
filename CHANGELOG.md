@@ -3,6 +3,13 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [2.2.0] - 2026-12-25
+
+### Adicionado
+
+- **Versão do `devx` no cabeçalho da TUI:** exibe `◆ devx vX.Y.Z` continuamente no `Header` da TUI a partir de `package.json` (`getDevxVersion()`).
+- **Gerenciador interativo de MCPs na TUI (`[Ctrl+K]` ou `/mcp`):** exibe a contagem de servidores MCP no catálogo da tela inicial e abre a modal `McpManagerModal` com status de cada servidor (global, projeto ou arquivo; OAuth autenticado/pendente, headers, `stdio` pronto ou erros de env/HTTPS), além de ações diretas para testar conexão (`[t]`), autenticar/sair via OAuth (`[l]`/`[x]`), adicionar (`[a]`), remover (`[d]`) e recarregar (`[r]`), com confirmação explícita antes de enviar headers/variáveis de MCPs de projeto/arquivo.
+
 ## [2.1.0] - 2026-12-23
 
 ### Adicionado

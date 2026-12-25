@@ -15,6 +15,7 @@ export interface InteractiveComposerProps {
     mouseEnabled?: boolean;
     autopilotEnabled?: boolean;
     hasHistory?: boolean;
+    hasMcpManager?: boolean;
     canResume?: boolean;
     resumeAdjustment?: string | null;
     historySession?: {

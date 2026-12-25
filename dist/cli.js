@@ -504,6 +504,7 @@ Opções:
   -h, --help                           Exibe esta ajuda
 
 Na TUI, Ctrl+P abre o seletor de modelo e esforço. Enter salva o padrão global.
+Ctrl+K ou /mcp abre o gerenciador de servidores MCP (status, teste, login/logout, adicionar/remover).
 Ctrl+Y ou /piloto [on|off] alterna o Piloto automático só nesta sessão.
 Confirmações obrigatórias são mantidas. Ctrl+Y fica inativo na autenticação de shell.
 `);
@@ -1886,6 +1887,7 @@ export async function runCli(argv) {
         const state = await runHarnessTui({
             engine: harness.engine,
             sessionStore: harness.sessionStore,
+            mcpRegistry: harness.mcpRegistry,
             runOptions: {
                 workingDirectory: effectiveCwd,
                 workflowId: effectiveWorkflowId,
@@ -1921,6 +1923,7 @@ export async function runCli(argv) {
             })),
             availableAgentsCount: harness.agentRegistry.listAvailableIds().length,
             availableSkillsCount: harness.skillRegistry.listAvailableIds().length,
+            availableMcpCount: harness.mcpRegistry.listAvailableIds().length,
             availableModels: parsed.mock ? await runtime.listModels?.() : undefined,
             loadModels: parsed.mock
                 ? undefined
@@ -2112,6 +2115,7 @@ export async function runCli(argv) {
     const state = await runHarnessTui({
         engine: harness.engine,
         sessionStore: harness.sessionStore,
+        mcpRegistry: harness.mcpRegistry,
         runOptions: {
             task: effectiveTask,
             workingDirectory: effectiveCwd,

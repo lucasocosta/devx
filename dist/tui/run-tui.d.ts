@@ -1,5 +1,6 @@
 import React from "react";
 import type { WorkflowEngine, WorkflowRunOptions } from "../core/workflow-engine.js";
+import type { McpRegistry } from "../core/mcp-registry.js";
 import type { SessionStore } from "../core/session-store.js";
 import type { WorkflowRunState } from "../core/types.js";
 import type { RuntimeModelInfo } from "../runtime/agent-runtime.js";
@@ -9,6 +10,8 @@ export declare function renderTui(view: (finish: () => void) => React.ReactEleme
 export declare function runHarnessTui(options: {
     engine: WorkflowEngine;
     sessionStore?: SessionStore;
+    mcpRegistry?: McpRegistry;
+    appVersion?: string;
     runOptions: Omit<WorkflowRunOptions, "approvalHandler" | "task"> & {
         task?: string;
     };
@@ -17,6 +20,7 @@ export declare function runHarnessTui(options: {
     availableWorkflows?: TuiWorkflowSummary[];
     availableAgentsCount?: number;
     availableSkillsCount?: number;
+    availableMcpCount?: number;
     availableModels?: RuntimeModelInfo[];
     loadModels?: () => Promise<RuntimeModelInfo[]>;
     onSaveDefaultModel?: HarnessAppProps["onSaveDefaultModel"];

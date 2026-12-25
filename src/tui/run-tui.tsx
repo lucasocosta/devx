@@ -1,6 +1,7 @@
 import React from "react";
 import { render } from "ink";
 import type { WorkflowEngine, WorkflowRunOptions } from "../core/workflow-engine.js";
+import type { McpRegistry } from "../core/mcp-registry.js";
 import type { SessionStore } from "../core/session-store.js";
 import type { WorkflowRunState } from "../core/types.js";
 import type { RuntimeModelInfo } from "../runtime/agent-runtime.js";
@@ -72,12 +73,15 @@ export async function renderTui(view: (finish: () => void) => React.ReactElement
 export async function runHarnessTui(options: {
   engine: WorkflowEngine;
   sessionStore?: SessionStore;
+  mcpRegistry?: McpRegistry;
+  appVersion?: string;
   runOptions: Omit<WorkflowRunOptions, "approvalHandler" | "task"> & { task?: string };
   runtimeName: string;
   sandboxKind: string;
   availableWorkflows?: TuiWorkflowSummary[];
   availableAgentsCount?: number;
   availableSkillsCount?: number;
+  availableMcpCount?: number;
   availableModels?: RuntimeModelInfo[];
   loadModels?: () => Promise<RuntimeModelInfo[]>;
   onSaveDefaultModel?: HarnessAppProps["onSaveDefaultModel"];
@@ -93,12 +97,15 @@ export async function runHarnessTui(options: {
     (finish) => <HarnessApp
       engine={options.engine}
       sessionStore={options.sessionStore}
+      mcpRegistry={options.mcpRegistry}
+      appVersion={options.appVersion}
       runOptions={options.runOptions}
       runtimeName={options.runtimeName}
       sandboxKind={options.sandboxKind}
       availableWorkflows={options.availableWorkflows}
       availableAgentsCount={options.availableAgentsCount}
       availableSkillsCount={options.availableSkillsCount}
+      availableMcpCount={options.availableMcpCount}
       availableModels={options.availableModels}
       loadModels={options.loadModels}
       onSaveDefaultModel={options.onSaveDefaultModel}

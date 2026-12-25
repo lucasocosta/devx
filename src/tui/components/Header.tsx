@@ -2,6 +2,7 @@ import { sanitizeTerminalDiffText } from "../../sandbox/git-worktree-sandbox.js"
 import { formatAttachmentBadge } from "../../core/attachments.js";
 import { complexityLabels } from "../../core/labels.js";
 import { formatAiCreditsBadgeWithBudget } from "../../core/usage.js";
+import { getDevxVersion } from "../../core/version.js";
 import React from "react";
 import { useTerminalSize } from "../input.js";
 import { Box } from "ink";
@@ -9,6 +10,7 @@ import { Text } from "./Text.js";
 import type { RunBudget, TaskComplexity, UsageMetrics } from "../../core/types.js";
 
 export interface HeaderProps {
+  appVersion?: string;
   workflowName: string;
   workflowId: string;
   complexity?: TaskComplexity;
@@ -53,6 +55,7 @@ function statusDisplay(status: string): { icon: string; label: string; color: st
 }
 
 export const Header: React.FC<HeaderProps> = ({
+  appVersion = getDevxVersion(),
   workflowName,
   workflowId,
   complexity,
@@ -77,6 +80,8 @@ export const Header: React.FC<HeaderProps> = ({
     ? credits.replace(" AI credits", " cr.").replace(" chamadas", " cham.")
     : credits;
   const attachmentBadge = formatAttachmentBadge(attachmentsCount);
+  const versionTag = appVersion && appVersion !== "?" ? `v${appVersion}` : undefined;
+  const versionOnTopLine = Boolean(versionTag && (!worktreeBranch || (columns || 80) >= 115));
 
   return (
     <Box flexDirection="column" flexShrink={0} width="100%">
@@ -86,6 +91,7 @@ export const Header: React.FC<HeaderProps> = ({
             <Text bold color="cyan">
               ◆ devx
             </Text>
+            {versionOnTopLine ? <Text dimColor> {versionTag}</Text> : null}
             <Text dimColor> · </Text>
             <Text bold color="white">
               {workflowName}
@@ -144,6 +150,11 @@ export const Header: React.FC<HeaderProps> = ({
         {autopilotEnabled ? (
           <Box flexShrink={0}>
             <Text color="black" backgroundColor="yellow" bold>{" Piloto automático "}</Text>
+          </Box>
+        ) : null}
+        {versionTag && !versionOnTopLine ? (
+          <Box flexShrink={0}>
+            <Text dimColor>{versionTag}</Text>
           </Box>
         ) : null}
       </Box>

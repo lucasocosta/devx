@@ -57,5 +57,11 @@ export declare class McpRegistry {
     getFileDiskReadCount(): number;
     getLoadEvents(): LoadedResourceEvent[];
     getDiscoveryErrors(): string[];
+    getSourceInfo(id: string): {
+        kind: "config" | "file";
+        path: string;
+    } | undefined;
+    getWorkingDirectory(): string;
+    getHomeDir(): string;
     loadServer(id: string, context: McpLoadContext): Promise<McpServerDefinition>;
 }

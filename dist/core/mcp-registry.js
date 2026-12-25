@@ -175,6 +175,20 @@ export class McpRegistry {
     getDiscoveryErrors() {
         return [...this.discoveryErrors];
     }
+    getSourceInfo(id) {
+        const source = this.discoveredSources.get(id);
+        if (!source)
+            return undefined;
+        return source.kind === "file"
+            ? { kind: "file", path: source.filePath }
+            : { kind: "config", path: source.sourcePath };
+    }
+    getWorkingDirectory() {
+        return this.workingDirectory;
+    }
+    getHomeDir() {
+        return this.homeDir;
+    }
     async loadServer(id, context) {
         await this.ensureDiscovered();
         const source = this.discoveredSources.get(id);

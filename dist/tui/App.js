@@ -27,6 +27,7 @@ import { resolveFallbackPermissionMode, resolvePermissionPolicy, } from "../core
 import { ComposeView, computeComposeStageViewport, resolveComposeMatchedWorkflow, } from "./components/ComposeView.js";
 import { HeldDraft, InteractiveComposer } from "./components/InteractiveComposer.js";
 import { ModelPicker } from "./components/ModelPicker.js";
+import { McpManagerModal } from "./components/McpManagerModal.js";
 import { SessionHistoryModal } from "./components/SessionHistoryModal.js";
 // Quem estava digitando quando um pedido abriu não pode respondê-lo sem perceber.
 const RECENT_TYPING_MS = 1000;
@@ -51,7 +52,7 @@ function summarizeMessageText(content) {
         return undefined;
     return cleaned.length > 130 ? `${cleaned.slice(0, 127)}...` : cleaned;
 }
-export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sandboxKind, availableWorkflows = [], availableAgentsCount = 0, availableSkillsCount = 0, availableModels, loadModels, onSaveDefaultModel, interactiveLoop = false, fullScreen = false, onComplete, onError, onInterrupt, }) => {
+export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, appVersion, runOptions, runtimeName, sandboxKind, availableWorkflows = [], availableAgentsCount = 0, availableSkillsCount = 0, availableMcpCount = 0, availableModels, loadModels, onSaveDefaultModel, interactiveLoop = false, fullScreen = false, onComplete, onError, onInterrupt, }) => {
     const { exit } = useApp();
     const { stdout } = useStdout();
     const hasInitialTask = Boolean(runOptions.task?.trim());
@@ -123,6 +124,9 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         : undefined);
     const [modelPickerOpen, setModelPickerOpen] = useState(false);
     const [historyOpen, setHistoryOpen] = useState(false);
+    const [mcpManagerOpen, setMcpManagerOpen] = useState(false);
+    const [mcpCount, setMcpCount] = useState(availableMcpCount);
+    const hasMcpManager = Boolean(mcpRegistry || mcpManagerOps);
     const [viewingHistorySession, setViewingHistorySession] = useState(null);
     const sessionUsage = viewingHistorySession?.usage ?? liveUsage;
     const sessionBudget = viewingHistorySession ? viewingHistorySession.budget : liveBudget;
@@ -283,6 +287,8 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     modelPickerOpenRef.current = modelPickerOpen;
     const historyOpenRef = useRef(historyOpen);
     historyOpenRef.current = historyOpen;
+    const mcpManagerOpenRef = useRef(mcpManagerOpen);
+    mcpManagerOpenRef.current = mcpManagerOpen;
     const viewingHistorySessionRef = useRef(viewingHistorySession);
     viewingHistorySessionRef.current = viewingHistorySession;
     const inspectedAgentRef = useRef(inspectedAgent);
@@ -499,7 +505,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
     const tracking = useRef(mouseEnabled);
     tracking.current = mouseEnabled;
     const handleMouseEvent = useCallback((ev) => {
-        if (!tracking.current || modelPickerOpenRef.current)
+        if (!tracking.current || modelPickerOpenRef.current || mcpManagerOpenRef.current)
             return;
         if (pendingWorktreeFinalizeRef.current || pendingShellAuthRef.current || pendingPermissionRef.current || pendingElicitationRef.current || pendingUserInputRef.current || pendingGateRef.current || historyOpenRef.current || inspectedAgentRef.current) {
             modalMouse.current?.(ev);
@@ -638,6 +644,8 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         }
         historyOpenRef.current = false;
         setHistoryOpen(false);
+        mcpManagerOpenRef.current = false;
+        setMcpManagerOpen(false);
         setActiveStageModel(selectedModel);
         setActiveEffort(selectedEffort);
         setEffortOverride(undefined);
@@ -1280,7 +1288,7 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             setMouseEnabled((prev) => !prev);
             return;
         }
-        if (pendingWorktreeFinalizeRef.current || pendingUserInputRef.current || pendingGateRef.current || modelPickerOpenRef.current || historyOpenRef.current || inspectedAgentRef.current) {
+        if (pendingWorktreeFinalizeRef.current || pendingUserInputRef.current || pendingGateRef.current || modelPickerOpenRef.current || historyOpenRef.current || mcpManagerOpenRef.current || inspectedAgentRef.current) {
             modalInput.current?.(input, key);
             return;
         }
@@ -1316,6 +1324,11 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             if (key.ctrl && input === "l" && sessionStore) {
                 historyOpenRef.current = true;
                 setHistoryOpen(true);
+                return;
+            }
+            if (key.ctrl && input === "k" && hasMcpManager) {
+                mcpManagerOpenRef.current = true;
+                setMcpManagerOpen(true);
                 return;
             }
             if (key.ctrl && input === "p") {
@@ -1365,6 +1378,13 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
                     taskDraftRef.current = "";
                     setTaskDraft("");
                     setAutopilotStateRef.current(autopilotCmd === "toggle" ? !autopilotEnabledRef.current : autopilotCmd === "on");
+                    return;
+                }
+                if ((draft.toLowerCase() === "/mcp" || draft.toLowerCase() === "/mcps") && hasMcpManager) {
+                    taskDraftRef.current = "";
+                    setTaskDraft("");
+                    mcpManagerOpenRef.current = true;
+                    setMcpManagerOpen(true);
                     return;
                 }
                 if (draft === "/detach" || draft === "/detach all" || draft === "/attach clear") {
@@ -1559,6 +1579,11 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
             if (key.ctrl && input === "l" && sessionStore) {
                 historyOpenRef.current = true;
                 setHistoryOpen(true);
+                return;
+            }
+            if (key.ctrl && input === "k" && hasMcpManager) {
+                mcpManagerOpenRef.current = true;
+                setMcpManagerOpen(true);
                 return;
             }
             if (!adjustment && sessionStore && key.ctrl && (input === "r" || input === "a") && !composerInputRef.current) {
@@ -2481,16 +2506,19 @@ export const HarnessApp = ({ engine, sessionStore, runOptions, runtimeName, sand
         : undefined;
     const displayedRuntimeName = viewingHistorySession ? viewingHistorySession.runtimeName : runtimeName;
     const displayedSandboxKind = viewingHistorySession ? viewingHistorySession.sandboxKind : worktreeBranch ? "git-worktree" : sandboxKind;
-    return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsx(Header, { workflowName: workflowName, workflowId: mode === "compose" ? selectedWorkflowChoice : workflowId, complexity: mode === "compose" ? adaptivePreview?.complexity : complexity, runtimeName: displayedRuntimeName, modelName: displayedModel, reasoningEffort: mode === "compose" ? selectedEffort : activeEffort, sandboxKind: displayedSandboxKind, status: status, task: activeTask || taskDraft || "(aguardando tarefa do desenvolvedor)", elapsedSeconds: mode === "compose" ? undefined : elapsedSeconds, usage: displayedUsage, budget: sessionBudget, attachmentsCount: viewingHistorySession ? (viewingHistorySession.attachments?.length ?? 0) : attachments.length, worktreeBranch: viewingHistorySession ? viewingHistorySession.worktree?.branch : worktreeBranch, autopilotEnabled: autopilotEnabled }), historyOpen && sessionStore ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(SessionHistoryModal, { sessionStore: sessionStore, workingDirectory: runOptions.workingDirectory, modalInput: modalInput, modalMouse: modalMouse, firstListRow: isFullScreen ? 7 : 8, maxContentLines: termRows ? frameHeight(termRows) - (isFullScreen ? 2 : 4) : 18, onOpenSession: openHistoricalSession, onResumeSession: resumeHistoricalSession, onClose: () => {
+    return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsx(Header, { appVersion: appVersion, workflowName: workflowName, workflowId: mode === "compose" ? selectedWorkflowChoice : workflowId, complexity: mode === "compose" ? adaptivePreview?.complexity : complexity, runtimeName: displayedRuntimeName, modelName: displayedModel, reasoningEffort: mode === "compose" ? selectedEffort : activeEffort, sandboxKind: displayedSandboxKind, status: status, task: activeTask || taskDraft || "(aguardando tarefa do desenvolvedor)", elapsedSeconds: mode === "compose" ? undefined : elapsedSeconds, usage: displayedUsage, budget: sessionBudget, attachmentsCount: viewingHistorySession ? (viewingHistorySession.attachments?.length ?? 0) : attachments.length, worktreeBranch: viewingHistorySession ? viewingHistorySession.worktree?.branch : worktreeBranch, autopilotEnabled: autopilotEnabled }), mcpManagerOpen && hasMcpManager ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(McpManagerModal, { mcpRegistry: mcpRegistry, workingDirectory: runOptions.workingDirectory, homeDir: sessionStore?.homeDir, modalInput: modalInput, maxContentLines: termRows ? frameHeight(termRows) - (isFullScreen ? 2 : 4) : 18, ops: mcpManagerOps, onCountChange: setMcpCount, onClose: () => {
+                        mcpManagerOpenRef.current = false;
+                        setMcpManagerOpen(false);
+                    } }) })) : historyOpen && sessionStore ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(SessionHistoryModal, { sessionStore: sessionStore, workingDirectory: runOptions.workingDirectory, modalInput: modalInput, modalMouse: modalMouse, firstListRow: isFullScreen ? 7 : 8, maxContentLines: termRows ? frameHeight(termRows) - (isFullScreen ? 2 : 4) : 18, onOpenSession: openHistoricalSession, onResumeSession: resumeHistoricalSession, onClose: () => {
                         historyOpenRef.current = false;
                         setHistoryOpen(false);
                     } }) })) : mode === "compose" ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: modelPickerOpen ? (_jsx(ModelPicker, { models: modelsCatalog, modalInput: modalInput, currentEffort: selectedEffort, currentModel: selectedModel, loading: loadingModels, onSelect: handleSelectModel, onCancel: () => {
                         modelPickerOpenRef.current = false;
                         setModelPickerOpen(false);
-                    } })) : (_jsx(ComposeView, { taskDraft: taskDraft, workflowChoices: workflowChoices, columns: termColumns, rows: termRows, isFullScreen: isFullScreen, stageScrollOffset: composeStageViewport.scrollOffset, selectedWorkflowChoice: selectedWorkflowChoice, selectedModel: selectedModel, reasoningEffort: selectedEffort, modelStatusNote: modelStatusNote, agentModelOverrides: runOptions.agentModelOverrides, availableWorkflows: availableWorkflows, detectedComplexity: adaptivePreview?.complexity, loadedCount: loadedAgents.length + loadedSkills.length, availableAgentsCount: availableAgentsCount, availableSkillsCount: availableSkillsCount, initialArtifacts: runController.current ? undefined : runOptions.initialArtifacts, attachments: attachments.map(toAttachmentMetadata), attachmentNote: attachmentNote, fromStage: runController.current ? undefined : runOptions.fromStage, workingDirectory: runOptions.workingDirectory, hasHistory: Boolean(sessionStore), autopilotEnabled: autopilotEnabled, autopilotNote: autopilotNote })) })) : inspectedAgent && inspectedStageRun ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(AgentModal, { stageRun: inspectedStageRun, initialTab: inspectedAgent.tab, initialToolCallId: inspectedAgent.toolCallId, workingDirectory: displayedDirectory, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, maxContentLines: agentModalRows, modalInput: modalInput, modalMouse: modalMouse, topRow: isFullScreen ? 4 : 5, onClose: () => {
+                    } })) : (_jsx(ComposeView, { taskDraft: taskDraft, workflowChoices: workflowChoices, columns: termColumns, rows: termRows, isFullScreen: isFullScreen, stageScrollOffset: composeStageViewport.scrollOffset, selectedWorkflowChoice: selectedWorkflowChoice, selectedModel: selectedModel, reasoningEffort: selectedEffort, modelStatusNote: modelStatusNote, agentModelOverrides: runOptions.agentModelOverrides, availableWorkflows: availableWorkflows, detectedComplexity: adaptivePreview?.complexity, loadedCount: loadedAgents.length + loadedSkills.length, availableAgentsCount: availableAgentsCount, availableSkillsCount: availableSkillsCount, availableMcpCount: mcpCount, hasMcpManager: hasMcpManager, initialArtifacts: runController.current ? undefined : runOptions.initialArtifacts, attachments: attachments.map(toAttachmentMetadata), attachmentNote: attachmentNote, fromStage: runController.current ? undefined : runOptions.fromStage, workingDirectory: runOptions.workingDirectory, hasHistory: Boolean(sessionStore), autopilotEnabled: autopilotEnabled, autopilotNote: autopilotNote })) })) : inspectedAgent && inspectedStageRun ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(AgentModal, { stageRun: inspectedStageRun, initialTab: inspectedAgent.tab, initialToolCallId: inspectedAgent.toolCallId, workingDirectory: displayedDirectory, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, maxContentLines: agentModalRows, modalInput: modalInput, modalMouse: modalMouse, topRow: isFullScreen ? 4 : 5, onClose: () => {
                         inspectedAgentRef.current = null;
                         setInspectedAgent(null);
-                    } }) })) : (_jsxs(_Fragment, { children: [_jsx(StagePipeline, { detailRows: detailRows, stages: stages, loadedAgents: viewingHistorySession?.loadedAgents ?? loadedAgents, loadedSkills: viewingHistorySession?.loadedSkills ?? loadedSkills, projectContextSources: viewingHistorySession ? viewingHistorySession.projectContextSources ?? [] : projectContextSources, totalAgentsCount: availableAgentsCount, totalSkillsCount: availableSkillsCount, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, showDetails: showDetails, usage: displayedUsage, budget: sessionBudget }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ActivityFeed, { streamRows: bounded ? layout.streamRows : undefined, maxVisible: visibleRows, rows: feedRows, selectedRowId: selectedRowId, streamingText: streamingText, activeAgent: activeAgent, spinnerFrame: SPINNER_FRAMES[spinnerIdx], artifacts: artifacts, activeTab: activeTab, scrollOffset: scrollOffset }) }), showVerdict ? _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["\u00DAltimo parecer: ", lastVerdict] }) : null, errorMessage ? (_jsx(Box, { borderStyle: "round", borderColor: status === "blocked" ? "yellow" : "red", paddingX: 1, marginTop: 1, width: "100%", children: _jsxs(Text, { color: status === "blocked" ? "yellow" : "red", wrap: "truncate-end", children: [status === "blocked" ? "Bloqueado: " : "Erro: ", errorMessage.replace(/\s+/g, " ")] }) })) : null, _jsx(InteractiveComposer, { mode: mode, value: composerInput, interactiveLoop: interactiveLoop, lastSentNote: lastSentNote, hasArtifacts: artifacts.length > 0, activeTab: activeTab, showDetails: showDetails, mouseEnabled: mouseEnabled, autopilotEnabled: autopilotEnabled, hasHistory: Boolean(sessionStore), resumeAdjustment: resumeAdjustment, canResume: Boolean(sessionStore && (viewingHistorySession ? activeHistoryResumePoint : currentRunIdRef.current && status !== "completed")), historySession: viewingHistorySession
+                    } }) })) : (_jsxs(_Fragment, { children: [_jsx(StagePipeline, { detailRows: detailRows, stages: stages, loadedAgents: viewingHistorySession?.loadedAgents ?? loadedAgents, loadedSkills: viewingHistorySession?.loadedSkills ?? loadedSkills, projectContextSources: viewingHistorySession ? viewingHistorySession.projectContextSources ?? [] : projectContextSources, totalAgentsCount: availableAgentsCount, totalSkillsCount: availableSkillsCount, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, showDetails: showDetails, usage: displayedUsage, budget: sessionBudget }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ActivityFeed, { streamRows: bounded ? layout.streamRows : undefined, maxVisible: visibleRows, rows: feedRows, selectedRowId: selectedRowId, streamingText: streamingText, activeAgent: activeAgent, spinnerFrame: SPINNER_FRAMES[spinnerIdx], artifacts: artifacts, activeTab: activeTab, scrollOffset: scrollOffset }) }), showVerdict ? _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["\u00DAltimo parecer: ", lastVerdict] }) : null, errorMessage ? (_jsx(Box, { borderStyle: "round", borderColor: status === "blocked" ? "yellow" : "red", paddingX: 1, marginTop: 1, width: "100%", children: _jsxs(Text, { color: status === "blocked" ? "yellow" : "red", wrap: "truncate-end", children: [status === "blocked" ? "Bloqueado: " : "Erro: ", errorMessage.replace(/\s+/g, " ")] }) })) : null, _jsx(InteractiveComposer, { mode: mode, value: composerInput, interactiveLoop: interactiveLoop, lastSentNote: lastSentNote, hasArtifacts: artifacts.length > 0, activeTab: activeTab, showDetails: showDetails, mouseEnabled: mouseEnabled, autopilotEnabled: autopilotEnabled, hasHistory: Boolean(sessionStore), hasMcpManager: hasMcpManager, resumeAdjustment: resumeAdjustment, canResume: Boolean(sessionStore && (viewingHistorySession ? activeHistoryResumePoint : currentRunIdRef.current && status !== "completed")), historySession: viewingHistorySession
                             ? {
                                 runId: viewingHistorySession.runId,
                                 resumableFromStage: activeHistoryResumePoint?.fromStage,

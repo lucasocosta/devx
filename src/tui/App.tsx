@@ -91,7 +91,9 @@ import {
 } from "./components/ComposeView.js";
 import { HeldDraft, InteractiveComposer, type SentNoteInfo } from "./components/InteractiveComposer.js";
 import { ModelPicker } from "./components/ModelPicker.js";
+import { McpManagerModal, type McpManagerOperations } from "./components/McpManagerModal.js";
 import { SessionHistoryModal } from "./components/SessionHistoryModal.js";
+import type { McpRegistry } from "../core/mcp-registry.js";
 
 export type { TuiWorkflowStagePreview, TuiWorkflowSummary };
 
@@ -110,6 +112,9 @@ interface InspectedAgentState {
 export interface HarnessAppProps {
   engine: WorkflowEngine;
   sessionStore?: SessionStore;
+  mcpRegistry?: McpRegistry;
+  mcpManagerOps?: Partial<McpManagerOperations>;
+  appVersion?: string;
   runOptions: Omit<WorkflowRunOptions, "approvalHandler" | "userInputHandler" | "permissionHandler" | "shellAuthHandler" | "task"> & {
     task?: string;
   };
@@ -118,6 +123,7 @@ export interface HarnessAppProps {
   availableWorkflows?: TuiWorkflowSummary[];
   availableAgentsCount?: number;
   availableSkillsCount?: number;
+  availableMcpCount?: number;
   availableModels?: RuntimeModelInfo[];
   loadModels?: () => Promise<RuntimeModelInfo[]>;
   onSaveDefaultModel?: (modelId: string | null, effort?: ReasoningEffort) =>
@@ -156,12 +162,16 @@ function summarizeMessageText(content: string): string | undefined {
 export const HarnessApp: React.FC<HarnessAppProps> = ({
   engine,
   sessionStore,
+  mcpRegistry,
+  mcpManagerOps,
+  appVersion,
   runOptions,
   runtimeName,
   sandboxKind,
   availableWorkflows = [],
   availableAgentsCount = 0,
   availableSkillsCount = 0,
+  availableMcpCount = 0,
   availableModels,
   loadModels,
   onSaveDefaultModel,
@@ -257,6 +267,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   );
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [mcpManagerOpen, setMcpManagerOpen] = useState(false);
+  const [mcpCount, setMcpCount] = useState(availableMcpCount);
+  const hasMcpManager = Boolean(mcpRegistry || mcpManagerOps);
   const [viewingHistorySession, setViewingHistorySession] = useState<SessionRecord | null>(null);
   const sessionUsage = viewingHistorySession?.usage ?? liveUsage;
   const sessionBudget = viewingHistorySession ? viewingHistorySession.budget : liveBudget;
@@ -491,6 +504,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   modelPickerOpenRef.current = modelPickerOpen;
   const historyOpenRef = useRef(historyOpen);
   historyOpenRef.current = historyOpen;
+  const mcpManagerOpenRef = useRef(mcpManagerOpen);
+  mcpManagerOpenRef.current = mcpManagerOpen;
   const viewingHistorySessionRef = useRef(viewingHistorySession);
   viewingHistorySessionRef.current = viewingHistorySession;
   const inspectedAgentRef = useRef(inspectedAgent);
@@ -724,7 +739,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   tracking.current = mouseEnabled;
   const handleMouseEvent = useCallback(
     (ev: MouseEvent) => {
-      if (!tracking.current || modelPickerOpenRef.current) return;
+      if (!tracking.current || modelPickerOpenRef.current || mcpManagerOpenRef.current) return;
       if (pendingWorktreeFinalizeRef.current || pendingShellAuthRef.current || pendingPermissionRef.current || pendingElicitationRef.current || pendingUserInputRef.current || pendingGateRef.current || historyOpenRef.current || inspectedAgentRef.current) {
         modalMouse.current?.(ev);
         return;
@@ -900,6 +915,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       }
       historyOpenRef.current = false;
       setHistoryOpen(false);
+      mcpManagerOpenRef.current = false;
+      setMcpManagerOpen(false);
       setActiveStageModel(selectedModel);
       setActiveEffort(selectedEffort);
       setEffortOverride(undefined);
@@ -1551,7 +1568,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         setMouseEnabled((prev) => !prev);
         return;
       }
-      if (pendingWorktreeFinalizeRef.current || pendingUserInputRef.current || pendingGateRef.current || modelPickerOpenRef.current || historyOpenRef.current || inspectedAgentRef.current) {
+      if (pendingWorktreeFinalizeRef.current || pendingUserInputRef.current || pendingGateRef.current || modelPickerOpenRef.current || historyOpenRef.current || mcpManagerOpenRef.current || inspectedAgentRef.current) {
         modalInput.current?.(input, key);
         return;
       }
@@ -1585,6 +1602,11 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         if (key.ctrl && input === "l" && sessionStore) {
           historyOpenRef.current = true;
           setHistoryOpen(true);
+          return;
+        }
+        if (key.ctrl && input === "k" && hasMcpManager) {
+          mcpManagerOpenRef.current = true;
+          setMcpManagerOpen(true);
           return;
         }
         if (key.ctrl && input === "p") {
@@ -1635,6 +1657,13 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             setAutopilotStateRef.current(
               autopilotCmd === "toggle" ? !autopilotEnabledRef.current : autopilotCmd === "on",
             );
+            return;
+          }
+          if ((draft.toLowerCase() === "/mcp" || draft.toLowerCase() === "/mcps") && hasMcpManager) {
+            taskDraftRef.current = "";
+            setTaskDraft("");
+            mcpManagerOpenRef.current = true;
+            setMcpManagerOpen(true);
             return;
           }
           if (draft === "/detach" || draft === "/detach all" || draft === "/attach clear") {
@@ -1835,6 +1864,11 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         if (key.ctrl && input === "l" && sessionStore) {
           historyOpenRef.current = true;
           setHistoryOpen(true);
+          return;
+        }
+        if (key.ctrl && input === "k" && hasMcpManager) {
+          mcpManagerOpenRef.current = true;
+          setMcpManagerOpen(true);
           return;
         }
         if (!adjustment && sessionStore && key.ctrl && (input === "r" || input === "a") && !composerInputRef.current) {
@@ -3030,6 +3064,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   return (
     <Box flexDirection="column" {...rootBoxProps}>
       <Header
+        appVersion={appVersion}
         workflowName={workflowName}
         workflowId={mode === "compose" ? selectedWorkflowChoice : workflowId}
         complexity={mode === "compose" ? adaptivePreview?.complexity : complexity}
@@ -3047,7 +3082,28 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         autopilotEnabled={autopilotEnabled}
       />
 
-      {historyOpen && sessionStore ? (
+      {mcpManagerOpen && hasMcpManager ? (
+        <Box
+          flexDirection="column"
+          flexGrow={isFullScreen ? 1 : 0}
+          flexBasis={isFullScreen ? 0 : undefined}
+          overflow="hidden"
+        >
+          <McpManagerModal
+            mcpRegistry={mcpRegistry}
+            workingDirectory={runOptions.workingDirectory}
+            homeDir={sessionStore?.homeDir}
+            modalInput={modalInput}
+            maxContentLines={termRows ? frameHeight(termRows) - (isFullScreen ? 2 : 4) : 18}
+            ops={mcpManagerOps}
+            onCountChange={setMcpCount}
+            onClose={() => {
+              mcpManagerOpenRef.current = false;
+              setMcpManagerOpen(false);
+            }}
+          />
+        </Box>
+      ) : historyOpen && sessionStore ? (
         <Box
           flexDirection="column"
           flexGrow={isFullScreen ? 1 : 0}
@@ -3107,6 +3163,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
               loadedCount={loadedAgents.length + loadedSkills.length}
               availableAgentsCount={availableAgentsCount}
               availableSkillsCount={availableSkillsCount}
+              availableMcpCount={mcpCount}
+              hasMcpManager={hasMcpManager}
               initialArtifacts={runController.current ? undefined : runOptions.initialArtifacts}
               attachments={attachments.map(toAttachmentMetadata)}
               attachmentNote={attachmentNote}
@@ -3206,6 +3264,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             mouseEnabled={mouseEnabled}
             autopilotEnabled={autopilotEnabled}
             hasHistory={Boolean(sessionStore)}
+            hasMcpManager={hasMcpManager}
             resumeAdjustment={resumeAdjustment}
             canResume={Boolean(sessionStore && (viewingHistorySession ? activeHistoryResumePoint : currentRunIdRef.current && status !== "completed"))}
             historySession={

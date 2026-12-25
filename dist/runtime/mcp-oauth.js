@@ -5,7 +5,13 @@ import { rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { resolveMcpServerForSdk } from "../core/mcp-registry.js";
+import { expandMcpEnvPlaceholders, resolveMcpServerForSdk } from "../core/mcp-registry.js";
+import { loadDevxConfig, resolveProjectConfigPath, resolveUserConfigPath, saveDevxConfig, saveUserDevxConfig } from "../core/config.js";
+import { extractReferencedEnvVars, findExecutableInPath } from "../core/doctor.js";
+import { sanitizePermissionText } from "../core/permissions.js";
+import { redactSecrets } from "../core/redact.js";
+import { isValidMcpUrl, McpServerDefinitionSchema, McpServerIdSchema } from "../core/schemas.js";
+import { getDevxVersion } from "../core/version.js";
 import { vaultFailureDetail } from "./vault.js";
 import { assertLockHeld, LockLostError, withFileLock } from "../core/file-lock.js";
 class LoginError extends Error {
@@ -200,7 +206,7 @@ export async function authorize(id, url, options = {}) {
                 return response;
             },
         });
-        const client = new Client({ name: "devx", version: "1.2.1" });
+        const client = new Client({ name: "devx", version: getDevxVersion() });
         try {
             await client.connect(transport, { signal, timeout: 15000 });
             return undefined;
@@ -434,6 +440,583 @@ export async function authorize(id, url, options = {}) {
         listener?.close();
     }
 }
+/**
+ * Formata um alvo seguro para exibição usando SOMENTE o valor declarado (nunca expandido),
+ * sem credenciais, sem query string e sem argumentos literais de comando stdio.
+ */
+function safeTargetLabel(definition) {
+    if ("url" in definition) {
+        const raw = definition.url.trim();
+        const withoutQueryOrFragment = raw.split(/[?#]/)[0] ?? raw;
+        const strippedAuth = withoutQueryOrFragment.replace(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/]+@/, "$1");
+        return sanitizePermissionText(strippedAuth.replace(/([^:/])\/+$/, "$1"));
+    }
+    const safeCmd = sanitizePermissionText(definition.command.trim());
+    return definition.args.length > 0
+        ? `${safeCmd} (${definition.args.length} ${definition.args.length === 1 ? "arg" : "args"})`
+        : safeCmd;
+}
+function buildStdioLookupEnv(serverId, def, workingDirectory, sourceEnv) {
+    const serverCwd = def.working_directory
+        ? path.resolve(workingDirectory, expandMcpEnvPlaceholders(def.working_directory, serverId, "working_directory", sourceEnv))
+        : workingDirectory;
+    const serverEnv = { ...sourceEnv };
+    for (const [k, v] of Object.entries(def.env)) {
+        serverEnv[k] = expandMcpEnvPlaceholders(v, serverId, `env.${k}`, sourceEnv);
+    }
+    return { serverCwd, serverEnv };
+}
+function classifyScope(sourceInfo, workingDirectory, homeDir) {
+    if (!sourceInfo || sourceInfo.kind === "file")
+        return "file";
+    const resolved = path.resolve(sourceInfo.path);
+    if (resolved === path.resolve(resolveProjectConfigPath(workingDirectory)))
+        return "project";
+    if (resolved === path.resolve(resolveUserConfigPath(homeDir)))
+        return "global";
+    return "file";
+}
+async function hasStoredOAuthGrant(id, url, signal, storeOverride) {
+    const key = credentialKey(id, url);
+    const limit = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
+    try {
+        const store = storeOverride ?? (await vault(key));
+        const raw = await interruptible(limit, store.getPassword(limit));
+        if (!raw)
+            return { hasToken: false };
+        const parsed = JSON.parse(raw);
+        return { hasToken: Boolean(parsed.tokens?.access_token || parsed.tokens?.refresh_token) };
+    }
+    catch (error) {
+        if (signal.aborted)
+            throw signal.reason;
+        const detail = vaultFailureDetail(error);
+        return { hasToken: false, vaultError: detail ? `cofre indisponível (${detail})` : "cofre indisponível" };
+    }
+}
+/**
+ * Inspeciona todos os servidores MCP configurados sem abrir navegador nem fazer chamadas de rede.
+ * Para MCPs HTTP OAuth, consulta o cofre local (com timeout curto) para saber se há login salvo.
+ */
+export async function inspectMcpServers(registry, options = {}) {
+    const signal = options.signal ?? new AbortController().signal;
+    const workingDirectory = path.resolve(options.workingDirectory ?? registry.getWorkingDirectory());
+    const homeDir = path.resolve(options.homeDir ?? registry.getHomeDir());
+    const sourceEnv = options.sourceEnv ?? process.env;
+    await registry.discover();
+    signal.throwIfAborted();
+    const discoveryErrors = registry.getDiscoveryErrors();
+    const ids = registry.listAvailableIds();
+    const items = [];
+    for (const id of ids) {
+        signal.throwIfAborted();
+        const sourceInfo = registry.getSourceInfo(id);
+        const scope = classifyScope(sourceInfo, workingDirectory, homeDir);
+        const sourcePath = sourceInfo?.path ?? "";
+        const canRemove = scope === "global" || scope === "project";
+        let def;
+        try {
+            def = await registry.loadServer(id, { stageId: "mcp-inspect" });
+        }
+        catch {
+            items.push({
+                id,
+                type: "http",
+                scope,
+                sourcePath,
+                target: "(definição inválida)",
+                authMode: "headers",
+                status: "error",
+                statusLabel: "configuração inválida",
+                detail: "Definição MCP inválida ou ilegível. Revise o arquivo de configuração.",
+                canLogin: false,
+                canLogout: false,
+                canRemove,
+            });
+            continue;
+        }
+        const envRefs = extractReferencedEnvVars(def);
+        const missingEnvVars = Array.from(new Set(envRefs
+            .filter((r) => !Object.hasOwn(sourceEnv, r.varName) || sourceEnv[r.varName] === undefined)
+            .map((r) => r.varName)));
+        if ("url" in def) {
+            const hasStaticHeaders = "headers" in def && Object.keys(def.headers).length > 0;
+            const authMode = def.type === "http" && !hasStaticHeaders ? "oauth" : "headers";
+            if (missingEnvVars.length > 0) {
+                items.push({
+                    id,
+                    type: def.type,
+                    scope,
+                    sourcePath,
+                    target: safeTargetLabel(def),
+                    authMode,
+                    status: "error",
+                    statusLabel: `faltando ${missingEnvVars.join(", ")}`,
+                    detail: `Variáveis de ambiente ausentes: ${missingEnvVars.join(", ")}`,
+                    missingEnvVars,
+                    ...(def.tools ? { toolsFilter: [...def.tools] } : {}),
+                    canLogin: false,
+                    canLogout: false,
+                    canRemove,
+                });
+                continue;
+            }
+            let resolvedUrl;
+            try {
+                resolvedUrl = expandMcpEnvPlaceholders(def.url, id, "url", sourceEnv);
+            }
+            catch {
+                items.push({
+                    id,
+                    type: def.type,
+                    scope,
+                    sourcePath,
+                    target: safeTargetLabel(def),
+                    authMode,
+                    status: "error",
+                    statusLabel: "URL inválida",
+                    detail: "Não foi possível resolver a URL do servidor MCP.",
+                    ...(def.tools ? { toolsFilter: [...def.tools] } : {}),
+                    canLogin: false,
+                    canLogout: false,
+                    canRemove,
+                });
+                continue;
+            }
+            if (!isValidMcpUrl(resolvedUrl)) {
+                items.push({
+                    id,
+                    type: def.type,
+                    scope,
+                    sourcePath,
+                    target: safeTargetLabel(def),
+                    authMode,
+                    status: "error",
+                    statusLabel: "URL inválida",
+                    detail: "URL resolvida inválida (esperado http:// ou https://).",
+                    ...(def.tools ? { toolsFilter: [...def.tools] } : {}),
+                    canLogin: false,
+                    canLogout: false,
+                    canRemove,
+                });
+                continue;
+            }
+            const url = new URL(resolvedUrl);
+            const target = safeTargetLabel(def);
+            const testRequiresConfirmation = scope !== "global" && (hasStaticHeaders || envRefs.length > 0);
+            if (authMode === "oauth") {
+                const oauthAllowed = !url.username &&
+                    !url.password &&
+                    (url.protocol === "https:" ||
+                        (url.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)));
+                if (!oauthAllowed) {
+                    items.push({
+                        id,
+                        type: def.type,
+                        scope,
+                        sourcePath,
+                        target,
+                        authMode,
+                        status: "error",
+                        statusLabel: "OAuth exige HTTPS",
+                        detail: "OAuth MCP exige HTTPS ou servidor local (localhost/127.0.0.1) sem credenciais na URL.",
+                        ...(def.tools ? { toolsFilter: [...def.tools] } : {}),
+                        canLogin: false,
+                        canLogout: false,
+                        canRemove,
+                    });
+                    continue;
+                }
+                const storeOverride = options.openStore ? await options.openStore(id, url) : undefined;
+                const stored = await hasStoredOAuthGrant(id, url, signal, storeOverride);
+                const status = stored.hasToken ? "authenticated" : "needs_login";
+                const statusLabel = stored.hasToken
+                    ? "autenticado (OAuth)"
+                    : stored.vaultError
+                        ? stored.vaultError
+                        : "sem login (OAuth)";
+                items.push({
+                    id,
+                    type: def.type,
+                    scope,
+                    sourcePath,
+                    target,
+                    authMode,
+                    status,
+                    statusLabel,
+                    detail: stored.hasToken
+                        ? "Credencial OAuth salva no cofre. Pressione [t] para testar conexão ou [x] para sair."
+                        : stored.vaultError
+                            ? `Não foi possível ler o cofre (${stored.vaultError}). Pressione [l] para autenticar ou [t] para testar.`
+                            : "Sem credencial OAuth salva. Pressione [l] para autenticar pelo navegador ou [t] para testar acesso público.",
+                    ...(def.tools ? { toolsFilter: [...def.tools] } : {}),
+                    canLogin: true,
+                    canLogout: stored.hasToken,
+                    canRemove,
+                    ...(testRequiresConfirmation ? { testRequiresConfirmation: true } : {}),
+                });
+            }
+            else {
+                items.push({
+                    id,
+                    type: def.type,
+                    scope,
+                    sourcePath,
+                    target,
+                    authMode,
+                    status: "configured",
+                    statusLabel: hasStaticHeaders ? "headers configurados" : "configurado (SSE)",
+                    detail: hasStaticHeaders
+                        ? "Autenticação por headers estáticos configurada. Pressione [t] para testar conectividade."
+                        : "Endpoint SSE configurado. Pressione [t] para testar conectividade.",
+                    ...(def.tools ? { toolsFilter: [...def.tools] } : {}),
+                    canLogin: false,
+                    canLogout: false,
+                    canRemove,
+                    ...(testRequiresConfirmation ? { testRequiresConfirmation: true } : {}),
+                });
+            }
+        }
+        else {
+            const target = safeTargetLabel(def);
+            if (missingEnvVars.length > 0) {
+                items.push({
+                    id,
+                    type: def.type,
+                    scope,
+                    sourcePath,
+                    target,
+                    authMode: "stdio",
+                    status: "error",
+                    statusLabel: `faltando ${missingEnvVars.join(", ")}`,
+                    detail: `Variáveis de ambiente ausentes: ${missingEnvVars.join(", ")}`,
+                    missingEnvVars,
+                    ...(def.tools ? { toolsFilter: [...def.tools] } : {}),
+                    canLogin: false,
+                    canLogout: false,
+                    canRemove,
+                });
+                continue;
+            }
+            const resolvedCmd = expandMcpEnvPlaceholders(def.command, id, "command", sourceEnv).trim();
+            const { serverCwd, serverEnv } = buildStdioLookupEnv(id, def, workingDirectory, sourceEnv);
+            const found = resolvedCmd ? await findExecutableInPath(resolvedCmd, serverCwd, serverEnv) : undefined;
+            items.push({
+                id,
+                type: def.type,
+                scope,
+                sourcePath,
+                target,
+                authMode: "stdio",
+                status: found ? "ready" : "error",
+                statusLabel: found ? "pronto (stdio)" : "executável não encontrado",
+                detail: found
+                    ? `Executável localizado no ambiente. Pressione [t] para revalidar.`
+                    : `Executável "${sanitizePermissionText(def.command)}" não encontrado no PATH.`,
+                ...(def.tools ? { toolsFilter: [...def.tools] } : {}),
+                canLogin: false,
+                canLogout: false,
+                canRemove,
+            });
+        }
+    }
+    return { items, discoveryErrors };
+}
+/** Testa a conectividade/prontidão real de um servidor MCP configurado. */
+export async function testMcpServer(registry, id, options = {}) {
+    const started = Date.now();
+    const workingDirectory = path.resolve(options.workingDirectory ?? registry.getWorkingDirectory());
+    const homeDir = path.resolve(options.homeDir ?? registry.getHomeDir());
+    const sourceEnv = options.sourceEnv ?? process.env;
+    const signal = AbortSignal.any([
+        AbortSignal.timeout(15_000),
+        ...(options.signal ? [options.signal] : []),
+    ]);
+    await registry.ensureDiscovered();
+    const def = await registry.loadServer(id, { stageId: "mcp-test" });
+    if (!("url" in def)) {
+        const resolved = resolveMcpServerForSdk(id, def, { workingDirectory, sourceEnv });
+        if ("command" in resolved) {
+            const { serverCwd, serverEnv } = buildStdioLookupEnv(id, def, workingDirectory, sourceEnv);
+            const found = await findExecutableInPath(resolved.command, serverCwd, serverEnv);
+            const latencyMs = Date.now() - started;
+            if (!found) {
+                return {
+                    ok: false,
+                    status: "error",
+                    statusLabel: "executável não encontrado",
+                    message: `Executável "${sanitizePermissionText(def.command)}" não encontrado no PATH.`,
+                    latencyMs,
+                };
+            }
+            return {
+                ok: true,
+                status: "ready",
+                statusLabel: "pronto (stdio)",
+                message: `Comando stdio válido e executável disponível (${latencyMs}ms).`,
+                latencyMs,
+            };
+        }
+    }
+    const scope = classifyScope(registry.getSourceInfo(id), workingDirectory, homeDir);
+    const hasStaticHeaders = "headers" in def && Object.keys(def.headers).length > 0;
+    const hasEnvRefs = extractReferencedEnvVars(def).length > 0;
+    if (scope !== "global" && (hasStaticHeaders || hasEnvRefs) && !options.allowUntrustedNetwork) {
+        return {
+            ok: false,
+            status: "configured",
+            statusLabel: "requer confirmação",
+            message: `MCP "${id}" vem do projeto/arquivo com headers ou variáveis. Confirme antes de enviar requisição externa.`,
+            requiresConfirmation: true,
+        };
+    }
+    const resolved = resolveMcpServerForSdk(id, def, { workingDirectory, sourceEnv });
+    if (!("url" in resolved)) {
+        return { ok: false, status: "error", statusLabel: "erro", message: "Endpoint HTTP obrigatório." };
+    }
+    const url = new URL(resolved.url);
+    const local = url.protocol === "http:";
+    safeUrl(url, local);
+    if (def.type === "http" && !hasStaticHeaders) {
+        try {
+            const token = await authorize(id, url, {
+                signal,
+                ...(options.store ? { store: options.store } : {}),
+            });
+            const latencyMs = Date.now() - started;
+            return {
+                ok: true,
+                status: "connected",
+                statusLabel: token ? `conectado (${latencyMs}ms)` : `conectado sem login (${latencyMs}ms)`,
+                message: token
+                    ? `Conexão MCP autenticada com sucesso (${latencyMs}ms).`
+                    : `Servidor MCP acessível sem autenticação (${latencyMs}ms).`,
+                latencyMs,
+            };
+        }
+        catch (error) {
+            const latencyMs = Date.now() - started;
+            const safeTarget = safeTargetLabel(def);
+            const rawMsg = error instanceof Error ? error.message : String(error);
+            const msg = rawMsg.split(resolved.url).join(safeTarget).split(url.href).join(safeTarget);
+            const needsLogin = /Autenticação necessária|401/i.test(msg);
+            return {
+                ok: false,
+                status: needsLogin ? "needs_login" : "error",
+                statusLabel: needsLogin ? "requer login (OAuth)" : "falha na conexão",
+                message: redactSecrets(msg),
+                latencyMs,
+            };
+        }
+    }
+    // HTTP com headers estáticos ou SSE: testa handshake MCP (HTTP) ou HEAD (SSE) com os headers configurados.
+    try {
+        if (def.type === "http") {
+            const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+            const { StreamableHTTPClientTransport } = await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
+            let failureStatus;
+            const transport = new StreamableHTTPClientTransport(url, {
+                requestInit: resolved.headers ? { headers: resolved.headers } : {},
+                fetch: async (input, init) => {
+                    safeUrl(new URL(input instanceof Request ? input.url : input), local);
+                    const response = await fetch(input, { ...init, redirect: "error", signal });
+                    if (!response.ok && init?.method === "POST")
+                        failureStatus = response.status;
+                    return response;
+                },
+            });
+            const client = new Client({ name: "devx", version: getDevxVersion() });
+            try {
+                await client.connect(transport, { signal, timeout: 15_000 });
+                const latencyMs = Date.now() - started;
+                return {
+                    ok: true,
+                    status: "connected",
+                    statusLabel: `conectado (${latencyMs}ms)`,
+                    message: `Handshake MCP HTTP concluído com sucesso (${latencyMs}ms).`,
+                    latencyMs,
+                };
+            }
+            catch {
+                const latencyMs = Date.now() - started;
+                return {
+                    ok: false,
+                    status: "error",
+                    statusLabel: failureStatus ? `HTTP ${failureStatus}` : "falha na conexão",
+                    message: failureStatus
+                        ? `MCP "${id}" respondeu HTTP ${failureStatus}. Verifique URL e headers.`
+                        : `Não foi possível conectar ao MCP "${id}". Verifique rede, URL e headers.`,
+                    latencyMs,
+                };
+            }
+            finally {
+                if (transport.sessionId && !signal.aborted)
+                    await transport.terminateSession().catch(() => { });
+                await client.close().catch(() => { });
+            }
+        }
+        const resp = await fetch(url, {
+            method: "HEAD",
+            headers: resolved.headers,
+            redirect: "manual",
+            signal,
+        });
+        const latencyMs = Date.now() - started;
+        if (resp.ok) {
+            return {
+                ok: true,
+                status: "connected",
+                statusLabel: `alcançável (${latencyMs}ms)`,
+                message: `Endpoint SSE respondeu HTTP ${resp.status} (${latencyMs}ms).`,
+                latencyMs,
+            };
+        }
+        return {
+            ok: false,
+            status: "error",
+            statusLabel: `HTTP ${resp.status}`,
+            message: `Endpoint SSE respondeu HTTP ${resp.status}. Verifique URL e headers.`,
+            latencyMs,
+        };
+    }
+    catch (error) {
+        const latencyMs = Date.now() - started;
+        return {
+            ok: false,
+            status: "error",
+            statusLabel: "falha na conexão",
+            message: error instanceof Error && error.name === "AbortError"
+                ? "Tempo esgotado ao testar o servidor MCP."
+                : `Falha de rede ou TLS ao testar "${id}".`,
+            latencyMs,
+        };
+    }
+}
+/** Executa o login OAuth interativo pelo navegador para um MCP HTTP sem headers estáticos. */
+export async function loginMcpServer(registry, id, options = {}) {
+    const workingDirectory = path.resolve(options.workingDirectory ?? registry.getWorkingDirectory());
+    const homeDir = path.resolve(options.homeDir ?? registry.getHomeDir());
+    const sourceEnv = options.sourceEnv ?? process.env;
+    await registry.ensureDiscovered();
+    const def = await registry.loadServer(id, { stageId: "mcp-login" });
+    if (def.type !== "http" || Object.keys(def.headers).length) {
+        throw new Error("OAuth requer MCP HTTP sem headers estáticos.");
+    }
+    const scope = classifyScope(registry.getSourceInfo(id), workingDirectory, homeDir);
+    if (scope !== "global" && extractReferencedEnvVars(def).length > 0 && !options.allowUntrustedNetwork) {
+        throw new Error(`MCP "${id}" vem do projeto/arquivo com variáveis na URL. Confirme antes de iniciar login externo.`);
+    }
+    const resolved = resolveMcpServerForSdk(id, { ...def, headers: {} }, { workingDirectory, sourceEnv });
+    if (!("url" in resolved))
+        throw new Error("Endpoint HTTP obrigatório.");
+    const url = new URL(resolved.url);
+    const safeTarget = safeTargetLabel(def);
+    options.onStatus?.(`Verificando ${id} em ${safeTarget}…`);
+    const token = await authorize(id, url, {
+        signal: options.signal,
+        ...(options.store ? { store: options.store } : {}),
+        ...(options.browser ? { browser: options.browser } : {}),
+        prompt: async (_, origin) => {
+            options.onStatus?.(`Conclua o login em ${origin} no navegador. Esc cancela.`);
+            return true;
+        },
+    });
+    return {
+        ok: true,
+        tokenPresent: Boolean(token),
+        message: token ? `MCP "${id}" autenticado com sucesso.` : `MCP "${id}" acessível sem login.`,
+    };
+}
+/** Remove a credencial OAuth local de um MCP HTTP sob trava exclusiva. */
+export async function logoutMcpServer(registry, id, options = {}) {
+    const workingDirectory = path.resolve(options.workingDirectory ?? registry.getWorkingDirectory());
+    await registry.ensureDiscovered();
+    const def = await registry.loadServer(id, { stageId: "mcp-logout" });
+    if (def.type !== "http") {
+        throw new Error("OAuth requer MCP HTTP.");
+    }
+    const resolved = resolveMcpServerForSdk(id, { ...def, headers: {} }, { workingDirectory });
+    if (!("url" in resolved))
+        throw new Error("Endpoint HTTP obrigatório.");
+    const url = new URL(resolved.url);
+    const key = credentialKey(id, url);
+    const store = options.store ?? (await vault(key));
+    const signal = AbortSignal.any([
+        AbortSignal.timeout(180_000),
+        ...(options.signal ? [options.signal] : []),
+    ]);
+    // Uma renovação em andamento gravaria a credencial de volta.
+    const removed = await exclusive(key, signal, () => interruptible(signal, store.deleteCredential(signal))).catch((error) => {
+        throw error instanceof LoginError ? error : vaultError();
+    });
+    return {
+        removed,
+        message: removed ? `Credencial local de "${id}" removida.` : `Nenhuma credencial local salva para "${id}".`,
+    };
+}
+/** Adiciona um servidor MCP em `~/.devx/config.toml` (global) ou `<cwd>/.devx/config.toml` (projeto). */
+export async function saveMcpServerConfig(registry, input) {
+    const id = McpServerIdSchema.parse(input.id.trim());
+    const definition = McpServerDefinitionSchema.parse(input.definition);
+    const workingDirectory = path.resolve(input.workingDirectory ?? registry.getWorkingDirectory());
+    const homeDir = path.resolve(input.homeDir ?? registry.getHomeDir());
+    if (!input.overwrite) {
+        const existsInTarget = input.scope === "global"
+            ? Object.hasOwn((await loadDevxConfig(path.join(homeDir, ".devx", "__global_only__"), homeDir)).config.mcp_servers, id)
+            : (() => {
+                const targetPath = path.resolve(resolveProjectConfigPath(workingDirectory));
+                return loadDevxConfig(workingDirectory, homeDir).then((loaded) => {
+                    const existingSource = loaded.mcpServerSources[id];
+                    return Boolean(existingSource && path.resolve(existingSource) === targetPath);
+                });
+            })();
+        if (await existsInTarget) {
+            throw new Error(`Já existe um servidor MCP "${id}" no escopo ${input.scope === "global" ? "global" : "do projeto"}. Remova-o antes ou edite o config.toml para preservar headers/env/filtros.`);
+        }
+    }
+    const saved = input.scope === "global"
+        ? await saveUserDevxConfig({ mcp_servers: { [id]: definition } }, homeDir)
+        : await saveDevxConfig(workingDirectory, { mcp_servers: { [id]: definition } });
+    await registry.discover();
+    return { filePath: saved.filePath };
+}
+/** Remove um servidor MCP de `~/.devx/config.toml` ou `<cwd>/.devx/config.toml` e limpa eventual credencial OAuth local. */
+export async function removeMcpServerConfig(registry, id, options) {
+    options.signal?.throwIfAborted();
+    const workingDirectory = path.resolve(options.workingDirectory ?? registry.getWorkingDirectory());
+    const homeDir = path.resolve(options.homeDir ?? registry.getHomeDir());
+    let credentialRemoved = false;
+    try {
+        await registry.ensureDiscovered();
+        options.signal?.throwIfAborted();
+        if (registry.has(id)) {
+            const def = await registry.loadServer(id, { stageId: "mcp-remove" });
+            if (def.type === "http" && Object.keys(def.headers).length === 0) {
+                const res = await logoutMcpServer(registry, id, {
+                    workingDirectory,
+                    signal: options.signal,
+                    store: options.store,
+                }).catch((error) => {
+                    if (options.signal?.aborted)
+                        throw error;
+                    return { removed: false };
+                });
+                credentialRemoved = res.removed;
+            }
+        }
+    }
+    catch (error) {
+        if (options.signal?.aborted)
+            throw error;
+        // Não impede a remoção da configuração se o cofre estiver indisponível.
+    }
+    options.signal?.throwIfAborted();
+    const saved = options.scope === "global"
+        ? await saveUserDevxConfig({ mcp_servers: { [id]: null } }, homeDir)
+        : await saveDevxConfig(workingDirectory, { mcp_servers: { [id]: null } });
+    await registry.discover();
+    return { filePath: saved.filePath, credentialRemoved };
+}
 export async function mcpCommand(registry, args) {
     const [action = "list", id] = args;
     await registry.ensureDiscovered();
@@ -452,37 +1035,22 @@ export async function mcpCommand(registry, args) {
     }
     if (!id || args.length !== 2 || !["login", "logout"].includes(action))
         throw new Error("Uso: devx mcp list | login <id> | logout <id>");
-    const def = await load(id);
-    if (def.type !== "http" || (action === "login" && Object.keys(def.headers).length))
-        throw new Error("OAuth requer MCP HTTP sem headers estáticos.");
-    const resolved = resolveMcpServerForSdk(id, { ...def, headers: {} }, { workingDirectory: process.cwd() });
-    if (!("url" in resolved))
-        throw new Error("Endpoint HTTP obrigatório.");
-    const url = new URL(resolved.url);
     if (action === "logout") {
-        const key = credentialKey(id, url);
-        const store = await vault(key);
-        // Uma renovação em andamento gravaria a credencial de volta.
-        const signal = AbortSignal.timeout(180_000);
-        const removed = await exclusive(key, signal, () => interruptible(signal, store.deleteCredential(signal))).catch((error) => {
-            throw error instanceof LoginError ? error : vaultError();
-        });
-        console.log(removed ? "Credencial local removida." : "Nenhuma credencial local.");
+        const res = await logoutMcpServer(registry, id, { workingDirectory: process.cwd() });
+        console.log(res.removed ? "Credencial local removida." : "Nenhuma credencial local.");
         return;
     }
     const controller = new AbortController();
     const cancel = () => controller.abort();
     process.once("SIGINT", cancel);
     try {
-        console.log(`Verificando ${id} em ${url.origin}…`);
-        const token = await authorize(id, url, {
+        const res = await loginMcpServer(registry, id, {
+            workingDirectory: process.cwd(),
             signal: controller.signal,
-            prompt: async (_, origin) => {
-                console.log(`Conclua o login em ${origin} no navegador. Ctrl+C cancela.`);
-                return true;
-            },
+            onStatus: (msg) => console.log(msg),
+            allowUntrustedNetwork: true,
         });
-        console.log(token ? "MCP autenticado." : "Servidor acessível sem login.");
+        console.log(res.tokenPresent ? "MCP autenticado." : "Servidor acessível sem login.");
     }
     finally {
         process.off("SIGINT", cancel);

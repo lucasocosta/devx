@@ -1,6 +1,7 @@
 import React from "react";
 import type { RunBudget, TaskComplexity, UsageMetrics } from "../../core/types.js";
 export interface HeaderProps {
+    appVersion?: string;
     workflowName: string;
     workflowId: string;
     complexity?: TaskComplexity;
