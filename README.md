@@ -305,12 +305,14 @@ cp -r skills/devx-workflow-authoring .github/skills/
 ```
 
 **Exemplos prontos de workflows instaláveis ([`examples/`](examples/README.md)):**
-Você pode inspecionar ou instalar diretamente os pacotes completos de exemplo de **Superpowers**, **BMAD v7** e **Spec Kit**:
+Você pode inspecionar ou instalar diretamente os pacotes completos de exemplo de **Superpowers**, **BMAD v7**, **Spec Kit**, **Software Factory** e **Elephant-Goldfish Model (EGM)**:
 
 ```bash
 devx workflow add github:lucasocosta/devx//examples/superpowers
 devx workflow add github:lucasocosta/devx//examples/bmad
 devx workflow add github:lucasocosta/devx//examples/spec-kit
+devx workflow add github:lucasocosta/devx//examples/software-factory
+devx workflow add github:lucasocosta/devx//examples/egm
 ```
 
 ## Testes Automatizados (4 Camadas)
@@ -334,7 +336,7 @@ devx workflow list
 
 A rota de reverificação está disponível a partir de Superpowers 2.0.2, BMAD 2.0.1 e Spec Kit 2.0.1. Origens fixadas em tags ou commits antigos precisam apontar para uma revisão que inclua essas versões. Para instalações locais, atualize a pasta de origem antes do comando.
 
-### Evals de Superpowers, BMAD e Spec Kit
+### Evals de Superpowers, BMAD, Spec Kit, Software Factory e EGM
 
 Na raiz do repositório, com Node.js 22 e Git instalados, execute `npm run build` antes de avaliar mudanças no motor.
 
@@ -342,11 +344,15 @@ Na raiz do repositório, com Node.js 22 e Git instalados, execute `npm run build
 npm run eval:superpowers
 npm run eval:bmad
 npm run eval:spec-kit
+npm run eval:software-factory
+npm run eval:egm
 npm run eval:bmad -- --live
 npm run eval:spec-kit -- --live controle historico referencia
+npm run eval:software-factory -- --live
+npm run eval:egm -- --live
 ```
 
-A CI executa os três primeiros comandos com agentes simulados e scripts reais. `--live` usa o Copilot SDK com GPT-6 Luna em esforço médio e consome créditos. O modelo atua na verificação e na revisão, quando alcançada. A preparação e as respostas humanas são simuladas em ambos os modos. A avaliação não abre o Copilot Chat.
+A CI executa os comandos offline acima (mais `eval:sessions`) com agentes simulados e scripts reais. `--live` usa o Copilot SDK com GPT-6 Luna em esforço médio e consome créditos. O modelo atua na verificação e na revisão, quando alcançada (ou no fluxo completo/revisão direta em `software-factory` e `egm`). A preparação e as respostas humanas são simuladas em ambos os modos. A avaliação não abre o Copilot Chat.
 
 Cada caso cria um repositório Git temporário com um perfil fictício, adia a validação e retoma pelo histórico em `verificar` ou `verify`. A avaliação para quando o motor inicia outra implementação, replanejamento ou entrega. BMAD e Spec Kit podem concluir logo após a revisão. As etapas opcionais ficam desativadas. O resultado mede o encaminhamento e a evidência que o precede.
 

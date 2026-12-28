@@ -1,0 +1,446 @@
+id = "software-factory"
+name = "Fábrica de Software (Isolar, Construir, Provar, Entregar)"
+description = "Fábrica de software determinística baseada no playbook de Shubh Jain: pedido enxuto, construção com reuso de sessão, guarda de limites, prova vermelho-antes/verde-depois no BASE_HEAD, freio de erro repetido 2x, classificador de risco pela base, revisão independente 1-5 e cartão de entrega com placar pós-aprovação."
+version = "1.0.0"
+
+[artifacts]
+dir = ".devx/specs/{{run_slug}}"
+
+[[stages]]
+id = "capturar-baseline"
+title = "Capturar baseline do repositório"
+kind = "script"
+script = "scripts/baseline-e-diff.mjs"
+args = ["baseline"]
+max_attempts = 2
+
+[[stages.outputs]]
+key = "baseline"
+mode = "capture"
+path = "{{artifacts_dir}}/baseline.md"
+required_sections = ["## Baseline"]
+
+[[stages]]
+id = "pedido"
+title = "Definir pedido verificável"
+description = "Transforma a tarefa em um pedido de uma página (Quem sofre, Agora, Quero, Prova, Não faça, Tamanho) com critério de prova combinado antes de escrever código."
+agent = "planner"
+skills = ["repo-analysis"]
+ask_user = true
+gate = "approval"
+gate_message = "Confirme o pedido e a prova combinada antes de iniciar a construção."
+on_reject = "pedido"
+max_attempts = 3
+verdict_field = "VERDICT"
+prompt_template = """
+Transforme a tarefa abaixo em um pedido enxuto e verificável, seguindo a regra "um pedido, uma mudança".
+
+Tarefa: {{task}}
+
+Respostas humanas já coletadas (se houver):
+{{user_inputs}}
+
+Regras obrigatórias:
+1. Inspecione o repositório antes de perguntar. Se "Quero" ou "Prova" não puderem ser definidos com clareza, faça perguntas objetivas via `ask_user` (apenas em modo interativo). Se estiver sem interação e faltar informação essencial ou o pedido misturar mais de uma mudança independente, encerre com `MOTIVO: <causa>`, `ACAO: <o que esclarecer ou como dividir>` e `VERDICT: bloquear`.
+2. Mantenha o pedido curto (uma mudança pequena, alvo abaixo de 100 linhas de código; se exigir mais, proponha fatiamento e bloqueie).
+3. Declare explicitamente a prova combinada ANTES da construção em `## Prova` (se necessário, informe `TEST_CMD:` e `SUITE_CMD:` aprovados pelo humano aqui no pedido — nunca deixe o construtor escolher comandos arbitrários).
+4. Ao concluir um pedido pronto para construir, termine com uma linha isolada `VERDICT: pronto` (depois de uma linha em branco).
+
+Feedback de revisão anterior (se houver):
+{{feedback}}
+"""
+
+[stages.on]
+pronto = "next"
+bloquear = "block"
+
+[[stages.inputs]]
+key = "baseline"
+inject = "path"
+required = true
+
+[[stages.outputs]]
+key = "order"
+mode = "capture"
+path = "{{artifacts_dir}}/order.md"
+required_sections = ["## Quem sofre", "## Agora", "## Quero", "## Prova", "## Não faça", "## Tamanho"]
+
+[[stages]]
+id = "construir"
+title = "Construir mudança e teste de prova"
+description = "Implementa estritamente o pedido, mantendo a prateleira organizada e escrevendo o teste que falha no código base e passa no código novo."
+agent = "developer"
+skills = ["fabrica-construir"]
+optional_skills = ["repo-analysis", "typescript-engineering"]
+reuse_session = true
+max_attempts = 3
+verdict_field = "VERDICT"
+prompt_template = """
+Implemente estritamente o pedido aprovado abaixo (não faça mudanças "já que eu estava ali").
+
+Tarefa: {{task}}
+
+Regras inegociáveis:
+- Siga a skill `fabrica-construir`: mantenha regras/cálculos na camada de serviço, não misture na camada de apresentação ou persistência.
+- Escreva ou atualize o teste de prova que FALHA no código da baseline (o SHA `BASE_HEAD` está registrado em `baseline.md`, NÃO é uma ref Git) e PASSA após a sua mudança, mantendo toda a suíte existente verde. A etapa automática `provar` fará a execução isolada no commit base; você não precisa criar worktree nem checkout.
+- NUNCA edite `factory/`, `.factory-risk.json` ou `.factory-prove.json`, nem apague, desative (`.skip`) ou afrouxe testes existentes para fazer passar.
+- Se o pedido exigir alterar arquivos fora do escopo, exceder ~100 linhas sem autorização, ou tocar dinheiro/login/exclusão de dados sem autorização explícita no pedido, PARE e encerre com `MOTIVO: ...`, `ACAO: ...` e `VERDICT: bloquear`.
+- Sua resposta final DEVE conter exatamente as seções Markdown `## Alterações`, `## Teste de Prova` e `## Desfazer`.
+- Em `## Teste de Prova`, declare em linhas próprias (sem Markdown) o caminho do teste e, opcionalmente, o preset de executor permitido (`node-test`, `python-unittest`, `pytest`, `vitest`, `npm-test`):
+  `TEST_FILE: <caminho/relativo/do/arquivo-de-teste>`
+  `RUNNER: <node-test|python-unittest|pytest|vitest|npm-test>` (opcional)
+- Encerre sua resposta com uma linha isolada `VERDICT: pronto` (após linha em branco).
+
+Feedback de guarda, prova ou revisão anterior (se houver):
+{{feedback}}
+"""
+
+[stages.on]
+pronto = "next"
+bloquear = "block"
+
+[[stages.inputs]]
+key = "order"
+inject = "inline"
+required = true
+
+[[stages.inputs]]
+key = "baseline"
+inject = "path"
+required = true
+
+[[stages.inputs]]
+key = "proof_report"
+inject = "path"
+required = false
+
+[[stages.inputs]]
+key = "review_decision"
+inject = "inline"
+required = false
+
+[[stages.outputs]]
+key = "implementation"
+mode = "capture"
+path = "{{artifacts_dir}}/implementation.md"
+required_sections = ["## Alterações", "## Teste de Prova", "## Desfazer"]
+
+[[stages]]
+id = "checar-limites"
+title = "Checar limites e arquivos protegidos"
+description = "Verifica contra BASE_HEAD que nenhum arquivo em factory/, política de risco/prova ou asserção de teste existente foi adulterado ou desativado."
+kind = "script"
+script = "scripts/guarda-limites.mjs"
+timeout_ms = 30000
+max_attempts = 4
+verdict_field = "VERDICT"
+
+[stages.on]
+ok = "next"
+violacao = "construir"
+
+[[stages.inputs]]
+key = "baseline"
+inject = "inline"
+required = true
+
+[[stages.outputs]]
+key = "guard_report"
+mode = "capture"
+path = "{{artifacts_dir}}/guard-report.md"
+required_sections = ["## Guarda de Limites"]
+
+[[stages]]
+id = "provar"
+title = "Provar (vermelho no base, verde no HEAD, suíte completa)"
+description = "Executa o teste de prova em worktree temporária do BASE_HEAD (exigindo falha funcional real), no código atual (exigindo sucesso com >=1 teste) e na suíte completa, aplicando o freio de mesmo problema duas vezes."
+kind = "script"
+script = "scripts/provar.mjs"
+timeout_ms = 300000
+max_attempts = 4
+verdict_field = "VERDICT"
+
+[stages.on]
+provado = "next"
+falhou = "construir"
+travado = "block"
+
+[[stages.inputs]]
+key = "baseline"
+inject = "inline"
+required = true
+
+[[stages.inputs]]
+key = "order"
+inject = "inline"
+required = true
+
+[[stages.inputs]]
+key = "implementation"
+inject = "inline"
+required = true
+
+[[stages.outputs]]
+key = "proof_report"
+mode = "capture"
+path = "{{artifacts_dir}}/proof-report.md"
+required_sections = ["## Resultado da Prova", "## Antes (BASE_HEAD)", "## Depois (HEAD)", "## Suíte Completa"]
+
+[[stages]]
+id = "coletar-diff"
+title = "Coletar diff verificável pós-prova"
+kind = "script"
+script = "scripts/baseline-e-diff.mjs"
+args = ["diff"]
+max_attempts = 4
+
+[[stages.inputs]]
+key = "baseline"
+inject = "inline"
+required = true
+
+[[stages.outputs]]
+key = "diff_evidencia"
+mode = "capture"
+path = "{{artifacts_dir}}/diff-evidencia.md"
+required_sections = ["## Resumo do Diff", "## Diff Completo", "## Arquivos Novos", "## Arquivos Omitidos"]
+
+[[stages]]
+id = "classificar-risco"
+title = "Classificar risco (script imutável / política da base)"
+description = "Classifica a mudança em low, medium ou high lendo git diff --numstat contra BASE_HEAD e política customizada exclusivamente via git show BASE_HEAD:..."
+kind = "script"
+script = "scripts/classificar-risco.mjs"
+timeout_ms = 60000
+max_attempts = 4
+
+[[stages.inputs]]
+key = "baseline"
+inject = "inline"
+required = true
+
+[[stages.outputs]]
+key = "risk"
+mode = "capture"
+path = "{{artifacts_dir}}/risk.md"
+required_sections = ["## Classificação de Risco", "## Arquivos Avaliados"]
+
+[[stages]]
+id = "revisar"
+title = "Revisão independente (outro leitor, nota 1-5)"
+description = "Revisor isolado e somente leitura avalia apenas pedido, diff, prova e risco, atribuindo nota de 1 a 5 sem comentar estilo."
+agent = "revisor-fabrica"
+isolated = true
+read_only = true
+skills = ["fabrica-revisar"]
+max_attempts = 4
+prompt_template = """
+Você NÃO escreveu esta mudança. Avalie em modo estritamente somente leitura apenas o pedido (`order`), a prova (`proof_report`), o diff (`diff_evidencia`) e o risco (`risk`).
+
+Responda às 3 perguntas obrigatórias:
+1. A mudança faz exatamente o que o pedido pede (sem escopo extra)?
+2. O que acontece no segundo clique, com lista vazia, entrada inválida ou rede lenta?
+3. A prova é real (falhou antes pelo motivo certo e passou depois), ou poderia passar com a funcionalidade quebrada?
+
+Regras:
+- NÃO comente estilo nem formatação cosmética.
+- Atribua exatamente UMA nota inteira de 1 a 5 em linha isolada `SCORE: <1-5>` dentro de `## Nota e Veredito`.
+- 5 significa "nada bloqueante encontrado" (escreva `Nenhum.` em `## Itens Obrigatórios`).
+- Abaixo de 5, liste em `## Itens Obrigatórios` SOMENTE o que bloqueia o merge, cada item no formato `- <caminho>:<linha> — <mudança obrigatória>`.
+- Se houver lacuna/contradição no pedido ou dilema não decidido que impeça aprovar a implementação (não corrigível pelo construtor), inclua `BLOCK_HUMAN: <motivo>` e `ACAO: <decisão necessária>`. Atenção: `RISK_LEVEL: high` por si só NÃO justifica `BLOCK_HUMAN:`, pois a etapa final `entregar` já abre gate humano obrigatório para revisar o cartão e o risco.
+
+Feedback de formato anterior (se houver):
+{{feedback}}
+"""
+
+[[stages.inputs]]
+key = "order"
+inject = "inline"
+required = true
+
+[[stages.inputs]]
+key = "proof_report"
+inject = "inline"
+required = true
+
+[[stages.inputs]]
+key = "diff_evidencia"
+inject = "path"
+required = true
+
+[[stages.inputs]]
+key = "risk"
+inject = "inline"
+required = true
+
+[[stages.inputs]]
+key = "review_decision"
+inject = "inline"
+required = false
+
+[[stages.outputs]]
+key = "review"
+mode = "capture"
+path = "{{artifacts_dir}}/review.md"
+required_sections = ["## Nota e Veredito", "## Avaliação das 3 Perguntas", "## Itens Obrigatórios"]
+
+[[stages]]
+id = "julgar-revisao"
+title = "Julgar nota da revisão e aplicar freio 2x"
+description = "Valida determinísticamente a nota 1-5 e os itens arquivo:linha, bloqueando automaticamente quando a mesma recusa se repete duas vezes."
+kind = "script"
+script = "scripts/julgar-revisao.mjs"
+timeout_ms = 30000
+max_attempts = 4
+on_fail = "revisar"
+verdict_field = "VERDICT"
+
+[stages.on]
+aprovado = "next"
+ajustar = "construir"
+reavaliar = "revisar"
+travado = "block"
+
+[[stages.inputs]]
+key = "review"
+inject = "inline"
+required = true
+
+[[stages.outputs]]
+key = "review_decision"
+mode = "capture"
+path = "{{artifacts_dir}}/review-decision.md"
+required_sections = ["## Decisão da Revisão", "## Itens para Ação"]
+
+[[stages]]
+id = "entregar"
+title = "Gerar cartão de 10 segundos e solicitar aprovação"
+description = "Gera card.md (Por quê, Prova, Nota, Risco, Desfazer, Checklist) e exige aprovação humana obrigatória antes de registrar o placar ou abrir PR."
+kind = "script"
+script = "scripts/gerar-cartao.mjs"
+timeout_ms = 60000
+max_attempts = 3
+gate = "approval"
+gate_allow_skip = false
+gate_message = "Revise o cartão de 10 segundos (card.md), a prova e o nível de risco. Aprove para concluir ou rejeite para retornar à construção."
+on_reject = "construir"
+
+[[stages.inputs]]
+key = "order"
+inject = "inline"
+required = true
+
+[[stages.inputs]]
+key = "implementation"
+inject = "inline"
+required = true
+
+[[stages.inputs]]
+key = "proof_report"
+inject = "inline"
+required = true
+
+[[stages.inputs]]
+key = "risk"
+inject = "inline"
+required = true
+
+[[stages.inputs]]
+key = "review_decision"
+inject = "inline"
+required = true
+
+[[stages.outputs]]
+key = "card"
+mode = "capture"
+path = "{{artifacts_dir}}/card.md"
+required_sections = ["## Por quê", "## Prova", "## Nota da Revisão", "## Risco", "## Desfazer", "## Checklist Humano"]
+
+[[stages]]
+id = "registrar-placar"
+title = "Registrar placar pós-aprovação (log.csv)"
+description = "Grava uma única linha idempotente no placar log.csv somente após a aprovação humana do cartão de entrega."
+kind = "script"
+script = "scripts/registrar-placar.mjs"
+timeout_ms = 30000
+max_attempts = 2
+
+[[stages.inputs]]
+key = "card"
+inject = "inline"
+required = true
+
+[[stages.inputs]]
+key = "risk"
+inject = "inline"
+required = true
+
+[[stages.inputs]]
+key = "review_decision"
+inject = "inline"
+required = true
+
+[[stages.outputs]]
+key = "scorecard_summary"
+mode = "capture"
+path = "{{artifacts_dir}}/scorecard.md"
+required_sections = ["## Placar Registrado"]
+
+[[stages]]
+id = "fechar-circulo"
+title = "Propor regra nova a partir da execução"
+description = "Etapa opcional (linha azul do mapa da fábrica): analisa falhas ou revisões registradas e propõe até 1 regra concreta para AGENTS.md, classificador ou testes."
+agent = "revisor-fabrica"
+isolated = true
+read_only = true
+optional = true
+optional_default = "skip"
+optional_message = "Deseja analisar as rodadas desta execução para propor uma regra nova de melhoria da fábrica?"
+gate = "approval"
+gate_message = "Revise a proposta de melhoria da fábrica (nenhum arquivo foi alterado automaticamente)."
+on_reject = "fechar-circulo"
+max_attempts = 2
+prompt_template = """
+Analise os artefatos desta execução (`order`, `proof_report`, `risk`, `review_decision`, `card`, `scorecard_summary`) sem modificar arquivos.
+Responda: se algo falhou ou exigiu retrabalho, qual estação deveria ter pegado isso antes?
+Proponha no máximo UMA regra objetiva e verificável (para `AGENTS.md`, para o classificador de risco ou para um teste permanente). Se a execução passou de primeira sem falhas, declare explicitamente "Nenhuma regra nova necessária" (evite inchar o AGENTS.md).
+
+Feedback anterior (se houver):
+{{feedback}}
+"""
+
+[[stages.inputs]]
+key = "order"
+inject = "path"
+required = true
+
+[[stages.inputs]]
+key = "proof_report"
+inject = "path"
+required = true
+
+[[stages.inputs]]
+key = "risk"
+inject = "path"
+required = true
+
+[[stages.inputs]]
+key = "review_decision"
+inject = "inline"
+required = true
+
+[[stages.inputs]]
+key = "card"
+inject = "inline"
+required = true
+
+[[stages.inputs]]
+key = "scorecard_summary"
+inject = "inline"
+required = true
+
+[[stages.outputs]]
+key = "factory_improvement"
+mode = "capture"
+path = "{{artifacts_dir}}/factory-improvement.md"
+required_sections = ["## Diagnóstico das Estações", "## Regra Proposta"]

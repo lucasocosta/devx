@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import type { CopilotClient, CreateSessionOptions, SessionEvent } from "@microsoft/copilot-sdk";
+import { CopilotClient, RuntimeConnection, type CreateSessionOptions, type SessionEvent } from "@microsoft/copilot-sdk";
 import {
   AgentRegistry,
   CopilotSdkRuntime,
   SkillRegistry,
+  buildCopilotClientOptions,
+  buildCopilotRuntimeEnv,
   buildCopilotSessionOptions,
   createHarness,
   resolveDefaultDirectories,
@@ -480,5 +482,123 @@ it("traduz session.usage_info, session.compaction_complete, metadados de tools e
     success: true,
     currentTokens: 22_000,
     tokenLimit: 200_000,
+  });
+});
+
+describe("CopilotSdkRuntime env sanitization", () => {
+  it("strips ambient secrets and injection vars while keeping safe OS/proxy/XDG keys and routing COPILOT_GITHUB_TOKEN", () => {
+    const fakeEnv: NodeJS.ProcessEnv = {
+      PATH: "/usr/bin:/bin",
+      HOME: "/home/dev",
+      XDG_CONFIG_HOME: "/home/dev/.config",
+      HTTP_PROXY: "http://proxy.internal:8080",
+      COPILOT_CLI_PATH: "/opt/copilot/bin/copilot",
+      COPILOT_GITHUB_TOKEN: "ghu_copilot_only_token",
+      JIRA_API_TOKEN: "jira-secret-123",
+      GH_TOKEN: "ghp_should_not_leak",
+      GITHUB_TOKEN: "ghs_should_not_leak",
+      AWS_SECRET_ACCESS_KEY: "aws-secret",
+      DATABASE_URL: "postgres://user:pass@db/prod",
+      NODE_OPTIONS: "--require=/tmp/evil.cjs",
+      LD_PRELOAD: "/tmp/evil.so",
+      DYLD_LIBRARY_PATH: "/tmp/evil-dylib",
+      CUSTOM_ALLOWED: "visible-value",
+    };
+
+    const sanitized = buildCopilotRuntimeEnv(["CUSTOM_ALLOWED", "NODE_OPTIONS", "DYLD_LIBRARY_PATH"], fakeEnv);
+    expect(sanitized.PATH).toBe("/usr/bin:/bin");
+    expect(sanitized.HOME).toBe("/home/dev");
+    expect(sanitized.XDG_CONFIG_HOME).toBe("/home/dev/.config");
+    expect(sanitized.HTTP_PROXY).toBe("http://proxy.internal:8080");
+    expect(sanitized.GIT_TERMINAL_PROMPT).toBe("0");
+    expect(sanitized.CUSTOM_ALLOWED).toBe("visible-value");
+
+    for (const forbidden of [
+      "JIRA_API_TOKEN",
+      "GH_TOKEN",
+      "GITHUB_TOKEN",
+      "COPILOT_GITHUB_TOKEN",
+      "AWS_SECRET_ACCESS_KEY",
+      "DATABASE_URL",
+      "NODE_OPTIONS",
+      "LD_PRELOAD",
+      "DYLD_LIBRARY_PATH",
+    ]) {
+      expect(sanitized[forbidden]).toBeUndefined();
+    }
+
+    const clientOpts = buildCopilotClientOptions({ allowEnv: ["CUSTOM_ALLOWED"], sourceEnv: fakeEnv });
+    expect(clientOpts.mode).toBe("coding-agent");
+    expect(clientOpts.runtime?.kind).toBe("spawned-stdio");
+    if (clientOpts.runtime?.kind === "spawned-stdio") {
+      expect(clientOpts.runtime.path).toBe("/opt/copilot/bin/copilot");
+      expect(clientOpts.runtime.env?.JIRA_API_TOKEN).toBeUndefined();
+      expect(clientOpts.runtime.env?.GH_TOKEN).toBeUndefined();
+      expect(clientOpts.runtime.env?.CUSTOM_ALLOWED).toBe("visible-value");
+    }
+    expect(clientOpts.github).toEqual({ token: "ghu_copilot_only_token" });
+    expect(() => new CopilotClient(clientOpts)).not.toThrow();
+  });
+
+  it("refuses proxy URLs with embedded credentials by default (without leaking password) unless explicitly allowed", () => {
+    const envWithCreds: NodeJS.ProcessEnv = {
+      PATH: "/usr/bin",
+      HTTPS_PROXY: "http://alice:super-secret-pass@proxy.corp:8080",
+    };
+    expect(() => buildCopilotRuntimeEnv([], envWithCreds)).toThrow(/credenciais embutidas/i);
+    try {
+      buildCopilotRuntimeEnv([], envWithCreds);
+    } catch (err) {
+      expect(String(err)).not.toContain("super-secret-pass");
+    }
+    const optIn = buildCopilotRuntimeEnv(["HTTPS_PROXY"], envWithCreds);
+    expect(optIn.HTTPS_PROXY).toBe("http://alice:super-secret-pass@proxy.corp:8080");
+  });
+
+  it("sanitizes spawned-stdio/spawned-tcp without explicit env, omits github.token on attached tcp, and constructs real CopilotClient", () => {
+    const fakeEnv: NodeJS.ProcessEnv = {
+      PATH: "/usr/bin",
+      JIRA_API_TOKEN: "secret-jira",
+      COPILOT_GITHUB_TOKEN: "ghu_ambient",
+    };
+
+    const stdioOpts = buildCopilotClientOptions({
+      clientOptions: { mode: "coding-agent", runtime: RuntimeConnection.forSpawnedStdio({ path: "/bin/copilot" }) },
+      sourceEnv: fakeEnv,
+    });
+    expect(stdioOpts.runtime?.kind).toBe("spawned-stdio");
+    if (stdioOpts.runtime?.kind === "spawned-stdio") {
+      expect(stdioOpts.runtime.path).toBe("/bin/copilot");
+      expect(stdioOpts.runtime.env?.JIRA_API_TOKEN).toBeUndefined();
+      expect(stdioOpts.runtime.env?.PATH).toBe("/usr/bin");
+    }
+    expect(stdioOpts.github).toEqual({ token: "ghu_ambient" });
+    expect(() => new CopilotClient(stdioOpts)).not.toThrow();
+
+    const spawnedTcpOpts = buildCopilotClientOptions({
+      clientOptions: { mode: "coding-agent", runtime: RuntimeConnection.forSpawnedTcp({ port: 0 }) },
+      sourceEnv: fakeEnv,
+    });
+    expect(spawnedTcpOpts.runtime?.kind).toBe("spawned-tcp");
+    if (spawnedTcpOpts.runtime?.kind === "spawned-tcp") {
+      expect(spawnedTcpOpts.runtime.env?.JIRA_API_TOKEN).toBeUndefined();
+    }
+    expect(() => new CopilotClient(spawnedTcpOpts)).not.toThrow();
+
+    // Attached TCP must NOT receive startup github.token (SDK rejects startup options on attached runtime)
+    const attachedTcpOpts = buildCopilotClientOptions({
+      clientOptions: { mode: "coding-agent", runtime: RuntimeConnection.forTcp("127.0.0.1", 4321) },
+      sourceEnv: fakeEnv,
+    });
+    expect(attachedTcpOpts.github).toBeUndefined();
+    expect(() => new CopilotClient(attachedTcpOpts)).not.toThrow();
+
+    const inProcessOpts = buildCopilotClientOptions({
+      clientOptions: { mode: "coding-agent", runtime: RuntimeConnection.forInProcess() },
+      sourceEnv: fakeEnv,
+    });
+    expect(inProcessOpts.runtime?.kind).toBe("inprocess");
+    expect(inProcessOpts.github).toEqual({ token: "ghu_ambient" });
+    expect(() => new CopilotClient(inProcessOpts)).not.toThrow();
   });
 });

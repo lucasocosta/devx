@@ -1,0 +1,785 @@
+id = "egm-design-review"
+name = "Elephant-Goldfish Model (EGM)"
+description = "Desenhe com um Elefante (contexto, entrevista e decisões explícitas, somente leitura no código) e revise com Peixes-Dourados (lentes independentes nos 5 estágios de revisão, consolidação determinística com IDs e reconciliação estrita de resolução)."
+version = "1.0.0"
+
+[artifacts]
+dir = ".devx/specs/{{run_slug}}"
+
+[[stages]]
+id = "brainstorm"
+title = "Brainstorm (Elefante: explorar ideia)"
+description = "Transforma uma ideia inicial em concepts_brief.md por meio de perguntas abertas, stress-testing sem bajulação e avaliação de alternativas."
+agent = "egm-elephant"
+skills = ["egm-elefante"]
+read_only = true
+ask_user = true
+optional = true
+optional_default = "run"
+optional_message = "Executar o brainstorm interativo para gerar concepts_brief.md antes do documento de design?"
+gate = "approval"
+gate_message = "Revise concepts_brief.md. Aprove para seguir ao rascunho (ou lentes opcionais) ou rejeite com ajustes."
+on_reject = "brainstorm"
+max_attempts = 3
+prompt_template = """
+Conduza a ideação no papel de Elefante do Elephant-Goldfish Model (EGM) para:
+{{task}}
+
+Respostas humanas já registradas nesta sessão:
+{{user_inputs}}
+
+Regras obrigatórias:
+- Inspecione o repositório antes de perguntar.
+- Faça perguntas abertas e diretas via `ask_user` (uma por vez, sem opções pré-prontas de múltipla escolha quando explorar o problema) até que problema, restrições, critérios de sucesso e limites fora de escopo estejam claros.
+- Aplique stress-testing: lidere com fraquezas, contra-argumentos e riscos antes de concordar. Sem bajulação nem adjetivos vazios.
+- Escreva em linguagem direta e objetiva (sem adjetivos promocionais).
+- Registre cada alternativa rejeitada com justificativa técnica concreta (`Rejeitada pelo autor: <motivo técnico>`).
+- Não implemente código.
+
+Feedback de revisão anterior (se houver):
+{{feedback}}
+"""
+
+[[stages.outputs]]
+key = "concepts_brief"
+mode = "capture"
+path = "{{artifacts_dir}}/concepts_brief.md"
+required_sections = ["## Visão Geral", "## Análise", "## Objetivos e Não-Objetivos", "## Alternativas Pesadas", "## Decisões Chave"]
+
+[[stages]]
+id = "lentes-brainstorm"
+title = "Lentes Goldfish de Brainstorm (opcional, 7 lentes)"
+description = "Executa todas as 7 lentes Goldfish de brainstorm em paralelo (Mode: BRAINSTORM) sobre o concepts_brief antes de redigir o documento de design."
+kind = "parallel"
+concurrency = 4
+optional = true
+optional_default = "skip"
+optional_message = "Executar revisão paralela de brainstorm com 7 lentes Goldfish (YAGNI, Custos/Escala, TRIZ, Dívida Técnica, UX/Ergonomia, Migração/Rollback e Observabilidade)?"
+max_attempts = 2
+
+[[stages.branches]]
+id = "brainstorm-zoom-out"
+title = "Brainstorm: Contrarian / YAGNI"
+agent = "egm-zoom-out"
+prompt_template = """
+Mode: BRAINSTORM
+Tarefa: {{task}}
+Avalie o conceito em `concepts_brief` sob a lente Contrarian / YAGNI e reuso de código existente no repositório.
+Emita cada achado no formato `- [Blocker|Major|Nit] (<escopo>): <descrição>`.
+"""
+
+[[stages.branches.inputs]]
+key = "concepts_brief"
+inject = "inline"
+required = false
+
+[[stages.branches.outputs]]
+key = "brainstorm_zoom_out"
+mode = "capture"
+path = "{{artifacts_dir}}/brainstorm-zoom-out.md"
+required_sections = ["## Achados"]
+
+[[stages.branches]]
+id = "brainstorm-design"
+title = "Brainstorm: Custos, Quotas e Escalabilidade"
+agent = "egm-design"
+prompt_template = """
+Mode: BRAINSTORM
+Tarefa: {{task}}
+Avalie o conceito em `concepts_brief` quanto a gargalos arquiteturais, custo, quotas e economia de tokens/infraestrutura.
+Emita cada achado no formato `- [Blocker|Major|Nit] (<escopo>): <descrição>`.
+"""
+
+[[stages.branches.inputs]]
+key = "concepts_brief"
+inject = "inline"
+required = false
+
+[[stages.branches.outputs]]
+key = "brainstorm_design"
+mode = "capture"
+path = "{{artifacts_dir}}/brainstorm-design.md"
+required_sections = ["## Achados"]
+
+[[stages.branches]]
+id = "brainstorm-inventive"
+title = "Brainstorm: Catalisador Inventivo (TRIZ)"
+agent = "egm-inventive-catalyst"
+prompt_template = """
+Mode: BRAINSTORM
+Tarefa: {{task}}
+Identifique falsas concessões ou contradições técnicas em `concepts_brief` e proponha padrões do catálogo com trade-offs secundários explícitos. Se não houver contradição real, declare exatamente: "Nenhuma falsa concessão detectada".
+Quando houver achados, emita-os no formato `- [Major|Nit] (<escopo>): <descrição>`.
+"""
+
+[[stages.branches.inputs]]
+key = "concepts_brief"
+inject = "inline"
+required = false
+
+[[stages.branches.outputs]]
+key = "brainstorm_inventive"
+mode = "capture"
+path = "{{artifacts_dir}}/brainstorm-inventive.md"
+required_sections = ["## Achados"]
+
+[[stages.branches]]
+id = "brainstorm-structural"
+title = "Brainstorm: Dívida Técnica e Manutenibilidade"
+agent = "egm-structural"
+prompt_template = """
+Mode: BRAINSTORM
+Tarefa: {{task}}
+Avalie acoplamento, máquinas de estado frágeis e custo de manutenção em 2 anos para o conceito em `concepts_brief`.
+Emita cada achado no formato `- [Blocker|Major|Nit] (<escopo>): <descrição>`.
+"""
+
+[[stages.branches.inputs]]
+key = "concepts_brief"
+inject = "inline"
+required = false
+
+[[stages.branches.outputs]]
+key = "brainstorm_structural"
+mode = "capture"
+path = "{{artifacts_dir}}/brainstorm-structural.md"
+required_sections = ["## Achados"]
+
+[[stages.branches]]
+id = "brainstorm-ux"
+title = "Brainstorm: UX, Ergonomia e Clareza"
+agent = "egm-comprehension"
+prompt_template = """
+Mode: BRAINSTORM
+Tarefa: {{task}}
+Avalie o conceito em `concepts_brief` sob a lente de ergonomia para quem usa/opera o recurso, clareza conceitual, surpresas de interface e curva de aprendizado.
+Emita cada achado no formato `- [Blocker|Major|Nit] (<escopo>): <descrição>`.
+"""
+
+[[stages.branches.inputs]]
+key = "concepts_brief"
+inject = "inline"
+required = false
+
+[[stages.branches.outputs]]
+key = "brainstorm_ux"
+mode = "capture"
+path = "{{artifacts_dir}}/brainstorm-ux.md"
+required_sections = ["## Achados"]
+
+[[stages.branches]]
+id = "brainstorm-migration"
+title = "Brainstorm: Migração, Compatibilidade e Rollback"
+agent = "egm-implementation-readiness"
+prompt_template = """
+Mode: BRAINSTORM
+Tarefa: {{task}}
+Avalie migração de dados/esquemas, compatibilidade retroativa, estratégia de rollout e segurança de rollback para o conceito em `concepts_brief`.
+Emita cada achado no formato `- [Blocker|Major|Nit] (<escopo>): <descrição>`.
+"""
+
+[[stages.branches.inputs]]
+key = "concepts_brief"
+inject = "inline"
+required = false
+
+[[stages.branches.outputs]]
+key = "brainstorm_migration"
+mode = "capture"
+path = "{{artifacts_dir}}/brainstorm-migration.md"
+required_sections = ["## Achados"]
+
+[[stages.branches]]
+id = "brainstorm-observability"
+title = "Brainstorm: Observabilidade e Operação"
+agent = "egm-codebase-details"
+prompt_template = """
+Mode: BRAINSTORM
+Tarefa: {{task}}
+Avalie métricas, logs estruturados, rastreamento e depuração operacional em incidentes para o conceito em `concepts_brief`.
+Emita cada achado no formato `- [Blocker|Major|Nit] (<escopo>): <descrição>`.
+"""
+
+[[stages.branches.inputs]]
+key = "concepts_brief"
+inject = "inline"
+required = false
+
+[[stages.branches.outputs]]
+key = "brainstorm_observability"
+mode = "capture"
+path = "{{artifacts_dir}}/brainstorm-observability.md"
+required_sections = ["## Achados"]
+
+[[stages]]
+id = "rascunho"
+title = "Rascunho do Design (Elefante: egm-draft)"
+description = "Redige o documento de especificação e plano de implementação completo seguindo os padrões do EGM (PT-BR ou inglês oficial), sem escrever código de produção."
+agent = "egm-elephant"
+skills = ["egm-elefante", "egm-padrao-spec", "egm-padrao-prontidao"]
+read_only = true
+ask_user = true
+reuse_session = true
+gate = "approval"
+gate_message = "Revise design_draft.md antes de acionar os revisores Goldfish. Aprove ou rejeite com ajustes."
+on_reject = "rascunho"
+max_attempts = 4
+prompt_template = """
+Redija (ou atualize, em caso de retorno da resolução Goldfish) o documento técnico completo `design_draft.md` para:
+{{task}}
+
+Respostas humanas já coletadas:
+{{user_inputs}}
+
+Regras obrigatórias do EGM (`egm-draft`):
+1. **Estrutura obrigatória** (em PT-BR: `## Visão Geral`, `## O Problema`, `## Objetivos`, `## Não-Objetivos`, `## Jornadas Críticas (CUJs)`, `## Plano Técnico`, `## Alternativas Consideradas`, `## Plano Detalhado de Implementação`, `## Plano de Verificação`; ou equivalentes oficiais em inglês do EGM).
+2. **Autor decide a arquitetura**: se houver decisão arquitetural com mais de uma opção defensável, apresente até 3 opções com mecanismo, trade-offs e condições de falha via `ask_user` sem ranquear nem escolher sozinho.
+3. **Sem código de implementação**: descreva contratos, interfaces, esquemas e pseudocódigo enxuto, nunca implementação pronta.
+4. **Regra das Alternativas**: documente alternativas viáveis rejeitadas com justificativa técnica (`Rejeitada pelo autor: <motivo>`).
+5. **Regra de Decisão Zero no Plano Detalhado**: liste cada arquivo alvo com marcação explícita `Create`, `Modify` ou `Delete`, mudanças concretas e casos de teste (caminho feliz e extremos) no Plano de Verificação.
+6. **Reconciliação**: se `concepts_brief` existir, aponte em `## Reconciliação com o Brief` qualquer contradição ou adição arquitetural relevante.
+7. **Em retorno de `julgar-resolucao`**: parta do `## Documento Anterior Preservado` dentro de `resolution_handoff`, aplique integralmente todos os itens listados em `## Alterações Aprovadas (PROPOSE FIX)` e preserve as decisões já aprovadas.
+
+Feedback de revisão ou resolução (se houver):
+{{feedback}}
+"""
+
+[[stages.inputs]]
+key = "concepts_brief"
+inject = "path"
+required = false
+
+[[stages.inputs]]
+key = "brainstorm_zoom_out"
+inject = "path"
+required = false
+
+[[stages.inputs]]
+key = "brainstorm_design"
+inject = "path"
+required = false
+
+[[stages.inputs]]
+key = "brainstorm_inventive"
+inject = "path"
+required = false
+
+[[stages.inputs]]
+key = "brainstorm_structural"
+inject = "path"
+required = false
+
+[[stages.inputs]]
+key = "brainstorm_ux"
+inject = "path"
+required = false
+
+[[stages.inputs]]
+key = "brainstorm_migration"
+inject = "path"
+required = false
+
+[[stages.inputs]]
+key = "brainstorm_observability"
+inject = "path"
+required = false
+
+[[stages.inputs]]
+key = "resolution_handoff"
+inject = "inline"
+required = false
+
+[[stages.outputs]]
+key = "design_draft"
+mode = "capture"
+path = "{{artifacts_dir}}/design_draft.md"
+
+[[stages.after]]
+name = "checar-rascunho"
+script = "scripts/checar-egm.mjs"
+args = ["draft"]
+timeout_ms = 30000
+
+[[stages]]
+id = "revisao-zoom-out"
+title = "Estágio 5: Zoom Out Inicial (Goldfish)"
+description = "Revisa a arquitetura em alta altitude: simplicidade/YAGNI/reuso (egm-zoom-out) e eliminação de falsas concessões TRIZ (egm-inventive-catalyst) em paralelo e contexto isolado."
+kind = "parallel"
+isolated = true
+concurrency = 2
+max_attempts = 3
+
+[[stages.branches]]
+id = "zoom-out"
+title = "Zoom Out (Arquiteto Cético)"
+agent = "egm-zoom-out"
+skills = ["egm-padrao-zoom-out"]
+prompt_template = """
+Mode: REVIEW
+Audite `design_draft` sob o Padrão Zoom Out (suficiência de contexto, causa raiz, simplicidade/YAGNI, anti-detalhes prematuros e reuso de utilitários existentes no repositório via busca de código).
+Em `## Achados`, liste cada achado no formato obrigatório:
+`- [Blocker|Major|Nit] (<seção ou escopo>): <justificativa objetiva>`
+Se não houver defeitos, escreva "Nenhum achado."
+"""
+
+[[stages.branches.inputs]]
+key = "design_draft"
+inject = "inline"
+required = true
+
+[[stages.branches.outputs]]
+key = "zoom_out_report"
+mode = "capture"
+path = "{{artifacts_dir}}/zoom_out_report.md"
+required_sections = ["## Achados"]
+
+[[stages.branches]]
+id = "catalisador-inventivo"
+title = "Catalisador Inventivo (TRIZ)"
+agent = "egm-inventive-catalyst"
+prompt_template = """
+Mode: REVIEW
+Audite `design_draft` buscando falsas concessões ou contradições técnicas tratadas como inevitáveis.
+Se a arquitetura já estiver equilibrada sem falsa concessão real, escreva exatamente: "Nenhuma falsa concessão detectada".
+Caso contrário, em `## Achados`, liste cada achado no formato obrigatório:
+`- [Major|Nit] (<escopo>): <falsa concessão + padrão do catálogo + trade-offs secundários>`
+"""
+
+[[stages.branches.inputs]]
+key = "design_draft"
+inject = "inline"
+required = true
+
+[[stages.branches.outputs]]
+key = "inventive_report"
+mode = "capture"
+path = "{{artifacts_dir}}/inventive_report.md"
+required_sections = ["## Achados"]
+
+[[stages]]
+id = "teste-compreensao"
+title = "Estágio 6: Teste de Compreensão (Goldfish Isolado)"
+description = "Leitor ingênuo em contexto isolado (sem histórico nem contexto automático de projeto, sem padrão de documento): parafraseia o documento primeiro e sinaliza termos indefinidos e lacunas."
+agent = "egm-comprehension"
+isolated = true
+read_only = true
+max_attempts = 3
+prompt_template = """
+Mode: REVIEW
+Você é um leitor recém-chegado, SEM acesso ao histórico de conversa e SEM ler o repositório para preencher lacunas. Avalie `design_draft` apenas pelo que está escrito nele.
+
+Obrigatório começar pela paráfrase em suas próprias palavras (2 a 5 frases em cada seção):
+1. `## O que isto propõe`
+2. `## Como o sistema atual funciona segundo este documento`
+Se não conseguir parafrasear alguma parte do documento, reporte-a como Blocker.
+
+Depois, em `## Achados de Compreensão`, liste cada termo específico não definido, pré-requisito implícito ou explicação vaga no formato obrigatório:
+`- [Blocker|Major|Nit] (<seção ou termo>): <descrição objetiva da lacuna>`
+Se tudo estiver auto-contido, escreva "Nenhum achado de compreensão."
+"""
+
+[[stages.inputs]]
+key = "design_draft"
+inject = "inline"
+required = true
+
+[[stages.outputs]]
+key = "comprehension_report"
+mode = "capture"
+path = "{{artifacts_dir}}/comprehension_report.md"
+required_sections = [
+  "## O que isto propõe",
+  "## Como o sistema atual funciona segundo este documento",
+  "## Achados de Compreensão",
+]
+
+[[stages.after]]
+name = "checar-compreensao"
+script = "scripts/checar-egm.mjs"
+args = ["comprehension"]
+timeout_ms = 30000
+
+[[stages]]
+id = "revisao-critica"
+title = "Estágio 7: Revisão Crítica (Design, Estrutura e Estilo)"
+description = "Executa em paralelo e contexto isolado os 3 revisores Goldfish do Estágio 7 sobre a especificação da funcionalidade."
+kind = "parallel"
+isolated = true
+concurrency = 3
+max_attempts = 3
+
+[[stages.branches]]
+id = "critico-design"
+title = "Crítico de Design"
+agent = "egm-design"
+skills = ["egm-padrao-spec"]
+prompt_template = """
+Mode: REVIEW
+Audite a especificação em `design_draft` contra o Padrão de Especificação de Funcionalidade (`egm-padrao-spec`): motivação, regra das alternativas, premissas sem prova, modos de falha, segurança, escalabilidade e limites.
+Em `## Achados`, liste cada achado no formato obrigatório:
+`- [Blocker|Major|Nit] (<seção/citação>): <achado e recomendação>`
+"""
+
+[[stages.branches.inputs]]
+key = "design_draft"
+inject = "inline"
+required = true
+
+[[stages.branches.outputs]]
+key = "critic_design"
+mode = "capture"
+path = "{{artifacts_dir}}/critic-design.md"
+required_sections = ["## Achados"]
+
+[[stages.branches]]
+id = "estrutural"
+title = "Validador Estrutural"
+agent = "egm-structural"
+skills = ["egm-padrao-spec"]
+prompt_template = """
+Mode: REVIEW
+Audite a estrutura de `design_draft` contra o Padrão de Especificação (`egm-padrao-spec`): seções obrigatórias, hierarquia sequencial de títulos (sem pular níveis), sintaxe Markdown, tabelas e integridade de links.
+Em `## Achados`, liste cada achado no formato obrigatório:
+`- [Blocker|Major|Nit] (<seção/elemento>): <descrição objetiva>`
+"""
+
+[[stages.branches.inputs]]
+key = "design_draft"
+inject = "inline"
+required = true
+
+[[stages.branches.outputs]]
+key = "critic_structural"
+mode = "capture"
+path = "{{artifacts_dir}}/critic-structural.md"
+required_sections = ["## Achados"]
+
+[[stages.branches]]
+id = "estilo"
+title = "Editor Técnico de Estilo"
+agent = "egm-style"
+prompt_template = """
+Mode: REVIEW
+Audite clareza, concisão, objetividade e calibração de afirmações em `design_draft`.
+Respeite a guarda de sintaxe estruturada (não reescreva marcadores normativos, `Rejeitada pelo autor:`, checkboxes ou blocos de código/diagramas).
+Para ressalvas defensivas ou afirmações sem evidência, classifique cada item como `DROP`, `CALIBRATE` ou `RELOCATE`.
+Em `## Achados`, liste cada achado no formato obrigatório:
+`- [Blocker|Major|Nit] (<seção>): <descrição e ação editorial>`
+"""
+
+[[stages.branches.inputs]]
+key = "design_draft"
+inject = "inline"
+required = true
+
+[[stages.branches.outputs]]
+key = "critic_style"
+mode = "capture"
+path = "{{artifacts_dir}}/critic-style.md"
+required_sections = ["## Achados"]
+
+[[stages]]
+id = "zoom-out-intermediario"
+title = "Estágio 8: Zoom Out Intermediário"
+description = "Audita em contexto isolado se adições de especificação introduziram complexidade desnecessária antes da revisão de prontidão (ativo por padrão; pulável via --skip-optional)."
+agent = "egm-zoom-out"
+isolated = true
+read_only = true
+skills = ["egm-padrao-zoom-out"]
+optional = true
+optional_default = "run"
+optional_message = "Executar Estágio 8 (Zoom Out Intermediário) antes da Revisão de Prontidão de Implementação?"
+max_attempts = 2
+prompt_template = """
+Mode: REVIEW
+Audite `design_draft` comparando-o com `zoom_out_report` sob o Padrão Zoom Out. Verifique se o detalhamento adicionou complexidade, abstrações especulativas ou fugas de escopo que contrariam a simplicidade inicial.
+Em `## Achados`, liste cada achado no formato obrigatório:
+`- [Blocker|Major|Nit] (<seção>): <justificativa objetiva>`
+"""
+
+[[stages.inputs]]
+key = "design_draft"
+inject = "inline"
+required = true
+
+[[stages.inputs]]
+key = "zoom_out_report"
+inject = "inline"
+required = true
+
+[[stages.outputs]]
+key = "intermediate_zoom_out"
+mode = "capture"
+path = "{{artifacts_dir}}/intermediate_zoom_out_report.md"
+required_sections = ["## Achados"]
+
+[[stages]]
+id = "revisao-prontidao"
+title = "Estágio 9: Prontidão de Implementação (Goldfish)"
+description = "Executa em paralelo e contexto isolado os 3 revisores Goldfish do Estágio 9 sobre o Plano Detalhado de Implementação e Verificação."
+kind = "parallel"
+isolated = true
+concurrency = 3
+max_attempts = 3
+
+[[stages.branches]]
+id = "prontidao-implementacao"
+title = "Prontidão de Implementação (Regra de Decisão Zero)"
+agent = "egm-implementation-readiness"
+skills = ["egm-padrao-prontidao"]
+prompt_template = """
+Mode: REVIEW
+Audite o Plano Detalhado de Implementação e o Plano de Verificação de `design_draft` contra o Padrão de Prontidão (`egm-padrao-prontidao`).
+Aplique a Regra de Decisão Zero: sinalize qualquer escolha arquitetural, esquema, assinatura, arquivo alvo (`Create`/`Modify`/`Delete`) ou caso extremo deixado em aberto para o implementador adivinhar.
+Em `## Achados`, liste cada achado no formato obrigatório:
+`- [Blocker|Major|Nit] (<seção/arquivo>): <orientação concreta>`
+"""
+
+[[stages.branches.inputs]]
+key = "design_draft"
+inject = "inline"
+required = true
+
+[[stages.branches.outputs]]
+key = "readiness_plan"
+mode = "capture"
+path = "{{artifacts_dir}}/readiness-plan.md"
+required_sections = ["## Achados"]
+
+[[stages.branches]]
+id = "detalhes-codigo"
+title = "Auditor de Detalhes do Codebase"
+agent = "egm-codebase-details"
+skills = ["egm-padrao-prontidao"]
+prompt_template = """
+Mode: REVIEW
+Compare `design_draft` com os arquivos reais do repositório usando `view`, `grep` e `glob`.
+Reporte como Blocker qualquer afirmação que contradiga o código atual ou referência a arquivo/símbolo declarado como existente que não existe. Arquivos marcados como `Create` não são defeito. Se o plano omitir marcações `Create`/`Modify`/`Delete`, reporte uma vez como Major.
+Em `## Achados`, liste cada achado no formato obrigatório:
+`- [Blocker|Major|Nit] (<arquivo/símbolo>): <evidência e divergência>`
+"""
+
+[[stages.branches.inputs]]
+key = "design_draft"
+inject = "inline"
+required = true
+
+[[stages.branches.outputs]]
+key = "readiness_codebase"
+mode = "capture"
+path = "{{artifacts_dir}}/readiness-codebase.md"
+required_sections = ["## Achados"]
+
+[[stages.branches]]
+id = "estilo-plano"
+title = "Editor de Estilo (Plano de Implementação)"
+agent = "egm-style"
+prompt_template = """
+Mode: REVIEW
+Audite clareza, precisão e ausência de ambiguidade ou adjetivos vagos especificamente no Plano Detalhado de Implementação e no Plano de Verificação de `design_draft`.
+Em `## Achados`, liste cada achado no formato obrigatório:
+`- [Blocker|Major|Nit] (<seção>): <descrição e ação editorial>`
+"""
+
+[[stages.branches.inputs]]
+key = "design_draft"
+inject = "inline"
+required = true
+
+[[stages.branches.outputs]]
+key = "readiness_style"
+mode = "capture"
+path = "{{artifacts_dir}}/readiness-style.md"
+required_sections = ["## Achados"]
+
+[[stages]]
+id = "consolidar-revisao"
+title = "Consolidar Relatório Goldfish"
+description = "Agrega determinísticamente todas as lentes Goldfish em consolidated_review_report.md, destacando o Intent Check verbatim completo do Estágio 6, contagem estruturada de severidade e Matriz de Rastreabilidade com IDs F-NNN."
+kind = "script"
+script = "scripts/consolidar-revisao.mjs"
+timeout_ms = 60000
+max_attempts = 3
+
+[[stages.inputs]]
+key = "zoom_out_report"
+inject = "path"
+required = true
+
+[[stages.inputs]]
+key = "inventive_report"
+inject = "path"
+required = true
+
+[[stages.inputs]]
+key = "comprehension_report"
+inject = "path"
+required = true
+
+[[stages.inputs]]
+key = "critic_design"
+inject = "path"
+required = true
+
+[[stages.inputs]]
+key = "critic_structural"
+inject = "path"
+required = true
+
+[[stages.inputs]]
+key = "critic_style"
+inject = "path"
+required = true
+
+[[stages.inputs]]
+key = "intermediate_zoom_out"
+inject = "path"
+required = false
+
+[[stages.inputs]]
+key = "readiness_plan"
+inject = "path"
+required = true
+
+[[stages.inputs]]
+key = "readiness_codebase"
+inject = "path"
+required = true
+
+[[stages.inputs]]
+key = "readiness_style"
+inject = "path"
+required = true
+
+[[stages.outputs]]
+key = "consolidated_review_report"
+mode = "capture"
+path = "{{artifacts_dir}}/consolidated_review_report.md"
+required_sections = [
+  "## Verificação de Intenção (Intent Check)",
+  "## Resumo de Severidade",
+  "## Matriz de Rastreabilidade",
+  "## Achados Consolidados por Lente",
+]
+
+[[stages]]
+id = "resolver"
+title = "Resolver Achados Goldfish (Elefante: egm-resolve)"
+description = "Classifica cada ID F-NNN da Matriz de Rastreabilidade em CONTEST, ESCALATE, PROPOSE FIX ou DECLINE e submete a proposta à aprovação humana obrigatória antes de qualquer edição ou bloqueio."
+agent = "egm-elephant"
+skills = ["egm-resolver"]
+read_only = true
+ask_user = true
+gate = "approval"
+gate_allow_skip = false
+gate_message = "Revise goldfish_review_report.md e o Intent Check do Estágio 6. Aprove a resolução proposta (para encaminhar revisões, escalonamentos ou aprovação final) ou rejeite para ajustar a resolução."
+on_reject = "resolver"
+max_attempts = 4
+prompt_template = """
+Analise `consolidated_review_report` frente a `design_draft` seguindo estritamente a skill `egm-resolver`.
+
+Regras inegociáveis:
+1. Para **CADA** achado `F-NNN` presente em `## Matriz de Rastreabilidade` de `consolidated_review_report`, emita em `## Avaliação dos Achados` uma linha no formato exato (preservando a severidade original imutável):
+   `- **F-001** [Blocker|Major|Nit] — DECISION: CONTEST|ESCALATE|PROPOSE FIX|DECLINE — <justificativa verificável ou alteração exata por seção>`
+2. Se a matriz não tiver achados estruturados, escreva `Nenhum achado pendente.` em `## Avaliação dos Achados`.
+3. **CONTEST** exige evidência verificável (arquivo/símbolo entre crases, caminho ou seção/linha do documento). Nunca use "foi intencional" sem citação.
+4. **Nunca conteste uma lacuna de compreensão** do Estágio 6 nem altere a severidade de um achado.
+5. **DECLINE** é permitido exclusivamente para severidade `Nit`.
+6. Liste todos os itens `ESCALATE` primeiro em `## Itens Escalados (ESCALATE)` (citando o ID `F-NNN` e a decisão humana necessária). Se não houver nenhum, escreva `Nenhum.`
+7. Se `resolution_handoff` contiver uma decisão humana de retomada, incorpore-a para reclassificar os itens previamente escalados.
+
+Feedback de reconciliação ou retomada (se houver):
+{{feedback}}
+"""
+
+[[stages.inputs]]
+key = "design_draft"
+inject = "path"
+required = true
+
+[[stages.inputs]]
+key = "consolidated_review_report"
+inject = "inline"
+required = true
+
+[[stages.inputs]]
+key = "resolution_handoff"
+inject = "inline"
+required = false
+
+[[stages.outputs]]
+key = "goldfish_review_report"
+mode = "capture"
+path = "{{artifacts_dir}}/goldfish_review_report.md"
+required_sections = ["## Verificação de Intenção", "## Itens Escalados (ESCALATE)", "## Avaliação dos Achados", "## Resumo da Resolução"]
+
+[[stages]]
+id = "julgar-resolucao"
+title = "Reconciliar e rotear resolução Goldfish"
+description = "Reconcilia determinísticamente cada ID F-NNN entre consolidated_review_report e goldfish_review_report, aplicando precedência estrita (ESCALATE > PROPOSE FIX > aprovado) e preservando o design_draft em retornos."
+kind = "script"
+script = "scripts/julgar-resolucao.mjs"
+timeout_ms = 30000
+max_attempts = 4
+on_fail = "resolver"
+verdict_field = "VERDICT"
+
+[stages.on]
+aprovado = "next"
+revisar = "rascunho"
+reavaliar = "resolver"
+escalar = "block"
+
+[[stages.inputs]]
+key = "consolidated_review_report"
+inject = "inline"
+required = true
+
+[[stages.inputs]]
+key = "goldfish_review_report"
+inject = "inline"
+required = true
+
+[[stages.inputs]]
+key = "design_draft"
+inject = "inline"
+required = true
+
+[[stages.outputs]]
+key = "resolution_handoff"
+mode = "capture"
+path = "{{artifacts_dir}}/resolution_handoff.md"
+required_sections = ["## Decisão da Resolução", "## Alterações Aprovadas (PROPOSE FIX)", "## Documento Anterior Preservado"]
+
+[[stages]]
+id = "relatorio-drift"
+title = "Relatório de Drift Design vs. Código (opcional)"
+description = "Compara o documento de design com o código-fonte atual sem editar arquivos, reportando apenas divergências com evidência de documento e código."
+agent = "egm-codebase-details"
+read_only = true
+skills = ["egm-drift"]
+optional = true
+optional_default = "skip"
+optional_message = "Executar análise de drift (egm-drift-report) comparando o documento de design com o código atual?"
+gate = "approval"
+gate_message = "Revise o relatório de drift (nenhum código ou documento foi alterado)."
+on_reject = "relatorio-drift"
+max_attempts = 2
+prompt_template = """
+Compare `design_draft` com o estado atual do código-fonte seguindo estritamente a skill `egm-drift`.
+Reporte APENAS divergências concretas com evidência verificável de documento e código, classificadas em `Missing implementation`, `Intentional deviation` ou `Unexplained deviation`, com prioridade (`High`, `Medium`, `Low`) e ação proposta (`Code change`, `Design correction` ou `Accept deviation`). Se tudo corresponder, declare "Nenhum drift detectado."
+
+Feedback anterior (se houver):
+{{feedback}}
+"""
+
+[[stages.inputs]]
+key = "design_draft"
+inject = "inline"
+required = true
+
+[[stages.outputs]]
+key = "drift_report"
+mode = "capture"
+path = "{{artifacts_dir}}/drift_report.md"
+required_sections = ["## Escopo Analisado", "## Divergências Detectadas"]

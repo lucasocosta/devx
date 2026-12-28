@@ -1,7 +1,7 @@
 id = "entrega-adaptativa"
 name = "Entrega Adaptativa"
 description = "Entrega uma story por execução com entrevista interativa, baseline fixa, reuso de sessão, lentes paralelas (revisor cego + cobertura) e triagem por causa; adaptação do BMAD-METHOD v7."
-version = "2.0.1"
+version = "2.0.2"
 
 [dependencies]
 verify-and-test = "builtin:verify-and-test"
@@ -264,6 +264,7 @@ on_fail = "implementar"
 id = "lente-cega"
 title = "Lente Cega (somente diff e código)"
 agent = "reviewer"
+isolated = true
 skills = ["code-review", "entrega-revisao"]
 prompt_template = """
 Você é o REVISOR CEGO (sem plano no prompt). Inspecione APENAS `diff_evidencia` e os arquivos do código diretamente tocados ou chamados. Trace ramos alcançáveis, erros, regressões, segurança e efeitos colaterais com localização e evidência concreta. Não invente achados.

@@ -28,7 +28,7 @@ import {
   type StageRunRequest,
   type StageRunResponse,
 } from "../../src/index.js";
-import { parseCliArgs, runCli } from "../../src/cli.js";
+import { CLI_EXIT_CODES, exitCodeForWorkflowStatus, parseCliArgs, runCli } from "../../src/cli.js";
 
 const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
@@ -1277,7 +1277,7 @@ blocked = "block"
     }
   });
 
-  it("CLI --headless sai com código 1 em workflow bloqueado", async () => {
+  it("CLI --headless sai com código 2 em workflow bloqueado", async () => {
     const homeDir = await makeTempDir("devx-blocked-cli-home-");
     const cwd = await makeTempDir("devx-blocked-cli-work-");
     const prevHome = process.env.HOME;
@@ -1307,7 +1307,13 @@ blocked = "block"
       );
       await new WorkflowStore({ homeDir }).add(pkgDir);
       const code = await runCli(["run", "Testar CLI bloqueado", "-w", "wf-cli-block", "--mock", "--headless", "-y", "--cwd", cwd]);
-      expect(code).toBe(1);
+      expect(code).toBe(CLI_EXIT_CODES.BLOCKED);
+      expect(exitCodeForWorkflowStatus("completed")).toBe(0);
+      expect(exitCodeForWorkflowStatus("blocked")).toBe(2);
+      expect(exitCodeForWorkflowStatus("failed")).toBe(1);
+      expect(exitCodeForWorkflowStatus("aborted")).toBe(1);
+      expect(exitCodeForWorkflowStatus(undefined)).toBe(1);
+      expect(exitCodeForWorkflowStatus(undefined, { emptyOk: true })).toBe(0);
     } finally {
       if (prevHome === undefined) delete process.env.HOME;
       else process.env.HOME = prevHome;

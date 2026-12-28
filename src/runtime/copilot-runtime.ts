@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
   CopilotClient,
+  RuntimeConnection,
   defineTool,
   type CopilotClientOptions,
   type CreateSessionOptions,
@@ -21,6 +22,7 @@ import {
   type ToolResultObject,
   type UserInputHandler as SdkUserInputHandler,
 } from "@microsoft/copilot-sdk";
+import { buildSanitizedEnv } from "../core/script-executor.js";
 import { toSdkAttachments } from "../core/attachments.js";
 import { normalizeElicitationSchema, validateElicitationResponse } from "../core/elicitation.js";
 import {
@@ -91,10 +93,10 @@ async function collectGitUnstagedFallback(
   unavailableReason?: string,
 ): Promise<ChangePreviewSummary | undefined> {
   try {
-    const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+    const env = buildSanitizedEnv([], { GIT_TERMINAL_PROMPT: "0" });
     const [numstatRes, statRes] = await Promise.all([
-      execFileAsync("git", ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--numstat", "-z"], { cwd: workingDirectory, env, timeout: 4_000, encoding: "utf8" }),
-      execFileAsync("git", ["-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--stat"], { cwd: workingDirectory, env, timeout: 4_000, encoding: "utf8" }),
+      execFileAsync("git", ["-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--numstat", "-z"], { cwd: workingDirectory, env, timeout: 4_000, encoding: "utf8" }),
+      execFileAsync("git", ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--stat"], { cwd: workingDirectory, env, timeout: 4_000, encoding: "utf8" }),
     ]);
     const files: Array<{ path: string; changeType: string }> = [];
     let insertions = 0;
@@ -195,15 +197,160 @@ export const FALLBACK_COPILOT_MODELS: RuntimeModelInfo[] = [
   { id: "gpt-5-mini", name: "GPT-5 mini", vendor: "OpenAI", maxContextWindowTokens: 128_000, supportsReasoningEffort: false },
 ];
 
+const PROXY_ENV_KEYS = new Set([
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+]);
+
+function hasUrlCredentials(raw: string): boolean {
+  const value = raw.trim();
+  if (!value) return false;
+  try {
+    const parsed = new URL(value.includes("://") ? value : `http://${value}`);
+    if (parsed.username || parsed.password) return true;
+  } catch {
+    // fallback conservador para URLs parcialmente malformadas com user:pass@host
+    if (/^[^/\s]*:\/\/[^/\s@]*@/.test(value) || /^[^/\s@]+:[^/\s@]*@/.test(value)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Variáveis de ambiente adicionais (não-secretas) necessárias para o runtime do Copilot SDK
+ * operar com keyring do SO, proxy corporativo sem credenciais embutidas, certificados CA e terminal,
+ * sem vazar segredos do processo pai (como JIRA_*, GH_TOKEN, GITHUB_TOKEN, AWS_*, DATABASE_URL, etc.).
+ */
+const COPILOT_SAFE_RUNTIME_ENV_KEYS = [
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_DATA_HOME",
+  "XDG_STATE_HOME",
+  "XDG_RUNTIME_DIR",
+  "DBUS_SESSION_BUS_ADDRESS",
+  "GNOME_KEYRING_CONTROL",
+  "DISPLAY",
+  "WAYLAND_DISPLAY",
+  "TERM",
+  "COLORTERM",
+  "NO_COLOR",
+  "FORCE_COLOR",
+  "CI",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+  "all_proxy",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "NODE_EXTRA_CA_CERTS",
+  "REQUESTS_CA_BUNDLE",
+  "CURL_CA_BUNDLE",
+  "GIT_SSL_CAINFO",
+  "COPILOT_HOME",
+  "COPILOT_CACHE_HOME",
+  "COPILOT_API_URL",
+  "COPILOT_CLI_PATH",
+  "PROGRAMDATA",
+  "PROGRAMFILES",
+  "PROGRAMW6432",
+  "SYSTEMDRIVE",
+] as const;
+
+export function buildCopilotRuntimeEnv(
+  allowEnv: string[] = [],
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const isWin = process.platform === "win32";
+  const explicitAllow = new Set(allowEnv.map((k) => (isWin ? k.toUpperCase() : k)));
+  const blockedProxyKeys: string[] = [];
+
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (typeof value !== "string" || !value.trim()) continue;
+    const isProxy = PROXY_ENV_KEYS.has(key) || PROXY_ENV_KEYS.has(key.toUpperCase());
+    if (!isProxy) continue;
+    const normalizedKey = isWin ? key.toUpperCase() : key;
+    if (hasUrlCredentials(value) && !explicitAllow.has(normalizedKey)) {
+      blockedProxyKeys.push(key);
+    }
+  }
+
+  if (blockedProxyKeys.length > 0) {
+    throw new Error(
+      `Variável(is) de proxy com credenciais embutidas detectada(s) (${blockedProxyKeys.join(", ")}). Para evitar exposição de senha às ferramentas shell do SDK, use um proxy local sem credenciais na URL ou autorize explicitamente em allowEnv.`,
+    );
+  }
+
+  return buildSanitizedEnv(
+    [...COPILOT_SAFE_RUNTIME_ENV_KEYS, ...allowEnv],
+    { GIT_TERMINAL_PROMPT: "0" },
+    sourceEnv,
+  );
+}
+
 export interface CopilotSdkRuntimeOptions {
   clientOptions?: CopilotClientOptions;
   defaultModel?: string;
   permissionHandler?: PermissionHandler;
   stageTimeoutMs?: number;
   /**
+   * Explicit allowlist of additional environment variable names to expose to the
+   * spawned Copilot runtime process (blocked injection keys remain stripped).
+   */
+  allowEnv?: string[];
+  /**
+   * Optional environment map override (primarily for deterministic testing).
+   */
+  sourceEnv?: NodeJS.ProcessEnv;
+  /**
    * Optional factory for injecting a test double client during contract tests.
    */
   clientFactory?: () => CopilotClient;
+}
+
+export function buildCopilotClientOptions(
+  options: Pick<CopilotSdkRuntimeOptions, "clientOptions" | "allowEnv" | "sourceEnv"> = {},
+): CopilotClientOptions {
+  const sourceEnv = options.sourceEnv ?? process.env;
+  const base: CopilotClientOptions = options.clientOptions
+    ? { ...options.clientOptions }
+    : { mode: "coding-agent" };
+
+  if (!base.runtime) {
+    const cliPath = sourceEnv.COPILOT_CLI_PATH?.trim() || undefined;
+    base.runtime = RuntimeConnection.forSpawnedStdio({
+      env: buildCopilotRuntimeEnv(options.allowEnv, sourceEnv),
+      ...(cliPath ? { path: cliPath } : {}),
+    });
+  } else if (
+    (base.runtime.kind === "spawned-stdio" || base.runtime.kind === "spawned-tcp") &&
+    base.runtime.env === undefined
+  ) {
+    // Processo próprio sem env explícito: aplica a mesma sanitização preservando path/args/port
+    base.runtime = {
+      ...base.runtime,
+      env: buildCopilotRuntimeEnv(options.allowEnv, sourceEnv),
+    };
+  }
+
+  const isAttachedTcp = base.runtime.kind === "tcp";
+  const copilotToken = sourceEnv.COPILOT_GITHUB_TOKEN?.trim();
+  const hasExplicitIdentity = Boolean(
+    base.github && ("token" in base.github ? base.github.token : undefined),
+  );
+  if (!isAttachedTcp && !hasExplicitIdentity && copilotToken) {
+    base.github = { ...(base.github ?? {}), token: copilotToken };
+  }
+
+  return base;
 }
 
 export function mapAgentToCopilotCustomAgent(
@@ -830,7 +977,7 @@ export class CopilotSdkRuntime implements AgentRuntime {
   private async connect(): Promise<CopilotClient> {
     const client = this.options.clientFactory
       ? this.options.clientFactory()
-      : new CopilotClient(this.options.clientOptions ?? { mode: "coding-agent" });
+      : new CopilotClient(buildCopilotClientOptions(this.options));
     try {
       await limitConnection(client.start(), "iniciar", this.closing.signal);
       return client;

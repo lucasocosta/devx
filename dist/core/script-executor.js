@@ -30,6 +30,11 @@ const SAFE_BASE_ENV_KEYS = new Set([
     "WINDIR",
     "NUMBER_OF_PROCESSORS",
     "OS",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "SYSTEMDRIVE",
 ]);
 const BLOCKED_INJECTION_ENV_KEYS = new Set([
     "NODE_OPTIONS",
@@ -41,6 +46,7 @@ const BLOCKED_INJECTION_ENV_KEYS = new Set([
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
     "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
 ]);
 function nodeSupportsStripTypes() {
     const [majorStr, minorStr] = process.versions.node.split(".");
@@ -60,10 +66,14 @@ export function buildSanitizedEnv(allowEnv = [], extraEnv = {}, sourceEnv = proc
     const out = Object.create(null);
     for (const [source, explicit] of [[sourceEnv, false], [extraEnv, true]]) {
         for (const [key, value] of Object.entries(source)) {
-            if (value === undefined || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key))
+            if (value === undefined)
                 continue;
-            const name = isWin ? key.toUpperCase() : key;
-            if (BLOCKED_INJECTION_ENV_KEYS.has(key.toUpperCase()))
+            const upper = key.toUpperCase();
+            const isWinSafeSpecial = isWin && upper === "PROGRAMFILES(X86)";
+            if (!isWinSafeSpecial && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key))
+                continue;
+            const name = isWin ? upper : key;
+            if (BLOCKED_INJECTION_ENV_KEYS.has(upper))
                 continue;
             if (explicit || SAFE_BASE_ENV_KEYS.has(name) || allowSet.has(name))
                 out[name] = value;

@@ -2369,13 +2369,18 @@ export class WorkflowEngine {
               displayCommand: safeDisplayCmd,
             });
 
+            const hookElapsedMs = Math.max(0, Date.now() - (Date.parse(rootState.startedAt) || Date.now()));
             const stdinPayload = JSON.stringify({
               kind: "hook",
               phase,
               hookName: hook.name,
+              runId: rootState.runId,
               workflowId: workflow.id,
               stageId: stage.id,
               attempt,
+              startedAt: rootState.startedAt,
+              elapsedMs: hookElapsedMs,
+              usage: { ...(rootState.usage ?? createEmptyUsageMetrics()) },
               task: shared.enrichedTask,
               workingDirectory: sandboxCtx.workingDirectory,
               artifactsDir: frameRelativeArtifactsDir ?? null,
@@ -2402,6 +2407,7 @@ export class WorkflowEngine {
               timeoutMs: hook.timeout_ms,
               allowEnv: hook.env,
               extraEnv: {
+                DEVX_RUN_ID: rootState.runId,
                 DEVX_WORKFLOW_ID: workflow.id,
                 DEVX_STAGE_ID: stage.id,
                 DEVX_ATTEMPT: String(attempt),
@@ -3075,23 +3081,6 @@ export class WorkflowEngine {
             // A file prepared by before is input to the script, not proof of script output.
             await snapshotOutputFiles();
 
-            interventionsSnapshot.push(...this.pendingInterventions.splice(0));
-            const stdinPayload = JSON.stringify({
-              kind: "stage",
-              workflowId: workflow.id,
-              stageId: stage.id,
-              attempt,
-              task: shared.enrichedTask,
-              workingDirectory: sandboxCtx.workingDirectory,
-              artifactsDir: frameRelativeArtifactsDir ?? null,
-              artifacts: inputArtifacts,
-              artifactPaths: inputArtifactPaths,
-              outputTargets,
-              userInputs: rootState.userInputs ?? [],
-              feedback: feedback ?? null,
-              interventions: interventionsSnapshot,
-            });
-
             const displayCmd = stage.script
               ? [stage.script, ...stage.args].join(" ")
               : [...(stage.command ?? []), ...stage.args].join(" ");
@@ -3118,6 +3107,27 @@ export class WorkflowEngine {
             if (!scriptTrust.ok) {
               runtimeResponse = { status: "failed", output: "", invokedSkills: [], error: scriptTrust.error };
             } else {
+            interventionsSnapshot.push(...this.pendingInterventions.splice(0));
+            const scriptElapsedMs = Math.max(0, Date.now() - (Date.parse(rootState.startedAt) || Date.now()));
+            const stdinPayload = JSON.stringify({
+              kind: "stage",
+              runId: rootState.runId,
+              workflowId: workflow.id,
+              stageId: stage.id,
+              attempt,
+              startedAt: rootState.startedAt,
+              elapsedMs: scriptElapsedMs,
+              usage: { ...(rootState.usage ?? createEmptyUsageMetrics()) },
+              task: shared.enrichedTask,
+              workingDirectory: sandboxCtx.workingDirectory,
+              artifactsDir: frameRelativeArtifactsDir ?? null,
+              artifacts: inputArtifacts,
+              artifactPaths: inputArtifactPaths,
+              outputTargets,
+              userInputs: rootState.userInputs ?? [],
+              feedback: feedback ?? null,
+              interventions: interventionsSnapshot,
+            });
             const toolCallId = `script-${stageCallPath ?? `${stage.id}-${attempt}`}`;
             this.emit({
               type: "tool.started",
@@ -3143,6 +3153,7 @@ export class WorkflowEngine {
               timeoutMs: stage.timeout_ms,
               allowEnv: stage.env,
               extraEnv: {
+                DEVX_RUN_ID: rootState.runId,
                 DEVX_WORKFLOW_ID: workflow.id,
                 DEVX_STAGE_ID: stage.id,
                 DEVX_ATTEMPT: String(attempt),
@@ -3427,6 +3438,7 @@ export class WorkflowEngine {
                   throw new Error(lateLimit);
                 }
                 branchDelivered = promptKeys;
+                const branchIsolated = branch.isolated ?? stage.isolated ?? false;
                 const branchMaxToolTurns = branch.max_tool_turns ?? branchAgent.max_tool_turns;
                 this.activeAgentRunCount += 1;
                 let branchRes: Awaited<ReturnType<AgentRuntime["executeStage"]>>;
@@ -3451,7 +3463,7 @@ export class WorkflowEngine {
                     requiredSkills: announcedSkills(branchRequiredSkills, branchNames),
                     optionalSkillIds: announcedNames(branch.optional_skills, branchNames),
                     skillProvider: branchSkillProvider,
-                    projectContext: shared.projectContext,
+                    projectContext: branchIsolated ? undefined : shared.projectContext,
                     scriptExecutor: this.scriptExecutor,
                     sandbox: sandboxCtx,
                     model: branchModel,

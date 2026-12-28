@@ -133,6 +133,7 @@ export const ParallelBranchSchema = z
     model: ModelIdSchema.optional(),
     reasoning_effort: ReasoningEffortSchema.optional(),
     max_tool_turns: z.number().int().min(1).max(200).optional(),
+    isolated: z.boolean({ error: "isolated deve ser true ou false." }).optional(),
 })
     .superRefine((branch, ctx) => {
     branch.inputs.forEach((inp, idx) => {
@@ -357,8 +358,8 @@ export const WorkflowStageSchema = z
             message: `ask_user = true só é aceito em etapas kind="agent" (etapa "${stage.id}").`,
         });
     }
-    if (stage.isolated !== undefined && stage.kind !== "agent") {
-        ctx.addIssue({ code: "custom", path: ["isolated"], message: 'isolated só é aceito em etapas kind="agent".' });
+    if (stage.isolated !== undefined && stage.kind !== "agent" && stage.kind !== "parallel") {
+        ctx.addIssue({ code: "custom", path: ["isolated"], message: 'isolated só é aceito em etapas kind="agent" ou kind="parallel".' });
     }
     if (stage.ask_user_mode !== undefined && (!stage.ask_user || stage.kind !== "agent")) {
         ctx.addIssue({
