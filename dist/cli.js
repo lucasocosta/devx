@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { stdin as inputStream, stdout as outputStream } from "node:process";
-import { budgetUsage, createHarness, formatBudgetLimit, formatUsageDetails, getArrayEnumOptions, getFieldEnumOptions, redactSecrets, resolveRunAttachments, validateElicitationResponse, AgentIdSchema, ArtifactKeySchema, ModelIdSchema, PermissionPolicyModeSchema, ReasoningEffortSchema, SandboxModeSchema, loadDevxConfig, resolveInfiniteSessionsConfig, resolveSandboxConfig, saveUserDevxConfig, permissionCategoryLabel, permissionDecisionLabel, WorkflowStore, SessionStore, buildResumePlan, computeResumePoint, formatSessionListCli, formatSessionDetailCli, formatSessionStatsCli, runDoctor, formatDoctorReportCli, WorkflowIdSchema, FALLBACK_COPILOT_MODELS, RecordReplayRuntime, CopilotSdkRuntime, MockAgentRuntime, migrateCassette, GitWorktreeSandbox, isWorktreeGone, findNestedBackup, sanitizeTerminalDiffText, SessionIdSchema, createExistingWorktreeContext, WorktreeFinalizeSchema, } from "./index.js";
+import { budgetUsage, createHarness, formatBudgetLimit, formatUsageDetails, getArrayEnumOptions, getFieldEnumOptions, redactSecrets, resolveRunAttachments, validateElicitationResponse, AgentIdSchema, ArtifactKeySchema, ModelIdSchema, PermissionPolicyModeSchema, ReasoningEffortSchema, SandboxModeSchema, loadDevxConfig, resolveInfiniteSessionsConfig, resolveSandboxConfig, saveUserDevxConfig, permissionCategoryLabel, permissionDecisionLabel, WorkflowStore, SessionStore, buildResumePlan, computeResumePoint, formatSessionListCli, formatSessionDetailCli, formatSessionStatsCli, runDoctor, formatDoctorReportCli, WorkflowIdSchema, RuntimeIdSchema, DEFAULT_RUNTIME_ID, createDefaultRuntimeRegistry, resolveFallbackModels, RecordReplayRuntime, migrateCassette, GitWorktreeSandbox, isWorktreeGone, findNestedBackup, sanitizeTerminalDiffText, SessionIdSchema, createExistingWorktreeContext, WorktreeFinalizeSchema, } from "./index.js";
 import { statusLabels, complexityLabels, triggerLabel } from "./core/labels.js";
 import { runHarnessTui } from "./tui/run-tui.js";
 import { isHangupIgnored } from "./core/hangup.js";
@@ -113,6 +113,9 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
         else if (token === "--cwd") {
             result.cwd = path.resolve(defaultCwd, valueFor());
             result.explicitCwd = true;
+        }
+        else if (token === "--runtime") {
+            result.runtimeId = RuntimeIdSchema.parse(valueFor());
         }
         else if (token === "--mock") {
             result.mock = true;
@@ -283,6 +286,11 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
         throw new Error("Use apenas --record ou --replay.");
     if (result.mock && result.replayPath)
         throw new Error("Use apenas --mock ou --replay.");
+    if (result.runtimeId && result.replayPath)
+        throw new Error("Use apenas --runtime ou --replay.");
+    if (result.mock && result.runtimeId) {
+        throw new Error(`Conflito: --mock não pode ser combinado com --runtime ${result.runtimeId}.`);
+    }
     if (result.allowAll && result.permissionsMode) {
         throw new Error(`Conflito: --allow-all não pode ser combinado com --permissions ${result.permissionsMode}.`);
     }
@@ -329,6 +337,7 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
     }
     else if (command === "models") {
         allowed.add("--mock");
+        allowed.add("--runtime");
     }
     else if (command === "doctor") {
         if (result.workflowId && !WorkflowIdSchema.safeParse(result.workflowId).success)
@@ -336,8 +345,8 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
         if (flags.has("-w") && flags.has("--workflow"))
             throw new Error("Opção duplicada: --workflow.");
         if (positionals.length > 1)
-            throw new Error("Uso: devx doctor [--workflow <id>] [--worktree] [--check-network] [--mock] [--json]");
-        for (const flag of ["--workflow", "-w", "--worktree", "--check-network", "--mock", "--json"])
+            throw new Error("Uso: devx doctor [--workflow <id>] [--worktree] [--check-network] [--mock] [--runtime <id>] [--json]");
+        for (const flag of ["--workflow", "-w", "--worktree", "--check-network", "--mock", "--runtime", "--json"])
             allowed.add(flag);
     }
     else if (command === "worktree") {
@@ -362,7 +371,7 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
     }
     else {
         for (const flag of ["--workflow", "-w", "--complexity", "-c", "--model", "-m", "--effort", "-e",
-            "--mock", "--headless", "--non-interactive", "--auto-approve", "-y", "--yes", "--artifact", "-a", "--attach", "--from-stage",
+            "--runtime", "--mock", "--headless", "--non-interactive", "--auto-approve", "-y", "--yes", "--artifact", "-a", "--attach", "--from-stage",
             "--run-optional", "--skip-optional", "--max-credits", "--max-calls",
             "--permissions", "--allow-all", "--sandbox", "--worktree", "--worktree-finalize", "--track-changes",
             "--no-project-context", "--record", "--replay"])
@@ -479,6 +488,7 @@ Opções:
   -e, --effort <nível>                 Raciocínio nesta execução (auto, low, medium, high, xhigh)
   -m, --model <modelo>                 Modelo explícito para a execução atual
       --cwd <dir>                      Diretório alvo do repositório
+      --runtime <id>                   Runtime de execução (padrão: copilot; built-ins: copilot, mock)
       --mock                           Usa runtime mock determinístico (sem chamadas LLM)
       --non-interactive                Executa sem TUI e sem solicitar respostas humanas
       --headless                       Executa sem TUI (saída estruturada em texto)
@@ -1536,9 +1546,9 @@ export async function runCli(argv) {
     }
     // Handle preflight diagnostics BEFORE loading project config so broken config.toml is diagnosed cleanly.
     if (parsed.command === "doctor") {
-        const doctorRuntime = parsed.mock
-            ? new MockAgentRuntime({ defaultDelayMs: 0 })
-            : new CopilotSdkRuntime();
+        const doctorRegistry = createDefaultRuntimeRegistry();
+        const doctorRuntimeId = parsed.mock ? "mock" : (parsed.runtimeId ?? DEFAULT_RUNTIME_ID);
+        const doctorRuntime = doctorRegistry.create(doctorRuntimeId, { mockDelayMs: 0 });
         const doctorHarness = createHarness({
             workingDirectory: parsed.cwd,
             runtime: doctorRuntime,
@@ -1554,7 +1564,7 @@ export async function runCli(argv) {
             mcpRegistry: doctorHarness.mcpRegistry,
             sessionStore: doctorHarness.sessionStore,
             runtime: doctorHarness.runtime,
-            mock: parsed.mock,
+            mock: parsed.mock || doctorRuntimeId === "mock",
             worktree: parsed.worktree,
             checkNetwork: parsed.checkNetwork,
         });
@@ -1641,10 +1651,14 @@ export async function runCli(argv) {
     }
     const loadedConfig = await loadDevxConfig(effectiveCwd);
     const devxConfig = loadedConfig.config;
+    const runtimeRegistry = createDefaultRuntimeRegistry();
+    const effectiveRuntimeId = parsed.mock
+        ? "mock"
+        : (parsed.runtimeId ?? devxConfig.runtime ?? DEFAULT_RUNTIME_ID);
     const explicitPermissionMode = parsed.permissionsMode ??
         (parsed.allowAll ? "approve-all" : undefined) ??
         devxConfig.permissions?.mode;
-    const isSimulatedCliRun = parsed.mock || Boolean(parsed.replayPath);
+    const isSimulatedCliRun = effectiveRuntimeId === "mock" || Boolean(parsed.replayPath);
     const effectivePermissions = explicitPermissionMode || devxConfig.permissions || !isSimulatedCliRun
         ? {
             ...(devxConfig.permissions ?? {}),
@@ -1667,16 +1681,15 @@ export async function runCli(argv) {
         defaultReasoningEffort: devxConfig.default_reasoning_effort,
         agentEffortOverrides: devxConfig.agent_efforts,
     };
-    let runtime = parsed.mock
-        ? new MockAgentRuntime({ defaultDelayMs: parsed.headless ? 0 : 30 })
-        : new CopilotSdkRuntime();
-    if (parsed.replayPath) {
-        runtime = new RecordReplayRuntime({
+    let runtime = parsed.replayPath
+        ? new RecordReplayRuntime({
             mode: "replay",
             cassettePath: parsed.replayPath,
+        })
+        : runtimeRegistry.create(effectiveRuntimeId, {
+            mockDelayMs: parsed.headless ? 0 : 30,
         });
-    }
-    else if (parsed.recordPath) {
+    if (parsed.recordPath) {
         if (/\.json$/i.test(parsed.recordPath)) {
             printError("Aviso: --record grava JSON Lines. Prefira a extensão .jsonl.");
         }
@@ -1766,9 +1779,9 @@ export async function runCli(argv) {
         }
         catch (err) {
             fromFallback = true;
-            models = FALLBACK_COPILOT_MODELS;
+            models = resolveFallbackModels(runtime);
             const reason = err instanceof Error ? err.message : String(err);
-            printError(`Aviso: não foi possível consultar listModels() no Copilot SDK (${reason}).`);
+            printError(`Aviso: não foi possível consultar listModels() no runtime ${runtime.name} (${reason}).`);
             printError("Exibindo lista de referência local:\n");
         }
         finally {
@@ -1939,16 +1952,16 @@ export async function runCli(argv) {
             availableAgentsCount: harness.agentRegistry.listAvailableIds().length,
             availableSkillsCount: harness.skillRegistry.listAvailableIds().length,
             availableMcpCount: harness.mcpRegistry.listAvailableIds().length,
-            availableModels: parsed.mock ? await runtime.listModels?.() : undefined,
-            loadModels: parsed.mock
+            availableModels: effectiveRuntimeId === "mock" ? await runtime.listModels?.() : undefined,
+            loadModels: effectiveRuntimeId === "mock"
                 ? undefined
                 : async () => {
                     try {
                         const live = await runtime.listModels?.();
-                        return live && live.length > 0 ? live : FALLBACK_COPILOT_MODELS;
+                        return live && live.length > 0 ? live : resolveFallbackModels(runtime);
                     }
                     catch {
-                        return FALLBACK_COPILOT_MODELS;
+                        return resolveFallbackModels(runtime);
                     }
                 },
             onSaveDefaultModel: async (modelId, effort) => {

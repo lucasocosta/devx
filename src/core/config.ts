@@ -13,6 +13,7 @@ import {
   McpServerIdSchema,
   McpServerDefinitionSchema,
   ReasoningEffortSchema,
+  RuntimeIdSchema,
   type BudgetConfig,
   type McpServerDefinition,
   type ReasoningEffort,
@@ -115,6 +116,7 @@ export const PermissionsConfigSchema = z.strictObject({
 export type PermissionsConfig = z.infer<typeof PermissionsConfigSchema>;
 
 export const DevxConfigSchema = z.strictObject({
+  runtime: RuntimeIdSchema.optional(),
   default_reasoning_effort: ReasoningEffortSchema.optional(),
   agent_efforts: z.record(AgentIdSchema, ReasoningEffortSchema).default({}),
   default_model: ModelIdSchema.optional(),
@@ -198,6 +200,8 @@ export async function loadDevxConfig(
     loadedFrom.push(cfgPath);
     for (const id of Object.keys(parsed.mcp_servers)) mcpServerSources[id] = cfgPath;
     merged = {
+      // Only ~/.devx/config.toml may select the default runtime.
+      runtime: isUserConfig ? (parsed.runtime ?? merged.runtime) : merged.runtime,
       default_reasoning_effort: parsed.default_reasoning_effort ?? merged.default_reasoning_effort,
       agent_efforts: { ...merged.agent_efforts, ...parsed.agent_efforts },
       default_model: parsed.default_model ?? merged.default_model,
@@ -326,6 +330,10 @@ export function serializeDevxConfigToml(config: DevxConfig): string {
     "# Configuração do devx (gerada automaticamente)",
   ];
 
+  if (config.runtime) {
+    lines.push(`runtime = "${escapeTomlString(config.runtime)}"`);
+  }
+
   if (config.default_model) {
     lines.push(`default_model = "${escapeTomlString(config.default_model)}"`);
   }
@@ -450,6 +458,7 @@ export function serializeDevxConfigToml(config: DevxConfig): string {
 }
 
 export interface SaveDevxConfigPatch {
+  runtime?: string | null;
   default_reasoning_effort?: ReasoningEffort | null;
   agent_efforts?: Record<string, ReasoningEffort | null>;
   /**
@@ -538,9 +547,17 @@ async function updateConfig(filePath: string, patch: SaveDevxConfigPatch) {
     }
   }
 
+  const nextRuntime =
+    patch.runtime === undefined
+      ? current.runtime
+      : patch.runtime === null || !patch.runtime.trim()
+        ? undefined
+        : RuntimeIdSchema.parse(patch.runtime);
+
   const nextEffort = patch.default_reasoning_effort === undefined
     ? current.default_reasoning_effort : patch.default_reasoning_effort;
   const nextConfig: DevxConfig = DevxConfigSchema.parse({
+    ...(nextRuntime ? { runtime: nextRuntime } : {}),
     ...(nextEffort != null ? { default_reasoning_effort: nextEffort } : {}),
     agent_efforts: efforts,
     ...(nextDefaultModel ? { default_model: nextDefaultModel } : {}),

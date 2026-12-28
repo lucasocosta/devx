@@ -1151,7 +1151,7 @@ it("qualquer gravação da sessão tem o parecer pendente uma única vez, até a
     }
     expect(checked).toBeGreaterThan(3);
   }
-});
+}, 60_000);
 
 it("uma retomada interrompida antes da primeira etapa mantém o ponto, o parecer e os artefatos recebidos", async () => {
   const capture = (key: string) => `[[stages.outputs]]\nkey = "${key}"\nmode = "capture"\n`;

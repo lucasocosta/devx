@@ -23,9 +23,9 @@ WorkflowEngine (src/core/workflow-engine.ts)
   ├── McpRegistry        -> [mcp_servers] nos arquivos config.toml global e local
   ├── ScriptExecutor     -> etapas script, hooks before/after, tools
   ├── ExecutionSandbox   -> LocalSandbox / GitWorktreeSandbox / KubernetesSandbox
-  └── AgentRuntime
-        ├── CopilotSdkRuntime   (produção — Microsoft Copilot SDK 2.0)
-        ├── MockAgentRuntime    (--mock — determinístico sem LLM)
+  └── RuntimeRegistry    -> AgentRuntime (contrato neutro; único adaptador SDK em src/runtime/copilot-runtime.ts)
+        ├── copilot             (CopilotSdkRuntime — Microsoft Copilot SDK 2.0)
+        ├── mock                (MockAgentRuntime — --mock / --runtime mock)
         └── RecordReplayRuntime (--record / --replay — cassettes offline)
 ```
 
@@ -129,7 +129,8 @@ Quando um pedido (gate, permissão, pergunta, formulário, senha ou finalizaçã
 | `devx` | Abre a TUI interativa |
 | `devx run "<tarefa>"` | Executa diretamente na TUI (ou em texto se sem TTY) |
 | `devx run "<tarefa>" --headless -y` | Execução não interativa para CI e automações |
-| `devx run "<tarefa>" --mock` | Executa sem chamar LLM (usa `MockAgentRuntime` e `MockScriptExecutor`) |
+| `devx run "<tarefa>" --runtime <id>` | Seleciona o runtime registrado no `RuntimeRegistry` (`copilot`, `mock` ou customizado; também via `runtime = "<id>"` em `~/.devx/config.toml`) |
+| `devx run "<tarefa>" --mock` | Executa sem chamar LLM (atalho para `--runtime mock`, com `MockAgentRuntime` e `MockScriptExecutor`) |
 | `devx run "<tarefa>" --record <arquivo.jsonl>` | Grava eventos do Copilot SDK em cassette JSON Lines |
 | `devx run "<tarefa>" --replay <arquivo.jsonl>` | Reproduz offline (scripts locais ficam bloqueados por segurança) |
 | `devx workflow add <origem>` | Instala workflow auto-contido globalmente em `~/.devx/store/` (Git ou pasta local) |

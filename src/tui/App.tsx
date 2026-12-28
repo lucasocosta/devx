@@ -39,8 +39,7 @@ import type {
   WorktreeFinalizeRequest,
 } from "../core/types.js";
 import { classifyTaskComplexity } from "../core/workflow-registry.js";
-import type { RuntimeModelInfo } from "../runtime/agent-runtime.js";
-import { FALLBACK_COPILOT_MODELS } from "../runtime/copilot-runtime.js";
+import { DEFAULT_FALLBACK_MODELS, type RuntimeModelInfo } from "../runtime/agent-runtime.js";
 import { feedLayout, frameHeight, eraseLast, useTerminalSize, type ModalInput } from "./input.js";
 import {
   activeStageIndex,
@@ -275,7 +274,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const sessionBudget = viewingHistorySession ? viewingHistorySession.budget : liveBudget;
   const displayedUsage = !viewingHistorySession && liveBudget ? runUsage : sessionUsage;
   const [modelsCatalog, setModelsCatalog] = useState<RuntimeModelInfo[]>(
-    availableModels && availableModels.length > 0 ? availableModels : FALLBACK_COPILOT_MODELS,
+    availableModels && availableModels.length > 0 ? availableModels : DEFAULT_FALLBACK_MODELS,
   );
   const [loadingModels, setLoadingModels] = useState(false);
   const [modelStatusNote, setModelStatusNote] = useState<string | null>(null);

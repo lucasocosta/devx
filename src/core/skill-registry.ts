@@ -2,9 +2,22 @@ import { readResourceDirectory } from "./resource-directory.js";
 import { open, lstat, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
-import type { SkillProvider, SkillProviderDescriptor } from "@microsoft/copilot-sdk";
 import { SkillMetadataSchema, type LoadedSkill, type SkillMetadata } from "./schemas.js";
 import type { LoadedResourceEvent } from "./types.js";
+
+export interface RuntimeSkillDescriptor {
+  name: string;
+  description: string;
+  userInvocable?: boolean;
+  disableModelInvocation?: boolean;
+  argumentHint?: string;
+  directory?: string;
+}
+
+export interface RuntimeSkillProvider {
+  listSkills(options?: { signal?: AbortSignal }): Promise<RuntimeSkillDescriptor[]> | RuntimeSkillDescriptor[];
+  readSkill(name: string, options?: { signal?: AbortSignal }): Promise<string | null> | string | null;
+}
 
 export interface DiscoveredSkillEntry {
   id: string;
@@ -122,13 +135,13 @@ async function readFrontmatterOnly(filePath: string, fallbackName: string): Prom
 }
 
 /**
- * Builds a SkillProviderDescriptor directly from parsed skill metadata and its announced name.
+ * Builds a RuntimeSkillDescriptor directly from parsed skill metadata and its announced name.
  */
 function buildSkillProviderDescriptor(
   name: string,
   meta: SkillMetadata,
   directory: string,
-): SkillProviderDescriptor {
+): RuntimeSkillDescriptor {
   return {
     name,
     description: meta.description,
@@ -140,15 +153,15 @@ function buildSkillProviderDescriptor(
 }
 
 /**
- * Renders canonical SKILL.md markdown for Copilot SDK `SkillProvider.readSkill()`.
+ * Renders canonical SKILL.md markdown for `RuntimeSkillProvider.readSkill()`.
  *
- * The SDK validates every frontmatter field returned by `readSkill()` against the catalog
- * descriptor returned by `listSkills()`, while `allowed-tools` is only accepted in frontmatter.
+ * Runtimes validate frontmatter returned by `readSkill()` against the catalog descriptor
+ * returned by `listSkills()`, while `allowed-tools` is only accepted in frontmatter.
  * Emitting only the exact descriptor fields (plus `allowed-tools`) guarantees there can never
  * be a contradiction — including when folder names differ from frontmatter `name`, when YAML
  * formatting differs, or when external skills declare extra/future frontmatter fields.
  */
-function renderSkillForProvider(descriptor: SkillProviderDescriptor, body: string, tools?: string[]): string {
+function renderSkillForProvider(descriptor: RuntimeSkillDescriptor, body: string, tools?: string[]): string {
   const lines = [
     "---",
     `name: ${JSON.stringify(descriptor.name)}`,
@@ -171,11 +184,11 @@ function renderSkillForProvider(descriptor: SkillProviderDescriptor, body: strin
 }
 
 interface CatalogEntry {
-  descriptor: SkillProviderDescriptor;
+  descriptor: RuntimeSkillDescriptor;
   tools?: string[];
 }
 
-interface ScopedSkillProvider extends SkillProvider {
+export interface ScopedSkillProvider extends RuntimeSkillProvider {
   announcedNames(): Promise<Map<string, string>>;
 }
 
@@ -388,7 +401,7 @@ export class SkillRegistry {
   }
 
   /** Um único catálogo por sessão, compartilhado entre prompts, listagem e leituras concorrentes. */
-  createScopedCopilotSkillProvider(options: {
+  createScopedSkillProvider(options: {
     stageId: string;
     allowedSkillIds: readonly string[];
     requiredSkills?: readonly LoadedSkill[];
@@ -429,5 +442,15 @@ export class SkillRegistry {
         return skill ? renderSkillForProvider(entry.descriptor, skill.body, entry.tools) : null;
       },
     };
+  }
+
+  /** Alias legado de `createScopedSkillProvider` mantido por compatibilidade. */
+  createScopedCopilotSkillProvider(options: {
+    stageId: string;
+    allowedSkillIds: readonly string[];
+    requiredSkills?: readonly LoadedSkill[];
+    onLoaded?: (event: LoadedResourceEvent) => void;
+  }): ScopedSkillProvider {
+    return this.createScopedSkillProvider(options);
   }
 }

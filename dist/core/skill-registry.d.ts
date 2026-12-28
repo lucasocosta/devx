@@ -1,6 +1,21 @@
-import type { SkillProvider } from "@microsoft/copilot-sdk";
 import { type LoadedSkill, type SkillMetadata } from "./schemas.js";
 import type { LoadedResourceEvent } from "./types.js";
+export interface RuntimeSkillDescriptor {
+    name: string;
+    description: string;
+    userInvocable?: boolean;
+    disableModelInvocation?: boolean;
+    argumentHint?: string;
+    directory?: string;
+}
+export interface RuntimeSkillProvider {
+    listSkills(options?: {
+        signal?: AbortSignal;
+    }): Promise<RuntimeSkillDescriptor[]> | RuntimeSkillDescriptor[];
+    readSkill(name: string, options?: {
+        signal?: AbortSignal;
+    }): Promise<string | null> | string | null;
+}
 export interface DiscoveredSkillEntry {
     id: string;
     directory: string;
@@ -11,7 +26,7 @@ export interface SkillFrontmatterResult {
     body: string;
 }
 export declare function parseSkillMarkdown(rawContent: string, fallbackName: string): SkillFrontmatterResult;
-interface ScopedSkillProvider extends SkillProvider {
+export interface ScopedSkillProvider extends RuntimeSkillProvider {
     announcedNames(): Promise<Map<string, string>>;
 }
 export declare class SkillRegistry {
@@ -58,6 +73,13 @@ export declare class SkillRegistry {
     private catalog;
     resolveAnnouncedSkillNames(allowedSkillIds: readonly string[]): Promise<Map<string, string>>;
     /** Um único catálogo por sessão, compartilhado entre prompts, listagem e leituras concorrentes. */
+    createScopedSkillProvider(options: {
+        stageId: string;
+        allowedSkillIds: readonly string[];
+        requiredSkills?: readonly LoadedSkill[];
+        onLoaded?: (event: LoadedResourceEvent) => void;
+    }): ScopedSkillProvider;
+    /** Alias legado de `createScopedSkillProvider` mantido por compatibilidade. */
     createScopedCopilotSkillProvider(options: {
         stageId: string;
         allowedSkillIds: readonly string[];
@@ -65,4 +87,3 @@ export declare class SkillRegistry {
         onLoaded?: (event: LoadedResourceEvent) => void;
     }): ScopedSkillProvider;
 }
-export {};

@@ -3,7 +3,7 @@ import type { ReasoningEffort } from "../core/schemas.js";
 import type { WorkflowEngine, WorkflowRunOptions } from "../core/workflow-engine.js";
 import { type SessionStore } from "../core/session-store.js";
 import type { WorkflowRunState } from "../core/types.js";
-import type { RuntimeModelInfo } from "../runtime/agent-runtime.js";
+import { type RuntimeModelInfo } from "../runtime/agent-runtime.js";
 import { type TuiWorkflowStagePreview, type TuiWorkflowSummary } from "./components/ComposeView.js";
 import { type McpManagerOperations } from "./components/McpManagerModal.js";
 import type { McpRegistry } from "../core/mcp-registry.js";

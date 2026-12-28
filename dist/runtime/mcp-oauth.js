@@ -5,7 +5,7 @@ import { rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { expandMcpEnvPlaceholders, resolveMcpServerForSdk } from "../core/mcp-registry.js";
+import { expandMcpEnvPlaceholders, resolveMcpServerConfig } from "../core/mcp-registry.js";
 import { loadDevxConfig, resolveProjectConfigPath, resolveUserConfigPath, saveDevxConfig, saveUserDevxConfig } from "../core/config.js";
 import { extractReferencedEnvVars, findExecutableInPath } from "../core/doctor.js";
 import { sanitizePermissionText } from "../core/permissions.js";
@@ -735,7 +735,7 @@ export async function testMcpServer(registry, id, options = {}) {
     await registry.ensureDiscovered();
     const def = await registry.loadServer(id, { stageId: "mcp-test" });
     if (!("url" in def)) {
-        const resolved = resolveMcpServerForSdk(id, def, { workingDirectory, sourceEnv });
+        const resolved = resolveMcpServerConfig(id, def, { workingDirectory, sourceEnv });
         if ("command" in resolved) {
             const { serverCwd, serverEnv } = buildStdioLookupEnv(id, def, workingDirectory, sourceEnv);
             const found = await findExecutableInPath(resolved.command, serverCwd, serverEnv);
@@ -770,7 +770,7 @@ export async function testMcpServer(registry, id, options = {}) {
             requiresConfirmation: true,
         };
     }
-    const resolved = resolveMcpServerForSdk(id, def, { workingDirectory, sourceEnv });
+    const resolved = resolveMcpServerConfig(id, def, { workingDirectory, sourceEnv });
     if (!("url" in resolved)) {
         return { ok: false, status: "error", statusLabel: "erro", message: "Endpoint HTTP obrigatório." };
     }
@@ -906,7 +906,7 @@ export async function loginMcpServer(registry, id, options = {}) {
     if (scope !== "global" && extractReferencedEnvVars(def).length > 0 && !options.allowUntrustedNetwork) {
         throw new Error(`MCP "${id}" vem do projeto/arquivo com variáveis na URL. Confirme antes de iniciar login externo.`);
     }
-    const resolved = resolveMcpServerForSdk(id, { ...def, headers: {} }, { workingDirectory, sourceEnv });
+    const resolved = resolveMcpServerConfig(id, { ...def, headers: {} }, { workingDirectory, sourceEnv });
     if (!("url" in resolved))
         throw new Error("Endpoint HTTP obrigatório.");
     const url = new URL(resolved.url);
@@ -935,7 +935,7 @@ export async function logoutMcpServer(registry, id, options = {}) {
     if (def.type !== "http") {
         throw new Error("OAuth requer MCP HTTP.");
     }
-    const resolved = resolveMcpServerForSdk(id, { ...def, headers: {} }, { workingDirectory });
+    const resolved = resolveMcpServerConfig(id, { ...def, headers: {} }, { workingDirectory });
     if (!("url" in resolved))
         throw new Error("Endpoint HTTP obrigatório.");
     const url = new URL(resolved.url);

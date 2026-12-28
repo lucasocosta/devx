@@ -9,6 +9,7 @@ export declare const GateModeSchema: z.ZodDefault<z.ZodEnum<{
     approval: "approval";
 }>>;
 export declare const AgentIdSchema: z.ZodString;
+export declare const RuntimeIdSchema: z.ZodString;
 export declare const WorkflowIdSchema: z.ZodString;
 export declare const ToolIdSchema: z.ZodString;
 export declare const McpServerIdSchema: z.ZodString;

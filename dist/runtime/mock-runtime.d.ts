@@ -1,5 +1,5 @@
 import type { ElicitationSchema } from "../core/types.js";
-import type { AgentRuntime, RuntimeModelInfo, StageRunRequest, StageRunResponse } from "./agent-runtime.js";
+import { type AgentRuntime, type RuntimeModelInfo, type StageRunRequest, type StageRunResponse } from "./agent-runtime.js";
 export interface ScriptedStageBehavior {
     output?: string;
     chunks?: string[];
@@ -107,6 +107,7 @@ export declare class MockAgentRuntime implements AgentRuntime {
     private readonly activeStages;
     private sessionCounter;
     constructor(options?: MockAgentRuntimeOptions);
+    fallbackModels(): RuntimeModelInfo[];
     listModels(): Promise<RuntimeModelInfo[]>;
     steer(targetKey: string, prompt: string): Promise<boolean>;
     executeStage(request: StageRunRequest): Promise<StageRunResponse>;

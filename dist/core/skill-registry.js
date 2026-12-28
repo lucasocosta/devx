@@ -110,7 +110,7 @@ async function readFrontmatterOnly(filePath, fallbackName) {
     }
 }
 /**
- * Builds a SkillProviderDescriptor directly from parsed skill metadata and its announced name.
+ * Builds a RuntimeSkillDescriptor directly from parsed skill metadata and its announced name.
  */
 function buildSkillProviderDescriptor(name, meta, directory) {
     return {
@@ -123,10 +123,10 @@ function buildSkillProviderDescriptor(name, meta, directory) {
     };
 }
 /**
- * Renders canonical SKILL.md markdown for Copilot SDK `SkillProvider.readSkill()`.
+ * Renders canonical SKILL.md markdown for `RuntimeSkillProvider.readSkill()`.
  *
- * The SDK validates every frontmatter field returned by `readSkill()` against the catalog
- * descriptor returned by `listSkills()`, while `allowed-tools` is only accepted in frontmatter.
+ * Runtimes validate frontmatter returned by `readSkill()` against the catalog descriptor
+ * returned by `listSkills()`, while `allowed-tools` is only accepted in frontmatter.
  * Emitting only the exact descriptor fields (plus `allowed-tools`) guarantees there can never
  * be a contradiction — including when folder names differ from frontmatter `name`, when YAML
  * formatting differs, or when external skills declare extra/future frontmatter fields.
@@ -342,7 +342,7 @@ export class SkillRegistry {
         return namesOf(await this.catalog(allowedSkillIds));
     }
     /** Um único catálogo por sessão, compartilhado entre prompts, listagem e leituras concorrentes. */
-    createScopedCopilotSkillProvider(options) {
+    createScopedSkillProvider(options) {
         const ids = [...options.allowedSkillIds];
         let snapshot;
         const catalog = () => snapshot ??= this.catalog(ids);
@@ -379,6 +379,10 @@ export class SkillRegistry {
                 return skill ? renderSkillForProvider(entry.descriptor, skill.body, entry.tools) : null;
             },
         };
+    }
+    /** Alias legado de `createScopedSkillProvider` mantido por compatibilidade. */
+    createScopedCopilotSkillProvider(options) {
+        return this.createScopedSkillProvider(options);
     }
 }
 //# sourceMappingURL=skill-registry.js.map

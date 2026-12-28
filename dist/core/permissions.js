@@ -468,7 +468,7 @@ function describeShellPaths(request, workingDirectory, cleanPath) {
     }
     return details;
 }
-export function describeSdkPermissionRequest(request, invocation, workingDirectory, redact) {
+export function describePermissionRequest(request, invocation, workingDirectory, redact) {
     const clean = (value) => sanitizePermissionText(value, redact, "text");
     const cleanPath = (value) => sanitizePermissionText(value, redact, "path");
     const promptManaged = invocation.promptRequest && ["commands", "read", "write", "url", "workflow"].includes(invocation.promptRequest.kind) &&
@@ -934,9 +934,11 @@ export async function evaluatePermissionRequest(input) {
         reason,
     };
 }
-export function createSdkPermissionHandler(options) {
+/** Alias legado de `describePermissionRequest` mantido por compatibilidade. */
+export const describeSdkPermissionRequest = describePermissionRequest;
+export function createPermissionHandler(options) {
     return async (request, invocation) => {
-        const descriptor = describeSdkPermissionRequest(request, invocation, options.policy.workingDirectory, options.redact);
+        const descriptor = describePermissionRequest(request, invocation, options.policy.workingDirectory, options.redact);
         const paths = request.kind === "write" ? [
             request.fileName, request.resolvedPath,
             ...(request.fileEdits ?? []).flatMap(edit => [edit.before?.path, edit.after?.path]),
@@ -961,4 +963,6 @@ export function createSdkPermissionHandler(options) {
         return evaluated.sdkResult;
     };
 }
+/** Alias legado de `createPermissionHandler` mantido por compatibilidade. */
+export const createSdkPermissionHandler = createPermissionHandler;
 //# sourceMappingURL=permissions.js.map

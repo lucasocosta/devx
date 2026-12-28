@@ -1,7 +1,8 @@
-import type { PermissionHandler, SkillProvider } from "@microsoft/copilot-sdk";
 import type { AgentDefinition, LoadedSkill, McpServerDefinition, ReasoningEffort, ToolDefinition } from "../core/schemas.js";
+import type { RuntimePermissionHandler } from "../core/permissions.js";
 import type { ScriptExecutor } from "../core/script-executor.js";
 import type { LoadedProjectContext } from "../core/project-context.js";
+import type { RuntimeSkillProvider } from "../core/skill-registry.js";
 import type { AskUserMode, ChangePreviewSummary, ElicitationResponse, ElicitationSchema, HarnessEvent, InfiniteSessionsConfig, PermissionPolicyConfig, RunAttachment, RuntimeSandboxConfig, SessionReuseMode, ShellAuthResponse, UserInputRecord, UserInputResponse } from "../core/types.js";
 import type { SandboxContext } from "../sandbox/sandbox.js";
 export interface RuntimeUserInputRequest {
@@ -66,8 +67,8 @@ export interface StageRunRequest {
     attachments?: RunAttachment[];
     /** Callback acionado quando um comando de shell exige autenticação (sudo/ssh/git). */
     onShellAuthenticationRequest?: RuntimeShellAuthCallback;
-    /** Handler de permissões do SDK construído a partir da política unificada (nunca sobrepõe readOnlyStrict). */
-    permissionHandler?: PermissionHandler;
+    /** Handler de permissões do runtime construído a partir da política unificada (nunca sobrepõe readOnlyStrict). */
+    permissionHandler?: RuntimePermissionHandler;
     /** Política de permissões efetiva da execução (fallback quando permissionHandler não for fornecido). */
     permissionPolicy?: PermissionPolicyConfig;
     isAutopilotEnabled?: () => boolean;
@@ -102,9 +103,9 @@ export interface StageRunRequest {
      */
     optionalSkillIds: string[];
     /**
-     * Scoped lazy Copilot SDK 2.0 SkillProvider containing only this stage's allowed skills.
+     * Scoped lazy skill provider containing only this stage's allowed skills.
      */
-    skillProvider: SkillProvider;
+    skillProvider: RuntimeSkillProvider;
     customTools?: ToolDefinition[];
     /**
      * Optional per-tool scriptRoot overrides (e.g. when a tool comes from an installed workflow bundle).
@@ -149,13 +150,17 @@ export interface RuntimeModelInfo {
     defaultReasoningEffort?: string;
     maxContextWindowTokens?: number;
 }
+/** Lista neutra de referência local para runtimes quando `listModels()` não está disponível. */
+export declare const DEFAULT_FALLBACK_MODELS: RuntimeModelInfo[];
 export interface AgentRuntime {
     readonly name: string;
     readonly scriptMode?: "mock" | "blocked";
     start?(): Promise<void>;
     listModels?(): Promise<RuntimeModelInfo[]>;
+    fallbackModels?(): RuntimeModelInfo[];
     executeStage(request: StageRunRequest): Promise<StageRunResponse>;
     /** Envia steering imediato para uma execução de etapa ativa; retorna false se não puder entregar ao vivo. */
     steer?(targetKey: string, prompt: string): Promise<boolean>;
     stop?(): Promise<void>;
 }
+export declare function resolveFallbackModels(runtime?: Pick<AgentRuntime, "fallbackModels">): RuntimeModelInfo[];

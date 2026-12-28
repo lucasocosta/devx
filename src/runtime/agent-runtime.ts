@@ -1,4 +1,3 @@
-import type { PermissionHandler, SkillProvider } from "@microsoft/copilot-sdk";
 import type {
   AgentDefinition,
   LoadedSkill,
@@ -6,8 +5,10 @@ import type {
   ReasoningEffort,
   ToolDefinition,
 } from "../core/schemas.js";
+import type { RuntimePermissionHandler } from "../core/permissions.js";
 import type { ScriptExecutor } from "../core/script-executor.js";
 import type { LoadedProjectContext } from "../core/project-context.js";
+import type { RuntimeSkillProvider } from "../core/skill-registry.js";
 import type {
   AskUserMode,
   ChangePreviewSummary,
@@ -96,8 +97,8 @@ export interface StageRunRequest {
   attachments?: RunAttachment[];
   /** Callback acionado quando um comando de shell exige autenticação (sudo/ssh/git). */
   onShellAuthenticationRequest?: RuntimeShellAuthCallback;
-  /** Handler de permissões do SDK construído a partir da política unificada (nunca sobrepõe readOnlyStrict). */
-  permissionHandler?: PermissionHandler;
+  /** Handler de permissões do runtime construído a partir da política unificada (nunca sobrepõe readOnlyStrict). */
+  permissionHandler?: RuntimePermissionHandler;
   /** Política de permissões efetiva da execução (fallback quando permissionHandler não for fornecido). */
   permissionPolicy?: PermissionPolicyConfig;
   isAutopilotEnabled?: () => boolean;
@@ -132,9 +133,9 @@ export interface StageRunRequest {
    */
   optionalSkillIds: string[];
   /**
-   * Scoped lazy Copilot SDK 2.0 SkillProvider containing only this stage's allowed skills.
+   * Scoped lazy skill provider containing only this stage's allowed skills.
    */
-  skillProvider: SkillProvider;
+  skillProvider: RuntimeSkillProvider;
   customTools?: ToolDefinition[];
   /**
    * Optional per-tool scriptRoot overrides (e.g. when a tool comes from an installed workflow bundle).
@@ -182,13 +183,41 @@ export interface RuntimeModelInfo {
   maxContextWindowTokens?: number;
 }
 
+const STANDARD_MODEL_EFFORTS = {
+  supportsReasoningEffort: true,
+  supportedReasoningEfforts: ["low", "medium", "high"],
+  defaultReasoningEffort: "medium",
+};
+
+const EXTENDED_MODEL_EFFORTS = {
+  ...STANDARD_MODEL_EFFORTS,
+  supportedReasoningEfforts: [...STANDARD_MODEL_EFFORTS.supportedReasoningEfforts, "xhigh"],
+};
+
+/** Lista neutra de referência local para runtimes quando `listModels()` não está disponível. */
+export const DEFAULT_FALLBACK_MODELS: RuntimeModelInfo[] = [
+  { id: "claude-sonnet-4.5", name: "Claude Sonnet 4.5", vendor: "Anthropic", maxContextWindowTokens: 200_000, ...STANDARD_MODEL_EFFORTS },
+  { id: "claude-opus-4.5", name: "Claude Opus 4.5", vendor: "Anthropic", maxContextWindowTokens: 200_000, ...STANDARD_MODEL_EFFORTS },
+  { id: "gpt-5.4", name: "GPT-5.4", vendor: "OpenAI", maxContextWindowTokens: 256_000, ...EXTENDED_MODEL_EFFORTS },
+  { id: "gpt-6-luna", name: "GPT-6 Luna", vendor: "OpenAI", maxContextWindowTokens: 256_000, ...EXTENDED_MODEL_EFFORTS },
+  { id: "gpt-5-mini", name: "GPT-5 mini", vendor: "OpenAI", maxContextWindowTokens: 128_000, supportsReasoningEffort: false },
+];
+
 export interface AgentRuntime {
   readonly name: string;
   readonly scriptMode?: "mock" | "blocked";
   start?(): Promise<void>;
   listModels?(): Promise<RuntimeModelInfo[]>;
+  fallbackModels?(): RuntimeModelInfo[];
   executeStage(request: StageRunRequest): Promise<StageRunResponse>;
   /** Envia steering imediato para uma execução de etapa ativa; retorna false se não puder entregar ao vivo. */
   steer?(targetKey: string, prompt: string): Promise<boolean>;
   stop?(): Promise<void>;
+}
+
+export function resolveFallbackModels(
+  runtime?: Pick<AgentRuntime, "fallbackModels">,
+): RuntimeModelInfo[] {
+  const provided = runtime?.fallbackModels?.();
+  return provided && provided.length > 0 ? [...provided] : [...DEFAULT_FALLBACK_MODELS];
 }

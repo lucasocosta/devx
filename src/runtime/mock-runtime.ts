@@ -1,13 +1,13 @@
 import { formatElicitationAnswerSummary } from "../core/elicitation.js";
 import type { ElicitationSchema } from "../core/types.js";
 import { extractLegacyStatus } from "../core/verdict.js";
-import type {
-  AgentRuntime,
-  RuntimeModelInfo,
-  StageRunRequest,
-  StageRunResponse,
+import {
+  DEFAULT_FALLBACK_MODELS,
+  type AgentRuntime,
+  type RuntimeModelInfo,
+  type StageRunRequest,
+  type StageRunResponse,
 } from "./agent-runtime.js";
-import { FALLBACK_COPILOT_MODELS } from "./copilot-runtime.js";
 
 export interface ScriptedStageBehavior {
   output?: string;
@@ -115,7 +115,11 @@ export class MockAgentRuntime implements AgentRuntime {
   constructor(options: MockAgentRuntimeOptions = {}) {
     this.scripts = options.scripts ?? {};
     this.defaultDelayMs = options.defaultDelayMs ?? 0;
-    this.models = options.models ?? FALLBACK_COPILOT_MODELS;
+    this.models = options.models ?? DEFAULT_FALLBACK_MODELS;
+  }
+
+  fallbackModels(): RuntimeModelInfo[] {
+    return [...this.models];
   }
 
   async listModels(): Promise<RuntimeModelInfo[]> {

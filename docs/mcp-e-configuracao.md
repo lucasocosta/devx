@@ -2,7 +2,7 @@
 
 O `devx` lê configurações em **dois níveis**:
 
-1. **Global do usuário**: `~/.devx/config.toml` (preferências pessoais: `default_model`, `default_reasoning_effort`, `[agent_models]`, `[agent_efforts]`, `[permissions]`, `[sandbox].worktree_finalize`, além de padrões de `[mcp_servers]`, `[budget]`, `[context]`)
+1. **Global do usuário**: `~/.devx/config.toml` (preferências pessoais: `runtime`, `default_model`, `default_reasoning_effort`, `[agent_models]`, `[agent_efforts]`, `[permissions]`, `[sandbox].worktree_finalize`, além de padrões de `[mcp_servers]`, `[budget]`, `[context]`)
 2. **Local do projeto**: `<repositório>/.devx/config.toml` (configurações compartilháveis do projeto: `[project_context]`, `[mcp_servers]`, `[budget]`, `[context]`, `[sandbox].track_file_changes`)
 
 Servidores MCP são declarados na seção `[mcp_servers.<id>]` em `~/.devx/config.toml` (global) ou `<repositório>/.devx/config.toml` (por projeto). O projeto configura os servidores apenas pelo `config.toml`. Workflows instalados fazem referência a eles por ID. Preferências de modelo e esforço são exclusivas de `~/.devx/config.toml` (chaves locais legadas em `.devx/config.toml` são ignoradas com aviso no `devx doctor`) e também valem para agentes privados homônimos.

@@ -6,6 +6,14 @@ export const ComplexitySchema = z.enum(["simple", "standard", "complex"]);
 export const GateModeSchema = z.enum(["none", "approval"]).default("none");
 
 export const AgentIdSchema = z.string().regex(/^[a-z0-9-]+$/, "O ID do agente deve usar kebab-case");
+export const RuntimeIdSchema = z
+  .string()
+  .trim()
+  .regex(/^[a-z0-9][a-z0-9-]{0,63}$/, "O ID do runtime deve usar kebab-case (iniciando com letra ou número, até 64 caracteres)")
+  .refine(
+    (id) => id !== "__proto__" && id !== "constructor" && id !== "prototype",
+    "ID de runtime reservado",
+  );
 export const WorkflowIdSchema = z
   .string()
   .regex(/^[a-z0-9][a-z0-9-]{0,63}$/, "O ID do workflow deve usar kebab-case (iniciando com letra ou número, até 64 caracteres)")

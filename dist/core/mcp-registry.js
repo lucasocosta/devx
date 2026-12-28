@@ -18,10 +18,10 @@ export function expandMcpEnvPlaceholders(raw, serverId, fieldLabel, sourceEnv = 
     });
 }
 /**
- * Translates a declarative MCP server definition into the exact Copilot SDK 2.0
- * MCPServerConfig shape, expanding `${VAR}` placeholders strictly at session creation time.
+ * Translates a declarative MCP server definition into the neutral runtime MCP config
+ * shape, expanding `${VAR}` placeholders strictly at session creation time.
  */
-export function resolveMcpServerForSdk(serverId, definition, options) {
+export function resolveMcpServerConfig(serverId, definition, options) {
     const sourceEnv = options.sourceEnv ?? process.env;
     const common = {
         ...(definition.tools !== undefined ? { tools: [...definition.tools] } : {}),
@@ -67,6 +67,8 @@ export function resolveMcpServerForSdk(serverId, definition, options) {
     };
     return stdioConfig;
 }
+/** Alias legado de `resolveMcpServerConfig` mantido por compatibilidade. */
+export const resolveMcpServerForSdk = resolveMcpServerConfig;
 /**
  * Lazy on-demand registry for MCP servers configured in:
  * 1. `~/.devx/config.toml` and `<cwd>/.devx/config.toml` under `[mcp_servers.<id>]`
