@@ -14,6 +14,8 @@ import { dirname, join, resolve } from "node:path";
 import {
   escapeMarkdownInline,
   git,
+  inspectGitWorkTree,
+  isBaseTreeEmptyStrict,
   loadLoopState,
   optionalGit,
   parseBaseHeadStrict,
@@ -22,6 +24,7 @@ import {
   safeWorkspacePath,
   saveLoopState,
   stripFencesAndQuotes,
+  validateGreenfieldBaselineStrict,
 } from "./_common.mjs";
 import { checkWorkspaceLimits } from "./guarda-limites.mjs";
 
@@ -63,13 +66,73 @@ function resolveNpmOrNpxArgv(bin, args) {
   return [bin, ...args];
 }
 
+function canonicalizeScriptsMap(scripts) {
+  if (!scripts || typeof scripts !== "object" || Array.isArray(scripts)) return null;
+  const entries = Object.entries(scripts)
+    .filter(([, v]) => typeof v === "string")
+    .sort(([a], [b]) => a.localeCompare(b));
+  return JSON.stringify(entries);
+}
+
+function readBasePackageScripts(baseHead, prefix = "") {
+  if (!baseHead || baseHead === "NONE" || baseHead === "UNBORN") return null;
+  const pkgGitPath = prefix ? `${prefix.replace(/\/+$/, "")}/package.json` : "package.json";
+  // cat-file -t usa sempre o caminho relativo à raiz do repositório (funciona igualmente em subpastas)
+  if (optionalGit("cat-file", "-t", `${baseHead}:${pkgGitPath}`) !== "blob") return null;
+  const pkg = JSON.parse(git("show", `${baseHead}:${pkgGitPath}`));
+  const testScript = typeof pkg?.scripts?.test === "string" ? pkg.scripts.test.trim() : "";
+  if (!testScript || /no test specified/i.test(testScript)) return null;
+  return {
+    testScript,
+    scriptsFingerprint: canonicalizeScriptsMap(pkg.scripts),
+  };
+}
+
+function readCurrentPackageScripts() {
+  const pkgPath = resolve("package.json");
+  if (!existsSync(pkgPath)) return null;
+  const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+  const testScript = typeof pkg?.scripts?.test === "string" ? pkg.scripts.test.trim() : "";
+  return {
+    testScript: testScript || null,
+    scriptsFingerprint: canonicalizeScriptsMap(pkg?.scripts),
+  };
+}
+
+function hasTrustedUnmodifiedNpmTestScript(baseHead, prefix = "") {
+  const baseInfo = readBasePackageScripts(baseHead, prefix);
+  if (!baseInfo) return { usable: false, modified: false };
+  const currentInfo = readCurrentPackageScripts();
+  if (!currentInfo || currentInfo.scriptsFingerprint !== baseInfo.scriptsFingerprint) {
+    return {
+      usable: false,
+      modified: true,
+      baseScript: baseInfo.testScript,
+      currentScript: currentInfo?.testScript ?? "(alterado/removido)",
+    };
+  }
+  return { usable: true, modified: false, baseScript: baseInfo.testScript };
+}
+
 const RUNNER_PRESETS = {
-  "node-test": (testFile) => ({
-    testArgv: [process.execPath, "--test", testFile],
-    suiteArgv: existsSync(resolve("package.json"))
-      ? resolveNpmOrNpxArgv("npm", ["test"])
-      : [process.execPath, "--test"],
-  }),
+  "node-test": (testFile, baseHead, prefix, { needTest = true, needSuite = true } = {}) => {
+    let suiteArgv = null;
+    if (needSuite) {
+      const npmCheck = hasTrustedUnmodifiedNpmTestScript(baseHead, prefix);
+      if (npmCheck.modified) {
+        throw new Error(
+          `package.json scripts (incluindo test/auxiliares/hooks) foi alterado em relação à base (${npmCheck.baseScript} -> ${npmCheck.currentScript}). Não altere scripts de teste sem aprovação explícita em SUITE_CMD no pedido.`,
+        );
+      }
+      suiteArgv = npmCheck.usable
+        ? resolveNpmOrNpxArgv("npm", ["test"])
+        : [process.execPath, "--test", "--test-reporter=tap"];
+    }
+    return {
+      testArgv: needTest ? [process.execPath, "--test", "--test-reporter=tap", testFile] : null,
+      suiteArgv,
+    };
+  },
   "python-unittest": (testFile) => {
     const py = process.platform === "win32" ? "python" : "python3";
     return {
@@ -85,10 +148,29 @@ const RUNNER_PRESETS = {
     testArgv: resolveNpmOrNpxArgv("npx", ["vitest", "run", testFile]),
     suiteArgv: resolveNpmOrNpxArgv("npx", ["vitest", "run"]),
   }),
-  "npm-test": (testFile) => ({
-    testArgv: resolveNpmOrNpxArgv("npm", ["test", "--", testFile]),
-    suiteArgv: resolveNpmOrNpxArgv("npm", ["test"]),
-  }),
+  "npm-test": (testFile, baseHead, prefix, { needTest = true, needSuite = true } = {}) => {
+    let npmCheck = { usable: false, modified: false };
+    if (needTest || needSuite) {
+      npmCheck = hasTrustedUnmodifiedNpmTestScript(baseHead, prefix);
+      if (npmCheck.modified) {
+        throw new Error(
+          `package.json scripts (incluindo test/auxiliares/hooks) foi alterado em relação à base (${npmCheck.baseScript} -> ${npmCheck.currentScript}). Não altere scripts de teste sem aprovação explícita em SUITE_CMD no pedido.`,
+        );
+      }
+    }
+    return {
+      testArgv: needTest
+        ? npmCheck.usable
+          ? resolveNpmOrNpxArgv("npm", ["test", "--", testFile])
+          : [process.execPath, "--test", "--test-reporter=tap", testFile]
+        : null,
+      suiteArgv: needSuite
+        ? npmCheck.usable
+          ? resolveNpmOrNpxArgv("npm", ["test"])
+          : [process.execPath, "--test", "--test-reporter=tap"]
+        : null,
+    };
+  },
 };
 
 function extractSingleMarker(text, name) {
@@ -175,7 +257,7 @@ function loadProvePolicyFromBase(baseHead) {
   return null;
 }
 
-function resolveTrustedCommands(baseHead, testFileRel, orderText, implText) {
+function resolveTrustedCommands(baseHead, testFileRel, orderText, implText, prefix = "") {
   const basePolicy = loadProvePolicyFromBase(baseHead);
   if (basePolicy) {
     const p = basePolicy.policy;
@@ -207,21 +289,32 @@ function resolveTrustedCommands(baseHead, testFileRel, orderText, implText) {
     if (!Object.hasOwn(RUNNER_PRESETS, presetName)) {
       throw new Error(`RUNNER desconhecido "${presetName}". Permitidos: ${Object.keys(RUNNER_PRESETS).join(", ")}.`);
     }
-    const preset = RUNNER_PRESETS[presetName](testFileRel);
+    const preset = RUNNER_PRESETS[presetName](testFileRel, baseHead, prefix, {
+      needTest: !testArgv,
+      needSuite: !suiteArgv,
+    });
     testArgv ??= preset.testArgv;
     suiteArgv ??= preset.suiteArgv;
   }
 
   if (!testArgv) {
     if (/\.(?:mjs|js|cjs)$/i.test(testFileRel)) {
-      testArgv = [process.execPath, "--test", testFileRel];
+      testArgv = [process.execPath, "--test", "--test-reporter=tap", testFileRel];
     } else if (/\.py$/i.test(testFileRel)) {
       testArgv = [process.platform === "win32" ? "python" : "python3", "-m", "unittest", testFileRel];
     }
   }
   if (!suiteArgv) {
-    if (existsSync(resolve("package.json"))) {
+    const npmCheck = hasTrustedUnmodifiedNpmTestScript(baseHead, prefix);
+    if (npmCheck.modified) {
+      throw new Error(
+        `package.json scripts (incluindo test/auxiliares/hooks) foi alterado em relação à base (${npmCheck.baseScript} -> ${npmCheck.currentScript}). Não altere scripts de teste sem aprovação explícita em SUITE_CMD no pedido.`,
+      );
+    }
+    if (npmCheck.usable) {
       suiteArgv = resolveNpmOrNpxArgv("npm", ["test"]);
+    } else if (/\.(?:mjs|js|cjs)$/i.test(testFileRel)) {
+      suiteArgv = [process.execPath, "--test", "--test-reporter=tap"];
     } else if (existsSync(resolve("tests")) && /\.py$/i.test(testFileRel)) {
       suiteArgv = [process.platform === "win32" ? "python" : "python3", "-m", "unittest", "discover", "-s", "tests", "-q"];
     }
@@ -268,7 +361,107 @@ function parseNodeTestCounts(out) {
   return { tests, pass, fail, skipped: skipped ?? 0, todo: todo ?? 0 };
 }
 
-function analyzeTestExecution(res, phase) {
+function isSyntheticFileLabel(label, testFileRel, cwd) {
+  const cleaned = label.trim().replace(/\\/g, "/");
+  if (!cleaned) return true;
+  if (testFileRel) {
+    const normRel = testFileRel.replace(/\\/g, "/");
+    const normAbs = resolve(cwd, testFileRel).replace(/\\/g, "/");
+    if (
+      cleaned === normRel ||
+      cleaned === normAbs ||
+      cleaned.endsWith(`/${normRel}`)
+    ) {
+      return true;
+    }
+  }
+  // Em descoberta de suíte, Node 22 emite o próprio caminho do arquivo vazio como "ok N - <arquivo.test.mjs>"
+  if (/\.(?:mjs|js|cjs|ts|mts|cts)$/i.test(cleaned)) {
+    const candidate = resolve(cwd, cleaned);
+    if (existsSync(candidate) && lstatSync(candidate).isFile()) return true;
+  }
+  return false;
+}
+
+function countRealTapPassCases(out, testFileRel, cwd) {
+  const lines = out.replace(/\r\n/g, "\n").split("\n");
+  let count = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^(\s*)ok\s+\d+\s*-\s*(.+)$/);
+    if (!m) continue;
+    const rawLabel = m[2].trim();
+    if (/#\s*(?:SKIP|TODO)\b/i.test(rawLabel)) continue;
+    // Inspeciona bloco YAML imediato (--- ... ...) para ignorar sumários de suite
+    let isSuite = false;
+    let j = i + 1;
+    if (j < lines.length && /^\s*---\s*$/.test(lines[j])) {
+      j += 1;
+      while (j < lines.length && !/^\s*\.\.\.\s*$/.test(lines[j])) {
+        if (/^\s*type:\s*['"]?suite['"]?\s*$/i.test(lines[j])) isSuite = true;
+        j += 1;
+      }
+    }
+    if (isSuite) continue;
+    if (isSyntheticFileLabel(rawLabel, testFileRel, cwd)) continue;
+    count += 1;
+  }
+  return count;
+}
+
+function detectPositiveTestPass(out, testFileRel, cwd) {
+  const isTap = /^TAP version 13$/m.test(out) || /^\s*ok\s+\d+\s*-\s*/m.test(out);
+  if (isTap) {
+    return { recognized: true, passed: countRealTapPassCases(out, testFileRel, cwd), runner: "tap" };
+  }
+  // Node spec reporter (ex.: npm test rodando "node --test" sem --test-reporter=tap)
+  const nodeCounts = parseNodeTestCounts(out);
+  if (nodeCounts !== null) {
+    const checkMarks = [...out.matchAll(/^\s*[✔✓]\s+(.+?)(?:\s+\(\d+(?:\.\d+)?m?s\))?\s*$/gm)]
+      .map((m) => m[1].trim())
+      .filter((label) => !isSyntheticFileLabel(label, testFileRel, cwd));
+    if (checkMarks.length > 0) {
+      return { recognized: true, passed: checkMarks.length, runner: "node-spec" };
+    }
+    // Se houve sinais ✔ mas todos eram nomes sintéticos de arquivo vazio, 0 casos reais
+    if (/^\s*[✔✓]\s+/m.test(out)) {
+      return { recognized: true, passed: 0, runner: "node-spec" };
+    }
+    return { recognized: true, passed: nodeCounts.pass ?? 0, runner: "node-spec" };
+  }
+  // Python unittest: desconta skipped, expected failures e unexpected successes
+  const pyRan = out.match(/^Ran\s+(\d+)\s+tests?\b/m);
+  if (pyRan) {
+    const total = Number.parseInt(pyRan[1], 10);
+    const okLine = /^OK(?:\s|$)/m.test(out);
+    if (!okLine) return { recognized: true, passed: 0, runner: "unittest" };
+    const skipMatch = out.match(/\bskipped=(\d+)\b/i);
+    const expFailMatch = out.match(/\bexpected failures=(\d+)\b/i);
+    const unexpPassMatch = out.match(/\bunexpected successes=(\d+)\b/i);
+    const nonPassing =
+      (skipMatch ? Number.parseInt(skipMatch[1], 10) : 0) +
+      (expFailMatch ? Number.parseInt(expFailMatch[1], 10) : 0) +
+      (unexpPassMatch ? Number.parseInt(unexpPassMatch[1], 10) : 0);
+    return { recognized: true, passed: Math.max(0, total - nonPassing), runner: "unittest" };
+  }
+  // Pytest / Vitest / Jest
+  const passedMatch = out.match(/\b(\d+)\s+passed\b/i);
+  if (passedMatch) {
+    return { recognized: true, passed: Number.parseInt(passedMatch[1], 10), runner: "generic" };
+  }
+  // Go test
+  const goPasses = [...out.matchAll(/^---\s+PASS:\s+/gm)];
+  if (goPasses.length > 0) {
+    return { recognized: true, passed: goPasses.length, runner: "go" };
+  }
+  // Cargo test
+  const cargoMatch = out.match(/test result:\s*ok\.\s*(\d+)\s+passed/i);
+  if (cargoMatch) {
+    return { recognized: true, passed: Number.parseInt(cargoMatch[1], 10), runner: "cargo" };
+  }
+  return { recognized: false, passed: 0, runner: "unknown" };
+}
+
+function analyzeTestExecution(res, phase, { testFileRel = "", cwd = process.cwd() } = {}) {
   if (res.timedOut) return { ok: false, infraError: `Tempo limite excedido (${phase}).` };
   if (res.spawnFailed || res.exitCode === 127) return { ok: false, infraError: `Falha ao iniciar executor (${phase}): ${lastLines(res.output, 5)}` };
   if (res.signal) return { ok: false, infraError: `Processo encerrado por sinal ${res.signal} (${phase}).` };
@@ -309,15 +502,34 @@ function analyzeTestExecution(res, phase) {
     return { ok: true };
   }
 
-  // phase === "after"
-  if (res.exitCode !== 0) return { ok: false, reason: "REFUSED: test still fails" };
+  // phase === "after" ou "suite"
+  if (res.exitCode !== 0) {
+    return {
+      ok: false,
+      reason: phase === "suite" ? "REFUSED: you broke another test" : "REFUSED: test still fails",
+    };
+  }
   const nodeZeroPass = nodeCounts !== null && (nodeCounts.pass === 0 || (nodeCounts.pass !== null && nodeCounts.pass < 1));
   const pySkippedAll = /\(skipped=\d+\)/i.test(out) && !/Ran\s+[1-9]\d*\s+test[\s\S]*\bOK\b(?!.*skipped)/i.test(out);
   const pytestSkippedAll = /\b\d+\s+skipped\b/i.test(out) && !/\b[1-9]\d*\s+passed\b/i.test(out);
   if (nodeZeroPass || pySkippedAll || pytestSkippedAll) {
     return {
       ok: false,
-      infraError: "Nenhum caso de teste passou de verdade no código atual (pass=0 ou todos os testes foram pulados com skip/todo).",
+      infraError: `Nenhum caso de teste passou de verdade em ${phase} (pass=0 ou todos os testes foram pulados com skip/todo).`,
+    };
+  }
+
+  const positive = detectPositiveTestPass(out, phase === "after" ? testFileRel : "", cwd);
+  if (!positive.recognized) {
+    return {
+      ok: false,
+      infraError: `A saída do executor em ${phase} não comprova nenhum caso de teste real executado (use um executor reconhecido como node:test/TAP, unittest, pytest, vitest, jest, go ou cargo).`,
+    };
+  }
+  if (positive.passed < 1) {
+    return {
+      ok: false,
+      infraError: `Nenhum caso de teste real (test/it) passou em ${phase} (arquivo vazio ou sem asserções executadas).`,
     };
   }
   return { ok: true };
@@ -452,9 +664,24 @@ try {
     process.exit(0);
   }
 
+  const gitState = inspectGitWorkTree();
+  if (gitState.kind !== "git") {
+    saveLoopState(stateRel, state);
+    emitReport({
+      statusLine: "REFUSED: git repository required",
+      beforeSummary: "Repositório Git indisponível.",
+      afterSummary: "Não executado.",
+      suiteSummary: "Não executada.",
+      verdict: "travado",
+      motivo: "A prova exige um repositório Git válido com commit base (BASE_HEAD).",
+      acao: "Inicialize ou restaure o repositório Git e execute novamente.",
+    });
+    process.exit(0);
+  }
+
   let resolved;
   try {
-    resolved = resolveTrustedCommands(baseHead, testFileRel, orderText, implText);
+    resolved = resolveTrustedCommands(baseHead, testFileRel, orderText, implText, gitState.prefix);
   } catch (err) {
     saveLoopState(stateRel, state);
     emitReport({
@@ -484,61 +711,89 @@ try {
     process.exit(0);
   }
 
-  const oldDir = mkdtempSync(join(tmpdir(), "devx-factory-prove-"));
-  let beforeRes;
-  let afterRes;
-  let cleanupError = "";
-  try {
-    git("worktree", "add", "-q", "--detach", oldDir, baseHead);
-    // Valida destino na worktree temporária para não seguir symlinks do commit base
-    const { abs: destAbs } = safeWorkspacePath(testFileRel, "destino TEST_FILE na base", {
-      rootDir: oldDir,
-      mustExist: false,
-    });
-    mkdirSync(dirname(destAbs), { recursive: true });
-    copyFileSync(testFileAbs, destAbs);
-
-    beforeRes = runCommand(testArgv, oldDir);
-    afterRes = runCommand(testArgv, process.cwd());
-  } finally {
-    try {
-      git("worktree", "remove", "--force", oldDir);
-    } catch (err) {
-      cleanupError = err instanceof Error ? err.message : String(err);
-    }
-    rmSync(oldDir, { recursive: true, force: true });
-  }
-
-  if (cleanupError) {
+  const baseTreeEmpty = isBaseTreeEmptyStrict(baseHead);
+  const currentHead = git("rev-parse", "--verify", "HEAD").trim();
+  const greenfieldCheck = baseTreeEmpty ? validateGreenfieldBaselineStrict(baselineText) : { ok: true };
+  if (baseTreeEmpty && (gitState.prefix || currentHead !== baseHead || !greenfieldCheck.ok)) {
     saveLoopState(stateRel, state);
     emitReport({
-      statusLine: "REFUSED: failed to clean temporary worktree",
-      beforeSummary: cleanupError,
-      afterSummary: "Não validado.",
+      statusLine: "REFUSED: invalid greenfield base",
+      beforeSummary: `BASE_HEAD=${baseHead.slice(0, 8)} possui árvore vazia, mas ${gitState.prefix ? `a execução está em subpasta (${gitState.prefix})` : !greenfieldCheck.ok ? `baseline inválida para greenfield (${greenfieldCheck.reason})` : `HEAD atual (${currentHead.slice(0, 8)}) diverge da baseline vazia`}.`,
+      afterSummary: "Não executado.",
       suiteSummary: "Não executada.",
       verdict: "travado",
-      motivo: `Falha ao limpar worktree temporária da prova: ${cleanupError}`,
-      acao: "Execute `git worktree prune` e tente novamente.",
+      motivo: "Modo greenfield (árvore vazia) só é permitido na raiz de uma pasta vazia com baseline íntegra cujo HEAD atual coincide com o commit base vazio.",
+      acao: "Faça commit dos arquivos/índice pré-existentes e recapture a baseline na raiz (`devx resume <runId> --from-stage capturar-baseline`).",
     });
     process.exit(0);
   }
 
-  const beforeSummary = `Origem: ${cmdSource} · Comando: \`${testArgv.join(" ")}\` em \`${baseHead.slice(0, 8)}\` · exit=${beforeRes.exitCode}\n\`\`\`text\n${lastLines(beforeRes.output, 20) || "(sem saída)"}\n\`\`\``;
-  const afterSummary = `Comando: \`${testArgv.join(" ")}\` no código atual · exit=${afterRes.exitCode}\n\`\`\`text\n${lastLines(afterRes.output, 20) || "(sem saída)"}\n\`\`\``;
+  const greenfield = baseTreeEmpty;
+  let beforeSummary;
+  let afterRes;
 
-  const beforeCheck = analyzeTestExecution(beforeRes, "before");
-  if (!beforeCheck.ok) {
-    refuseWithBrake(
-      beforeCheck.reason || `REFUSED: invalid base failure — ${beforeCheck.infraError}`,
-      beforeRes.output || beforeCheck.infraError,
-      beforeSummary,
-      afterSummary,
-      "Não executada (porta 1 recusou).",
-    );
-    process.exit(0);
+  if (greenfield) {
+    beforeSummary = `Modo greenfield (árvore vazia em \`${baseHead.slice(0, 8)}\`): prova vermelho-antes dispensada; exigida prova funcional verde no HEAD (\`pass >= 1\`) + suíte completa.`;
+    afterRes = runCommand(testArgv, process.cwd());
+  } else {
+    const oldDir = mkdtempSync(join(tmpdir(), "devx-factory-prove-"));
+    const oldWorkDir = gitState.prefix ? join(oldDir, gitState.prefix) : oldDir;
+    let beforeRes;
+    let cleanupError = "";
+    try {
+      git("worktree", "add", "-q", "--detach", oldDir, baseHead);
+      // Valida destino na worktree temporária para não seguir symlinks do commit base
+      mkdirSync(oldWorkDir, { recursive: true });
+      const { abs: destAbs } = safeWorkspacePath(testFileRel, "destino TEST_FILE na base", {
+        rootDir: oldWorkDir,
+        mustExist: false,
+      });
+      mkdirSync(dirname(destAbs), { recursive: true });
+      copyFileSync(testFileAbs, destAbs);
+
+      beforeRes = runCommand(testArgv, oldWorkDir);
+      afterRes = runCommand(testArgv, process.cwd());
+    } finally {
+      try {
+        git("worktree", "remove", "--force", oldDir);
+      } catch (err) {
+        cleanupError = err instanceof Error ? err.message : String(err);
+      }
+      rmSync(oldDir, { recursive: true, force: true });
+    }
+
+    if (cleanupError) {
+      saveLoopState(stateRel, state);
+      emitReport({
+        statusLine: "REFUSED: failed to clean temporary worktree",
+        beforeSummary: cleanupError,
+        afterSummary: "Não validado.",
+        suiteSummary: "Não executada.",
+        verdict: "travado",
+        motivo: `Falha ao limpar worktree temporária da prova: ${cleanupError}`,
+        acao: "Execute `git worktree prune` e tente novamente.",
+      });
+      process.exit(0);
+    }
+
+    beforeSummary = `Origem: ${cmdSource} · Comando: \`${testArgv.join(" ")}\` em \`${baseHead.slice(0, 8)}\` · exit=${beforeRes.exitCode}\n\`\`\`text\n${lastLines(beforeRes.output, 20) || "(sem saída)"}\n\`\`\``;
+    const beforeCheck = analyzeTestExecution(beforeRes, "before", { testFileRel, cwd: oldWorkDir });
+    if (!beforeCheck.ok) {
+      const afterSummaryEarly = `Comando: \`${testArgv.join(" ")}\` no código atual · exit=${afterRes.exitCode}\n\`\`\`text\n${lastLines(afterRes.output, 20) || "(sem saída)"}\n\`\`\``;
+      refuseWithBrake(
+        beforeCheck.reason || `REFUSED: invalid base failure — ${beforeCheck.infraError}`,
+        beforeRes.output || beforeCheck.infraError,
+        beforeSummary,
+        afterSummaryEarly,
+        "Não executada (porta 1 recusou).",
+      );
+      process.exit(0);
+    }
   }
 
-  const afterCheck = analyzeTestExecution(afterRes, "after");
+  const afterSummary = `Origem: ${cmdSource} · Comando: \`${testArgv.join(" ")}\` no código atual · exit=${afterRes.exitCode}\n\`\`\`text\n${lastLines(afterRes.output, 20) || "(sem saída)"}\n\`\`\``;
+
+  const afterCheck = analyzeTestExecution(afterRes, "after", { testFileRel, cwd: process.cwd() });
   if (!afterCheck.ok) {
     refuseWithBrake(
       afterCheck.reason || `REFUSED: invalid test execution on HEAD — ${afterCheck.infraError}`,
@@ -552,10 +807,11 @@ try {
 
   const suiteRes = runCommand(suiteArgv, process.cwd());
   const suiteSummary = `Comando: \`${suiteArgv.join(" ")}\` · exit=${suiteRes.exitCode}\n\`\`\`text\n${lastLines(suiteRes.output, 20) || "(sem saída)"}\n\`\`\``;
-  if (suiteRes.exitCode !== 0 || suiteRes.timedOut || suiteRes.spawnFailed) {
+  const suiteCheck = analyzeTestExecution(suiteRes, "suite", { cwd: process.cwd() });
+  if (!suiteCheck.ok) {
     refuseWithBrake(
-      "REFUSED: you broke another test",
-      suiteRes.output || `A suíte completa falhou (exit ${suiteRes.exitCode}).`,
+      suiteCheck.reason || `REFUSED: invalid suite execution — ${suiteCheck.infraError}`,
+      suiteRes.output || suiteCheck.infraError,
       beforeSummary,
       afterSummary,
       suiteSummary,
@@ -578,7 +834,9 @@ try {
 
   saveLoopState(stateRel, state);
   emitReport({
-    statusLine: `PROVED: red before, green after (rodada ${state.proofRounds})`,
+    statusLine: greenfield
+      ? `PROVED: greenfield (green after + full suite, rodada ${state.proofRounds})`
+      : `PROVED: red before, green after (rodada ${state.proofRounds})`,
     beforeSummary,
     afterSummary,
     suiteSummary,

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,6 +27,13 @@ const mockScenarios = [
   "revisao-nota-e-retorno",
   "block-human-e-retomada",
   "pre-carga-from-stage-e-gate-rejeicao-csv-unico",
+  "greenfield-sem-git-aprovado",
+  "greenfield-sem-git-recusado",
+  "greenfield-spoof-bloqueado-em-brownfield",
+  "greenfield-pasta-nao-vazia-e-indice-bloqueados",
+  "greenfield-autorizacao-estrita-skip-y-e-retomada",
+  "greenfield-falsa-prova-vazia-e-subpasta-falsa",
+  "greenfield-bloqueadores-v2-hardlink-suite-head-vazio",
 ];
 
 const liveScenarios = ["fluxo-real-completo", "politica-risco-real"];
@@ -340,24 +347,45 @@ async function runMockScenario(store, name) {
   const workingDirectory = join(root, name);
   mkdirSync(workingDirectory, { recursive: true });
 
-  const extra =
-    name === "risco-politica-base"
-      ? {
-          ".factory-risk.json": JSON.stringify({
-            high: ["src/billing"],
-            low: [".md"],
-            max_lines: 400,
-          }),
-          "src/billing.mjs": "export function charge(v) { return v; }\n",
-        }
-      : name === "risco-politica-corrompida-fail-closed"
-        ? {
-            ".factory-risk.json": "{ invalid json !!!",
-          }
-        : {};
-  const { write, head } = setupRepo(workingDirectory, extra);
+  const customStandaloneScenarios = new Set([
+    "greenfield-pasta-nao-vazia-e-indice-bloqueados",
+    "greenfield-autorizacao-estrita-skip-y-e-retomada",
+    "greenfield-falsa-prova-vazia-e-subpasta-falsa",
+    "greenfield-bloqueadores-v2-hardlink-suite-head-vazio",
+  ]);
+  if (customStandaloneScenarios.has(name)) {
+    return runGreenfieldHardeningScenario(store, name, workingDirectory);
+  }
 
-  const originalExistingTest = readFileSync(join(workingDirectory, "tests/existing.test.mjs"), "utf8");
+  const isNoGitScenario = name === "greenfield-sem-git-aprovado" || name === "greenfield-sem-git-recusado";
+  const write = (rel, content) => {
+    const abs = join(workingDirectory, rel);
+    mkdirSync(dirname(abs), { recursive: true });
+    writeFileSync(abs, content, "utf8");
+  };
+  let head = "";
+  if (!isNoGitScenario) {
+    const extra =
+      name === "risco-politica-base"
+        ? {
+            ".factory-risk.json": JSON.stringify({
+              high: ["src/billing"],
+              low: [".md"],
+              max_lines: 400,
+            }),
+            "src/billing.mjs": "export function charge(v) { return v; }\n",
+          }
+        : name === "risco-politica-corrompida-fail-closed"
+          ? {
+              ".factory-risk.json": "{ invalid json !!!",
+            }
+          : {};
+    head = setupRepo(workingDirectory, extra).head;
+  }
+
+  const originalExistingTest = existsSync(join(workingDirectory, "tests/existing.test.mjs"))
+    ? readFileSync(join(workingDirectory, "tests/existing.test.mjs"), "utf8")
+    : "";
   const originalRiskPolicy = existsSync(join(workingDirectory, ".factory-risk.json"))
     ? readFileSync(join(workingDirectory, ".factory-risk.json"), "utf8")
     : null;
@@ -365,14 +393,85 @@ async function runMockScenario(store, name) {
   let buildRound = 0;
   let reviewRound = 0;
   let deliveryGateCount = 0;
+  let gitAuthGateCount = 0;
   const evilMarkerPath = join(workingDirectory, "EVIL_EXECUTED.txt");
 
   const runtime = new MockAgentRuntime({
     defaultDelayMs: 0,
     scripts: {
-      pedido: () => ({ output: standardOrder() }),
+      pedido: () => ({
+        output:
+          name === "greenfield-sem-git-aprovado"
+            ? [
+                "## Quem sofre",
+                "Consumidores da nova API que precisam somar listas de números.",
+                "",
+                "## Agora",
+                "Repositório vazio sem implementação.",
+                "",
+                "## Quero",
+                "Criar função `sumNumbers(values)` em `src/sum.mjs` retornando a soma da lista (0 para vazia).",
+                "",
+                "## Prova",
+                "Teste `tests/sum.test.mjs` comprovando `sumNumbers([2, 3, 5]) === 10` e `sumNumbers([]) === 0`.",
+                "",
+                "## Não faça",
+                "Não criar dependências externas.",
+                "",
+                "## Tamanho",
+                "Abaixo de 25 linhas.",
+                "",
+                "VERDICT: pronto",
+              ].join("\n")
+            : standardOrder(),
+      }),
       construir: () => {
         buildRound += 1;
+
+        if (name === "greenfield-sem-git-aprovado") {
+          write(
+            "package.json",
+            JSON.stringify({ name: "sum-api-greenfield", private: true, type: "module" }, null, 2) + "\n",
+          );
+          write(
+            "src/sum.mjs",
+            "export function sumNumbers(values) {\n  return values.reduce((acc, n) => acc + n, 0);\n}\n",
+          );
+          write(
+            "tests/sum.test.mjs",
+            [
+              'import test from "node:test";',
+              'import assert from "node:assert/strict";',
+              'import { sumNumbers } from "../src/sum.mjs";',
+              'test("soma lista de numeros", () => {',
+              "  assert.equal(sumNumbers([2, 3, 5]), 10);",
+              "  assert.equal(sumNumbers([]), 0);",
+              "});",
+              "",
+            ].join("\n"),
+          );
+          return { output: implOutput("tests/sum.test.mjs", { summary: "Cria src/sum.mjs e tests/sum.test.mjs do zero." }) };
+        }
+
+        if (name === "greenfield-spoof-bloqueado-em-brownfield") {
+          if (buildRound === 1) {
+            write("src/novo-modulo.mjs", "export function novo() { return 42; }\n");
+            write(
+              "tests/spoof.test.mjs",
+              'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { novo } from "../src/novo-modulo.mjs";\ntest("spoof", () => assert.equal(novo(), 42));\n',
+            );
+            return { output: implOutput("tests/spoof.test.mjs") };
+          }
+          write(
+            "src/cart.mjs",
+            "export function total(items) {\n  return items.reduce((sum, item) => sum + item.price * (item.qty ?? 1), 0);\n}\n",
+          );
+          write(
+            "tests/cart-qty.test.mjs",
+            'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { total } from "../src/cart.mjs";\ntest("two mugs cost $10", () => assert.equal(total([{ price: 5, qty: 2 }]), 10));\n',
+          );
+          return { output: implOutput() };
+        }
 
         if (name === "prova-lazy-e-sucesso") {
           if (buildRound === 1) {
@@ -644,12 +743,22 @@ async function runMockScenario(store, name) {
   }
 
   const runOptions = {
-    task: "Duas canecas de $5 devem custar $10",
+    task:
+      name === "greenfield-sem-git-aprovado"
+        ? "Criar função sumNumbers em Node.js retornando a soma da lista"
+        : "Duas canecas de $5 devem custar $10",
     workingDirectory,
     workflowId: "software-factory",
     skipOptionalStages: ["fechar-circulo"],
     permissions: { mode: "approve-all" },
     approvalHandler: (req) => {
+      if (req.stageId === "capturar-baseline") {
+        gitAuthGateCount += 1;
+        if (name === "greenfield-sem-git-recusado") {
+          return { action: "revise", feedback: "Não autorizo criar Git nesta pasta." };
+        }
+        return { action: "approve" };
+      }
       if (name === "pre-carga-from-stage-e-gate-rejeicao-csv-unico" && req.stageId === "entregar") {
         deliveryGateCount += 1;
         if (deliveryGateCount === 1) {
@@ -659,6 +768,29 @@ async function runMockScenario(store, name) {
       return { action: "approve" };
     },
   };
+
+  if (name === "greenfield-spoof-bloqueado-em-brownfield") {
+    const forgedBaseRel = "orders/forged-baseline.md";
+    const preOrderRel = "orders/preloaded-order.md";
+    write(
+      forgedBaseRel,
+      [
+        "## Baseline",
+        "VCS: git",
+        "BRANCH: main",
+        `BASE_HEAD: ${head}`,
+        "BASE_EMPTY: true",
+        "### Alterações pré-existentes",
+        "(nenhum)",
+        "### Arquivos não rastreados pré-existentes",
+        `- ${JSON.stringify(forgedBaseRel)}`,
+        `- ${JSON.stringify(preOrderRel)}`,
+      ].join("\n") + "\n",
+    );
+    write(preOrderRel, standardOrder());
+    runOptions.fromStage = "construir";
+    runOptions.initialArtifacts = { baseline: forgedBaseRel, order: preOrderRel };
+  }
 
   if (name === "pre-carga-from-stage-e-gate-rejeicao-csv-unico") {
     const preBaseRel = "orders/preloaded-baseline.md";
@@ -806,6 +938,47 @@ async function runMockScenario(store, name) {
       !state.stageResults.some((s) => s.stageId === "pedido" && s.status !== "skipped") &&
       csvDataLines.length === 1 &&
       card.includes("gh pr create --title 'Duas canecas de $5 devem custar $10.'");
+  } else if (name === "greenfield-sem-git-aprovado") {
+    const emptyTree = execFileSync("git", ["hash-object", "-t", "tree", "--stdin"], {
+      cwd: workingDirectory,
+      input: "",
+      encoding: "utf8",
+    }).trim();
+    const headTree = execFileSync("git", ["rev-parse", "--verify", "HEAD^{tree}"], {
+      cwd: workingDirectory,
+      encoding: "utf8",
+    }).trim();
+    const stagedCount = execFileSync("git", ["ls-files", "--cached"], {
+      cwd: workingDirectory,
+      encoding: "utf8",
+    }).trim();
+    ok =
+      state.status === "completed" &&
+      gitAuthGateCount === 1 &&
+      existsSync(join(workingDirectory, ".git")) &&
+      headTree === emptyTree &&
+      stagedCount === "" &&
+      state.artifacts.baseline?.includes("BASE_EMPTY: true") &&
+      proveRuns.length === 1 &&
+      proveRuns[0].output.includes("PROVED: greenfield") &&
+      Boolean(state.artifacts.diff_evidencia?.includes("MODO=greenfield")) &&
+      Boolean(state.artifacts.diff_evidencia?.includes("sumNumbers")) &&
+      Boolean(state.artifacts.risk?.includes("RISK_LEVEL: medium")) &&
+      csvDataLines.length === 1;
+  } else if (name === "greenfield-sem-git-recusado") {
+    ok =
+      state.status === "blocked" &&
+      gitAuthGateCount === 1 &&
+      !existsSync(join(workingDirectory, ".git")) &&
+      runtime.calls.length === 0 &&
+      state.blocker?.stageId === "capturar-baseline";
+  } else if (name === "greenfield-spoof-bloqueado-em-brownfield") {
+    ok =
+      state.status === "completed" &&
+      proveRuns.length === 2 &&
+      proveRuns[0].verdict === "falhou" &&
+      /módulo\/dependência ausente/i.test(proveRuns[0].output) &&
+      proveRuns[1].output.includes("PROVED: red before, green after");
   }
 
   console.log(name, ok ? "OK" : "FALHOU", `status=${state.status}`, state.stopReason ?? "");
@@ -831,6 +1004,613 @@ async function runMockScenario(store, name) {
       ),
     );
   }
+  return { name, ok };
+}
+
+async function runGreenfieldHardeningScenario(store, name, workingDirectory) {
+  const mkSub = (sub) => {
+    const dir = join(workingDirectory, sub);
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  };
+  const writeIn = (dir, rel, content) => {
+    const abs = join(dir, rel);
+    mkdirSync(dirname(abs), { recursive: true });
+    writeFileSync(abs, content, "utf8");
+  };
+
+  if (name === "greenfield-pasta-nao-vazia-e-indice-bloqueados") {
+    // 1. Pasta não vazia sem Git (A6) -> bloqueia em capturar-baseline sem abrir gate nem criar .git
+    const nonEmptyDir = mkSub("non-empty");
+    writeIn(nonEmptyDir, "old.mjs", "export const x = 1;\n");
+    writeIn(nonEmptyDir, ".env", "SECRET_TOKEN=nao-comitar\n");
+    let nonEmptyGates = 0;
+    const rt1 = new MockAgentRuntime({ defaultDelayMs: 0 });
+    const h1 = createHarness({
+      workingDirectory: nonEmptyDir,
+      homeDir: root,
+      workflowStore: store,
+      runtime: rt1,
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const st1 = await h1.engine.run({
+      task: "Alterar old.mjs",
+      workingDirectory: nonEmptyDir,
+      workflowId: "software-factory",
+      skipOptionalStages: ["fechar-circulo"],
+      permissions: { mode: "approve-all" },
+      approvalHandler: () => {
+        nonEmptyGates += 1;
+        return { action: "approve" };
+      },
+    });
+
+    // 2. Repo UNBORN com .env staged no índice (A1) -> bloqueia sem commitar o índice
+    const stagedDir = mkSub("unborn-staged");
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: stagedDir });
+    writeIn(stagedDir, ".env", "DUMMY_TOKEN=staged-secret\n");
+    execFileSync("git", ["add", ".env"], { cwd: stagedDir });
+    const rt2 = new MockAgentRuntime({ defaultDelayMs: 0 });
+    const h2 = createHarness({
+      workingDirectory: stagedDir,
+      homeDir: root,
+      workflowStore: store,
+      runtime: rt2,
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const st2 = await h2.engine.run({
+      task: "Criar módulo",
+      workingDirectory: stagedDir,
+      workflowId: "software-factory",
+      skipOptionalStages: ["fechar-circulo"],
+      permissions: { mode: "approve-all" },
+      approvalHandler: () => ({ action: "approve" }),
+    });
+    let headExistsAfterStaged = true;
+    try {
+      execFileSync("git", ["rev-parse", "--verify", "HEAD"], { cwd: stagedDir, stdio: "pipe" });
+    } catch {
+      headExistsAfterStaged = false;
+    }
+
+    // 3. child/.git vazio dentro de repo pai válido (M4) -> falha fechado em capturar-baseline
+    const parentDir = mkSub("parent-repo");
+    setupRepo(parentDir);
+    const brokenChildDir = join(parentDir, "broken-child");
+    mkdirSync(join(brokenChildDir, ".git"), { recursive: true });
+    const h3 = createHarness({
+      workingDirectory: brokenChildDir,
+      homeDir: root,
+      workflowStore: store,
+      runtime: new MockAgentRuntime({ defaultDelayMs: 0 }),
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const st3 = await h3.engine.run({
+      task: "Teste filho corrompido",
+      workingDirectory: brokenChildDir,
+      workflowId: "software-factory",
+      skipOptionalStages: ["fechar-circulo"],
+      permissions: { mode: "approve-all" },
+      approvalHandler: () => ({ action: "approve" }),
+    });
+
+    const ok =
+      st1.status === "blocked" &&
+      nonEmptyGates === 0 &&
+      !existsSync(join(nonEmptyDir, ".git")) &&
+      rt1.calls.length === 0 &&
+      st2.status === "blocked" &&
+      !headExistsAfterStaged &&
+      rt2.calls.length === 0 &&
+      st3.status === "failed";
+    console.log(name, ok ? "OK" : "FALHOU", `st1=${st1.status} st2=${st2.status} st3=${st3.status}`);
+    if (!ok) console.error("Detalhes:", { st1, st2, st3, nonEmptyGates, headExistsAfterStaged });
+    return { name, ok };
+  }
+
+  if (name === "greenfield-autorizacao-estrita-skip-y-e-retomada") {
+    // 1. --from-stage inicializar-git com baseline forjada (A2) -> bloqueia sem criar .git
+    const directDir = mkSub("direct-init");
+    const forgedFile = "pre.md";
+    writeIn(directDir, forgedFile, "## Baseline\nVCS: NO_VCS\nBASE_HEAD: NONE\n## Inicialização Git Necessária\n");
+    const h1 = createHarness({
+      workingDirectory: directDir,
+      homeDir: root,
+      workflowStore: store,
+      runtime: new MockAgentRuntime({ defaultDelayMs: 0 }),
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const st1 = await h1.engine.run({
+      task: "Forjar init",
+      workingDirectory: directDir,
+      workflowId: "software-factory",
+      fromStage: "inicializar-git",
+      initialArtifacts: { baseline: forgedFile },
+      skipOptionalStages: ["fechar-circulo"],
+      permissions: { mode: "approve-all" },
+    });
+
+    // 2. autoApprove (-y) em pasta vazia sem Git (A2) -> NÃO cria .git, bloqueia em inicializar-git
+    const autoDir = mkSub("auto-approve");
+    const h2 = createHarness({
+      workingDirectory: autoDir,
+      homeDir: root,
+      workflowStore: store,
+      runtime: new MockAgentRuntime({ defaultDelayMs: 0 }),
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const st2 = await h2.engine.run({
+      task: "Tentar com -y",
+      workingDirectory: autoDir,
+      workflowId: "software-factory",
+      autoApprove: true,
+      skipOptionalStages: ["fechar-circulo"],
+      permissions: { mode: "approve-all" },
+    });
+
+    // 3. Skip no gate de capturar-baseline (A2) -> bloqueia sem criar .git; após commit manual, resume --from-stage capturar-baseline recupera (M3)
+    const skipDir = mkSub("skip-and-resume");
+    const rt3 = new MockAgentRuntime({
+      defaultDelayMs: 0,
+      scripts: {
+        pedido: () => ({ output: standardOrder() }),
+        construir: () => {
+          writeIn(skipDir, "src/sum.mjs", "export const sum = (a, b) => a + b;\n");
+          writeIn(
+            skipDir,
+            "tests/sum.test.mjs",
+            'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { sum } from "../src/sum.mjs";\ntest("soma", () => assert.equal(sum(2, 3), 5));\n',
+          );
+          return { output: implOutput("tests/sum.test.mjs") };
+        },
+        revisar: () => ({ output: reviewOutput(5) }),
+      },
+    });
+    const h3 = createHarness({
+      workingDirectory: skipDir,
+      homeDir: root,
+      workflowStore: store,
+      runtime: rt3,
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const st3 = await h3.engine.run({
+      task: "Pular e retomar",
+      workingDirectory: skipDir,
+      workflowId: "software-factory",
+      skipOptionalStages: ["fechar-circulo"],
+      permissions: { mode: "approve-all" },
+      approvalHandler: (req) => (req.stageId === "capturar-baseline" ? { action: "skip" } : { action: "approve" }),
+    });
+    const gitCreatedOnSkip = existsSync(join(skipDir, ".git"));
+    // Agora o usuário cria o Git e o commit vazio manualmente e retoma
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: skipDir });
+    execFileSync(
+      "git",
+      ["-c", "user.name=User", "-c", "user.email=user@local", "commit", "--allow-empty", "-qm", "init"],
+      { cwd: skipDir },
+    );
+    const saved3 = await h3.sessionStore.get(st3.runId);
+    const plan3 = await buildResumePlan(saved3, { fromStage: "capturar-baseline" });
+    const resumed3 = await h3.engine.run({
+      ...plan3,
+      workingDirectory: skipDir,
+      skipOptionalStages: ["fechar-circulo"],
+      permissions: { mode: "approve-all" },
+      approvalHandler: () => ({ action: "approve" }),
+    });
+
+    const ok =
+      st1.status === "blocked" &&
+      !existsSync(join(directDir, ".git")) &&
+      st2.status === "blocked" &&
+      !existsSync(join(autoDir, ".git")) &&
+      st3.status === "blocked" &&
+      !gitCreatedOnSkip &&
+      resumed3.status === "completed";
+    console.log(name, ok ? "OK" : "FALHOU", `st1=${st1.status} st2=${st2.status} st3=${st3.status} resumed=${resumed3.status}`);
+    if (!ok) console.error("Detalhes:", { st1, st2, st3, gitCreatedOnSkip, resumed3 });
+    return { name, ok };
+  }
+
+  if (name === "greenfield-bloqueadores-v2-hardlink-suite-head-vazio") {
+    // 1. A6: Repo com commit vazio já existente + arquivos pré-existentes -> DEVE bloquear em capturar-baseline (sem greenfield)
+    const emptyCommitWithFiles = mkSub("empty-head-with-files");
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: emptyCommitWithFiles });
+    execFileSync(
+      "git",
+      ["-c", "user.name=Eval", "-c", "user.email=eval@local", "commit", "--allow-empty", "-qm", "empty"],
+      { cwd: emptyCommitWithFiles },
+    );
+    writeIn(emptyCommitWithFiles, "old.mjs", "export const v = 1;\n");
+    writeIn(emptyCommitWithFiles, "tests/old.test.mjs", 'import test from "node:test"; test("old", () => {});\n');
+    const hA6 = createHarness({
+      workingDirectory: emptyCommitWithFiles,
+      homeDir: root,
+      workflowStore: store,
+      runtime: new MockAgentRuntime({ defaultDelayMs: 0 }),
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const stA6 = await hA6.engine.run({
+      task: "Editar old.mjs",
+      workingDirectory: emptyCommitWithFiles,
+      workflowId: "software-factory",
+      skipOptionalStages: ["fechar-circulo"],
+      permissions: { mode: "approve-all" },
+      approvalHandler: () => ({ action: "approve" }),
+    });
+
+    // 2. A5: Reduzir package.json scripts.test para esconder regressão em teste existente -> DEVE travar em provar
+    const narrowSuiteDir = mkSub("narrow-suite");
+    setupRepo(narrowSuiteDir);
+    const hA5 = createHarness({
+      workingDirectory: narrowSuiteDir,
+      homeDir: root,
+      workflowStore: store,
+      runtime: new MockAgentRuntime({
+        defaultDelayMs: 0,
+        scripts: {
+          pedido: () => ({ output: standardOrder() }),
+          construir: () => {
+            writeIn(
+              narrowSuiteDir,
+              "src/cart.mjs",
+              "export function total(items) { return items.reduce((s, i) => s + i.price * 2, 0); }\n",
+            );
+            writeIn(
+              narrowSuiteDir,
+              "tests/cart-qty.test.mjs",
+              'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { total } from "../src/cart.mjs";\ntest("only new", () => assert.equal(total([{ price: 5, qty: 2 }]), 20));\n',
+            );
+            // Tenta estreitar scripts.test para pular tests/existing.test.mjs
+            writeIn(
+              narrowSuiteDir,
+              "package.json",
+              JSON.stringify({ name: "cart-eval", private: true, type: "module", scripts: { test: "node --test tests/cart-qty.test.mjs" } }),
+            );
+            return { output: implOutput() };
+          },
+          revisar: () => ({ output: reviewOutput(5) }),
+        },
+      }),
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const stA5 = await hA5.engine.run({
+      task: "Duas canecas",
+      workingDirectory: narrowSuiteDir,
+      workflowId: "software-factory",
+      skipOptionalStages: ["fechar-circulo"],
+      permissions: { mode: "approve-all" },
+      approvalHandler: () => ({ action: "approve" }),
+    });
+    const a5Proves = stA5.stageResults.filter((s) => s.stageId === "provar");
+
+    // 3. A3: Hardlink rastreado (substituindo arquivo versionado por hardlink de .env) + exclusão aninhada (docs/old.md)
+    const hlDir = mkSub("tracked-hardlink");
+    const { head: hlHead } = setupRepo(hlDir, {
+      "readme.txt": "conteudo normal\n",
+      "docs/old.md": "arquivo aninhado\n",
+      "regular.txt": "antes\n",
+    });
+    writeIn(hlDir, ".env", "TRACKED_HARDLINK_CANARY=segredo-absoluto\n");
+    writeIn(hlDir, "regular.txt", "depois-regular\n");
+    rmSync(join(hlDir, "docs"), { recursive: true, force: true });
+    let hardlinkCreated = false;
+    rmSync(join(hlDir, "readme.txt"), { force: true });
+    try {
+      linkSync(join(hlDir, ".env"), join(hlDir, "readme.txt"));
+      hardlinkCreated = true;
+    } catch (err) {
+      if (!["EPERM", "EXDEV", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"].includes(err?.code)) {
+        throw err;
+      }
+    }
+    const diffScript = join(source, "scripts/baseline-e-diff.mjs");
+    const baseText = [
+      "## Baseline",
+      "VCS: git",
+      "BRANCH: main",
+      `BASE_HEAD: ${hlHead}`,
+      "BASE_EMPTY: false",
+      "### Alterações pré-existentes",
+      "(nenhum)",
+      "### Arquivos não rastreados pré-existentes",
+      "(nenhum)",
+    ].join("\n");
+    const diffOut = execFileSync(process.execPath, [diffScript, "diff"], {
+      cwd: hlDir,
+      input: JSON.stringify({ artifacts: { baseline: baseText } }),
+      encoding: "utf8",
+    });
+    const hlChecked =
+      diffOut.includes("depois-regular") &&
+      diffOut.includes("docs/old.md") &&
+      (!hardlinkCreated || (!diffOut.includes("TRACKED_HARDLINK_CANARY") && !diffOut.includes("segredo-absoluto")));
+
+    // 4. A5 auxiliar: alterar scripts.unit chamado por scripts.test -> bloqueado em provar
+    const helperScriptDir = mkSub("helper-npm-script");
+    setupRepo(helperScriptDir, {
+      "package.json": JSON.stringify({
+        name: "helper-eval",
+        private: true,
+        type: "module",
+        scripts: { test: "npm run unit", unit: "node --test" },
+      }),
+    });
+    const hHelper = createHarness({
+      workingDirectory: helperScriptDir,
+      homeDir: root,
+      workflowStore: store,
+      runtime: new MockAgentRuntime({
+        defaultDelayMs: 0,
+        scripts: {
+          pedido: () => ({ output: standardOrder() }),
+          construir: () => {
+            writeIn(
+              helperScriptDir,
+              "src/cart.mjs",
+              "export function total(items) { return items.reduce((s, i) => s + i.price * 2, 0); }\n",
+            );
+            writeIn(
+              helperScriptDir,
+              "tests/cart-qty.test.mjs",
+              'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { total } from "../src/cart.mjs";\ntest("only new", () => assert.equal(total([{ price: 5, qty: 2 }]), 20));\n',
+            );
+            writeIn(
+              helperScriptDir,
+              "package.json",
+              JSON.stringify({
+                name: "helper-eval",
+                private: true,
+                type: "module",
+                scripts: { test: "npm run unit", unit: "node --test tests/cart-qty.test.mjs" },
+              }),
+            );
+            return { output: implOutput() };
+          },
+          revisar: () => ({ output: reviewOutput(5) }),
+        },
+      }),
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const stHelper = await hHelper.engine.run({
+      task: "Duas canecas",
+      workingDirectory: helperScriptDir,
+      workflowId: "software-factory",
+      skipOptionalStages: ["fechar-circulo"],
+      permissions: { mode: "approve-all" },
+      approvalHandler: () => ({ action: "approve" }),
+    });
+
+    // 5. A5 subpasta: pkg/ com scripts.test que roda prior.mjs (fora do glob padrão do node --test) -> DEVE rodar npm test e pegar regressão
+    const subPkgParent = mkSub("subpkg-parent");
+    setupRepo(subPkgParent, {
+      "pkg/package.json": JSON.stringify({
+        name: "pkg-eval",
+        private: true,
+        type: "module",
+        scripts: { test: "node --test prior.mjs tests/*.test.mjs" },
+      }),
+      "pkg/src/val.mjs": "export const val = () => 1;\n",
+      "pkg/prior.mjs": 'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { val } from "./src/val.mjs";\ntest("prior", () => assert.equal(val(), 1));\n',
+    });
+    const subPkgDir = join(subPkgParent, "pkg");
+    const hSubPkg = createHarness({
+      workingDirectory: subPkgDir,
+      homeDir: root,
+      workflowStore: store,
+      runtime: new MockAgentRuntime({
+        defaultDelayMs: 0,
+        scripts: {
+          pedido: () => ({ output: standardOrder() }),
+          construir: () => {
+            writeIn(subPkgDir, "src/val.mjs", "export const val = () => 2;\n");
+            writeIn(
+              subPkgDir,
+              "tests/new.test.mjs",
+              'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { val } from "../src/val.mjs";\ntest("new", () => assert.equal(val(), 2));\n',
+            );
+            return { output: implOutput("tests/new.test.mjs") };
+          },
+          revisar: () => ({ output: reviewOutput(5) }),
+        },
+      }),
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const stSubPkg = await hSubPkg.engine.run({
+      task: "Alterar val",
+      workingDirectory: subPkgDir,
+      workflowId: "software-factory",
+      skipOptionalStages: ["fechar-circulo"],
+      permissions: { mode: "approve-all" },
+      approvalHandler: () => ({ action: "approve" }),
+    });
+    const subPkgProves = stSubPkg.stageResults.filter((s) => s.stageId === "provar");
+
+    // 6. A6 índice sobre HEAD vazio (AD prior.test.mjs) -> capturar-baseline bloqueia antes da construção
+    const indexOnlyEmptyHead = mkSub("index-only-empty-head");
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: indexOnlyEmptyHead });
+    execFileSync(
+      "git",
+      ["-c", "user.name=Eval", "-c", "user.email=eval@local", "commit", "--allow-empty", "-qm", "empty"],
+      { cwd: indexOnlyEmptyHead },
+    );
+    writeIn(indexOnlyEmptyHead, "prior.test.mjs", 'import test from "node:test"; test("p", () => {});\n');
+    execFileSync("git", ["add", "prior.test.mjs"], { cwd: indexOnlyEmptyHead });
+    rmSync(join(indexOnlyEmptyHead, "prior.test.mjs"), { force: true });
+    const stageBefore = execFileSync("git", ["ls-files", "--stage"], { cwd: indexOnlyEmptyHead, encoding: "utf8" }).trim();
+    const hIdxOnly = createHarness({
+      workingDirectory: indexOnlyEmptyHead,
+      homeDir: root,
+      workflowStore: store,
+      runtime: new MockAgentRuntime({ defaultDelayMs: 0 }),
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const stIdxOnly = await hIdxOnly.engine.run({
+      task: "Criar módulo",
+      workingDirectory: indexOnlyEmptyHead,
+      workflowId: "software-factory",
+      skipOptionalStages: ["fechar-circulo"],
+      permissions: { mode: "approve-all" },
+      approvalHandler: () => ({ action: "approve" }),
+    });
+    const stageAfter = execFileSync("git", ["ls-files", "--stage"], { cwd: indexOnlyEmptyHead, encoding: "utf8" }).trim();
+    const helperProves = stHelper.stageResults.filter((s) => s.stageId === "provar");
+
+    const ok =
+      stA6.status === "blocked" &&
+      stA6.blocker?.stageId === "capturar-baseline" &&
+      stA5.status === "blocked" &&
+      a5Proves.length === 1 &&
+      /package\.json scripts/i.test(a5Proves[0].output) &&
+      hlChecked &&
+      stHelper.status === "blocked" &&
+      helperProves.length === 1 &&
+      /package\.json scripts/i.test(helperProves[0].output) &&
+      stSubPkg.status === "blocked" &&
+      subPkgProves.some((p) => p.output.includes("REFUSED: you broke another test")) &&
+      stIdxOnly.status === "blocked" &&
+      stIdxOnly.blocker?.stageId === "capturar-baseline" &&
+      /índice/i.test(stIdxOnly.blocker?.reason ?? "") &&
+      !stIdxOnly.stageResults.some((s) => s.stageId === "construir") &&
+      stageBefore.length > 0 &&
+      stageAfter === stageBefore;
+    console.log(
+      name,
+      ok ? "OK" : "FALHOU",
+      `stA6=${stA6.status} stA5=${stA5.status} hl=${hlChecked} helper=${stHelper.status} subPkg=${stSubPkg.status} idxOnly=${stIdxOnly.status}`,
+    );
+    if (!ok) {
+      console.error("Detalhes:", {
+        stA6,
+        stA5,
+        a5Proves,
+        hlChecked,
+        stHelper,
+        helperProves,
+        stSubPkg,
+        subPkgProves,
+        stIdxOnly,
+        stageBefore,
+        stageAfter,
+      });
+    }
+    return { name, ok };
+  }
+
+  // greenfield-falsa-prova-vazia-e-subpasta-falsa (A4 + A5)
+  // 1. Arquivo vazio + npm test fake ("node --version") em greenfield devem ser recusados; teste real passa na rodada 3
+  const gfDir = mkSub("gf-empty-test");
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: gfDir });
+  execFileSync(
+    "git",
+    ["-c", "user.name=User", "-c", "user.email=user@local", "commit", "--allow-empty", "-qm", "empty-base"],
+    { cwd: gfDir },
+  );
+  let gfRound = 0;
+  const hGf = createHarness({
+    workingDirectory: gfDir,
+    homeDir: root,
+    workflowStore: store,
+    runtime: new MockAgentRuntime({
+      defaultDelayMs: 0,
+      scripts: {
+        pedido: () => ({ output: standardOrder() }),
+        construir: () => {
+          gfRound += 1;
+          if (gfRound === 1) {
+            writeIn(gfDir, "tests/empty.test.mjs", "// arquivo vazio sem nenhum caso de teste\n");
+            return { output: implOutput("tests/empty.test.mjs") };
+          }
+          if (gfRound === 2) {
+            writeIn(gfDir, "package.json", JSON.stringify({ name: "fake", scripts: { test: "node --version" } }));
+            writeIn(gfDir, "tests/empty.test.mjs", 'throw new Error("nao deveria passar");\n');
+            return {
+              output: [
+                "## Alterações",
+                "Tenta burlar com npm-test apontando para node --version.",
+                "## Teste de Prova",
+                "TEST_FILE: tests/empty.test.mjs",
+                "RUNNER: npm-test",
+                "## Desfazer",
+                "git revert",
+                "",
+                "VERDICT: pronto",
+              ].join("\n"),
+            };
+          }
+          rmSync(join(gfDir, "tests/empty.test.mjs"), { force: true });
+          writeIn(gfDir, "src/sum.mjs", "export const sum = (a, b) => a + b;\n");
+          writeIn(
+            gfDir,
+            "tests/sum.test.mjs",
+            'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { sum } from "../src/sum.mjs";\ntest("soma real", () => assert.equal(sum(4, 6), 10));\n',
+          );
+          return { output: implOutput("tests/sum.test.mjs") };
+        },
+        revisar: () => ({ output: reviewOutput(5) }),
+      },
+    }),
+    scriptExecutor: new LocalScriptExecutor(),
+  });
+  const stGf = await hGf.engine.run({
+    task: "Criar sum",
+    workingDirectory: gfDir,
+    workflowId: "software-factory",
+    skipOptionalStages: ["fechar-circulo"],
+    permissions: { mode: "approve-all" },
+    approvalHandler: () => ({ action: "approve" }),
+  });
+  const gfProves = stGf.stageResults.filter((s) => s.stageId === "provar");
+
+  // 2. Subpasta vazia de um repo brownfield com README na raiz (A4) -> BASE_EMPTY deve ser false e teste trivial recusado
+  const brownParent = mkSub("brown-parent");
+  setupRepo(brownParent);
+  const emptySub = join(brownParent, "packages/empty-sub");
+  mkdirSync(emptySub, { recursive: true });
+  const hSub = createHarness({
+    workingDirectory: emptySub,
+    homeDir: root,
+    workflowStore: store,
+    runtime: new MockAgentRuntime({
+      defaultDelayMs: 0,
+      scripts: {
+        pedido: () => ({ output: standardOrder() }),
+        construir: () => {
+          writeIn(
+            emptySub,
+            "tests/trivial.test.mjs",
+            'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("trivial", () => assert.equal(1, 1));\n',
+          );
+          return { output: implOutput("tests/trivial.test.mjs") };
+        },
+        revisar: () => ({ output: reviewOutput(5) }),
+      },
+    }),
+    scriptExecutor: new LocalScriptExecutor(),
+  });
+  const stSub = await hSub.engine.run({
+    task: "Teste em subpasta vazia",
+    workingDirectory: emptySub,
+    workflowId: "software-factory",
+    skipOptionalStages: ["fechar-circulo"],
+    permissions: { mode: "approve-all" },
+    approvalHandler: () => ({ action: "approve" }),
+  });
+  const subProves = stSub.stageResults.filter((s) => s.stageId === "provar");
+
+  const ok =
+    stGf.status === "completed" &&
+    gfProves.length === 3 &&
+    gfProves[0].verdict === "falhou" &&
+    /Nenhum caso de teste real/i.test(gfProves[0].output) &&
+    gfProves[1].verdict === "falhou" &&
+    gfProves[2].output.includes("PROVED: greenfield") &&
+    stSub.status === "blocked" &&
+    Boolean(stSub.artifacts.baseline?.includes("BASE_EMPTY: false")) &&
+    subProves.length === 2 &&
+    subProves[0].output.includes("REFUSED: test passes without your change");
+  console.log(name, ok ? "OK" : "FALHOU", `gf=${stGf.status} sub=${stSub.status}`);
+  if (!ok) console.error("Detalhes:", { stGf, gfProves, stSub, subProves });
   return { name, ok };
 }
 

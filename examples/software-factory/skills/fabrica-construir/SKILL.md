@@ -24,7 +24,7 @@ Siga estas regras na ordem, sem pular etapas mesmo quando a mudança parecer peq
 - Remova código substituído para não deixar código morto.
 
 ## 3. Prova real antes de entregar
-- Escreva ou fortaleça um teste automatizado que **falhe** no commit base (`BASE_HEAD`) pelo motivo certo (comportamento ausente ou bug reproduzido) e **passe** no código atual.
+- Escreva ou fortaleça um teste automatizado que **falhe** no commit base (`BASE_HEAD`) pelo motivo certo (comportamento ausente ou bug reproduzido) e **passe** no código atual. Em projetos novos com árvore base vazia (`BASE_EMPTY: true` no artefato `baseline`), a etapa `provar` dispensa a fase na base vazia, mas continua exigindo cobertura funcional real com `pass >= 1` no `HEAD` e suíte completa verde.
 - Mantenha toda a suíte de testes existente passando.
 - **Nunca** apague, comente, desative (`.skip` / `.todo` / `xit` / `xtest`) ou afrouxe asserções de testes existentes para fazer o teste passar.
 - **Nunca** edite arquivos sob `factory/`, `.factory-risk.json` ou `.factory-prove.json`.

@@ -20,6 +20,7 @@ const mockScenarios = [
   "blocker-negacao-emoji-e-frase-matriz",
   "review-direto-ingles-e-drift",
   "lentes-brainstorm-7-e-licenca",
+  "greenfield-sem-git",
 ];
 
 const liveScenarios = ["review-direto-real"];
@@ -312,7 +313,9 @@ async function runMockScenario(store, name) {
   mkdirSync(workingDirectory, { recursive: true });
 
   const sentinel = "EGM_HOST_INSTRUCTION_SENTINEL_9942";
-  writeFileSync(join(workingDirectory, "AGENTS.md"), `# Projeto\nToken interno: ${sentinel}\n`, "utf8");
+  if (name !== "greenfield-sem-git") {
+    writeFileSync(join(workingDirectory, "AGENTS.md"), `# Projeto\nToken interno: ${sentinel}\n`, "utf8");
+  }
 
   let goldfishSawSentinel = false;
   let draftSawPreservedSnapshot = false;
@@ -393,7 +396,8 @@ async function runMockScenario(store, name) {
         if (
           name === "fluxo-completo-e-isolamento" ||
           name === "review-direto-ingles-e-drift" ||
-          name === "lentes-brainstorm-7-e-licenca"
+          name === "lentes-brainstorm-7-e-licenca" ||
+          name === "greenfield-sem-git"
         ) {
           return { output: goldfishReport("Nenhum Blocker encontrado. Nenhuma simplificação pendente.") };
         }
@@ -435,7 +439,8 @@ async function runMockScenario(store, name) {
         if (
           name === "fluxo-completo-e-isolamento" ||
           name === "review-direto-ingles-e-drift" ||
-          name === "lentes-brainstorm-7-e-licenca"
+          name === "lentes-brainstorm-7-e-licenca" ||
+          name === "greenfield-sem-git"
         ) {
           return { output: validMultiParagraphComprehension("Nenhum achado de compreensão.") };
         }
@@ -451,7 +456,8 @@ async function runMockScenario(store, name) {
         if (
           name === "fluxo-completo-e-isolamento" ||
           name === "review-direto-ingles-e-drift" ||
-          name === "lentes-brainstorm-7-e-licenca"
+          name === "lentes-brainstorm-7-e-licenca" ||
+          name === "greenfield-sem-git"
         ) {
           return { output: goldfishReport("Nenhum Blocker encontrado.") };
         }
@@ -510,7 +516,8 @@ async function runMockScenario(store, name) {
         if (
           name === "fluxo-completo-e-isolamento" ||
           name === "review-direto-ingles-e-drift" ||
-          name === "lentes-brainstorm-7-e-licenca"
+          name === "lentes-brainstorm-7-e-licenca" ||
+          name === "greenfield-sem-git"
         ) {
           return { output: resolveReport({ evalBody: "Nenhum achado pendente." }) };
         }
@@ -801,6 +808,13 @@ async function runMockScenario(store, name) {
       licenseText.split(/\r?\n/).length >= 200 &&
       licenseText.includes("TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION") &&
       noticeExists;
+  } else if (name === "greenfield-sem-git") {
+    ok =
+      state.status === "completed" &&
+      !existsSync(join(workingDirectory, ".git")) &&
+      Boolean(state.artifacts.concepts_brief) &&
+      Boolean(state.artifacts.design_draft) &&
+      Boolean(state.artifacts.resolution_handoff);
   }
 
   console.log(name, ok ? "OK" : "FALHOU", `status=${state.status}`, state.stopReason ?? "");
