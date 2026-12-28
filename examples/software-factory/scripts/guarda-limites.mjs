@@ -1,6 +1,6 @@
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import {
   escapeMarkdownInline,
   git,
@@ -131,7 +131,20 @@ export function checkWorkspaceLimits(baseHead) {
   return violations;
 }
 
-const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+function isDirectExecution() {
+  if (!process.argv[1]) return false;
+  try {
+    const selfPath = realpathSync.native(fileURLToPath(import.meta.url));
+    const entryPath = realpathSync.native(process.argv[1]);
+    return process.platform === "win32"
+      ? selfPath.toLowerCase() === entryPath.toLowerCase()
+      : selfPath === entryPath;
+  } catch {
+    return false;
+  }
+}
+
+const isMain = isDirectExecution();
 if (isMain) {
   try {
     const payload = JSON.parse(readFileSync(0, "utf8").trim() || "{}");

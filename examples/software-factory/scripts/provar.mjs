@@ -46,13 +46,29 @@ const ALLOWED_ORDER_BINS = new Set([
   process.execPath,
 ]);
 
-const NPM_BIN = process.platform === "win32" ? "npm.cmd" : "npm";
-const NPX_BIN = process.platform === "win32" ? "npx.cmd" : "npx";
+function resolveNpmOrNpxArgv(bin, args) {
+  if (process.platform === "win32") {
+    const cliName = bin === "npx" ? "npx-cli.js" : "npm-cli.js";
+    const candidates = [
+      join(dirname(process.execPath), "node_modules", "npm", "bin", cliName),
+      process.env.APPDATA ? join(process.env.APPDATA, "npm", "node_modules", "npm", "bin", cliName) : "",
+    ].filter(Boolean);
+    for (const candidate of candidates) {
+      if (existsSync(candidate)) {
+        return [process.execPath, candidate, ...args];
+      }
+    }
+    return [bin === "npx" ? "npx.cmd" : "npm.cmd", ...args];
+  }
+  return [bin, ...args];
+}
 
 const RUNNER_PRESETS = {
   "node-test": (testFile) => ({
     testArgv: [process.execPath, "--test", testFile],
-    suiteArgv: existsSync(resolve("package.json")) ? [NPM_BIN, "test"] : null,
+    suiteArgv: existsSync(resolve("package.json"))
+      ? resolveNpmOrNpxArgv("npm", ["test"])
+      : [process.execPath, "--test"],
   }),
   "python-unittest": (testFile) => {
     const py = process.platform === "win32" ? "python" : "python3";
@@ -66,12 +82,12 @@ const RUNNER_PRESETS = {
     suiteArgv: ["pytest", "-q"],
   }),
   vitest: (testFile) => ({
-    testArgv: [NPX_BIN, "vitest", "run", testFile],
-    suiteArgv: [NPX_BIN, "vitest", "run"],
+    testArgv: resolveNpmOrNpxArgv("npx", ["vitest", "run", testFile]),
+    suiteArgv: resolveNpmOrNpxArgv("npx", ["vitest", "run"]),
   }),
   "npm-test": (testFile) => ({
-    testArgv: [NPM_BIN, "test", "--", testFile],
-    suiteArgv: [NPM_BIN, "test"],
+    testArgv: resolveNpmOrNpxArgv("npm", ["test", "--", testFile]),
+    suiteArgv: resolveNpmOrNpxArgv("npm", ["test"]),
   }),
 };
 
@@ -131,8 +147,8 @@ function splitTrustedCommand(cmdLine) {
       throw new Error(`Flag de execução arbitrária proibida no comando de prova: ${tokens.join(" ")}`);
     }
   }
-  if (process.platform === "win32" && (tokens[0] === "npm" || tokens[0] === "npx")) {
-    tokens[0] = `${tokens[0]}.cmd`;
+  if (tokens[0] === "npm" || tokens[0] === "npx") {
+    return resolveNpmOrNpxArgv(tokens[0], tokens.slice(1));
   }
   return tokens;
 }
@@ -205,7 +221,7 @@ function resolveTrustedCommands(baseHead, testFileRel, orderText, implText) {
   }
   if (!suiteArgv) {
     if (existsSync(resolve("package.json"))) {
-      suiteArgv = [NPM_BIN, "test"];
+      suiteArgv = resolveNpmOrNpxArgv("npm", ["test"]);
     } else if (existsSync(resolve("tests")) && /\.py$/i.test(testFileRel)) {
       suiteArgv = [process.platform === "win32" ? "python" : "python3", "-m", "unittest", "discover", "-s", "tests", "-q"];
     }

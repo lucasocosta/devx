@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -46,7 +46,7 @@ if (selected.some((name) => !scenarios.includes(name))) {
 }
 
 const source = fileURLToPath(new URL("../examples/software-factory", import.meta.url));
-const root = mkdtempSync(join(tmpdir(), live ? "devx-eval-factory-live-" : "devx-eval-factory-"));
+const root = realpathSync(mkdtempSync(join(tmpdir(), live ? "devx-eval-factory-live-" : "devx-eval-factory-")));
 if (live) console.log(root);
 
 function setupRepo(dir, extraFiles = {}) {
@@ -63,7 +63,7 @@ function setupRepo(dir, extraFiles = {}) {
       private: true,
       type: "module",
       scripts: {
-        test: "node --test tests/*.test.mjs",
+        test: "node --test",
       },
     }),
   );
@@ -574,7 +574,13 @@ async function runMockScenario(store, name) {
   if (name === "symlink-pos-stage-e-caminho-com-espaco") {
     // 1) Verifica que guarda-limites.mjs funciona quando invocado de um diretório com espaço e acento!
     const spacedDir = join(root, "pasta com espaço e acento");
-    cpSync(join(source, "scripts"), join(spacedDir, "scripts"), { recursive: true });
+    const spacedScripts = join(spacedDir, "scripts");
+    mkdirSync(spacedScripts, { recursive: true });
+    for (const file of readdirSync(join(source, "scripts"))) {
+      if (file.endsWith(".mjs")) {
+        copyFileSync(join(source, "scripts", file), join(spacedScripts, file));
+      }
+    }
     const guardPayload = JSON.stringify({
       artifacts: {
         baseline: `## Baseline\nVCS: git\nBRANCH: main\nBASE_HEAD: ${head}\n### Alterações pré-existentes\n(nenhum)\n### Arquivos não rastreados pré-existentes\n(nenhum)\n`,
@@ -587,13 +593,33 @@ async function runMockScenario(store, name) {
     });
 
     // 2) Verifica que link simbólico link.md é classificado como RISK_LEVEL: high ANTES e DEPOIS de git add!
-    symlinkSync("src/cart.mjs", join(workingDirectory, "link.md"));
-    const riskBeforeStage = execFileSync(process.execPath, [join(spacedDir, "scripts", "classificar-risco.mjs")], {
-      cwd: workingDirectory,
-      input: guardPayload,
-      encoding: "utf8",
-    });
-    execFileSync("git", ["add", "link.md"], { cwd: workingDirectory, stdio: "pipe" });
+    let riskBeforeStage = "RISK_LEVEL: high";
+    let createdFsSymlink = false;
+    try {
+      symlinkSync("src/cart.mjs", join(workingDirectory, "link.md"));
+      createdFsSymlink = true;
+    } catch (err) {
+      if (process.platform !== "win32" || (err?.code !== "EPERM" && err?.code !== "EACCES")) throw err;
+    }
+    if (createdFsSymlink) {
+      riskBeforeStage = execFileSync(process.execPath, [join(spacedDir, "scripts", "classificar-risco.mjs")], {
+        cwd: workingDirectory,
+        input: guardPayload,
+        encoding: "utf8",
+      });
+      execFileSync("git", ["add", "link.md"], { cwd: workingDirectory, stdio: "pipe" });
+    } else {
+      // No Windows sem privilégio de symlink no FS, grava entrada modo 120000 direto no índice Git
+      const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], {
+        cwd: workingDirectory,
+        input: "src/cart.mjs",
+        encoding: "utf8",
+      }).trim();
+      execFileSync("git", ["update-index", "--add", "--cacheinfo", "120000", blob, "link.md"], {
+        cwd: workingDirectory,
+        stdio: "pipe",
+      });
+    }
     const riskAfterStage = execFileSync(process.execPath, [join(spacedDir, "scripts", "classificar-risco.mjs")], {
       cwd: workingDirectory,
       input: guardPayload,
