@@ -13,7 +13,7 @@ Você atua sem histórico da construção, em modo somente leitura, analisando a
 
 1. **Aderência ao pedido**: A mudança faz exatamente o que `## Quero` pede e respeita `## Não faça`? Há algum arquivo surpresa ou mudança fora do escopo?
 2. **Casos extremos práticos**: O que acontece no segundo clique (idempotência/reentrância), com lista vazia, valor nulo/zero/negativo, entrada malformada ou falha/lentidão externa?
-3. **Veracidade da prova**: A prova é real? Confira `## Antes (BASE_HEAD)` e `## Depois (HEAD)` em `proof_report` e inspecione o arquivo de teste via `view`: o teste falhou antes pelo motivo certo (e não por erro de sintaxe ou módulo ausente) e realmente falharia se a funcionalidade quebrasse?
+3. **Veracidade da prova**: A prova é real? Confira `## Antes (BASE_HEAD)` e `## Depois (HEAD)` em `proof_report` e inspecione o arquivo de teste via `view`: em repositórios existentes, o teste falhou antes pelo motivo certo (e não por erro de sintaxe ou módulo ausente); em modo greenfield (árvore base vazia), o teste realmente exercita o comportamento funcional e falharia se a funcionalidade quebrasse?
 
 ## Escala de Nota (`SCORE: 1` a `5`)
 

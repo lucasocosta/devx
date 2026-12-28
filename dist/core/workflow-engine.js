@@ -1202,6 +1202,7 @@ export class WorkflowEngine {
         });
         const stageIndexById = new Map();
         workflow.stages.forEach((s, idx) => stageIndexById.set(s.id, idx));
+        const stageDecisions = {};
         const agentModel = (id) => options.agentModelOverrides && Object.hasOwn(options.agentModelOverrides, id)
             ? options.agentModelOverrides[id]
             : undefined;
@@ -1701,6 +1702,7 @@ export class WorkflowEngine {
                 }
                 stageAttempts.set(stage.id, attempt);
                 stageStatuses[stage.id] = "running";
+                delete stageDecisions[stage.id];
                 const stageCallPath = isRoot ? undefined : `${frame.callPathPrefix}/${stage.id}#${attempt}`;
                 const stageScope = isRoot
                     ? {}
@@ -1971,6 +1973,7 @@ export class WorkflowEngine {
                             userInputs: rootState.userInputs ?? [],
                             feedback: feedback ?? null,
                             interventions: interventionsSnapshot,
+                            stageDecisions: { ...stageDecisions },
                         });
                         options.signal?.throwIfAborted();
                         const execRes = secrets.payload(await this.scriptExecutor.execute({
@@ -2669,6 +2672,7 @@ export class WorkflowEngine {
                                 userInputs: rootState.userInputs ?? [],
                                 feedback: feedback ?? null,
                                 interventions: interventionsSnapshot,
+                                stageDecisions: { ...stageDecisions },
                             });
                             const toolCallId = `script-${stageCallPath ?? `${stage.id}-${attempt}`}`;
                             this.emit({
@@ -4454,6 +4458,7 @@ export class WorkflowEngine {
                     correctingFormat.delete(stage.id);
                 // Handle Human-in-the-loop (HITL) approval gate BEFORE publishing artifacts into shared state
                 let blockedAfterGateEdit = false;
+                let gateAutoApproved = false;
                 const shouldOpenGate = effectiveStatus === "passed" && (stage.gate === "approval" || resolvedVerdictTarget === "gate");
                 if (shouldOpenGate) {
                     if (!stage.gate_allow_skip && (options.autoApprove || !options.approvalHandler)) {
@@ -4463,6 +4468,7 @@ export class WorkflowEngine {
                     }
                     else if (!isRoot && skipInternalGates && stage.gate_allow_skip) {
                         stageResult.gateAction = "approve";
+                        gateAutoApproved = true;
                     }
                     else {
                         stageStatuses[stage.id] = "awaiting_approval";
@@ -4527,6 +4533,7 @@ export class WorkflowEngine {
                         });
                         rootState.status = "running";
                         stageResult.gateAction = decision.action;
+                        gateAutoApproved = Boolean(options.autoApprove) || !options.approvalHandler;
                         if (decision.action === "approve" && (producedArtifacts.length || omittedFiles.size)) {
                             const refreshed = await refreshCandidates("aprovação");
                             if (refreshed.error) {
@@ -4596,6 +4603,12 @@ export class WorkflowEngine {
                                 await commitStageCheckpoint();
                                 settleReview(stage.id);
                                 stageStatuses[stage.id] = "skipped";
+                                stageDecisions[stage.id] = {
+                                    status: "skipped",
+                                    attempt,
+                                    gateAction: "skip",
+                                    autoApproved: gateAutoApproved,
+                                };
                                 const skippedResult = {
                                     ...stageResult,
                                     status: "skipped",
@@ -4928,6 +4941,12 @@ export class WorkflowEngine {
                         saveCleanSession();
                         settleReview(stage.id);
                         stageStatuses[stage.id] = "completed";
+                        stageDecisions[stage.id] = {
+                            status: "passed",
+                            attempt,
+                            ...(stageResult.gateAction ? { gateAction: stageResult.gateAction } : {}),
+                            autoApproved: gateAutoApproved,
+                        };
                         stageResults.push(stageResult);
                         this.emit({
                             type: "stage.completed",
@@ -4986,12 +5005,21 @@ export class WorkflowEngine {
                         saveCleanSession();
                         settleReview(stage.id);
                         stageStatuses[stage.id] = "completed";
+                        stageDecisions[stage.id] = {
+                            status: "passed",
+                            attempt,
+                            ...(stageResult.gateAction ? { gateAction: stageResult.gateAction } : {}),
+                            autoApproved: gateAutoApproved,
+                        };
                         const invalidated = [];
                         if (targetIdx <= cursor) {
                             requireReview(resolvedVerdictTarget, feedback);
                             invalidateFrom(targetIdx);
-                            for (const candidate of workflow.stages.slice(targetIdx))
+                            for (const candidate of workflow.stages.slice(targetIdx)) {
                                 stageStatuses[candidate.id] = "pending";
+                                if (candidate.id !== stage.id)
+                                    delete stageDecisions[candidate.id];
+                            }
                             // Keep the findings that triggered the jump, discard superseded products.
                             for (const [key, record] of Object.entries(artifactRecords)) {
                                 if (!record.stageId || record.stageId === stage.id || record.source === "preloaded" ||
@@ -5025,6 +5053,12 @@ export class WorkflowEngine {
                 saveCleanSession();
                 settleReview(stage.id);
                 stageStatuses[stage.id] = "completed";
+                stageDecisions[stage.id] = {
+                    status: "passed",
+                    attempt,
+                    ...(stageResult.gateAction ? { gateAction: stageResult.gateAction } : {}),
+                    autoApproved: gateAutoApproved,
+                };
                 stageResults.push(stageResult);
                 this.emit({
                     type: "stage.completed",

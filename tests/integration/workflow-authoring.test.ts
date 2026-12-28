@@ -378,7 +378,7 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
     expect(bypass.status).toBe(0);
     expect(bypass.stdout).toContain("VCS: NO_VCS");
     if (dir === "superpowers") {
-      expect(bypass.stdout).toContain("Diff dispensado");
+      expect(bypass.stdout).toContain("VCS: NO_VCS");
       expect(bypass.stdout).not.toContain("indisponível");
       await writeFile(path.join(cwd, ".git"), "gitdir: nao-existe\n");
       expect(run("baseline").status).toBe(1);
@@ -563,7 +563,7 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
     expect(bmadState.artifacts.diff_evidencia).toContain("app.ts");
     expect(bmadState.artifacts.diff_evidencia).toContain("novo.ts");
     expect(bmadState.artifacts.diff_evidencia).not.toContain("SECRET_TOKEN=nao_vazar");
-    expect(bmadState.artifacts.diff_evidencia).toContain(".env");
+    expect(bmadState.artifacts.diff_evidencia).toContain("Omitidos por política de segurança/sigilo");
     const diff = bmadState.artifacts.diff_evidencia!;
     if (worktree) {
       expect(diff.match(/\+export const ok = true;/g)).toHaveLength(1);
@@ -571,7 +571,7 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
       expect(diff).toContain("Novos não rastreados: 0");
     } else {
       expect(diff).toContain('## Arquivos Novos\n\n- "novo.ts"');
-      expect(diff).not.toContain("+export const ok = true;");
+      expect(diff).toContain("+export const ok = true;");
     }
     const bmadImplRuns = bmadState.stageResults.filter((r) => r.stageId === "implementar");
     expect(bmadImplRuns.map((r) => r.sessionMode)).toEqual(["fresh", "resumed"]);

@@ -19,6 +19,16 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const PROTECTED_POLICY_FILES = new Set(["factory/risk.json", ".factory-risk.json", "factory/prove.json", ".factory-prove.json"]);
 
+const SECRET_PART_RE =
+  /^(?:\.devx|\.env(?:\..+)?|\.npmrc|\.pypirc|\.netrc|\.aws|\.docker|\.kube|\.ssh|\.gnupg|\.gcloud|\.azure|htpasswd|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?)$|(?:^|[._-])(?:secrets?|credentials?|private[_-]?key|api[_-]?key|tokens?|passw(?:or)?d)(?:$|[._-])|\.(?:pem|key|p12|pfx|jks|kdbx|keystore)$/i;
+
+export function isExcludedSecretPath(name) {
+  const parts = String(name ?? "").split(/[\\/]/).filter(Boolean);
+  if (parts.some((part) => SECRET_PART_RE.test(part))) return true;
+  const joined = parts.join("/").toLowerCase();
+  return joined === ".config/gh" || joined.startsWith(".config/gh/") || joined.includes("/.config/gh/");
+}
+
 export function git(...args) {
   return execFileSync("git", ["--literal-pathspecs", ...args], {
     encoding: "utf8",
@@ -28,12 +38,104 @@ export function git(...args) {
   });
 }
 
+export function gitWithOptions(args, options = {}) {
+  return execFileSync("git", ["--literal-pathspecs", ...args], {
+    encoding: "utf8",
+    env: { ...process.env, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0", ...(options.env ?? {}) },
+    maxBuffer: 32 * 1024 * 1024,
+    stdio: [options.input !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+    ...(options.input !== undefined ? { input: options.input } : {}),
+  });
+}
+
 export function optionalGit(...args) {
   try {
     return git(...args).trim();
   } catch {
     return "";
   }
+}
+
+export function getEmptyTreeOid() {
+  return gitWithOptions(["hash-object", "-t", "tree", "--stdin"], { input: "" }).trim();
+}
+
+export function isBaseTreeEmptyStrict(baseHead) {
+  if (!baseHead || baseHead === "NONE" || baseHead === "UNBORN") {
+    throw new Error("BASE_HEAD inválido para verificar árvore base.");
+  }
+  if (git("cat-file", "-t", baseHead).trim() !== "commit") {
+    throw new Error(`BASE_HEAD "${baseHead}" não é um commit válido.`);
+  }
+  const commitTree = git("rev-parse", "--verify", `${baseHead}^{tree}`).trim();
+  const emptyTree = getEmptyTreeOid();
+  return commitTree === emptyTree;
+}
+
+/**
+ * Inspeciona o estado Git da pasta atual de forma fail-closed:
+ * - Distingue ausência do binário `git` (`no-git-binary`) de ausência de repositório (`no-repo`).
+ * - Falha fechado se houver marcador `.git` corrompido/vazio na pasta atual ou em ancestral mais próximo
+ *   divergindo da raiz reportada pelo `git rev-parse --show-toplevel`.
+ */
+export function inspectGitWorkTree(cwd = process.cwd()) {
+  let nearestMarkerDir = null;
+  for (let dir = resolve(cwd); ; dir = dirname(dir)) {
+    if (lstatSync(join(dir, ".git"), { throwIfNoEntry: false })) {
+      nearestMarkerDir = dir;
+      break;
+    }
+    if (dirname(dir) === dir) break;
+  }
+
+  try {
+    const inside = git("rev-parse", "--is-inside-work-tree").trim();
+    if (inside !== "true") {
+      throw new Error("O diretório Git não possui árvore de trabalho.");
+    }
+    const toplevel = git("rev-parse", "--show-toplevel").trim();
+    const prefix = git("rev-parse", "--show-prefix").replace(/\r?\n$/, "");
+    if (nearestMarkerDir) {
+      const resolvedTop = realpathSync(toplevel);
+      const resolvedMarker = realpathSync(nearestMarkerDir);
+      const sameRoot =
+        process.platform === "win32"
+          ? resolvedTop.toLowerCase() === resolvedMarker.toLowerCase()
+          : resolvedTop === resolvedMarker;
+      if (!sameRoot) {
+        throw new Error(
+          `Marcador .git inválido ou corrompido em "${nearestMarkerDir}" (Git resolveu raiz pai "${toplevel}").`,
+        );
+      }
+    }
+    return { kind: "git", toplevel, prefix };
+  } catch (error) {
+    if (error && error.code === "ENOENT") {
+      if (nearestMarkerDir) {
+        throw new Error(`Repositório Git detectado em "${nearestMarkerDir}", mas o executável git não foi encontrado no PATH.`);
+      }
+      return { kind: "no-git-binary" };
+    }
+    if (nearestMarkerDir) throw error;
+    if (/not a git repository/i.test(error?.stderr ?? error?.message ?? "")) {
+      return { kind: "no-repo" };
+    }
+    throw error;
+  }
+}
+
+export function fenceFor(text, lang = "diff") {
+  let maxBacktick = 2;
+  for (const m of text.matchAll(/`{3,}/g)) {
+    if (m[0].length > maxBacktick) maxBacktick = m[0].length;
+  }
+  let maxTilde = 2;
+  for (const m of text.matchAll(/~{3,}/g)) {
+    if (m[0].length > maxTilde) maxTilde = m[0].length;
+  }
+  const useTilde = maxTilde < maxBacktick;
+  const fence = (useTilde ? "~" : "`").repeat((useTilde ? maxTilde : maxBacktick) + 1);
+  return `${fence}${lang}\n${text}\n${fence}`;
 }
 
 export function safeSliceUtf8(text, maxBytes, suffix = "\n[conteúdo truncado por tamanho]") {
@@ -101,7 +203,7 @@ export function safeWorkspacePath(relPath, label, { rootDir = process.cwd(), mus
     if (isLast) {
       if (allowDir) {
         if (!st.isDirectory() && !st.isFile()) throw new Error(`${label}: tipo de entrada não suportado.`);
-      } else if (!st.isFile() || st.nlink > 1) {
+      } else if (!st.isFile() || st.nlink !== 1) {
         throw new Error(`${label}: arquivo regular único obrigatório em "${relPath}".`);
       }
     }
@@ -112,11 +214,15 @@ export function safeWorkspacePath(relPath, label, { rootDir = process.cwd(), mus
 
 export function safeReadTextFile(relPath, label, { rootDir = process.cwd(), maxBytes = 2 * 1024 * 1024 } = {}) {
   const { abs } = safeWorkspacePath(relPath, label, { rootDir, mustExist: true });
+  const pre = lstatSync(abs);
   const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
   const fd = openSync(abs, flags);
   try {
     const st = fstatSync(fd);
-    if (!st.isFile() || st.nlink > 1) throw new Error(`${label}: arquivo inseguro.`);
+    if (!st.isFile() || st.nlink !== 1) throw new Error(`${label}: arquivo inseguro.`);
+    if (process.platform !== "win32" && (st.dev !== pre.dev || st.ino !== pre.ino)) {
+      throw new Error(`${label}: identidade do arquivo alterada durante leitura.`);
+    }
     if (st.size > maxBytes) throw new Error(`${label}: arquivo excede ${maxBytes} bytes.`);
     return readFileSync(fd, "utf8");
   } finally {
@@ -141,7 +247,7 @@ export function safeWriteTextAtomic(relPath, content, label, { rootDir = process
     }
   }
   const existing = lstatSync(abs, { throwIfNoEntry: false });
-  if (existing && (existing.isSymbolicLink() || !existing.isFile() || existing.nlink > 1)) {
+  if (existing && (existing.isSymbolicLink() || !existing.isFile() || existing.nlink !== 1)) {
     throw new Error(`${label}: destino existente é symlink ou arquivo inseguro.`);
   }
   const tmp = join(parent, `.${randomUUID()}.tmp`);
@@ -182,6 +288,50 @@ export function parseBaseHeadStrict(baselineText) {
   const matches = [...baselineText.matchAll(/^BASE_HEAD:\s*([a-f0-9]{40}|[a-f0-9]{64}|UNBORN|NONE)\s*$/gm)];
   if (matches.length !== 1) return null;
   return matches[0][1];
+}
+
+/**
+ * Valida estritamente a estrutura de uma baseline Git gerada para árvore vazia (greenfield):
+ * exige exatamente uma seção de alterações e uma de não-rastreados, ambas contendo apenas "(nenhum)",
+ * sem truncamento, sem cabeçalho de bloqueio e sem VERDICT diferente de "pronto".
+ */
+export function validateGreenfieldBaselineStrict(baselineText) {
+  const lines = String(baselineText ?? "").replace(/\r\n/g, "\n").split("\n");
+  if (lines[0] !== "## Baseline" || lines[1] !== "VCS: git" || !/^BRANCH:\s+.+$/.test(lines[2] ?? "")) {
+    return { ok: false, reason: "cabeçalho de baseline Git inválido" };
+  }
+  if (lines.some((l) => /^###\s+Inicialização Git Bloqueada\b/.test(l))) {
+    return { ok: false, reason: "baseline corresponde a um relatório de bloqueio" };
+  }
+  if (lines.some((l) => l.trim() === "[conteúdo truncado por tamanho]")) {
+    return { ok: false, reason: "baseline truncada" };
+  }
+  const verdicts = lines
+    .map((l) => l.match(/^VERDICT:\s*([a-z0-9_-]+)\s*$/i)?.[1]?.toLowerCase())
+    .filter(Boolean);
+  if (verdicts.some((v) => v !== "pronto")) {
+    return { ok: false, reason: `baseline contém veredito incompatível (${verdicts.join(", ")})` };
+  }
+  const dirtyHeaders = lines.reduce((acc, l, i) => (l === "### Alterações pré-existentes" ? [...acc, i] : acc), []);
+  const untrackedHeaders = lines.reduce((acc, l, i) => (l === "### Arquivos não rastreados pré-existentes" ? [...acc, i] : acc), []);
+  if (dirtyHeaders.length !== 1 || untrackedHeaders.length !== 1 || untrackedHeaders[0] <= dirtyHeaders[0]) {
+    return { ok: false, reason: "seções de inventário ausentes ou duplicadas" };
+  }
+  const dirtyBody = lines
+    .slice(dirtyHeaders[0] + 1, untrackedHeaders[0])
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (dirtyBody.length !== 1 || dirtyBody[0] !== "(nenhum)") {
+    return { ok: false, reason: "inventário de alterações pré-existentes não é exatamente (nenhum)" };
+  }
+  const untrackedBody = lines
+    .slice(untrackedHeaders[0] + 1)
+    .map((l) => l.trim())
+    .filter((l) => Boolean(l) && !/^VERDICT:\s*pronto$/i.test(l));
+  if (untrackedBody.length !== 1 || untrackedBody[0] !== "(nenhum)") {
+    return { ok: false, reason: "inventário de não-rastreados pré-existentes não é exatamente (nenhum)" };
+  }
+  return { ok: true };
 }
 
 export function isProtectedTestPath(filePath) {
@@ -251,7 +401,14 @@ export function extractSectionByH2(text, heading) {
 }
 
 export function loadLoopState(artifactsDir) {
-  const empty = { seenProofFailures: [], seenReviewFailures: [], proofRounds: 0, reviewRounds: 0, lastReviewScore: null };
+  const empty = {
+    seenProofFailures: [],
+    seenReviewFailures: [],
+    proofRounds: 0,
+    reviewRounds: 0,
+    lastReviewScore: null,
+    gitInitProposal: null,
+  };
   if (!artifactsDir) return { stateRel: null, state: empty };
   const stateRel = `${artifactsDir.replace(/\/+$/, "")}/loop-state.json`;
   const { abs } = safeWorkspacePath(stateRel, "loop-state", { mustExist: false });
@@ -268,6 +425,8 @@ export function loadLoopState(artifactsDir) {
           proofRounds: Number.isInteger(parsed.proofRounds) ? parsed.proofRounds : 0,
           reviewRounds: Number.isInteger(parsed.reviewRounds) ? parsed.reviewRounds : 0,
           lastReviewScore: Number.isInteger(parsed.lastReviewScore) ? parsed.lastReviewScore : null,
+          gitInitProposal:
+            parsed.gitInitProposal && typeof parsed.gitInitProposal === "object" ? parsed.gitInitProposal : null,
         },
       };
     }

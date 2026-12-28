@@ -1,7 +1,7 @@
 id = "software-factory"
 name = "Fábrica de Software (Isolar, Construir, Provar, Entregar)"
 description = "Fábrica de software determinística baseada no playbook de Shubh Jain: pedido enxuto, construção com reuso de sessão, guarda de limites, prova vermelho-antes/verde-depois no BASE_HEAD, freio de erro repetido 2x, classificador de risco pela base, revisão independente 1-5 e cartão de entrega com placar pós-aprovação."
-version = "1.0.0"
+version = "1.1.0"
 
 [artifacts]
 dir = ".devx/specs/{{run_slug}}"
@@ -13,11 +13,45 @@ kind = "script"
 script = "scripts/baseline-e-diff.mjs"
 args = ["baseline"]
 max_attempts = 2
+gate = "none"
+gate_message = "Esta pasta não tem repositório Git com commit base. Aprove para executar `git init` (se necessário) + commit base vazio (modo greenfield, sem comitar arquivos existentes), ou rejeite/pule para bloquear sem alterar a pasta."
+on_reject = "capturar-baseline"
+verdict_field = "VERDICT"
+
+[stages.on]
+pronto = "pedido"
+precisa_git = "gate"
+bloquear = "block"
 
 [[stages.outputs]]
 key = "baseline"
 mode = "capture"
 path = "{{artifacts_dir}}/baseline.md"
+required_sections = ["## Baseline"]
+
+[[stages]]
+id = "inicializar-git"
+title = "Inicializar Git e commit base vazio"
+description = "Cria o repositório Git (se ausente) e um commit base vazio autorizado pelo usuário, gravando baseline-init.md como novo artefato baseline para modo greenfield."
+kind = "script"
+script = "scripts/baseline-e-diff.mjs"
+args = ["init"]
+max_attempts = 2
+verdict_field = "VERDICT"
+
+[stages.on]
+pronto = "pedido"
+bloquear = "block"
+
+[[stages.inputs]]
+key = "baseline"
+inject = "inline"
+required = false
+
+[[stages.outputs]]
+key = "baseline"
+mode = "capture"
+path = "{{artifacts_dir}}/baseline-init.md"
 required_sections = ["## Baseline"]
 
 [[stages]]
@@ -82,7 +116,7 @@ Tarefa: {{task}}
 
 Regras inegociáveis:
 - Siga a skill `fabrica-construir`: mantenha regras/cálculos na camada de serviço, não misture na camada de apresentação ou persistência.
-- Escreva ou atualize o teste de prova que FALHA no código da baseline (o SHA `BASE_HEAD` está registrado em `baseline.md`, NÃO é uma ref Git) e PASSA após a sua mudança, mantendo toda a suíte existente verde. A etapa automática `provar` fará a execução isolada no commit base; você não precisa criar worktree nem checkout.
+- Escreva ou atualize o teste de prova que FALHA no código da baseline (o SHA `BASE_HEAD` está registrado no artefato `baseline`, NÃO é uma ref Git) e PASSA após a sua mudança, mantendo toda a suíte existente verde. Quando o artefato `baseline` indicar `BASE_EMPTY: true` (projeto greenfield/árvore base vazia), a etapa automática `provar` dispensa a execução na base vazia e exige prova funcional verde no `HEAD` (`pass >= 1`) + suíte completa verde; você não precisa criar worktree nem checkout.
 - NUNCA edite `factory/`, `.factory-risk.json` ou `.factory-prove.json`, nem apague, desative (`.skip`) ou afrouxe testes existentes para fazer passar.
 - Se o pedido exigir alterar arquivos fora do escopo, exceder ~100 linhas sem autorização, ou tocar dinheiro/login/exclusão de dados sem autorização explícita no pedido, PARE e encerre com `MOTIVO: ...`, `ACAO: ...` e `VERDICT: bloquear`.
 - Sua resposta final DEVE conter exatamente as seções Markdown `## Alterações`, `## Teste de Prova` e `## Desfazer`.
@@ -240,7 +274,7 @@ Você NÃO escreveu esta mudança. Avalie em modo estritamente somente leitura a
 Responda às 3 perguntas obrigatórias:
 1. A mudança faz exatamente o que o pedido pede (sem escopo extra)?
 2. O que acontece no segundo clique, com lista vazia, entrada inválida ou rede lenta?
-3. A prova é real (falhou antes pelo motivo certo e passou depois), ou poderia passar com a funcionalidade quebrada?
+3. A prova é real (falhou antes pelo motivo certo e passou depois — ou, em modo greenfield com árvore base vazia, cobre de fato comportamento funcional e casos de borda no `HEAD`), ou poderia passar com a funcionalidade quebrada?
 
 Regras:
 - NÃO comente estilo nem formatação cosmética.

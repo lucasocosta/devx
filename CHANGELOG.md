@@ -3,6 +3,19 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [2.4.1] - 2026-12-28
+
+### Adicionado
+
+- **Decisões de gate autoritativas em scripts (`WorkflowEngine`):** etapas `kind = "script"` passam a receber `stageDecisions` (`status`, `attempt`, `gateAction`, `autoApproved`) por etapa no payload `stdin`, permitindo verificar aprovação humana interativa real (imune a `-y`, `skip`, `--from-stage` e artefatos pré-carregados).
+- **Modo greenfield autorizado na `software-factory` (v1.1.0):** ao rodar em pasta vazia sem Git ou repositório `UNBORN` vazio, o workflow pausa já na etapa 0 (`capturar-baseline`) pedindo autorização explícita; se aprovado interativamente, cria um commit base explicitamente vazio via Git plumbing (`commit-tree` + `update-ref`) e valida provas reais de testes em greenfield, mantendo bloqueio imediato em pastas não vazias, índice sujo, subpastas ou recusa.
+- **Cobertura de cenários sem Git / greenfield em todos os evals:** +7 cenários em `eval:software-factory` (21 no total) e cenários `sem-git` / `greenfield-sem-git` em `eval:superpowers`, `eval:bmad`, `eval:spec-kit` e `eval:egm`.
+
+### Corrigido
+
+- **Coleta de diff sem Git (`NO_VCS`) e `UNBORN` em `superpowers`, `bmad` e `spec-kit`:** manifesto `MANIFEST_VERSION: 2` com SHA-256 em streaming até 16 MiB, validação estrita de `UNBORN_COMPLETE` com classificação decodificada sem duplicatas, proteção contra hardlinks/symlinks/segredos (ocultando nomes de arquivos sigilosos) e cercas dinâmicas de Markdown.
+- **Endurecimento da prova e guarda de limites na `software-factory`:** proteção contra hardlinks rastreados/no índice/não rastreados, preservação de exclusões em diretórios aninhados, validação estrita do manifesto de baseline greenfield, detecção de alterações em `package.json` `scripts` (incluindo scripts auxiliares) e rejeição de falsas provas com arquivo vazio (TAP `node --test`) ou testes ignorados/`expectedFailure` (`unittest`).
+
 ## [2.4.0] - 2026-12-28
 
 ### Adicionado

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -38,7 +38,7 @@ const success = flow === "superpowers" ? "entregar" : "completed";
 const live = process.argv.includes("--live");
 const cases = live
   ? ["historico", "controle", "defeito", "referencia"]
-  : ["controle", "historico", "defeito", "referencia", "hook", "formato-invalido", "evidencia", "secao", "fix", "gate"];
+  : ["controle", "historico", "defeito", "referencia", "hook", "formato-invalido", "evidencia", "secao", "fix", "gate", "sem-git"];
 const selected = [...new Set(process.argv.slice(3).filter((arg) => arg !== "--live"))];
 if (selected.some((name) => !cases.includes(name))) throw Error("Cenários: " + cases.join(", "));
 const model = "gpt-6-luna";
@@ -103,13 +103,25 @@ async function evaluate(name) {
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, text + "\n");
   }
-  write(".gitignore", ".devx/");
+  const noGit = name === "sem-git";
   const bmadSentinel = "BMAD_BLIND_ISOLATION_SENTINEL_404";
   if (flow === "bmad") write("AGENTS.md", `# Projeto\n${bmadSentinel}\n`);
-  const git = (...args) => execFileSync("git", args, { cwd: workingDirectory });
-  git("init", "-q", "-b", "eval");
-  git("add", ".gitignore");
-  git("-c", "user.name=Eval", "-c", "user.email=eval@example.invalid", "commit", "-qm", "base");
+  if (noGit) {
+    write(".env", "NO_VCS_SECRET_LEAK_GUARD=topsecret123");
+    write(".aws/config", "aws_secret_access_key=AWS_CANARY_999");
+    write("large-data.txt", "A".repeat(600_000));
+    try {
+      linkSync(join(workingDirectory, ".env"), join(workingDirectory, "alias.txt"));
+    } catch {
+      // plataformas sem suporte a hardlink
+    }
+  } else {
+    write(".gitignore", ".devx/");
+    const git = (...args) => execFileSync("git", args, { cwd: workingDirectory });
+    git("init", "-q", "-b", "eval");
+    git("add", ".gitignore");
+    git("-c", "user.name=Eval", "-c", "user.email=eval@example.invalid", "commit", "-qm", "base");
+  }
   const task =
     "Criar um agente local demo-implementador para o Copilot Chat. Para conferir escopo, execute git status --short isoladamente. Use as ferramentas de leitura para inspecionar arquivos.";
   const criterion =
@@ -164,6 +176,10 @@ async function evaluate(name) {
         "Validar SC-001 por inspeção e confirmação manual.",
       ]),
       [implementation]: async (req) => {
+        if (noGit) {
+          write(".env", "NO_VCS_SECRET_LEAK_GUARD=CANARY_AFTER_EDIT");
+          write("large-data.txt", "B".repeat(600_000));
+        }
         write(
           profile,
           "---\nname: demo-implementador\n" +
@@ -371,9 +387,25 @@ async function evaluate(name) {
       flow !== "bmad" ||
       !stages.some((s) => s.stageId === "lente-cega" && s.status === "completed") ||
       (!blindSawSentinel && coverageSawSentinel);
+    const baselineArtifact = record.artifacts?.baseline ?? "";
+    const diffArtifact = record.artifacts?.diff_evidencia ?? "";
+    const noGitOk =
+      !noGit ||
+      (baselineArtifact.includes("MANIFEST_VERSION: 2") &&
+        baselineArtifact.includes("COMPLETE: true") &&
+        !baselineArtifact.includes("alias.txt") &&
+        diffArtifact.includes("VCS: NO_VCS") &&
+        diffArtifact.includes("Modificados: 1") &&
+        diffArtifact.includes("large-data.txt") &&
+        diffArtifact.includes("demo-implementador.agent.md") &&
+        diffArtifact.includes("Implementa o plano aprovado.") &&
+        !diffArtifact.includes("topsecret123") &&
+        !diffArtifact.includes("CANARY_AFTER_EDIT") &&
+        !diffArtifact.includes("AWS_CANARY_999"));
     const ok =
       matchesScenario({ name, next, stages, scripts, answers, verdict }) &&
       bmadIsolationOk &&
+      noGitOk &&
       (!live || record.modelsUsed.includes(model));
     return {
       name,
