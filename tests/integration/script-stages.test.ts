@@ -618,4 +618,110 @@ describe("simulação de workflow com script ausente", () => {
     expect(child.stderr).toContain('Etapa "rodar", script "scripts/projeto.mjs": arquivo não encontrado');
     expect(child.stdout).not.toContain("[etapa");
   }, 40_000);
+
+  it("injeta runId, startedAt, elapsedMs, usage no stdin e DEVX_RUN_ID no env de etapas script e hooks", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "devx-script-metrics-"));
+    try {
+      await mkdir(path.join(tmpDir, ".devx", "scripts"), { recursive: true });
+      await mkdir(path.join(tmpDir, ".devx", "workflows"), { recursive: true });
+
+      await writeFile(
+        path.join(tmpDir, ".devx", "scripts", "inspect.mjs"),
+        `import fs from "node:fs";
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+process.stdout.write(JSON.stringify({
+  kind: input.kind,
+  runId: input.runId,
+  envRunId: process.env.DEVX_RUN_ID ?? null,
+  hasStartedAt: typeof input.startedAt === "string" && input.startedAt.length > 0,
+  elapsedValid: typeof input.elapsedMs === "number" && input.elapsedMs >= 0,
+  calls: input.usage?.calls,
+  aiCredits: input.usage?.aiCredits,
+  aiCreditsStatus: input.usage?.aiCreditsStatus,
+}));
+`,
+        "utf8",
+      );
+
+      await writeFile(
+        path.join(tmpDir, ".devx", "workflows", "metrics-wf.toml"),
+        `
+id = "metrics-wf"
+name = "Métricas para Scripts"
+description = "Verifica runId e usage no stdin de scripts e hooks"
+
+[[stages]]
+id = "planejar"
+title = "Planejar"
+agent = "planner"
+prompt_template = "Planeje {{task}}"
+
+[[stages.outputs]]
+key = "plano"
+mode = "capture"
+
+[[stages.after]]
+name = "inspecionar-hook"
+script = ".devx/scripts/inspect.mjs"
+
+[[stages]]
+id = "placar"
+title = "Placar"
+kind = "script"
+script = ".devx/scripts/inspect.mjs"
+
+[[stages.outputs]]
+key = "resumo"
+mode = "capture"
+`,
+        "utf8",
+      );
+
+      let hookPayloadText = "";
+      const { engine } = createHarness({
+        workingDirectory: tmpDir,
+        workflowDirs: [path.join(tmpDir, ".devx", "workflows")],
+        runtime: new MockAgentRuntime({ defaultDelayMs: 0 }),
+        scriptExecutor: new LocalScriptExecutor(),
+      });
+      engine.subscribe((event) => {
+        if (event.type === "tool.completed" && event.toolName === "hook" && event.detailedOutput) {
+          hookPayloadText = event.detailedOutput;
+        }
+      });
+
+      const state = await engine.run({
+        task: "Gerar placar",
+        workingDirectory: tmpDir,
+        workflowId: "metrics-wf",
+        permissions: { mode: "approve-all" },
+      });
+
+      expect(state.status).toBe("completed");
+      const stageData = JSON.parse(state.artifacts.resumo ?? "{}");
+      expect(stageData).toMatchObject({
+        kind: "stage",
+        runId: state.runId,
+        envRunId: state.runId,
+        hasStartedAt: true,
+        elapsedValid: true,
+        calls: 1,
+        aiCreditsStatus: "complete",
+      });
+      expect(stageData.aiCredits).toBeGreaterThan(0);
+
+      const hookData = JSON.parse(hookPayloadText);
+      expect(hookData).toMatchObject({
+        kind: "hook",
+        runId: state.runId,
+        envRunId: state.runId,
+        hasStartedAt: true,
+        elapsedValid: true,
+        calls: 1,
+        aiCreditsStatus: "complete",
+      });
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

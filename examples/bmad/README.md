@@ -73,7 +73,7 @@ O retorno por veredito preserva a triagem e invalida as saídas desde o destino.
 
 O padrão custa 10 passos e o percurso amplo custa 14. A conta inclui o contêiner de testes e seu filho, o paralelo e suas duas lentes. Uma volta por `patch` custa 8 passos e por `bad_plan` custa 9. A rota com todas as opcionais exige 22 ou 23 passos se houver retorno. Novas falhas também consomem passos. O pacote limita a triagem a duas tentativas.
 
-As lentes paralelas não recebem anexos nem respostas anteriores. A lente cega recebe apenas o diff como artefato, sem pedido ou plano no corpo do prompt. O contexto de projeto e o sistema de arquivos continuam compartilhados. O isolamento de leitura depende também das instruções do papel.
+As lentes paralelas não recebem anexos nem respostas anteriores. A lente cega (`isolated = true`) recebe apenas o diff como artefato, sem pedido, plano ou contexto automático de projeto (`AGENTS.md`/`CLAUDE.md`) no prompt; o sistema de arquivos continua compartilhado e a lente de cobertura mantém o contexto de projeto. O isolamento de leitura depende também das instruções do papel.
 
 ### Evidência e limites
 

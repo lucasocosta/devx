@@ -3,6 +3,23 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [2.3.0] - 2026-12-28
+
+### Adicionado
+
+- **Sanitização de ambiente no `CopilotSdkRuntime`:** o runtime inicia o SDK por padrão via `RuntimeConnection.forSpawnedStdio` com ambiente sanitizado (`buildCopilotRuntimeEnv` e `buildCopilotClientOptions`), omitindo segredos comuns do processo pai (`JIRA_*`, `GH_TOKEN`, `GITHUB_TOKEN`, `AWS_*`, `DATABASE_URL`) e variáveis de injeção (`NODE_OPTIONS`, `LD_PRELOAD`, `DYLD_LIBRARY_PATH`), encaminhando `COPILOT_GITHUB_TOKEN` pela API tipada `github.token` (exceto em TCP anexado) e recusando fail-closed URLs de proxy com credenciais embutidas salvo `allowEnv` explícito.
+- **Isolamento de contexto em `kind = "parallel"`:** suporte a `isolated = true|false` no contêiner `parallel` e em `[[stages.branches]]` (precedência `branch.isolated ?? stage.isolated ?? false`), omitindo `[project_context]` (`AGENTS.md`/`CLAUDE.md`) além de anexos e histórico.
+- **Telemetria de execução em scripts e hooks:** etapas `kind = "script"` e hooks `before`/`after` passam a receber `runId`, `startedAt`, `elapsedMs` (calculado pós-autorização) e `usage` (`aiCredits`, `aiCreditsStatus`, tokens e chamadas do run atual) no JSON de `stdin`, além de `DEVX_RUN_ID` no ambiente.
+- **Novos exemplos instaláveis e evals:**
+  - `examples/software-factory/` (`software-factory` v1.0.0) + `npm run eval:software-factory` (14 cenários offline + 2 `--live` com `gpt-6-luna`): fábrica determinística com prova vermelho-antes/verde-depois no `BASE_HEAD`, guarda de limites/testes/symlinks, classificador de risco lendo política da base (`git show BASE_HEAD:...`), freio de erro repetido 2× em prova e revisão, cartão de entrega e placar `log.csv` pós-aprovação com `runId` e `cost` reais.
+  - `examples/egm/` (`egm-design-review` v1.0.0) + `npm run eval:egm` (8 cenários offline + 1 `--live` com `gpt-6-luna`): adaptação do Elephant-Goldfish Model (Apache 2.0 + `NOTICE`) com 9 personas `read_only`, 3 padrões em `skills/`, 7 lentes opcionais de brainstorm, 5 estágios Goldfish todos com `isolated = true`, consolidação determinística com IDs `F-NNN`, `resolver` com gate obrigatório e reconciliação estrita em `julgar-resolucao`.
+  - Atualização do exemplo `examples/bmad/` (`entrega-adaptativa` v2.0.2) ativando `isolated = true` em `lente-cega`, e inclusão de `eval:software-factory` e `eval:egm` no CI.
+- **Documentação e skill `devx-workflow-authoring`:** atualizadas com `isolated` em `parallel`, `runId`/`usage` em scripts/hooks, sanitização de ambiente no SDK e código de saída `2` para `blocked`.
+
+### Alterado
+
+- **Código de saída dedicado `2` para `status = "blocked"` na CLI:** `CLI_EXIT_CODES.BLOCKED = 2` (`exitCodeForWorkflowStatus`) unificado para `--headless`, `devx run` na TUI e `devx tui` interativa (0 = concluído, 2 = bloqueado aguardando decisão/retomada, 1 = falha/aborto, 129/130/141/143 = sinais/pipe).
+
 ## [2.2.0] - 2026-12-25
 
 ### Adicionado

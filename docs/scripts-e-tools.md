@@ -59,14 +59,14 @@ Todo script recebe contexto estruturado em **JSON via `stdin`** e variáveis `DE
 | **`stdin`** | Objeto JSON com o contexto da execução (veja abaixo) |
 | **`stdout`** | Saída principal (vira o artefato em `kind = "script"` ou o retorno para o agente em Custom Tools) |
 | **`stderr`** | Mensagens de erro / diagnóstico (usado como feedback em falhas) |
-| **Exit code `0`** | Sucesso |
-| **Exit code != `0`** | Falha (em `after`, dispara retry com feedback; em Custom Tool, devolve `resultType: "failure"` ao modelo) |
+| **Exit code `0`** | Sucesso (em etapas `script` com `[stages.on]`, use exit `0` + marcador `VERDICT: ...` para rotear inclusive para `"block"`, que faz a CLI sair com código `2`) |
+| **Exit code != `0`** | Falha técnica (em `after`, dispara retry com feedback; em etapa `script`, segue `on_fail`; em Custom Tool, devolve `resultType: "failure"` ao modelo — exit `2` do script NÃO equivale a `blocked`) |
 
 ### Variáveis `DEVX_*` disponíveis
 
 `DEVX_ARTIFACTS_DIR` só é definida quando há um diretório de artefatos.
-- Etapas `kind = "script"`: `DEVX_WORKFLOW_ID`, `DEVX_STAGE_ID`, `DEVX_ATTEMPT`, `DEVX_ARTIFACTS_DIR`
-- Hooks `before` / `after`: `DEVX_WORKFLOW_ID`, `DEVX_STAGE_ID`, `DEVX_ATTEMPT`, `DEVX_HOOK_PHASE` (`before` | `after`), `DEVX_HOOK_NAME`, `DEVX_ARTIFACTS_DIR`
+- Etapas `kind = "script"`: `DEVX_RUN_ID`, `DEVX_WORKFLOW_ID`, `DEVX_STAGE_ID`, `DEVX_ATTEMPT`, `DEVX_ARTIFACTS_DIR`
+- Hooks `before` / `after`: `DEVX_RUN_ID`, `DEVX_WORKFLOW_ID`, `DEVX_STAGE_ID`, `DEVX_ATTEMPT`, `DEVX_HOOK_PHASE` (`before` | `after`), `DEVX_HOOK_NAME`, `DEVX_ARTIFACTS_DIR`
 - Custom Tools: `DEVX_TOOL_ID`, `DEVX_WORKFLOW_ID`, `DEVX_STAGE_ID`, `DEVX_AGENT_ID`
 
 ---
@@ -106,13 +106,27 @@ env = ["CI_BUILD_ID"]
   mode = "capture"
 ```
 
-Payload recebido via `stdin` em etapas `kind = "script"`:
+Payload recebido via `stdin` em etapas `kind = "script"` (e campos equivalentes em hooks):
 ```json
 {
   "kind": "stage",
+  "runId": "run-1a2b3c4d",
   "workflowId": "ci-flow",
   "stageId": "gerar-resumo",
   "attempt": 1,
+  "startedAt": "2026-04-01T12:00:00.000Z",
+  "elapsedMs": 14200,
+  "usage": {
+    "aiCredits": 0.42,
+    "aiCreditsReportedCalls": 2,
+    "aiCreditsStatus": "complete",
+    "premiumCost": 0,
+    "inputTokens": 4200,
+    "outputTokens": 1100,
+    "cacheReadTokens": 1800,
+    "reasoningTokens": 0,
+    "calls": 2
+  },
   "task": "Adicionar exportação CSV",
   "workingDirectory": "/repo",
   "artifactsDir": ".devx/specs/adicionar-exportacao-csv",

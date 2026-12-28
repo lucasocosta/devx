@@ -1,16 +1,22 @@
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   CopilotSdkRuntime,
+  MockAgentRuntime,
   SkillRegistry,
   WorkflowDefinitionSchema,
   aggregateForEachOutputs,
   buildCopilotSessionOptions,
+  createHarness,
   hashItemExports,
   parseAndOrderForEachItems,
   parseTomlString,
   redactSecretsInPayload,
   resolveDefaultDirectories,
   sha256Hex,
+  type StageRunRequest,
 } from "../../src/index.js";
 
 describe("P1.2: Parser estrito e ordenação topológica de for_each", () => {
@@ -439,5 +445,119 @@ describe("P1.2 e P1.3: Enforcement readOnlyStrict e resumeSession no CopilotSdkR
     expect(res2.sessionMode).toBe("resumed_fallback");
     expect(res2.sessionFallbackReason).toContain("Sessão expirada");
     expect(res2.sessionDetached).toBe(false);
+  });
+
+  it("aplica isolated=true por branch e por etapa kind='parallel' (com override por branch)", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "devx-parallel-isolated-"));
+    try {
+      await mkdir(path.join(tmpDir, ".devx", "workflows"), { recursive: true });
+      const sentinel = "PARALLEL_ISOLATION_SENTINEL_771";
+      await writeFile(path.join(tmpDir, "AGENTS.md"), `# Regras\n${sentinel}\n`, "utf8");
+      await writeFile(
+        path.join(tmpDir, ".devx", "workflows", "par-iso.toml"),
+        `
+id = "par-iso"
+name = "Paralelo Isolado"
+description = "Testa isolated em branches paralelos"
+
+[[stages]]
+id = "revisao"
+title = "Revisão"
+kind = "parallel"
+isolated = true
+
+[[stages.branches]]
+id = "herda-isolado"
+title = "Herda isolado"
+agent = "reviewer"
+prompt_template = "Revise {{task}}"
+
+[[stages.branches.outputs]]
+key = "out_a"
+mode = "capture"
+
+[[stages.branches]]
+id = "opt-out"
+title = "Opt-out"
+agent = "reviewer"
+isolated = false
+prompt_template = "Revise {{task}}"
+
+[[stages.branches.outputs]]
+key = "out_b"
+mode = "capture"
+
+[[stages]]
+id = "revisao-mista"
+title = "Revisão mista"
+kind = "parallel"
+
+[[stages.branches]]
+id = "so-este-isolado"
+title = "Só este isolado"
+agent = "reviewer"
+isolated = true
+prompt_template = "Revise {{task}}"
+
+[[stages.branches.outputs]]
+key = "out_c"
+mode = "capture"
+
+[[stages.branches]]
+id = "padrao-com-contexto"
+title = "Padrão com contexto"
+agent = "reviewer"
+prompt_template = "Revise {{task}}"
+
+[[stages.branches.outputs]]
+key = "out_d"
+mode = "capture"
+`,
+        "utf8",
+      );
+
+      const seenContext = new Map<string, boolean>();
+      const runtime = new MockAgentRuntime({
+        defaultDelayMs: 0,
+        scripts: {
+          "herda-isolado": (req: StageRunRequest) => {
+            seenContext.set(req.stageId, Boolean(req.projectContext?.promptBlock?.includes(sentinel)));
+            return { output: "OK A" };
+          },
+          "opt-out": (req: StageRunRequest) => {
+            seenContext.set(req.stageId, Boolean(req.projectContext?.promptBlock?.includes(sentinel)));
+            return { output: "OK B" };
+          },
+          "so-este-isolado": (req: StageRunRequest) => {
+            seenContext.set(req.stageId, Boolean(req.projectContext?.promptBlock?.includes(sentinel)));
+            return { output: "OK C" };
+          },
+          "padrao-com-contexto": (req: StageRunRequest) => {
+            seenContext.set(req.stageId, Boolean(req.projectContext?.promptBlock?.includes(sentinel)));
+            return { output: "OK D" };
+          },
+        },
+      });
+
+      const { engine } = createHarness({
+        workingDirectory: tmpDir,
+        workflowDirs: [path.join(tmpDir, ".devx", "workflows")],
+        runtime,
+      });
+
+      const state = await engine.run({
+        task: "Validar isolamento paralelo",
+        workingDirectory: tmpDir,
+        workflowId: "par-iso",
+      });
+
+      expect(state.status).toBe("completed");
+      expect(seenContext.get("herda-isolado")).toBe(false);
+      expect(seenContext.get("opt-out")).toBe(true);
+      expect(seenContext.get("so-este-isolado")).toBe(false);
+      expect(seenContext.get("padrao-com-contexto")).toBe(true);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

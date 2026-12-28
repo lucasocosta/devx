@@ -174,6 +174,7 @@ export declare const ParallelBranchSchema: z.ZodObject<{
         xhigh: "xhigh";
     }>>;
     max_tool_turns: z.ZodOptional<z.ZodNumber>;
+    isolated: z.ZodOptional<z.ZodBoolean>;
 }, z.core.$strict>;
 export type ParallelBranchDefinition = z.infer<typeof ParallelBranchSchema>;
 export declare const WorkflowGatePolicySchema: z.ZodDefault<z.ZodEnum<{
@@ -343,6 +344,7 @@ export declare const WorkflowStageSchema: z.ZodObject<{
             xhigh: "xhigh";
         }>>;
         max_tool_turns: z.ZodOptional<z.ZodNumber>;
+        isolated: z.ZodOptional<z.ZodBoolean>;
     }, z.core.$strict>>>;
     concurrency: z.ZodOptional<z.ZodNumber>;
     reuse_session: z.ZodOptional<z.ZodBoolean>;
@@ -470,6 +472,7 @@ export declare function artifactProducers(stages: WorkflowStageDefinition[], key
         model?: string | undefined;
         reasoning_effort?: "low" | "medium" | "high" | "xhigh" | undefined;
         max_tool_turns?: number | undefined;
+        isolated?: boolean | undefined;
     }[];
     subagents: string[];
     skills: string[];
@@ -635,6 +638,7 @@ export declare const WorkflowDefinitionSchema: z.ZodObject<{
                 xhigh: "xhigh";
             }>>;
             max_tool_turns: z.ZodOptional<z.ZodNumber>;
+            isolated: z.ZodOptional<z.ZodBoolean>;
         }, z.core.$strict>>>;
         concurrency: z.ZodOptional<z.ZodNumber>;
         reuse_session: z.ZodOptional<z.ZodBoolean>;

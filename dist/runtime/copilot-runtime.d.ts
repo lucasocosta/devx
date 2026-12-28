@@ -29,16 +29,27 @@ export interface ExperimentalRewindOutcome {
     reason?: string;
 }
 export declare const FALLBACK_COPILOT_MODELS: RuntimeModelInfo[];
+export declare function buildCopilotRuntimeEnv(allowEnv?: string[], sourceEnv?: NodeJS.ProcessEnv): Record<string, string>;
 export interface CopilotSdkRuntimeOptions {
     clientOptions?: CopilotClientOptions;
     defaultModel?: string;
     permissionHandler?: PermissionHandler;
     stageTimeoutMs?: number;
     /**
+     * Explicit allowlist of additional environment variable names to expose to the
+     * spawned Copilot runtime process (blocked injection keys remain stripped).
+     */
+    allowEnv?: string[];
+    /**
+     * Optional environment map override (primarily for deterministic testing).
+     */
+    sourceEnv?: NodeJS.ProcessEnv;
+    /**
      * Optional factory for injecting a test double client during contract tests.
      */
     clientFactory?: () => CopilotClient;
 }
+export declare function buildCopilotClientOptions(options?: Pick<CopilotSdkRuntimeOptions, "clientOptions" | "allowEnv" | "sourceEnv">): CopilotClientOptions;
 export declare function mapAgentToCopilotCustomAgent(agent: AgentDefinition, preloadSkillNames: string[], modelOverride?: string): CustomAgentConfig;
 export interface CopilotScriptToolContext {
     workingDirectory: string;

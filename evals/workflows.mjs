@@ -104,6 +104,8 @@ async function evaluate(name) {
     writeFileSync(file, text + "\n");
   }
   write(".gitignore", ".devx/");
+  const bmadSentinel = "BMAD_BLIND_ISOLATION_SENTINEL_404";
+  if (flow === "bmad") write("AGENTS.md", `# Projeto\n${bmadSentinel}\n`);
   const git = (...args) => execFileSync("git", args, { cwd: workingDirectory });
   git("init", "-q", "-b", "eval");
   git("add", ".gitignore");
@@ -223,6 +225,8 @@ async function evaluate(name) {
     name === "gate" ? configFlow.gate : name === "fix" ? configFlow.fix : flow === "spec-kit" ? "convergido" : "pass";
   let reports = 0,
     reviews = 0;
+  let blindSawSentinel = false;
+  let coverageSawSentinel = false;
   const runtime = live
     ? new CopilotSdkRuntime({ stageTimeoutMs: 180000 })
     : new MockAgentRuntime({
@@ -245,8 +249,14 @@ async function evaluate(name) {
             }
             return { askUser: [ask], output: "Confirmação: {{ask_user_answers}}\nSTATUS: PASS" };
           },
-          "lente-cega": sections(["Nenhum", profile]),
-          "lente-cobertura": sections(["T001", "Nenhuma"]),
+          "lente-cega": async (req) => {
+            if (req.projectContext?.promptBlock?.includes(bmadSentinel)) blindSawSentinel = true;
+            return sections(["Nenhum", profile])(req);
+          },
+          "lente-cobertura": async (req) => {
+            if (req.projectContext?.promptBlock?.includes(bmadSentinel)) coverageSawSentinel = true;
+            return sections(["T001", "Nenhuma"])(req);
+          },
           [reviewId]: async (req) => {
             const first = ++reviews === 1;
             if (name === "secao" && first) return { output: "Parecer incompleto\nVERDICT: " + verdict };
@@ -356,8 +366,14 @@ async function evaluate(name) {
         output,
       }),
     );
+    const bmadIsolationOk =
+      live ||
+      flow !== "bmad" ||
+      !stages.some((s) => s.stageId === "lente-cega" && s.status === "completed") ||
+      (!blindSawSentinel && coverageSawSentinel);
     const ok =
       matchesScenario({ name, next, stages, scripts, answers, verdict }) &&
+      bmadIsolationOk &&
       (!live || record.modelsUsed.includes(model));
     return {
       name,

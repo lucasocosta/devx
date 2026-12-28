@@ -8,6 +8,20 @@ import { budgetUsage, createHarness, formatBudgetLimit, formatUsageDetails, getA
 import { statusLabels, complexityLabels, triggerLabel } from "./core/labels.js";
 import { runHarnessTui } from "./tui/run-tui.js";
 import { isHangupIgnored } from "./core/hangup.js";
+export const CLI_EXIT_CODES = {
+    OK: 0,
+    ERROR: 1,
+    BLOCKED: 2,
+};
+export function exitCodeForWorkflowStatus(status, options) {
+    if (!status)
+        return options?.emptyOk ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR;
+    if (status === "completed")
+        return CLI_EXIT_CODES.OK;
+    if (status === "blocked")
+        return CLI_EXIT_CODES.BLOCKED;
+    return CLI_EXIT_CODES.ERROR;
+}
 const VALID_STATUS_FILTERS = new Set([
     "completed",
     "blocked",
@@ -507,6 +521,7 @@ Na TUI, Ctrl+P abre o seletor de modelo e esforço. Enter salva o padrão global
 Ctrl+K ou /mcp abre o gerenciador de servidores MCP (status, teste, login/logout, adicionar/remover).
 Ctrl+Y ou /piloto [on|off] alterna o Piloto automático só nesta sessão.
 Confirmações obrigatórias são mantidas. Ctrl+Y fica inativo na autenticação de shell.
+Códigos de saída: 0 (concluído), 2 (bloqueado aguardando decisão/retomada), 1 (erro/abortado), 129/130/141/143 (sinais/pipe).
 `);
 }
 // Texto de agentes, ferramentas, arquivos e workflows só chega ao terminal sem controles.
@@ -1945,7 +1960,7 @@ export async function runCli(argv) {
             exitOnNextSignal();
             return stopRuntime(runtime);
         });
-        return state && state.status !== "completed" ? 1 : 0;
+        return exitCodeForWorkflowStatus(state?.status, { emptyOk: true });
     }
     if (!effectiveTask) {
         printError("Informe a tarefa. Consulte `devx --help`.");
@@ -2110,7 +2125,7 @@ export async function runCli(argv) {
             }
             return interrupted;
         }
-        return state?.status === "completed" ? 0 : 1;
+        return exitCodeForWorkflowStatus(state?.status);
     }
     const state = await runHarnessTui({
         engine: harness.engine,
@@ -2140,7 +2155,7 @@ export async function runCli(argv) {
         runtimeName: harness.runtime.name,
         sandboxKind: harness.sandbox.kind,
     }).finally(exitOnNextSignal);
-    return state?.status === "completed" ? 0 : 1;
+    return exitCodeForWorkflowStatus(state?.status);
 }
 const isDirectExecution = Boolean(process.argv[1]) &&
     existsSync(process.argv[1]) &&

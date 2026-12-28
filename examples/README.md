@@ -7,8 +7,10 @@ Eles **não** são workflows built-in (não alteram o catálogo padrão até ser
 | Exemplo | ID do workflow | Origem adaptada | Etapas raiz (padrão → com opcionais) | Recursos modernos do motor usados |
 | --- | --- | --- | --- | --- |
 | [`superpowers/`](./superpowers/README.md) | `superpowers-devx` | [obra/superpowers](https://github.com/obra/superpowers) | 9 → 10 (`revisar-desenho`) | `ask_user`, `[stages.on]`, `gate_allow_skip = false`, `reuse_session`, baseline + diff pós-testes |
-| [`bmad/`](./bmad/README.md) | `entrega-adaptativa` | [bmad-code-org/BMAD-METHOD](https://github.com/bmad-code-org/BMAD-METHOD) (v7) | 7 → 11 (`descobrir`, `ux`, `arquitetura`, `retrospectiva`) | `ask_user`, `kind = "parallel"` (revisor cego + cobertura), `[stages.on]` por causa (`patch`/`bad_plan`/`intent_gap`/`defer`), `gate_allow_skip = false`, `reuse_session`, baseline + diff pós-testes |
+| [`bmad/`](./bmad/README.md) | `entrega-adaptativa` | [bmad-code-org/BMAD-METHOD](https://github.com/bmad-code-org/BMAD-METHOD) (v7) | 7 → 11 (`descobrir`, `ux`, `arquitetura`, `retrospectiva`) | `ask_user`, `kind = "parallel"` (revisor cego com `isolated = true` + cobertura), `[stages.on]` por causa (`patch`/`bad_plan`/`intent_gap`/`defer`), `gate_allow_skip = false`, `reuse_session`, baseline + diff pós-testes |
 | [`spec-kit/`](./spec-kit/README.md) | `spec-kit-devx` | [github/spec-kit](https://github.com/github/spec-kit) | 8 → 12 (`constitution`, `clarify`, `checklist`, `analysis`) | `ask_user` (entrevistas e checklist), `[stages.on]` em `plan`/`analysis`/`convergence`, `gate_allow_skip = false`, `reuse_session`, baseline + diff pós-testes |
+| [`software-factory/`](./software-factory/README.md) | `software-factory` | Playbook *"Como construir uma fábrica de software"* (Shubh Jain) | 11 → 12 (`fechar-circulo`) | `reuse_session`, guarda de limites (`checar-limites`), prova vermelho-antes/verde-depois no `BASE_HEAD` (`provar.mjs`), freio de erro repetido 2× em prova e revisão (`block`, exit code `2`), risco via `git show BASE_HEAD:...`, revisor `isolated = true` nota 1–5 + julgador determinístico, `card.md` com `gate_allow_skip = false` e `log.csv` pós-aprovação com `runId` e `cost` reais |
+| [`egm/`](./egm/README.md) | `egm-design-review` | [google/elephant-goldfish-model](https://github.com/google/elephant-goldfish-model) | 10 → 12 (`lentes-brainstorm`, `relatorio-drift`) | 9 personas privadas `read_only`, 3 padrões de documento em `skills/`, 7 lentes opcionais de brainstorm, 5 estágios Goldfish todos com `isolated = true` (inclusive blocos `kind = "parallel"`), consolidação determinística com IDs `F-NNN` (`Intent Check` + Matriz), `resolver` com gate obrigatório + `julgar-resolucao` reconciliando cada ID |
 
 ## Instalação
 
@@ -18,6 +20,8 @@ Eles **não** são workflows built-in (não alteram o catálogo padrão até ser
 devx workflow add github:lucasocosta/devx//examples/superpowers
 devx workflow add github:lucasocosta/devx//examples/bmad
 devx workflow add github:lucasocosta/devx//examples/spec-kit
+devx workflow add github:lucasocosta/devx//examples/software-factory
+devx workflow add github:lucasocosta/devx//examples/egm
 ```
 
 ### A partir de um clone local
@@ -26,6 +30,8 @@ devx workflow add github:lucasocosta/devx//examples/spec-kit
 devx workflow add ./examples/superpowers
 devx workflow add ./examples/bmad
 devx workflow add ./examples/spec-kit
+devx workflow add ./examples/software-factory
+devx workflow add ./examples/egm
 ```
 
 ## Uso após instalar
@@ -34,6 +40,8 @@ devx workflow add ./examples/spec-kit
 devx run "Sua tarefa" -w superpowers-devx
 devx run "Sua tarefa" -w entrega-adaptativa
 devx run "Sua tarefa" -w spec-kit-devx
+devx run "Sua tarefa" -w software-factory --worktree
+devx run "Sua tarefa" -w egm-design-review
 ```
 
 Para habilitar etapas opcionais sem pré-gate interativo, use `--run-optional <etapa>` (ou decida no pré-gate na TUI). Para validar antes de rodar com LLM, use `devx doctor -w <id> --mock`.

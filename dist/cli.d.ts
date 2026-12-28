@@ -47,6 +47,14 @@ export interface ParsedCliArgs {
     replayPath?: string;
     dryRun?: boolean;
 }
+export declare const CLI_EXIT_CODES: {
+    readonly OK: 0;
+    readonly ERROR: 1;
+    readonly BLOCKED: 2;
+};
+export declare function exitCodeForWorkflowStatus(status?: WorkflowRunState["status"], options?: {
+    emptyOk?: boolean;
+}): number;
 export declare function parseCliArgs(argv: string[], defaultCwd?: string): ParsedCliArgs;
 /** `onInterrupt` recebe o Ctrl+C digitado em um pedido, quando o terminal não gera SIGINT. */
 export declare function createApprovalPrompt(onInterrupt?: () => void): {

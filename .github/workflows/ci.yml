@@ -37,4 +37,6 @@ jobs:
       - run: npm run eval:superpowers
       - run: npm run eval:bmad
       - run: npm run eval:spec-kit
+      - run: npm run eval:software-factory
+      - run: npm run eval:egm
       - run: npm run eval:sessions
