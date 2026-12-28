@@ -55,6 +55,7 @@ export declare class RecordReplayRuntime implements AgentRuntime {
     private loaded;
     private replayVersion?;
     constructor(options: RecordReplayRuntimeOptions);
+    fallbackModels(): RuntimeModelInfo[];
     start(): Promise<void>;
     listModels(): Promise<RuntimeModelInfo[]>;
     steer(targetKey: string, prompt: string): Promise<boolean>;

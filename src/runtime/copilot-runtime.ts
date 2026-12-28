@@ -23,7 +23,7 @@ import {
   type UserInputHandler as SdkUserInputHandler,
 } from "@microsoft/copilot-sdk";
 import { buildSanitizedEnv } from "../core/script-executor.js";
-import { toSdkAttachments } from "../core/attachments.js";
+import { toRuntimeAttachments } from "../core/attachments.js";
 import { normalizeElicitationSchema, validateElicitationResponse } from "../core/elicitation.js";
 import {
   READ_ONLY_BUILTIN_TOOLS,
@@ -31,22 +31,27 @@ import {
   type ToolDefinition,
 } from "../core/schemas.js";
 import {
-  createSdkPermissionHandler,
+  createPermissionHandler,
+  describePermissionRequest,
   PermissionSessionMemory,
   SecretFilter,
-  describeSdkPermissionRequest,
   resolvePermissionPolicy,
+  type RuntimePermissionHandler,
+  type RuntimePermissionInvocation,
+  type RuntimePermissionRequest,
+  type RuntimePermissionResult,
 } from "../core/permissions.js";
 import { extractLegacyStatus } from "../core/verdict.js";
-import { resolveMcpServerForSdk } from "../core/mcp-registry.js";
+import { resolveMcpServerConfig } from "../core/mcp-registry.js";
 import { LocalScriptExecutor, type ScriptExecutor } from "../core/script-executor.js";
 import { buildToolJsonSchema, toolIdError, validateToolArguments } from "../core/tool-registry.js";
 import type { ChangePreviewSummary } from "../core/types.js";
-import type {
-  AgentRuntime,
-  RuntimeModelInfo,
-  StageRunRequest,
-  StageRunResponse,
+import {
+  DEFAULT_FALLBACK_MODELS,
+  type AgentRuntime,
+  type RuntimeModelInfo,
+  type StageRunRequest,
+  type StageRunResponse,
 } from "./agent-runtime.js";
 
 const execFileAsync = promisify(execFile);
@@ -179,23 +184,7 @@ async function collectSessionChangePreview(
   return await collectGitUnstagedFallback(workingDirectory, "sdk-workspaces-diff-indisponivel");
 }
 
-const standardEfforts = {
-  supportsReasoningEffort: true,
-  supportedReasoningEfforts: ["low", "medium", "high"],
-  defaultReasoningEffort: "medium",
-};
-const extendedEfforts = {
-  ...standardEfforts,
-  supportedReasoningEfforts: [...standardEfforts.supportedReasoningEfforts, "xhigh"],
-};
-
-export const FALLBACK_COPILOT_MODELS: RuntimeModelInfo[] = [
-  { id: "claude-sonnet-4.5", name: "Claude Sonnet 4.5", vendor: "Anthropic", maxContextWindowTokens: 200_000, ...standardEfforts },
-  { id: "claude-opus-4.5", name: "Claude Opus 4.5", vendor: "Anthropic", maxContextWindowTokens: 200_000, ...standardEfforts },
-  { id: "gpt-5.4", name: "GPT-5.4", vendor: "OpenAI", maxContextWindowTokens: 256_000, ...extendedEfforts },
-  { id: "gpt-6-luna", name: "GPT-6 Luna", vendor: "OpenAI", maxContextWindowTokens: 256_000, ...extendedEfforts },
-  { id: "gpt-5-mini", name: "GPT-5 mini", vendor: "OpenAI", maxContextWindowTokens: 128_000, supportsReasoningEffort: false },
-];
+export const FALLBACK_COPILOT_MODELS: RuntimeModelInfo[] = DEFAULT_FALLBACK_MODELS;
 
 const PROXY_ENV_KEYS = new Set([
   "HTTP_PROXY",
@@ -299,7 +288,7 @@ export function buildCopilotRuntimeEnv(
 export interface CopilotSdkRuntimeOptions {
   clientOptions?: CopilotClientOptions;
   defaultModel?: string;
-  permissionHandler?: PermissionHandler;
+  permissionHandler?: PermissionHandler | RuntimePermissionHandler;
   stageTimeoutMs?: number;
   /**
    * Explicit allowlist of additional environment variable names to expose to the
@@ -532,7 +521,7 @@ export function buildCopilotSessionOptions(
   request: StageRunRequest,
   options: {
     defaultModel?: string;
-    permissionHandler?: PermissionHandler;
+    permissionHandler?: PermissionHandler | RuntimePermissionHandler;
     sourceEnv?: NodeJS.ProcessEnv;
   } = {},
 ): CreateSessionOptions {
@@ -612,10 +601,10 @@ export function buildCopilotSessionOptions(
   if (mcpEntries.length > 0) {
     const resolvedMcp: Record<string, MCPServerConfig> = {};
     for (const [serverId, serverDef] of mcpEntries) {
-      resolvedMcp[serverId] = resolveMcpServerForSdk(serverId, serverDef, {
+      resolvedMcp[serverId] = resolveMcpServerConfig(serverId, serverDef, {
         workingDirectory: request.sandbox.workingDirectory,
         sourceEnv: options.sourceEnv,
-      });
+      }) as MCPServerConfig;
     }
     primaryAgentConfig.mcpServers = resolvedMcp;
     if (primaryAgentConfig.tools) {
@@ -715,7 +704,7 @@ export function buildCopilotSessionOptions(
     };
   }
 
-  const fallbackPolicyHandler = createSdkPermissionHandler({
+  const fallbackPolicyHandler = createPermissionHandler({
     isAutopilotEnabled: request.isAutopilotEnabled,
     policy: resolvePermissionPolicy(
       request.permissionPolicy,
@@ -733,16 +722,16 @@ export function buildCopilotSessionOptions(
     interactive: false,
   });
 
-  const effectivePermissionHandler: PermissionHandler = readOnlyStrict
+  const effectivePermissionHandler: RuntimePermissionHandler = readOnlyStrict
     ? (permReq, invocation) => {
         if (permReq.kind !== "read" || !permReq.path) return { kind: "denied-by-rules", rules: [] };
-        const descriptor = describeSdkPermissionRequest(permReq, invocation, request.sandbox.workingDirectory);
+        const descriptor = describePermissionRequest(permReq, invocation, request.sandbox.workingDirectory);
         if (descriptor.withinWorkspaceRead && !descriptor.managedApprovalRequired) {
           return fallbackPolicyHandler(permReq, invocation);
         }
         return { kind: "denied-by-rules", rules: [] };
       }
-    : (request.permissionHandler ?? options.permissionHandler ?? fallbackPolicyHandler);
+    : (request.permissionHandler ?? (options.permissionHandler as RuntimePermissionHandler | undefined) ?? fallbackPolicyHandler);
 
   const sdkSandboxConfig: SandboxConfig | undefined =
     request.sandboxConfig && request.sandboxConfig.mode !== "off"
@@ -817,20 +806,24 @@ export function buildCopilotSessionOptions(
     permissions: {
       mode: "manual",
       onRequest: async (permission, invocation) => {
-        const decision = await effectivePermissionHandler(permission, invocation);
+        const decision = await effectivePermissionHandler(
+          permission as RuntimePermissionRequest,
+          invocation as RuntimePermissionInvocation,
+        );
         if (permission.kind === "custom-tool" && permission.toolCallId) {
           approvedToolCalls.delete(permission.toolCallId);
-          if ((decision.kind === "attributed" ? decision.result : decision).kind === "approved") {
+          const baseResult = decision.kind === "attributed" ? decision.result : decision;
+          if (baseResult.kind === "approved") {
             approvedToolCalls.set(permission.toolCallId, permission.toolName);
           }
         }
         // The native host expects decision kinds, not legacy denial event names.
         const result = decision.kind === "attributed" ? decision.result : decision;
-        if (result.kind.startsWith("denied-")) {
+        if (typeof result.kind === "string" && result.kind.startsWith("denied-")) {
           const rejected = { kind: "reject" as const };
-          return decision.kind === "attributed" ? { ...decision, result: rejected } : rejected;
+          return (decision.kind === "attributed" ? { ...decision, result: rejected } : rejected) as Awaited<ReturnType<PermissionHandler>>;
         }
-        return decision;
+        return decision as Awaited<ReturnType<PermissionHandler>>;
       },
       ...(sdkSandboxConfig ? { sandbox: sdkSandboxConfig } : {}),
     },
@@ -954,6 +947,10 @@ export class CopilotSdkRuntime implements AgentRuntime {
     this.options = options;
   }
 
+  fallbackModels(): RuntimeModelInfo[] {
+    return [...FALLBACK_COPILOT_MODELS];
+  }
+
   async steer(targetKey: string, prompt: string): Promise<boolean> {
     const entry = this.activeSessions.get(targetKey);
     if (!entry || entry.lifetime.signal.aborted) return false;
@@ -1031,7 +1028,7 @@ export class CopilotSdkRuntime implements AgentRuntime {
     const tokens = new Map<string, { endpoint: string; token: string }>();
     for (const [id, def] of Object.entries(request.readOnlyStrict ? {} : request.mcpServers ?? {})) {
       if (def.type !== "http" || Object.keys(def.headers).length) continue;
-      const resolved = resolveMcpServerForSdk(id, def, { workingDirectory: request.sandbox.workingDirectory });
+      const resolved = resolveMcpServerConfig(id, def, { workingDirectory: request.sandbox.workingDirectory });
       if (!("url" in resolved)) continue;
       const url = new URL(resolved.url);
       if (url.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) continue;
@@ -1258,9 +1255,9 @@ export class CopilotSdkRuntime implements AgentRuntime {
         }
       : undefined;
 
-    const wrappedPermissionHandler: PermissionHandler | undefined =
+    const wrappedPermissionHandler: RuntimePermissionHandler | undefined =
       !request.readOnlyStrict && request.permissionHandler
-        ? async (permReq, invocation) => {
+        ? async (permReq, invocation): Promise<RuntimePermissionResult> => {
             const signal = toolsController.signal;
             if (signal.aborted) {
               return { kind: "denied-no-approval-rule-and-could-not-request-from-user" };
@@ -1678,7 +1675,7 @@ export class CopilotSdkRuntime implements AgentRuntime {
         activeSteeringEntry = { session, lifetime: new AbortController() };
         this.activeSessions.set(request.steeringKey, activeSteeringEntry);
       }
-      const sdkAttachments = !request.readOnlyStrict && request.attachments?.length ? toSdkAttachments(request.attachments) : undefined;
+      const sdkAttachments = !request.readOnlyStrict && request.attachments?.length ? toRuntimeAttachments(request.attachments) : undefined;
       const response = await Promise.race([
         interrupted,
         session.sendAndWait(

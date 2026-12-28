@@ -1,7 +1,8 @@
 import { CopilotClient, type CopilotClientOptions, type CreateSessionOptions, type CustomAgentConfig, type PermissionHandler, type Tool, type ToolExposure, type ToolInvocation } from "@microsoft/copilot-sdk";
 import { type AgentDefinition, type ToolDefinition } from "../core/schemas.js";
+import { type RuntimePermissionHandler } from "../core/permissions.js";
 import { type ScriptExecutor } from "../core/script-executor.js";
-import type { AgentRuntime, RuntimeModelInfo, StageRunRequest, StageRunResponse } from "./agent-runtime.js";
+import { type AgentRuntime, type RuntimeModelInfo, type StageRunRequest, type StageRunResponse } from "./agent-runtime.js";
 export interface ExperimentalRewindPreview {
     warning: string;
     eventId: string;
@@ -33,7 +34,7 @@ export declare function buildCopilotRuntimeEnv(allowEnv?: string[], sourceEnv?: 
 export interface CopilotSdkRuntimeOptions {
     clientOptions?: CopilotClientOptions;
     defaultModel?: string;
-    permissionHandler?: PermissionHandler;
+    permissionHandler?: PermissionHandler | RuntimePermissionHandler;
     stageTimeoutMs?: number;
     /**
      * Explicit allowlist of additional environment variable names to expose to the
@@ -77,7 +78,7 @@ export declare function createCopilotScriptTool(tool: ToolDefinition, ctx: Copil
  */
 export declare function buildCopilotSessionOptions(request: StageRunRequest, options?: {
     defaultModel?: string;
-    permissionHandler?: PermissionHandler;
+    permissionHandler?: PermissionHandler | RuntimePermissionHandler;
     sourceEnv?: NodeJS.ProcessEnv;
 }): CreateSessionOptions;
 export declare class CopilotSdkRuntime implements AgentRuntime {
@@ -90,6 +91,7 @@ export declare class CopilotSdkRuntime implements AgentRuntime {
     private readonly active;
     private readonly activeSessions;
     constructor(options?: CopilotSdkRuntimeOptions);
+    fallbackModels(): RuntimeModelInfo[];
     steer(targetKey: string, prompt: string): Promise<boolean>;
     private connect;
     private withClient;

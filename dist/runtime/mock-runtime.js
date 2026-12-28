@@ -1,6 +1,6 @@
 import { formatElicitationAnswerSummary } from "../core/elicitation.js";
 import { extractLegacyStatus } from "../core/verdict.js";
-import { FALLBACK_COPILOT_MODELS } from "./copilot-runtime.js";
+import { DEFAULT_FALLBACK_MODELS, } from "./agent-runtime.js";
 export class MockAgentRuntime {
     name = "mock-deterministic";
     scriptMode = "mock";
@@ -15,7 +15,10 @@ export class MockAgentRuntime {
     constructor(options = {}) {
         this.scripts = options.scripts ?? {};
         this.defaultDelayMs = options.defaultDelayMs ?? 0;
-        this.models = options.models ?? FALLBACK_COPILOT_MODELS;
+        this.models = options.models ?? DEFAULT_FALLBACK_MODELS;
+    }
+    fallbackModels() {
+        return [...this.models];
     }
     async listModels() {
         return [...this.models];

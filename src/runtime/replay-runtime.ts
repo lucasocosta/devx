@@ -208,6 +208,10 @@ export class RecordReplayRuntime implements AgentRuntime {
     }
   }
 
+  fallbackModels(): RuntimeModelInfo[] {
+    return this.innerRuntime?.fallbackModels?.() ?? [];
+  }
+
   async start(): Promise<void> {
     this.loaded = false;
     if (this.mode === "record") {

@@ -61,6 +61,7 @@ export declare const PermissionsConfigSchema: z.ZodObject<{
 }, z.core.$strict>;
 export type PermissionsConfig = z.infer<typeof PermissionsConfigSchema>;
 export declare const DevxConfigSchema: z.ZodObject<{
+    runtime: z.ZodOptional<z.ZodString>;
     default_reasoning_effort: z.ZodOptional<z.ZodEnum<{
         low: "low";
         medium: "medium";
@@ -165,6 +166,7 @@ export declare function resolveProjectConfigPath(workingDirectory: string): stri
 export declare function loadDevxConfig(workingDirectory: string, homeDir?: string): Promise<LoadedDevxConfig>;
 export declare function serializeDevxConfigToml(config: DevxConfig): string;
 export interface SaveDevxConfigPatch {
+    runtime?: string | null;
     default_reasoning_effort?: ReasoningEffort | null;
     agent_efforts?: Record<string, ReasoningEffort | null>;
     /**

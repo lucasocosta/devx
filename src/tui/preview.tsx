@@ -22,7 +22,7 @@ import {
   type FeedTimelineItem,
   type StageRunRecord,
 } from "./feed-model.js";
-import { FALLBACK_COPILOT_MODELS } from "../runtime/copilot-runtime.js";
+import { DEFAULT_FALLBACK_MODELS } from "../runtime/agent-runtime.js";
 
 const MOCK_USAGE: UsageMetrics = {
   aiCredits: 0.142,
@@ -475,7 +475,7 @@ const UiPreviewApp: React.FC = () => {
             task="Adicionar exportação CSV aos relatórios"
           />
           <ModelPicker
-            models={FALLBACK_COPILOT_MODELS}
+            models={DEFAULT_FALLBACK_MODELS}
             currentModel={selectedModel}
             currentEffort={effort}
             onSelect={(modelId, _, level) => {

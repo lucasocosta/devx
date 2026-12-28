@@ -2,13 +2,6 @@ import { lstatSync, realpathSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type {
-  PermissionHandler,
-  PermissionRequest,
-  PermissionRequestResult,
-} from "@microsoft/copilot-sdk";
-
-export type SdkPermissionInvocation = Parameters<PermissionHandler>[1];
-import type {
   EventScopeMeta,
   PermissionCategory,
   PermissionDecisionOutcome,
@@ -21,6 +14,136 @@ import type {
   SandboxMode,
 } from "./types.js";
 import { HOST_PATH, KNOWN_TOKEN, looksLikeCredential, maskParts, sanitizePermissionText } from "./permission-text.js";
+
+export interface RuntimeSandboxPathGrant {
+  path: string;
+  deniedPath?: string;
+  access?: "read" | "write" | "read-write" | string;
+  rerunMayRepeatSideEffects?: boolean;
+}
+
+export interface RuntimePermissionRequestBase {
+  toolCallId?: string;
+  managedApprovalRequired?: boolean;
+  canOfferSessionApproval?: boolean;
+  requestSandboxBypass?: boolean;
+  requestSandboxBypassReason?: string;
+  requestSandboxPermissive?: boolean;
+  sandboxPathGrant?: RuntimeSandboxPathGrant;
+}
+
+export interface RuntimePermissionFileEdit {
+  before?: { path?: string };
+  after?: { path?: string };
+}
+
+export type RuntimePermissionRequest =
+  | (RuntimePermissionRequestBase & {
+      kind: "read";
+      path: string;
+      resolvedPath?: string;
+      intention?: string;
+    })
+  | (RuntimePermissionRequestBase & {
+      kind: "write";
+      fileName: string;
+      resolvedPath?: string;
+      fileEdits?: RuntimePermissionFileEdit[];
+      intention?: string;
+    })
+  | (RuntimePermissionRequestBase & {
+      kind: "shell";
+      fullCommandText: string;
+      resolvedWorkingDirectory?: string;
+      resolvedPaths?: Record<string, string>;
+      intention?: string;
+      warning?: string;
+    })
+  | (RuntimePermissionRequestBase & {
+      kind: "url";
+      url: string;
+      redirectedFrom?: string;
+      intention?: string;
+    })
+  | (RuntimePermissionRequestBase & {
+      kind: "mcp";
+      serverName: string;
+      toolName: string;
+      toolTitle?: string;
+      args?: unknown;
+    })
+  | (RuntimePermissionRequestBase & {
+      kind: "custom-tool";
+      toolName: string;
+      toolDescription?: string;
+      args?: unknown;
+    })
+  | (RuntimePermissionRequestBase & {
+      kind: "hook";
+      toolName: string;
+      hookMessage?: string;
+      toolArgs?: unknown;
+    })
+  | (RuntimePermissionRequestBase & {
+      kind: "memory";
+      action?: string;
+      direction?: "upvote" | "downvote" | string;
+      scope?: "user" | "repository" | string;
+      fact?: string;
+    })
+  | (RuntimePermissionRequestBase & {
+      kind: "workflow";
+      name?: string;
+      operation?: string;
+      maxAiCredits?: number;
+      maxTotalSubagents?: number;
+      maxConcurrentSubagents?: number;
+      timeoutSeconds?: number;
+      args?: unknown;
+    })
+  | (RuntimePermissionRequestBase & {
+      kind: "extension-management" | "extension-launch" | "extension-env-access";
+      extensionName?: string;
+      operation?: string;
+      environmentVariables?: string[];
+      capabilities?: string[];
+      args?: unknown;
+    })
+  | (RuntimePermissionRequestBase & {
+      kind: "other";
+      [key: string]: unknown;
+    });
+
+export interface RuntimePermissionInvocation {
+  sessionId: string;
+  promptRequest?: {
+    kind: string;
+    managedApprovalRequired?: boolean;
+    [key: string]: unknown;
+  };
+}
+
+export type RuntimePermissionBaseResult =
+  | { kind: "approved" }
+  | { kind: "denied-by-rules"; rules: readonly unknown[] }
+  | { kind: "denied-no-approval-rule-and-could-not-request-from-user" }
+  | { kind: "denied-interactively-by-user" }
+  | { kind: "denied-by-content-exclusion-policy"; path: string; message: string }
+  | { kind: "denied-by-permission-request-hook"; message?: string; interrupt?: boolean }
+  | { kind: "no-result" }
+  | { kind: "reject" };
+
+export type RuntimePermissionResult =
+  | RuntimePermissionBaseResult
+  | { kind: "attributed"; result: RuntimePermissionBaseResult; [key: string]: unknown };
+
+export type RuntimePermissionHandler = (
+  request: RuntimePermissionRequest,
+  invocation: RuntimePermissionInvocation,
+) => Promise<RuntimePermissionResult> | RuntimePermissionResult;
+
+/** Alias legado mantido por compatibilidade. */
+export type SdkPermissionInvocation = RuntimePermissionInvocation;
 
 export { sanitizePermissionText };
 
@@ -502,12 +625,12 @@ function describeArgs(label: string, args: unknown, redact?: (value: string) => 
 
 /** O que o pedido muda no sandbox. O devx só responde ao pedido: não aplica a liberação de um único caminho. */
 function describeSandboxEscalation(
-  request: PermissionRequest,
+  request: RuntimePermissionRequest,
   clean: (value: string) => string,
   cleanPath: (value: string) => string,
 ): string[] {
   const { requestSandboxBypass, requestSandboxBypassReason, requestSandboxPermissive, sandboxPathGrant: grant } =
-    request as Partial<Extract<PermissionRequest, { kind: "shell" }>>;
+    request;
   const reason = requestSandboxBypassReason ? `: ${clean(requestSandboxBypassReason)}` : "";
   const details: string[] = [];
   if (requestSandboxPermissive) {
@@ -527,7 +650,7 @@ function describeSandboxEscalation(
 
 /** Pasta e links que o texto do comando não revela. */
 function describeShellPaths(
-  request: Extract<PermissionRequest, { kind: "shell" }>,
+  request: Extract<RuntimePermissionRequest, { kind: "shell" }>,
   workingDirectory: string,
   cleanPath: (value: string) => string,
 ): string[] {
@@ -547,9 +670,9 @@ function describeShellPaths(
   return details;
 }
 
-export function describeSdkPermissionRequest(
-  request: PermissionRequest,
-  invocation: SdkPermissionInvocation,
+export function describePermissionRequest(
+  request: RuntimePermissionRequest,
+  invocation: RuntimePermissionInvocation,
   workingDirectory: string,
   redact?: (value: string) => string,
 ): PermissionEvaluationDescriptor {
@@ -816,7 +939,7 @@ export interface EvaluatePermissionResult {
   approved: boolean;
   aborted: boolean;
   decision: PermissionDecisionOutcome;
-  sdkResult: PermissionRequestResult;
+  sdkResult: RuntimePermissionResult;
   record: PermissionDecisionRecord;
   reason?: string;
 }
@@ -1087,7 +1210,10 @@ export async function evaluatePermissionRequest(
   };
 }
 
-export function createSdkPermissionHandler(options: {
+/** Alias legado de `describePermissionRequest` mantido por compatibilidade. */
+export const describeSdkPermissionRequest = describePermissionRequest;
+
+export function createPermissionHandler(options: {
   readOnlyFiles?: readonly string[];
   redact?: (value: string) => string;
   policy: ResolvedPermissionPolicy;
@@ -1100,9 +1226,9 @@ export function createSdkPermissionHandler(options: {
   onPromptRequested?: (request: PermissionPromptRequest) => void;
   onDecisionRecorded?: (record: PermissionDecisionRecord) => void;
   onAbortRequested?: (reason: string) => void;
-}): PermissionHandler {
-  return async (request, invocation): Promise<PermissionRequestResult> => {
-    const descriptor = describeSdkPermissionRequest(
+}): RuntimePermissionHandler {
+  return async (request, invocation): Promise<RuntimePermissionResult> => {
+    const descriptor = describePermissionRequest(
       request,
       invocation,
       options.policy.workingDirectory,
@@ -1134,3 +1260,6 @@ export function createSdkPermissionHandler(options: {
     return evaluated.sdkResult;
   };
 }
+
+/** Alias legado de `createPermissionHandler` mantido por compatibilidade. */
+export const createSdkPermissionHandler = createPermissionHandler;

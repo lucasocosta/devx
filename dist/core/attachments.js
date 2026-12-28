@@ -359,7 +359,7 @@ export function toAttachmentMetadata(attachment) {
             };
     }
 }
-export function toSdkAttachments(attachments) {
+export function toRuntimeAttachments(attachments) {
     checkAttachmentLimits(attachments);
     return attachments.map((attachment) => {
         switch (attachment.kind) {
@@ -404,6 +404,8 @@ export function toSdkAttachments(attachments) {
         }
     });
 }
+/** Alias legado de `toRuntimeAttachments` mantido por compatibilidade. */
+export const toSdkAttachments = toRuntimeAttachments;
 export function formatAttachmentBadge(count) {
     if (count <= 0)
         return "";

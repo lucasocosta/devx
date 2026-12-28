@@ -180,6 +180,9 @@ export class RecordReplayRuntime {
             throw new Error('RecordReplayRuntime exige innerRuntime para gravar');
         }
     }
+    fallbackModels() {
+        return this.innerRuntime?.fallbackModels?.() ?? [];
+    }
     async start() {
         this.loaded = false;
         if (this.mode === "record") {

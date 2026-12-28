@@ -61,7 +61,7 @@ import type { McpRegistry } from "./mcp-registry.js";
 import type { SkillRegistry } from "./skill-registry.js";
 import type { ToolRegistry } from "./tool-registry.js";
 import {
-  createSdkPermissionHandler,
+  createPermissionHandler,
   evaluatePermissionRequest,
   PermissionSessionMemory,
   SecretFilter,
@@ -3391,7 +3391,7 @@ export class WorkflowEngine {
                 const branchAllowedSkillIds = Array.from(
                   new Set([...branchRequiredSkillIds, ...branch.optional_skills]),
                 );
-                const branchSkillProvider = scopedSkillRegistry.createScopedCopilotSkillProvider({
+                const branchSkillProvider = scopedSkillRegistry.createScopedSkillProvider({
                   stageId: stage.id,
                   allowedSkillIds: branchAllowedSkillIds,
                   requiredSkills: branchRequiredSkills,
@@ -3801,7 +3801,7 @@ export class WorkflowEngine {
             ]),
           );
 
-          const skillProvider = scopedSkillRegistry.createScopedCopilotSkillProvider({
+          const skillProvider = scopedSkillRegistry.createScopedSkillProvider({
             stageId: stage.id,
             allowedSkillIds,
             requiredSkills,
@@ -4249,7 +4249,7 @@ export class WorkflowEngine {
                 }
               }
             }
-            const sdkPermissionHandler = createSdkPermissionHandler({
+            const sdkPermissionHandler = createPermissionHandler({
               readOnlyFiles: [...protectedFiles.keys()],
               policy: shared.permissionPolicy,
               memory: shared.permissionMemory,

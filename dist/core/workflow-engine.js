@@ -13,7 +13,7 @@ import { ArtifactKeySchema, READ_ONLY_BUILTIN_TOOLS } from "./schemas.js";
 import { RESERVED_TRANSITION_TARGETS, chooseDefaultMockVerdict, extractLegacyStatus, stripNonDirectiveLines, extractStageVerdict, possibleVerdicts, } from "./verdict.js";
 import { aggregateForEachOutputs, computeForEachFingerprint, forEachCheckpointKey, formatCompletedItemsSummary, hashItemExports, parseAndOrderForEachItems, persistedText, sha256Hex, } from "./for-each.js";
 import { keyedDigest, loadHistoryKey } from "./history-key.js";
-import { createSdkPermissionHandler, evaluatePermissionRequest, PermissionSessionMemory, SecretFilter, resolvePermissionPolicy, resolveSandboxConfig, sanitizePermissionText, } from "./permissions.js";
+import { createPermissionHandler, evaluatePermissionRequest, PermissionSessionMemory, SecretFilter, resolvePermissionPolicy, resolveSandboxConfig, sanitizePermissionText, } from "./permissions.js";
 import { MAX_WORKFLOW_DEPTH } from "./workflow-registry.js";
 import { BlockedScriptExecutor, LocalScriptExecutor, MockScriptExecutor } from "./script-executor.js";
 import { isCheckpointableSandbox } from "../sandbox/sandbox.js";
@@ -2904,7 +2904,7 @@ export class WorkflowEngine {
                                     branchRequiredSkills.push(loaded);
                                 }
                                 const branchAllowedSkillIds = Array.from(new Set([...branchRequiredSkillIds, ...branch.optional_skills]));
-                                const branchSkillProvider = scopedSkillRegistry.createScopedCopilotSkillProvider({
+                                const branchSkillProvider = scopedSkillRegistry.createScopedSkillProvider({
                                     stageId: stage.id,
                                     allowedSkillIds: branchAllowedSkillIds,
                                     requiredSkills: branchRequiredSkills,
@@ -3302,7 +3302,7 @@ export class WorkflowEngine {
                         ...stage.optional_skills,
                         ...loadedSubagents.flatMap((sub) => sub.default_skills),
                     ]));
-                    const skillProvider = scopedSkillRegistry.createScopedCopilotSkillProvider({
+                    const skillProvider = scopedSkillRegistry.createScopedSkillProvider({
                         stageId: stage.id,
                         allowedSkillIds,
                         requiredSkills,
@@ -3711,7 +3711,7 @@ export class WorkflowEngine {
                                     }
                                 }
                             }
-                            const sdkPermissionHandler = createSdkPermissionHandler({
+                            const sdkPermissionHandler = createPermissionHandler({
                                 readOnlyFiles: [...protectedFiles.keys()],
                                 policy: shared.permissionPolicy,
                                 memory: shared.permissionMemory,

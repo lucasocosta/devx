@@ -1,7 +1,6 @@
 import { readdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { MCPHTTPServerConfig, MCPServerConfig, MCPStdioServerConfig } from "@microsoft/copilot-sdk";
 import { loadDevxConfig } from "./config.js";
 import {
   MCP_ENV_PLACEHOLDER,
@@ -55,20 +54,44 @@ export function expandMcpEnvPlaceholders(
   });
 }
 
+export interface ResolvedMcpBaseConfig {
+  tools?: string[];
+  timeout?: number;
+  deferTools?: "auto" | "always" | "never";
+}
+
+export interface ResolvedMcpHttpServerConfig extends ResolvedMcpBaseConfig {
+  type: "http" | "sse";
+  url: string;
+  headers?: Record<string, string>;
+}
+
+export interface ResolvedMcpStdioServerConfig extends ResolvedMcpBaseConfig {
+  type: "local" | "stdio";
+  command: string;
+  args?: string[];
+  env?: Record<string, string>;
+  workingDirectory?: string;
+}
+
+export type ResolvedMcpServerConfig =
+  | ResolvedMcpHttpServerConfig
+  | ResolvedMcpStdioServerConfig;
+
 /**
- * Translates a declarative MCP server definition into the exact Copilot SDK 2.0
- * MCPServerConfig shape, expanding `${VAR}` placeholders strictly at session creation time.
+ * Translates a declarative MCP server definition into the neutral runtime MCP config
+ * shape, expanding `${VAR}` placeholders strictly at session creation time.
  */
-export function resolveMcpServerForSdk(
+export function resolveMcpServerConfig(
   serverId: string,
   definition: McpServerDefinition,
   options: {
     workingDirectory: string;
     sourceEnv?: NodeJS.ProcessEnv;
   },
-): MCPServerConfig {
+): ResolvedMcpServerConfig {
   const sourceEnv = options.sourceEnv ?? process.env;
-  const common = {
+  const common: ResolvedMcpBaseConfig = {
     ...(definition.tools !== undefined ? { tools: [...definition.tools] } : {}),
     ...(definition.timeout !== undefined ? { timeout: definition.timeout } : {}),
     ...(definition.defer_tools !== undefined ? { deferTools: definition.defer_tools } : {}),
@@ -83,7 +106,7 @@ export function resolveMcpServerForSdk(
     for (const [k, v] of Object.entries(definition.headers)) {
       headers[k] = expandMcpEnvPlaceholders(v, serverId, `headers.${k}`, sourceEnv);
     }
-    const httpConfig: MCPHTTPServerConfig = {
+    const httpConfig: ResolvedMcpHttpServerConfig = {
       type: definition.type,
       url,
       ...(Object.keys(headers).length > 0 ? { headers } : {}),
@@ -110,7 +133,7 @@ export function resolveMcpServerForSdk(
       )
     : undefined;
 
-  const stdioConfig: MCPStdioServerConfig = {
+  const stdioConfig: ResolvedMcpStdioServerConfig = {
     type: definition.type,
     command,
     ...(args.length > 0 ? { args } : {}),
@@ -120,6 +143,9 @@ export function resolveMcpServerForSdk(
   };
   return stdioConfig;
 }
+
+/** Alias legado de `resolveMcpServerConfig` mantido por compatibilidade. */
+export const resolveMcpServerForSdk = resolveMcpServerConfig;
 
 /**
  * Lazy on-demand registry for MCP servers configured in:

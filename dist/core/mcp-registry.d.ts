@@ -1,4 +1,3 @@
-import type { MCPServerConfig } from "@microsoft/copilot-sdk";
 import { type McpServerDefinition } from "./schemas.js";
 import type { LoadedResourceEvent } from "./types.js";
 export interface McpLoadContext {
@@ -21,14 +20,34 @@ export interface McpRegistryOptions {
  * Fails loudly without leaking secret values when a referenced variable is missing.
  */
 export declare function expandMcpEnvPlaceholders(raw: string, serverId: string, fieldLabel: string, sourceEnv?: NodeJS.ProcessEnv): string;
+export interface ResolvedMcpBaseConfig {
+    tools?: string[];
+    timeout?: number;
+    deferTools?: "auto" | "always" | "never";
+}
+export interface ResolvedMcpHttpServerConfig extends ResolvedMcpBaseConfig {
+    type: "http" | "sse";
+    url: string;
+    headers?: Record<string, string>;
+}
+export interface ResolvedMcpStdioServerConfig extends ResolvedMcpBaseConfig {
+    type: "local" | "stdio";
+    command: string;
+    args?: string[];
+    env?: Record<string, string>;
+    workingDirectory?: string;
+}
+export type ResolvedMcpServerConfig = ResolvedMcpHttpServerConfig | ResolvedMcpStdioServerConfig;
 /**
- * Translates a declarative MCP server definition into the exact Copilot SDK 2.0
- * MCPServerConfig shape, expanding `${VAR}` placeholders strictly at session creation time.
+ * Translates a declarative MCP server definition into the neutral runtime MCP config
+ * shape, expanding `${VAR}` placeholders strictly at session creation time.
  */
-export declare function resolveMcpServerForSdk(serverId: string, definition: McpServerDefinition, options: {
+export declare function resolveMcpServerConfig(serverId: string, definition: McpServerDefinition, options: {
     workingDirectory: string;
     sourceEnv?: NodeJS.ProcessEnv;
-}): MCPServerConfig;
+}): ResolvedMcpServerConfig;
+/** Alias legado de `resolveMcpServerConfig` mantido por compatibilidade. */
+export declare const resolveMcpServerForSdk: typeof resolveMcpServerConfig;
 /**
  * Lazy on-demand registry for MCP servers configured in:
  * 1. `~/.devx/config.toml` and `<cwd>/.devx/config.toml` under `[mcp_servers.<id>]`

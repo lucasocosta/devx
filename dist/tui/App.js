@@ -8,7 +8,7 @@ import { Box, useApp, useInput, useStdin, useStdout } from "ink";
 import { Text } from "./components/Text.js";
 import { buildResumePlan, computeResumePoint, normalizeWorkingDirectory, } from "../core/session-store.js";
 import { classifyTaskComplexity } from "../core/workflow-registry.js";
-import { FALLBACK_COPILOT_MODELS } from "../runtime/copilot-runtime.js";
+import { DEFAULT_FALLBACK_MODELS } from "../runtime/agent-runtime.js";
 import { feedLayout, frameHeight, eraseLast, useTerminalSize } from "./input.js";
 import { activeStageIndex, appendTimelineItem, buildFeedRows, computeStagePipelineHitRegions, stagePipelineWidth, createStageRunRecord, withToolHistory, } from "./feed-model.js";
 import { clickedLabel, createMouseInput, writeMouseTracking } from "./mouse.js";
@@ -131,7 +131,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
     const sessionUsage = viewingHistorySession?.usage ?? liveUsage;
     const sessionBudget = viewingHistorySession ? viewingHistorySession.budget : liveBudget;
     const displayedUsage = !viewingHistorySession && liveBudget ? runUsage : sessionUsage;
-    const [modelsCatalog, setModelsCatalog] = useState(availableModels && availableModels.length > 0 ? availableModels : FALLBACK_COPILOT_MODELS);
+    const [modelsCatalog, setModelsCatalog] = useState(availableModels && availableModels.length > 0 ? availableModels : DEFAULT_FALLBACK_MODELS);
     const [loadingModels, setLoadingModels] = useState(false);
     const [modelStatusNote, setModelStatusNote] = useState(null);
     const [pendingGate, setPendingGate] = useState(null);

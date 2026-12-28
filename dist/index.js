@@ -8,8 +8,7 @@ import { WorkflowRegistry } from "./core/workflow-registry.js";
 import { WorkflowStore } from "./core/workflow-store.js";
 import { SessionStore } from "./core/session-store.js";
 import { WorkflowEngine } from "./core/workflow-engine.js";
-import { CopilotSdkRuntime } from "./runtime/copilot-runtime.js";
-import { MockAgentRuntime } from "./runtime/mock-runtime.js";
+import { createDefaultRuntimeRegistry, DEFAULT_RUNTIME_ID, } from "./runtime/runtime-registry.js";
 import { MockScriptExecutor } from "./core/script-executor.js";
 import { LocalSandbox } from "./sandbox/local-sandbox.js";
 export * from "./core/types.js";
@@ -42,6 +41,7 @@ export * from "./runtime/agent-runtime.js";
 export * from "./runtime/copilot-runtime.js";
 export * from "./runtime/mock-runtime.js";
 export * from "./runtime/replay-runtime.js";
+export * from "./runtime/runtime-registry.js";
 export * from "./sandbox/sandbox.js";
 export * from "./sandbox/local-sandbox.js";
 export * from "./sandbox/git-worktree-sandbox.js";
@@ -75,8 +75,11 @@ export function createHarness(options) {
         directories: options.mcpDirs ?? defaults.mcpDirs,
         homeDir: options.homeDir,
     });
+    const runtimeRegistry = options.runtimeRegistry ?? createDefaultRuntimeRegistry();
+    const resolvedRuntimeId = options.mock ? "mock" : (options.runtimeId ?? DEFAULT_RUNTIME_ID);
     const runtime = options.runtime ??
-        (options.mock ? new MockAgentRuntime({ defaultDelayMs: 40 }) : new CopilotSdkRuntime());
+        runtimeRegistry.create(resolvedRuntimeId, { mockDelayMs: 40 });
+    const isMockRuntime = options.mock || (!options.runtime && resolvedRuntimeId === "mock");
     const sandbox = options.sandbox ?? new LocalSandbox();
     const engine = new WorkflowEngine({
         homeDir: options.homeDir,
@@ -86,7 +89,7 @@ export function createHarness(options) {
         toolRegistry,
         mcpRegistry,
         runtime,
-        scriptExecutor: options.scriptExecutor ?? (options.mock ? new MockScriptExecutor() : undefined),
+        scriptExecutor: options.scriptExecutor ?? (isMockRuntime ? new MockScriptExecutor() : undefined),
         sandbox,
         integrations: options.integrations,
         sessionStore,

@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import { isUtf8 } from "node:buffer";
 import { lstat, opendir, open, realpath } from "node:fs/promises";
 import path from "node:path";
-import type { MessageOptions } from "@microsoft/copilot-sdk";
 import type {
   ImageMimeType,
   RunAttachment,
@@ -413,9 +412,24 @@ export function toAttachmentMetadata(attachment: RunAttachment): RunAttachmentMe
   }
 }
 
-export function toSdkAttachments(
+export type RuntimeMessageAttachment =
+  | { type: "file"; path: string; displayName: string }
+  | { type: "directory"; path: string; displayName: string }
+  | {
+      type: "selection";
+      filePath: string;
+      displayName: string;
+      selection: {
+        start: { line: number; character: number };
+        end: { line: number; character: number };
+      };
+      text: string;
+    }
+  | { type: "blob"; data: string; mimeType: string; displayName: string };
+
+export function toRuntimeAttachments(
   attachments: readonly RunAttachment[],
-): NonNullable<MessageOptions["attachments"]> {
+): RuntimeMessageAttachment[] {
   checkAttachmentLimits(attachments);
   return attachments.map((attachment) => {
     switch (attachment.kind) {
@@ -459,6 +473,9 @@ export function toSdkAttachments(
     }
   });
 }
+
+/** Alias legado de `toRuntimeAttachments` mantido por compatibilidade. */
+export const toSdkAttachments = toRuntimeAttachments;
 
 export function formatAttachmentBadge(count: number): string {
   if (count <= 0) return "";

@@ -11,6 +11,7 @@ export interface ParsedCliArgs {
     effort?: ReasoningEffort | "auto";
     cwd: string;
     explicitCwd?: boolean;
+    runtimeId?: string;
     mock: boolean;
     headless: boolean;
     nonInteractive?: boolean;
