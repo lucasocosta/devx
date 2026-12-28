@@ -3,6 +3,16 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [2.4.0] - 2026-12-28
+
+### Adicionado
+
+- **Isolamento completo do `@microsoft/copilot-sdk` em `src/runtime/copilot-runtime.ts`:** todos os contratos de skills (`RuntimeSkillDescriptor`, `RuntimeSkillProvider`, `createScopedSkillProvider`), permissões (`RuntimePermissionRequest`, `RuntimePermissionInvocation`, `RuntimePermissionResult`, `RuntimePermissionHandler`, `createPermissionHandler`, `describePermissionRequest`), anexos (`RuntimeMessageAttachment`, `toRuntimeAttachments`), MCP (`ResolvedMcpServerConfig`, `resolveMcpServerConfig`) e modelos fallback (`DEFAULT_FALLBACK_MODELS`, `AgentRuntime.fallbackModels`, `resolveFallbackModels`) agora pertencem ao núcleo neutro do `devx` (mantendo aliases legados para compatibilidade).
+- **`RuntimeRegistry` plugável (`src/runtime/runtime-registry.ts`):** registra `copilot` e `mock` por padrão, permite registrar runtimes alternativos via `RuntimeRegistry.register()` e injetá-los em `createHarness({ runtimeId, runtimeRegistry })`.
+- **Seleção de runtime na CLI e na configuração global:** nova flag `--runtime <id>` em `run`, `tui`, `resume`, `models` e `doctor`, além da chave `runtime` em `~/.devx/config.toml` (ignorada em `<cwd>/.devx/config.toml` por segurança).
+- **Guarda arquitetural em testes (`tests/unit/runtime-isolation.test.ts`):** verifica automaticamente que apenas `src/runtime/copilot-runtime.ts` importa `@microsoft/copilot-sdk`.
+- **Publicação automática de `devx.tgz` nas GitHub Releases (`.github/workflows/release.yml`):** tags `v*` passam a validar versão, empacotar `devx.tgz` com SHA-256 e publicar/atualizar a release automaticamente.
+
 ## [2.3.0] - 2026-12-28
 
 ### Adicionado

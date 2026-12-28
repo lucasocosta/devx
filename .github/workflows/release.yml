@@ -1,0 +1,98 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  publicar:
+    name: Publicar devx.tgz (${{ github.ref_name }})
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Conferir versão da tag e package.json
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [ "$TAG" != "v$PKG_VERSION" ]; then
+            echo "Erro: tag ($TAG) diverge de package.json (v$PKG_VERSION)." >&2
+            exit 1
+          fi
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: node dist/cli.js validate
+      - run: node dist/cli.js doctor --mock
+
+      - name: Empacotar devx.tgz e montar notas da release
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PKG_VERSION="${TAG#v}"
+          TARBALL="$(npm pack --silent | tail -n 1)"
+          mv "$TARBALL" devx.tgz
+          SHA="$(sha256sum devx.tgz | awk '{print $1}')"
+          node -e '
+            const fs = require("node:fs");
+            const ver = process.argv[1];
+            const tag = process.argv[2];
+            const sha = process.argv[3];
+            const changelog = fs.readFileSync("CHANGELOG.md", "utf8").replace(/\r\n/g, "\n");
+            const header = `## [${ver}]`;
+            const startIdx = changelog.indexOf(header);
+            let section = `Release ${tag}.`;
+            if (startIdx >= 0) {
+              const afterHeader = changelog.indexOf("\n", startIdx);
+              if (afterHeader >= 0) {
+                const nextIdx = changelog.indexOf("\n## [", afterHeader + 1);
+                section = (nextIdx >= 0 ? changelog.slice(afterHeader + 1, nextIdx) : changelog.slice(afterHeader + 1)).trim();
+              }
+            }
+            const body = [
+              section,
+              "",
+              "### Instalação e atualização",
+              "",
+              "Com Node.js 22 ou superior:",
+              "",
+              "```bash",
+              "npm install -g https://github.com/lucasocosta/devx/releases/latest/download/devx.tgz",
+              "```",
+              "",
+              "Ou versão fixa:",
+              "",
+              "```bash",
+              `npm install -g https://github.com/lucasocosta/devx/releases/download/${tag}/devx.tgz`,
+              "```",
+              "",
+              `SHA-256 de \`devx.tgz\`: \`${sha}\``,
+              "",
+            ].join("\n");
+            fs.writeFileSync("release-notes.md", body, "utf8");
+          ' "$PKG_VERSION" "$TAG" "$SHA"
+
+      - name: Publicar ou atualizar GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" devx.tgz --clobber
+            gh release edit "$TAG" --notes-file release-notes.md --latest
+          else
+            gh release create "$TAG" devx.tgz \
+              --title "devx $TAG" \
+              --notes-file release-notes.md \
+              --latest
+          fi
