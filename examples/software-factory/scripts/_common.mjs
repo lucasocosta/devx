@@ -72,6 +72,14 @@ export function isBaseTreeEmptyStrict(baseHead) {
   return commitTree === emptyTree;
 }
 
+export function canonicalPath(filePath) {
+  const real = typeof realpathSync.native === "function" ? realpathSync.native(filePath) : realpathSync(filePath);
+  if (process.platform === "win32") {
+    return real.replace(/^\\\\\?\\/, "").replace(/\\/g, "/").toLowerCase();
+  }
+  return real;
+}
+
 /**
  * Inspeciona o estado Git da pasta atual de forma fail-closed:
  * - Distingue ausência do binário `git` (`no-git-binary`) de ausência de repositório (`no-repo`).
@@ -96,13 +104,9 @@ export function inspectGitWorkTree(cwd = process.cwd()) {
     const toplevel = git("rev-parse", "--show-toplevel").trim();
     const prefix = git("rev-parse", "--show-prefix").replace(/\r?\n$/, "");
     if (nearestMarkerDir) {
-      const resolvedTop = realpathSync(toplevel);
-      const resolvedMarker = realpathSync(nearestMarkerDir);
-      const sameRoot =
-        process.platform === "win32"
-          ? resolvedTop.toLowerCase() === resolvedMarker.toLowerCase()
-          : resolvedTop === resolvedMarker;
-      if (!sameRoot) {
+      const resolvedTop = canonicalPath(toplevel);
+      const resolvedMarker = canonicalPath(nearestMarkerDir);
+      if (resolvedTop !== resolvedMarker) {
         throw new Error(
           `Marcador .git inválido ou corrompido em "${nearestMarkerDir}" (Git resolveu raiz pai "${toplevel}").`,
         );

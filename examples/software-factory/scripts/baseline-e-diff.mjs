@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import {
+  canonicalPath,
   escapeMarkdownInline,
   fenceFor,
   getEmptyTreeOid,
@@ -360,8 +361,8 @@ function initGitBaseline(payload) {
     decision.autoApproved === false;
 
   const { stateRel, state: loopState } = loadLoopState(payload.artifactsDir);
-  const currentCwd = realpathSync(process.cwd());
-  const currentToplevel = gitState.kind === "git" ? realpathSync(gitState.toplevel) : "";
+  const currentCwd = canonicalPath(process.cwd());
+  const currentToplevel = gitState.kind === "git" ? canonicalPath(gitState.toplevel) : "";
   const currentRef = gitState.kind === "git" ? (optionalGit("symbolic-ref", "HEAD") || "HEAD") : "";
   const proposal = loopState.gitInitProposal;
   const proposalMatches =
@@ -450,7 +451,7 @@ function collect(payload, mode) {
     const { stateRel, state: loopState } = loadLoopState(payload.artifactsDir);
     if (stateRel) {
       loopState.gitInitProposal = {
-        cwd: realpathSync(process.cwd()),
+        cwd: canonicalPath(process.cwd()),
         runId: payload.runId || "",
         kind: gitState.kind,
         toplevel: "",
@@ -483,10 +484,10 @@ function collect(payload, mode) {
       const { stateRel, state: loopState } = loadLoopState(payload.artifactsDir);
       if (stateRel) {
         loopState.gitInitProposal = {
-          cwd: realpathSync(process.cwd()),
+          cwd: canonicalPath(process.cwd()),
           runId: payload.runId || "",
           kind: gitState.kind,
-          toplevel: realpathSync(gitState.toplevel),
+          toplevel: canonicalPath(gitState.toplevel),
           symbolicRef: snapshot.symbolicRef || "HEAD",
         };
         saveLoopState(stateRel, loopState);
