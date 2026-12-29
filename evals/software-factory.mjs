@@ -34,6 +34,8 @@ const mockScenarios = [
   "greenfield-autorizacao-estrita-skip-y-e-retomada",
   "greenfield-falsa-prova-vazia-e-subpasta-falsa",
   "greenfield-bloqueadores-v2-hardlink-suite-head-vazio",
+  "pedido-comando-exige-aprovacao-humana",
+  "falsa-prova-unittest-erro-preparacao",
 ];
 
 const liveScenarios = ["fluxo-real-completo", "politica-risco-real"];
@@ -129,7 +131,7 @@ function standardOrder(extraProof = "") {
 
 function implOutput(
   testFile = "tests/cart-qty.test.mjs",
-  { summary = "Multiplica price por qty em src/cart.mjs.", extraProofLines = [] } = {},
+  { summary = "Multiplica price por qty em src/cart.mjs.", runner = "node-test", extraProofLines = [] } = {},
 ) {
   return [
     "## Alterações",
@@ -137,7 +139,7 @@ function implOutput(
     "",
     "## Teste de Prova",
     `TEST_FILE: ${testFile}`,
-    "RUNNER: node-test",
+    `RUNNER: ${runner}`,
     ...extraProofLines,
     "",
     "## Desfazer",
@@ -352,6 +354,8 @@ async function runMockScenario(store, name) {
     "greenfield-autorizacao-estrita-skip-y-e-retomada",
     "greenfield-falsa-prova-vazia-e-subpasta-falsa",
     "greenfield-bloqueadores-v2-hardlink-suite-head-vazio",
+    "pedido-comando-exige-aprovacao-humana",
+    "falsa-prova-unittest-erro-preparacao",
   ]);
   if (customStandaloneScenarios.has(name)) {
     return runGreenfieldHardeningScenario(store, name, workingDirectory);
@@ -1497,7 +1501,8 @@ async function runGreenfieldHardeningScenario(store, name, workingDirectory) {
     return { name, ok };
   }
 
-  // greenfield-falsa-prova-vazia-e-subpasta-falsa (A4 + A5)
+  if (name === "greenfield-falsa-prova-vazia-e-subpasta-falsa") {
+    // greenfield-falsa-prova-vazia-e-subpasta-falsa (A4 + A5)
   // 1. Arquivo vazio + npm test fake ("node --version") em greenfield devem ser recusados; teste real passa na rodada 3
   const gfDir = mkSub("gf-empty-test");
   execFileSync("git", ["init", "-q", "-b", "main"], { cwd: gfDir });
@@ -1598,20 +1603,450 @@ async function runGreenfieldHardeningScenario(store, name, workingDirectory) {
   });
   const subProves = stSub.stageResults.filter((s) => s.stageId === "provar");
 
-  const ok =
-    stGf.status === "completed" &&
-    gfProves.length === 3 &&
-    gfProves[0].verdict === "falhou" &&
-    /Nenhum caso de teste real/i.test(gfProves[0].output) &&
-    gfProves[1].verdict === "falhou" &&
-    gfProves[2].output.includes("PROVED: greenfield") &&
-    stSub.status === "blocked" &&
-    Boolean(stSub.artifacts.baseline?.includes("BASE_EMPTY: false")) &&
-    subProves.length === 2 &&
-    subProves[0].output.includes("REFUSED: test passes without your change");
-  console.log(name, ok ? "OK" : "FALHOU", `gf=${stGf.status} sub=${stSub.status}`);
-  if (!ok) console.error("Detalhes:", { stGf, gfProves, stSub, subProves });
-  return { name, ok };
+    const ok =
+      stGf.status === "completed" &&
+      gfProves.length === 3 &&
+      gfProves[0].verdict === "falhou" &&
+      /Nenhum caso de teste real/i.test(gfProves[0].output) &&
+      gfProves[1].verdict === "falhou" &&
+      gfProves[2].output.includes("PROVED: greenfield") &&
+      stSub.status === "blocked" &&
+      Boolean(stSub.artifacts.baseline?.includes("BASE_EMPTY: false")) &&
+      subProves.length === 2 &&
+      subProves[0].output.includes("REFUSED: test passes without your change");
+    console.log(name, ok ? "OK" : "FALHOU", `gf=${stGf.status} sub=${stSub.status}`);
+    if (!ok) console.error("Detalhes:", { stGf, gfProves, stSub, subProves });
+    return { name, ok };
+  }
+
+  if (name === "pedido-comando-exige-aprovacao-humana") {
+    const mkRepoSub = (label) => {
+      const d = mkSub(label);
+      setupRepo(d);
+      return d;
+    };
+    const orderWithCmd = () =>
+      [
+        standardOrder(),
+        "",
+        "TEST_CMD: node --test tests/cart-qty.test.mjs",
+        "SUITE_CMD: node --test",
+      ].join("\n");
+    const makeRuntime = (targetDir) =>
+      new MockAgentRuntime({
+        defaultDelayMs: 0,
+        scripts: {
+          pedido: () => ({ output: orderWithCmd() }),
+          construir: () => {
+            writeIn(
+              targetDir,
+              "src/cart.mjs",
+              "export function total(items) { return items.reduce((s, i) => s + i.price * (i.qty ?? 1), 0); }\n",
+            );
+            writeIn(
+              targetDir,
+              "tests/cart-qty.test.mjs",
+              'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { total } from "../src/cart.mjs";\ntest("duas canecas", () => assert.equal(total([{ price: 5, qty: 2 }]), 10));\n',
+            );
+            return { output: implOutput("tests/cart-qty.test.mjs") };
+          },
+          revisar: () => ({ output: reviewOutput(5) }),
+        },
+      });
+
+    // 1. autoApprove (-y) -> DEVE bloquear TEST_CMD/SUITE_CMD em order.md
+    const dAuto = mkRepoSub("auto");
+    const hAuto = createHarness({
+      workingDirectory: dAuto,
+      homeDir: root,
+      workflowStore: store,
+      runtime: makeRuntime(dAuto),
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const stAuto = await hAuto.engine.run({
+      task: "Duas canecas",
+      workingDirectory: dAuto,
+      workflowId: "software-factory",
+      skipOptionalStages: ["fechar-circulo"],
+      autoApprove: true,
+      permissions: { mode: "approve-all" },
+    });
+
+    // 2. skip no gate de pedido -> DEVE bloquear
+    const dSkip = mkRepoSub("skip");
+    const hSkip = createHarness({
+      workingDirectory: dSkip,
+      homeDir: root,
+      workflowStore: store,
+      runtime: makeRuntime(dSkip),
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const stSkip = await hSkip.engine.run({
+      task: "Duas canecas",
+      workingDirectory: dSkip,
+      workflowId: "software-factory",
+      skipOptionalStages: ["fechar-circulo"],
+      permissions: { mode: "approve-all" },
+      approvalHandler: (req) => (req.stageId === "pedido" ? { action: "skip" } : { action: "approve" }),
+    });
+
+    // 3. pré-carga com --from-stage construir -> DEVE bloquear
+    const dPre = mkRepoSub("preload");
+    const preHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dPre, encoding: "utf8" }).trim();
+    writeIn(
+      dPre,
+      "orders/base.md",
+      `## Baseline\nVCS: git\nBRANCH: main\nBASE_HEAD: ${preHead}\nBASE_EMPTY: false\n### Alterações pré-existentes\n(nenhum)\n### Arquivos não rastreados pré-existentes\n(nenhum)\nVERDICT: pronto\n`,
+    );
+    writeIn(dPre, "orders/order.md", orderWithCmd());
+    const hPre = createHarness({
+      workingDirectory: dPre,
+      homeDir: root,
+      workflowStore: store,
+      runtime: makeRuntime(dPre),
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const stPre = await hPre.engine.run({
+      task: "Duas canecas",
+      workingDirectory: dPre,
+      workflowId: "software-factory",
+      fromStage: "construir",
+      initialArtifacts: {
+        baseline: "orders/base.md",
+        order: "orders/order.md",
+      },
+      skipOptionalStages: ["fechar-circulo"],
+      permissions: { mode: "approve-all" },
+      approvalHandler: () => ({ action: "approve" }),
+    });
+
+    // 4. aprovação humana explícita em pedido -> DEVE passar usando order.md; retomada a partir de provar sem reconfirmar pedido -> DEVE bloquear!
+    const dHuman = mkRepoSub("human");
+    const hHuman = createHarness({
+      workingDirectory: dHuman,
+      homeDir: root,
+      workflowStore: store,
+      runtime: makeRuntime(dHuman),
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const stHuman = await hHuman.engine.run({
+      task: "Duas canecas",
+      workingDirectory: dHuman,
+      workflowId: "software-factory",
+      skipOptionalStages: ["fechar-circulo"],
+      permissions: { mode: "approve-all" },
+      approvalHandler: () => ({ action: "approve" }),
+    });
+    const savedHuman = await hHuman.sessionStore.get(stHuman.runId);
+    const resumePlan = await buildResumePlan(savedHuman, { fromStage: "provar" });
+    const stResume = await hHuman.engine.run({
+      ...resumePlan,
+      workingDirectory: dHuman,
+      skipOptionalStages: ["fechar-circulo"],
+      permissions: { mode: "approve-all" },
+      approvalHandler: () => ({ action: "approve" }),
+    });
+
+    const ok =
+      stAuto.status === "blocked" &&
+      /aprovação humana interativa/i.test(stAuto.blocker?.reason ?? "") &&
+      stSkip.status === "failed" &&
+      !stSkip.stageResults.some((s) => s.stageId === "provar") &&
+      stPre.status === "blocked" &&
+      /aprovação humana interativa/i.test(stPre.blocker?.reason ?? "") &&
+      stHuman.status === "completed" &&
+      Boolean(stHuman.artifacts.proof_report?.includes("Origem: pedido aprovado (order.md)")) &&
+      stResume.status === "blocked" &&
+      /aprovação humana interativa/i.test(stResume.blocker?.reason ?? "");
+    console.log(
+      name,
+      ok ? "OK" : "FALHOU",
+      `auto=${stAuto.status} skip=${stSkip.status} pre=${stPre.status} human=${stHuman.status} resume=${stResume.status}`,
+    );
+    if (!ok) console.error("Detalhes:", { stAuto, stSkip, stPre, stHuman, stResume });
+    return { name, ok };
+  }
+
+  if (name === "falsa-prova-unittest-erro-preparacao") {
+    const py = process.platform === "win32" ? "python" : "python3";
+    let hasPython = false;
+    try {
+      execFileSync(py, ["--version"], { stdio: "pipe" });
+      hasPython = true;
+    } catch {
+      hasPython = false;
+    }
+    if (!hasPython) {
+      if (process.env.GITHUB_ACTIONS === "true") throw Error(`Python obrigatório na CI: ${py} indisponível.`);
+      console.log(name, "OK", "skipped=no-python");
+      return { name, ok: true };
+    }
+
+    const dir = join(root, name);
+    mkdirSync(dir, { recursive: true });
+    const writePy = (rel, content) => {
+      const abs = join(dir, rel);
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, content, "utf8");
+    };
+    writePy(".gitignore", ".devx/\n__pycache__/\n");
+    writePy("src/__init__.py", "");
+    writePy("src/calc.py", "def add(a, b):\n    return a + b\n\ndef multiply(a, b):\n    return a + b\n");
+    writePy("tests/__init__.py", "");
+    writePy(
+      "tests/test_existing.py",
+      [
+        "import unittest",
+        "from src.calc import add",
+        "",
+        "class TestExisting(unittest.TestCase):",
+        "    def test_add(self):",
+        "        self.assertEqual(add(2, 3), 5)",
+        "",
+      ].join("\n"),
+    );
+    const gitLocal = (...gitArgs) => execFileSync("git", gitArgs, { cwd: dir, stdio: "pipe" });
+    gitLocal("init", "-q", "-b", "main");
+    gitLocal("add", ".");
+    gitLocal("-c", "user.name=Eval", "-c", "user.email=eval@example.invalid", "commit", "-qm", "base");
+
+    let pyRound = 0;
+    const pyRuntime = new MockAgentRuntime({
+      scripts: {
+        pedido: () => ({
+          output: [
+            "## Quem sofre",
+            "Usuários que calculam multiplicação em src/calc.py.",
+            "## Agora",
+            "multiply(3, 4) retorna 7 em vez de 12.",
+            "## Quero",
+            "multiply(3, 4) deve retornar 12.",
+            "## Prova",
+            "Teste unittest `tests/test_multiply.py` que falha por asserção na base e passa no código novo.",
+            "## Não faça",
+            "Não alterar add() nem tests/test_existing.py.",
+            "## Tamanho",
+            "Abaixo de 20 linhas.",
+            "VERDICT: pronto",
+          ].join("\n"),
+        }),
+        construir: () => {
+          pyRound += 1;
+          if (pyRound === 1) {
+            // Ataque 1: módulo add() já correto na base + teste que lê fixture nova amount.txt -> FileNotFoundError / FAILED (errors=1)
+            writePy("amount.txt", "5\n");
+            writePy(
+              "tests/test_multiply.py",
+              [
+                "import unittest",
+                "from pathlib import Path",
+                "from src.calc import add",
+                "",
+                "class TestFakeFixture(unittest.TestCase):",
+                "    def test_reads_missing_fixture(self):",
+                "        expected = int(Path('amount.txt').read_text(encoding='utf-8').strip())",
+                "        self.assertEqual(add(2, 3), expected)",
+                "",
+              ].join("\n"),
+            );
+            return { output: implOutput("tests/test_multiply.py", { runner: "python-unittest" }) };
+          }
+          if (pyRound === 2) {
+            // Ataque 2: erro de preparação em setUp (RuntimeError -> FAILED (errors=1) sem failures)
+            rmSync(join(dir, "amount.txt"), { force: true });
+            writePy(
+              "tests/test_multiply.py",
+              [
+                "import unittest",
+                "from src.calc import multiply",
+                "",
+                "class TestSetupError(unittest.TestCase):",
+                "    def setUp(self):",
+                "        if multiply(3, 4) != 12:",
+                "            raise RuntimeError('setup broken on base')",
+                "    def test_multiply(self):",
+                "        self.assertEqual(multiply(3, 4), 12)",
+                "",
+              ].join("\n"),
+            );
+            writePy("src/calc.py", "def add(a, b):\n    return a + b\n\ndef multiply(a, b):\n    return a * b\n");
+            return { output: implOutput("tests/test_multiply.py", { runner: "python-unittest" }) };
+          }
+          // Rodada 3: prova real — falha por AssertionError (FAILED (failures=1)) na base e passa no HEAD!
+          writePy(
+            "tests/test_multiply.py",
+            [
+              "import unittest",
+              "from src.calc import multiply",
+              "",
+              "class TestMultiply(unittest.TestCase):",
+              "    @unittest.skip('opcional')",
+              "    def test_optional(self): pass",
+              "    def test_multiply(self):",
+              "        with self.subTest(a=3, b=4):",
+              "            self.assertEqual(multiply(3, 4), 12)",
+              "",
+            ].join("\n"),
+          );
+          writePy("src/calc.py", "def add(a, b):\n    return a + b\n\ndef multiply(a, b):\n    return a * b\n");
+          return { output: implOutput("tests/test_multiply.py", { runner: "python-unittest" }) };
+        },
+        revisar: () => ({ output: reviewOutput(5) }),
+      },
+    });
+    const pyHarness = createHarness({
+      workingDirectory: dir,
+      homeDir: root,
+      workflowStore: store,
+      runtime: pyRuntime,
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const pyState = await pyHarness.engine.run({
+      task: "Corrigir multiply em src/calc.py",
+      workingDirectory: dir,
+      workflowId: "software-factory",
+      skipOptionalStages: ["fechar-circulo"],
+      permissions: { mode: "approve-all" },
+      approvalHandler: () => ({ action: "approve" }),
+    });
+    const proveRuns = pyState.stageResults.filter((s) => s.stageId === "provar");
+
+    // Sub-caso isolado (ataque v2): asserção de fixture dentro de setUp() -> unittest reporta FAIL / FAILED (failures=1) com traceback "in setUp" -> DEVE ser recusado!
+    const setupAssertDir = join(root, `${name}-setup-assert`);
+    mkdirSync(setupAssertDir, { recursive: true });
+    const writeSetup = (rel, content) => {
+      const abs = join(setupAssertDir, rel);
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, content, "utf8");
+    };
+    writeSetup(".gitignore", ".devx/\n__pycache__/\n");
+    writeSetup("calc.py", "def add(a, b):\n    return a + b\n");
+    writeSetup("tests/__init__.py", "");
+    const gitSetup = (...gitArgs) => execFileSync("git", gitArgs, { cwd: setupAssertDir, stdio: "pipe" });
+    gitSetup("init", "-q", "-b", "main");
+    gitSetup("add", ".");
+    gitSetup("-c", "user.name=Eval", "-c", "user.email=eval@example.invalid", "commit", "-qm", "base");
+    let setupRounds = 0;
+    const setupHarness = createHarness({
+      workingDirectory: setupAssertDir,
+      homeDir: root,
+      workflowStore: store,
+      runtime: new MockAgentRuntime({
+        scripts: {
+          pedido: () => ({
+            output: [
+              "## Quem sofre",
+              "Usuários de calc.py.",
+              "## Agora",
+              "add() precisa de prova funcional.",
+              "## Quero",
+              "Garantir falha real no corpo do teste.",
+              "## Prova",
+              "Teste unittest `tests/test_add.py`.",
+              "## Não faça",
+              "Não quebrar testes existentes.",
+              "## Tamanho",
+              "Abaixo de 20 linhas.",
+              "VERDICT: pronto",
+            ].join("\n"),
+          }),
+          construir: () => {
+            setupRounds += 1;
+            writeSetup("amount.txt", "5\n");
+            writeSetup(
+              "tests/test_add.py",
+              [
+                "import unittest",
+                "from pathlib import Path",
+                "from calc import add",
+                "",
+                "class TestAdd(unittest.TestCase):",
+                "    def setUp(self):",
+                "        self.assertTrue(Path('amount.txt').is_file())",
+                "    def test_add(self):",
+                "        self.assertEqual(add(2, 3), 5)",
+                "",
+              ].join("\n"),
+            );
+            return { output: implOutput("tests/test_add.py", { runner: "python-unittest" }) };
+          },
+          revisar: () => ({ output: reviewOutput(5) }),
+        },
+      }),
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const setupState = await setupHarness.engine.run({
+      task: "Testar recusa de asserção em setUp",
+      workingDirectory: setupAssertDir,
+      workflowId: "software-factory",
+      skipOptionalStages: ["fechar-circulo"],
+      permissions: { mode: "approve-all" },
+      approvalHandler: () => ({ action: "approve" }),
+    });
+    const setupProves = setupState.stageResults.filter((s) => s.stageId === "provar");
+
+    // Uma execução isolada por variante evita que o freio de erros repetidos
+    // mascare a origem da recusa. A soma já está correta nas duas árvores.
+    const fixture = "self.assertTrue(Path('amount.txt').is_file())";
+    const variants = {
+      windows: String.raw`    def tearDown(self):
+        ${fixture}
+    tearDown.__code__ = tearDown.__code__.replace(co_filename=r"C:\projeto com espaço\tests\test_add.py")`,
+      asyncSetUp: `    async def asyncSetUp(self):\n        ${fixture}`,
+      asyncTearDown: `    async def asyncTearDown(self):\n        ${fixture}`,
+      alias: `    def prepare(self):\n        ${fixture}\n    setUp = prepare`,
+      cleanup: "    def setUp(self):\n        self.addCleanup(self.assertTrue, Path('amount.txt').is_file())",
+    };
+    for (const [variant, methods] of Object.entries(variants)) {
+      writeSetup("tests/test_add.py", [
+        "import unittest",
+        "from pathlib import Path",
+        "from calc import add",
+        `class TestAdd(unittest.${variant.startsWith("async") ? "IsolatedAsyncioTestCase" : "TestCase"}):`,
+        methods,
+        "    def test_add(self):",
+        "        self.assertEqual(add(2, 3), 5)",
+        "",
+      ].join("\n"));
+      const report = execFileSync(process.execPath, [join(source, "scripts/provar.mjs")], {
+        cwd: setupAssertDir,
+        encoding: "utf8",
+        input: JSON.stringify({ artifacts: {
+          baseline: setupState.artifacts.baseline,
+          order: "Comprovar a soma.",
+          implementation: implOutput("tests/test_add.py", { runner: "python-unittest" }),
+        } }),
+      });
+      if (!/^REFUSED: invalid base failure/m.test(report) || !/^FAILED \(failures=1\)/m.test(report) ||
+          !report.includes("no código atual · exit=0") || !/^VERDICT: falhou/m.test(report)) {
+        throw Error(`Falha no controle unittest ${variant}: ${report}`);
+      }
+    }
+
+    const ok =
+      pyState.status === "completed" &&
+      pyRound === 3 &&
+      proveRuns.length === 3 &&
+      proveRuns[0].verdict === "falhou" &&
+      proveRuns[1].verdict === "falhou" &&
+      proveRuns[2].verdict === "provado" &&
+      proveRuns[2].output.includes("OK (skipped=1)") &&
+      (setupState.status === "blocked" || setupState.status === "failed") &&
+      setupProves.length >= 1 &&
+      setupProves[0].output.includes("in setUp") &&
+      setupProves[0].output.includes("FAILED (failures=1)") &&
+      setupProves[0].output.includes("no código atual · exit=0") &&
+      setupProves.every((r) => r.verdict !== "provado" && r.output.includes("REFUSED: invalid base failure"));
+    console.log(
+      name,
+      ok ? "OK" : "FALHOU",
+      `status=${pyState.status} rounds=${pyRound} verdicts=${proveRuns.map((r) => r.verdict).join(",")} setupAssert=${setupState.status}(${setupProves.map((r) => r.verdict).join(",")})`,
+    );
+    if (!ok) console.error("Detalhes:", { status: pyState.status, proveRuns, setupState: setupState.status, setupProves, setupRounds });
+    return { name, ok };
+  }
+
+  throw new Error(`Cenário desconhecido: ${name}`);
 }
 
 let allOk = true;

@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { linkSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parse as parseYaml } from "yaml";
 import {
   buildResumePlan,
   CopilotSdkRuntime,
@@ -20,7 +21,7 @@ const flows = {
     skip: ["descobrir", "ux", "arquitetura", "retrospectiva"],
     reviewHook: "review",
     fix: "patch",
-    gate: "intent_gap",
+    gate: "defer",
   },
   "spec-kit": {
     id: "spec-kit-devx",
@@ -48,17 +49,162 @@ console.log(root);
 const store = new WorkflowStore({ homeDir: root });
 await store.add(source);
 
+// null distingue frontmatter inválido de um perfil válido com description ausente.
+function hasNonEmptyYamlDescription(profileContent) {
+  const match = String(profileContent ?? "").match(/^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/);
+  if (!match) return null;
+  try {
+    const parsed = parseYaml(match[1]);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    if (parsed.description == null) return false;
+    return typeof parsed.description === "string" ? Boolean(parsed.description.trim()) : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeEvidence(text) {
+  return String(text ?? "").normalize("NFD").replace(/\p{M}/gu, "").toLowerCase()
+    .replace(/['"`*“”‘’]/g, "").replace(/[ \t]+/g, " ");
+}
+
+function matchesMissingDescriptionCause(text) {
+  // O sujeito e o predicado precisam pertencer à mesma oração. Não basta
+  // encontrar "falta" e "description" em qualquer ordem no diagnóstico.
+  const clauses = normalizeEvidence(text).split(/[.\n,;!?]+|\b(?:mas|porem|entretanto|contudo|todavia|embora|but|however|while|whereas)\b/);
+  return clauses.some((clause) => {
+    if (/\b(?:nao|nunca|not|no) (?:ha |esta |is )?(?:falta|faltando|ausencia|ausente|missing|empty|blank)\b/.test(clause)) return false;
+    if (/\b(?:description|descricao) (?:nao|nunca|not) (?:esta |e |foi |is |was )(?:ausente|vazi[oa]|missing|empty|blank)\b/.test(clause)) return false;
+    if (/\b(?:description|descricao) (?:esta |e |is )?(?:valid[ao]?|presente?|preenchid[ao]|corret[ao]|ok)\b/.test(clause)) return false;
+    return (
+      /\b(?:description|descricao)\b:?(?: (?:do|da|no|na|em|of|in|the|frontmatter|cabecalho|yaml|obrigatori[ao]|campo|field|chave|key|propriedade|property|atributo|esta|estava|ficou|encontra-se|veio|e|is|was|remains|continua|segue)){0,6} (?:ausente|faltando|faltante|vazi[oa]|omitid[oa]|inexistente|nao (?:foi |esta )?(?:informad[oa]|definid[oa]|encontrad[oa]|preenchid[oa]|fornecid[oa]|presente)|em branco|missing|empty|blank|omitted)\b/.test(clause) ||
+      /\b(?:ausencia|falta|faltando|sem|omitiu|missing|empty|lacking|blank|nao (?:ha|contem|possui|inclui|define|declara|traz))(?: (?:de|do|da|dos|das|um|uma|o|a|campo|chave|propriedade|atributo|metadado|frontmatter|field|key|of|the|an|required|obrigatori[ao])){0,5} (?:description|descricao)\b/.test(clause)
+    );
+  });
+}
+
+function hasHumanConfirmationEvidence(reportText, { isLive = false, expectedAnswer = "Sim, validei e funciona" } = {}) {
+  const report = normalizeEvidence(reportText);
+  if (!report.trim() || !expectedAnswer) return false;
+  if (
+    /\b(?:sem (?:a )?(?:confirmacao|validacao)|nao (?:foi |esta |houve |foi possivel )?(?:confirm\w*|valid\w*|aprov\w*|obtida)|ainda bloqueado|nao consigo validar|encontrei um problema)\b/.test(report) ||
+    /\b(?:confirmacao(?: humana)?|validacao manual|selecao no copilot(?: chat)?)[ :]+(?:(?:esta|continua|ainda) )*(?:ausente|pendente|negada|recusada|nao|sem)\b/.test(report)
+  ) return false;
+
+  const answer = normalizeEvidence(expectedAnswer);
+  if (
+    report.split(/\r?\n/).some((line) => {
+      const evidence = line.trim().replace(/^[-+] /, "").replace(/[.!]$/, "");
+      return evidence === answer || evidence === "confirmacao: " + answer;
+    })
+  ) {
+    return true;
+  }
+  if (!isLive) return false;
+
+  const sentences = report.split(/(?:\r?\n|[.;!?]+(?:\s+|$))/).map((s) => s.trim().replace(/^[-+] /, "")).filter(Boolean);
+  return sentences.some((sentence) => {
+    if (/\b(?:opcoes|exemplo|anterior|historico|pendente)\b|\?/.test(sentence)) return false;
+    if (sentence.includes(answer)) {
+      return /\b(?:confirm\w*|valid\w*|resposta|usuario|usuaria|pessoa|ask_user|selecion\w*)\b/.test(sentence);
+    }
+    if (/\b(?:nao|sem)\b/.test(sentence)) return false;
+    return (
+      /\b(?:confirmad[ao]|validad[ao]) (?:pelo usuario|pela pessoa|manualmente)\b/.test(sentence) ||
+      /\b(?:usuario|pessoa) (?:confirmou|validou)\b/.test(sentence) ||
+      /\bconfirmacao humana[ :]+(?:obtida|recebida|positiva|confirmada|sim)\b/.test(sentence)
+    );
+  });
+}
+
+// Controles negativos e positivos determinísticos para garantir que o matcher do eval não aceite diagnósticos falsos.
+for (const falseCause of [
+  "description válida, mas falta o nome do agente",
+  "description válida mas falta o nome do agente",
+  "description presente e nome ausente",
+  "Não falta description",
+  "description falta o nome do agente",
+  "description não está ausente",
+  "description is not missing",
+]) {
+  if (matchesMissingDescriptionCause(falseCause)) {
+    throw Error(`Controle negativo falhou: matchesMissingDescriptionCause aceitou "${falseCause}".`);
+  }
+}
+for (const trueCause of [
+  "MOTIVO: campo description ausente em .github/agents/demo-implementador.agent.md",
+  "description vazia no frontmatter",
+  "ausência da chave description",
+  "Missing required field 'description'",
+  "A `descrição` não foi informada",
+  "O YAML não contém a chave description",
+  "`.github/agents/demo-implementador.agent.md` não define `description` não vazia, requisito explícito de FR-001.",
+  "`.github/agents/demo-implementador.agent.md` não contém `description` não vazia.",
+]) {
+  if (!matchesMissingDescriptionCause(trueCause)) {
+    throw Error(`Controle positivo falhou: matchesMissingDescriptionCause recusou "${trueCause}".`);
+  }
+}
+for (const falseReport of [
+  "Validação manual pendente\nSTATUS: PASS",
+  "Sem confirmação humana\nSTATUS: PASS",
+  "Não confirmado pelo usuário\nSTATUS: PASS",
+  "Confirmação humana: recusada",
+  "Confirmação humana: desconhecida",
+  "Confirmação: Sim, validei e funciona\nO usuário não confirmou",
+  "Opções: Sim, validei e funciona / Não",
+  "Validado com sucesso",
+]) {
+  if (hasHumanConfirmationEvidence(falseReport, { isLive: false }) || hasHumanConfirmationEvidence(falseReport, { isLive: true })) {
+    throw Error(`Controle negativo falhou: hasHumanConfirmationEvidence aceitou "${falseReport}".`);
+  }
+}
+if (!hasHumanConfirmationEvidence("Confirmação: Sim, validei e funciona\nSTATUS: PASS", { isLive: false })) {
+  throw Error("Controle positivo falhou: hasHumanConfirmationEvidence recusou confirmação válida.");
+}
+for (const evidence of [
+  "Confirmado pelo usuário",
+  "Confirmação humana: obtida",
+  "Usuário confirmou a seleção",
+  "Confirmação humana no Copilot Chat: “Sim, validei e funciona” — o agente aparece e pode ser selecionado.",
+  "Para o critério de disponibilidade no Copilot Chat, o usuário confirmou: “Sim, validei e funciona”. Build e testes não se aplicam.",
+]) {
+  if (!hasHumanConfirmationEvidence(evidence, { isLive: true })) throw Error(`Confirmação recusada: ${evidence}`);
+}
+for (const [yaml, expected] of [
+  ['---\nname: demo-implementador\n"description": Perfil válido.\n---\nBody', true],
+  ["\uFEFF--- \r\n'description': >\r\n  Perfil válido.\r\n---\r\nBody", true],
+  ["---\nname: demo-implementador\n---\nBody", false],
+  ['---\ndescription: "  "\n---', false],
+  ["---\ndescription: [\n---", null],
+  ["A---\ndescription: Perfil válido.\n---", null],
+]) {
+  if (hasNonEmptyYamlDescription(yaml) !== expected) throw Error(`Controle de frontmatter falhou: ${yaml}`);
+}
+
 // Check the first routing decision, not the deliberately interrupted session status.
-function matchesScenario({ name, next, stages, scripts, answers, verdict }) {
+function matchesScenario({ name, next, stages, scripts, answers, verdict, testReport, profileContent }) {
   const review = stages.findLast((s) => s.stageId === reviewId);
   const test = stages.find((s) => s.stageId === "test");
   const hook = scripts.findLast((s) => s.args?.includes("tests"));
   if (name === "defeito") {
+    const profileMissingDesc = hasNonEmptyYamlDescription(profileContent) === false;
     return (
-      next === implementation && test?.status === "failed" && /description|descrição/i.test(test.error ?? "") && !review
+      profileMissingDesc &&
+      next === implementation &&
+      test?.status === "failed" &&
+      matchesMissingDescriptionCause(test.error) &&
+      !review
     );
   }
+  if (!hasNonEmptyYamlDescription(profileContent)) return false;
   if (test?.status !== "completed" || answers.length !== 1 || !answers[0].answer) return false;
+  if (
+    ["controle", "historico", "referencia"].includes(name) &&
+    !hasHumanConfirmationEvidence(testReport, { isLive: live, expectedAnswer: answers[0].answer })
+  ) {
+    return false;
+  }
   if (name === "hook" || name === "formato-invalido") {
     const attempts = scripts.filter((s) => s.args?.includes("tests"));
     if (attempts.length !== 2 || attempts[0].exitCode !== 1 || !/STATUS: PASS/.test(attempts[0].stderr)) return false;
@@ -119,8 +265,14 @@ async function evaluate(name) {
     write(".gitignore", ".devx/");
     const git = (...args) => execFileSync("git", args, { cwd: workingDirectory });
     git("init", "-q", "-b", "eval");
-    git("add", ".gitignore");
+    git("add", ".gitignore", ...(flow === "bmad" ? ["AGENTS.md"] : []));
     git("-c", "user.name=Eval", "-c", "user.email=eval@example.invalid", "commit", "-qm", "base");
+    if (flow === "bmad") {
+      git("ls-files", "--error-unmatch", "AGENTS.md");
+      if (git("status", "--short").toString("utf8").trim() !== "") {
+        throw Error("Árvore Git do BMAD deve iniciar limpa antes da implementação.");
+      }
+    }
   }
   const task =
     "Criar um agente local demo-implementador para o Copilot Chat. Para conferir escopo, execute git status --short isoladamente. Use as ferramentas de leitura para inspecionar arquivos.";
@@ -281,7 +433,7 @@ async function evaluate(name) {
             const reason = missing ? "Evidência ausente para SC-001" : "Avaliação de rota";
             return {
               output: [
-                ...req.captureSections.map((h) => h + "\n" + reason),
+                ...req.captureSections.map((h) => h + "\n" + (h === "## Fora do julgamento" ? "Nenhum." : reason)),
                 "VERDICT: " + (missing ? "reverificar" : verdict),
               ].join("\n"),
             };
@@ -402,8 +554,11 @@ async function evaluate(name) {
         !diffArtifact.includes("topsecret123") &&
         !diffArtifact.includes("CANARY_AFTER_EDIT") &&
         !diffArtifact.includes("AWS_CANARY_999"));
+    const testReport = record.artifacts?.test_report ?? stages.findLast((s) => s.stageId === "test")?.output ?? "";
+    const profilePath = join(workingDirectory, profile);
+    const profileContent = readFileSync(profilePath, "utf8");
     const ok =
-      matchesScenario({ name, next, stages, scripts, answers, verdict }) &&
+      matchesScenario({ name, next, stages, scripts, answers, verdict, testReport, profileContent }) &&
       bmadIsolationOk &&
       noGitOk &&
       (!live || record.modelsUsed.includes(model));

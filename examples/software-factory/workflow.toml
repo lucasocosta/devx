@@ -1,7 +1,7 @@
 id = "software-factory"
 name = "Fábrica de Software (Isolar, Construir, Provar, Entregar)"
 description = "Fábrica de software determinística baseada no playbook de Shubh Jain: pedido enxuto, construção com reuso de sessão, guarda de limites, prova vermelho-antes/verde-depois no BASE_HEAD, freio de erro repetido 2x, classificador de risco pela base, revisão independente 1-5 e cartão de entrega com placar pós-aprovação."
-version = "1.1.0"
+version = "1.2.0"
 
 [artifacts]
 dir = ".devx/specs/{{run_slug}}"
@@ -58,7 +58,7 @@ required_sections = ["## Baseline"]
 id = "pedido"
 title = "Definir pedido verificável"
 description = "Transforma a tarefa em um pedido de uma página (Quem sofre, Agora, Quero, Prova, Não faça, Tamanho) com critério de prova combinado antes de escrever código."
-agent = "planner"
+agent = "especificador-fabrica"
 skills = ["repo-analysis"]
 ask_user = true
 gate = "approval"
@@ -77,7 +77,7 @@ Respostas humanas já coletadas (se houver):
 Regras obrigatórias:
 1. Inspecione o repositório antes de perguntar. Se "Quero" ou "Prova" não puderem ser definidos com clareza, faça perguntas objetivas via `ask_user` (apenas em modo interativo). Se estiver sem interação e faltar informação essencial ou o pedido misturar mais de uma mudança independente, encerre com `MOTIVO: <causa>`, `ACAO: <o que esclarecer ou como dividir>` e `VERDICT: bloquear`.
 2. Mantenha o pedido curto (uma mudança pequena, alvo abaixo de 100 linhas de código; se exigir mais, proponha fatiamento e bloqueie).
-3. Declare explicitamente a prova combinada ANTES da construção em `## Prova` (se necessário, informe `TEST_CMD:` e `SUITE_CMD:` aprovados pelo humano aqui no pedido — nunca deixe o construtor escolher comandos arbitrários).
+3. Declare explicitamente a prova combinada ANTES da construção em `## Prova`. Para stacks padrão (`node:test`, `unittest`, `pytest`, `vitest`, `jest`, `go`, `cargo`), informe o arquivo de teste sem declarar `TEST_CMD:`; se a stack exigir comando customizado aprovado pelo humano, inclua o caminho do arquivo de teste em `TEST_CMD:` (ex.: `TEST_CMD: node --test tests/sum.test.mjs`) e use `SUITE_CMD:` para a suíte completa — nunca deixe o construtor escolher comandos arbitrários.
 4. Ao concluir um pedido pronto para construir, termine com uma linha isolada `VERDICT: pronto` (depois de uma linha em branco).
 
 Feedback de revisão anterior (se houver):
@@ -103,7 +103,7 @@ required_sections = ["## Quem sofre", "## Agora", "## Quero", "## Prova", "## N�
 id = "construir"
 title = "Construir mudança e teste de prova"
 description = "Implementa estritamente o pedido, mantendo a prateleira organizada e escrevendo o teste que falha no código base e passa no código novo."
-agent = "developer"
+agent = "construtor-fabrica"
 skills = ["fabrica-construir"]
 optional_skills = ["repo-analysis", "typescript-engineering"]
 reuse_session = true
@@ -118,12 +118,12 @@ Regras inegociáveis:
 - Siga a skill `fabrica-construir`: mantenha regras/cálculos na camada de serviço, não misture na camada de apresentação ou persistência.
 - Escreva ou atualize o teste de prova que FALHA no código da baseline (o SHA `BASE_HEAD` está registrado no artefato `baseline`, NÃO é uma ref Git) e PASSA após a sua mudança, mantendo toda a suíte existente verde. Quando o artefato `baseline` indicar `BASE_EMPTY: true` (projeto greenfield/árvore base vazia), a etapa automática `provar` dispensa a execução na base vazia e exige prova funcional verde no `HEAD` (`pass >= 1`) + suíte completa verde; você não precisa criar worktree nem checkout.
 - NUNCA edite `factory/`, `.factory-risk.json` ou `.factory-prove.json`, nem apague, desative (`.skip`) ou afrouxe testes existentes para fazer passar.
-- Se o pedido exigir alterar arquivos fora do escopo, exceder ~100 linhas sem autorização, ou tocar dinheiro/login/exclusão de dados sem autorização explícita no pedido, PARE e encerre com `MOTIVO: ...`, `ACAO: ...` e `VERDICT: bloquear`.
-- Sua resposta final DEVE conter exatamente as seções Markdown `## Alterações`, `## Teste de Prova` e `## Desfazer`.
+- Se o pedido exigir alterar arquivos fora do escopo, exceder ~100 linhas sem autorização, ou tocar dinheiro/login/exclusão de dados sem autorização explícita no pedido, PARE imediatamente e encerre com `MOTIVO: ...`, `ACAO: ...` e `VERDICT: bloquear` (com precedência absoluta — NÃO emita `VERDICT: pronto` nesse caso).
+- Quando a implementação for concluída dentro do escopo, sua resposta final DEVE conter exatamente as seções Markdown `## Alterações`, `## Teste de Prova` e `## Desfazer`.
 - Em `## Teste de Prova`, declare em linhas próprias (sem Markdown) o caminho do teste e, opcionalmente, o preset de executor permitido (`node-test`, `python-unittest`, `pytest`, `vitest`, `npm-test`):
   `TEST_FILE: <caminho/relativo/do/arquivo-de-teste>`
   `RUNNER: <node-test|python-unittest|pytest|vitest|npm-test>` (opcional)
-- Encerre sua resposta com uma linha isolada `VERDICT: pronto` (após linha em branco).
+- Apenas quando concluir a implementação com sucesso (sem bloqueio), encerre sua resposta com uma linha isolada `VERDICT: pronto` (após linha em branco).
 
 Feedback de guarda, prova ou revisão anterior (se houver):
 {{feedback}}
@@ -269,7 +269,7 @@ read_only = true
 skills = ["fabrica-revisar"]
 max_attempts = 4
 prompt_template = """
-Você NÃO escreveu esta mudança. Avalie em modo estritamente somente leitura apenas o pedido (`order`), a prova (`proof_report`), o diff (`diff_evidencia`) e o risco (`risk`).
+Você NÃO escreveu esta mudança. Avalie em modo estritamente somente leitura o pedido (`order`), a prova (`proof_report`), o diff (`diff_evidencia`), o risco (`risk`) e, quando necessário via `view`/`grep`/`glob`, o arquivo de teste e os arquivos de código tocados.
 
 Responda às 3 perguntas obrigatórias:
 1. A mudança faz exatamente o que o pedido pede (sem escopo extra)?
@@ -306,11 +306,6 @@ required = true
 key = "risk"
 inject = "inline"
 required = true
-
-[[stages.inputs]]
-key = "review_decision"
-inject = "inline"
-required = false
 
 [[stages.outputs]]
 key = "review"
@@ -424,7 +419,7 @@ required_sections = ["## Placar Registrado"]
 id = "fechar-circulo"
 title = "Propor regra nova a partir da execução"
 description = "Etapa opcional (linha azul do mapa da fábrica): analisa falhas ou revisões registradas e propõe até 1 regra concreta para AGENTS.md, classificador ou testes."
-agent = "revisor-fabrica"
+agent = "curador-fabrica"
 isolated = true
 read_only = true
 optional = true

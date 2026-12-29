@@ -1,8 +1,9 @@
 import { readFileSync } from "node:fs";
 import {
+  countSectionsByH2,
   escapeMarkdownCell,
   extractSectionByH2,
-  parseStructuredFindings,
+  parseLensFindingsStrict,
   readArtifactSafe,
   safeSliceUtf8,
 } from "./_markdown.mjs";
@@ -14,16 +15,16 @@ try {
   const payload = JSON.parse(readFileSync(0, "utf8").trim() || "{}");
 
   const lenses = [
-    { key: "zoom_out_report", stage: 5, label: "Estágio 5 · Zoom Out (Arquiteto Cético)" },
-    { key: "inventive_report", stage: 5, label: "Estágio 5 · Catalisador Inventivo (TRIZ)" },
-    { key: "comprehension_report", stage: 6, label: "Estágio 6 · Teste de Compreensão" },
-    { key: "critic_design", stage: 7, label: "Estágio 7 · Crítico de Design" },
-    { key: "critic_structural", stage: 7, label: "Estágio 7 · Validador Estrutural" },
-    { key: "critic_style", stage: 7, label: "Estágio 7 · Editor de Estilo" },
-    { key: "intermediate_zoom_out", stage: 8, label: "Estágio 8 · Zoom Out Intermediário", optional: true },
-    { key: "readiness_plan", stage: 9, label: "Estágio 9 · Prontidão de Implementação" },
-    { key: "readiness_codebase", stage: 9, label: "Estágio 9 · Detalhes do Codebase" },
-    { key: "readiness_style", stage: 9, label: "Estágio 9 · Estilo (Plano)" },
+    { key: "zoom_out_report", stage: 5, verdict: "corrigir_zoom_out", label: "Estágio 5 · Zoom Out (Arquiteto Cético)" },
+    { key: "inventive_report", stage: 5, verdict: "corrigir_zoom_out", label: "Estágio 5 · Catalisador Inventivo (TRIZ)" },
+    { key: "comprehension_report", stage: 6, verdict: "corrigir_compreensao", label: "Estágio 6 · Teste de Compreensão" },
+    { key: "critic_design", stage: 7, verdict: "corrigir_critica", label: "Estágio 7 · Crítico de Design" },
+    { key: "critic_structural", stage: 7, verdict: "corrigir_critica", label: "Estágio 7 · Validador Estrutural" },
+    { key: "critic_style", stage: 7, verdict: "corrigir_critica", label: "Estágio 7 · Editor de Estilo" },
+    { key: "intermediate_zoom_out", stage: 8, verdict: "corrigir_zoom_intermediario", label: "Estágio 8 · Zoom Out Intermediário", optional: true },
+    { key: "readiness_plan", stage: 9, verdict: "corrigir_prontidao", label: "Estágio 9 · Prontidão de Implementação" },
+    { key: "readiness_codebase", stage: 9, verdict: "corrigir_prontidao", label: "Estágio 9 · Detalhes do Codebase" },
+    { key: "readiness_style", stage: 9, verdict: "corrigir_prontidao", label: "Estágio 9 · Estilo (Plano)" },
   ];
 
   const comprehension = readArtifactSafe(payload, "comprehension_report");
@@ -37,6 +38,7 @@ try {
   const summaryRows = [];
   const appendixBlocks = [];
   const dedupeMap = new Map();
+  const formatErrors = [];
   let totalBlocker = 0;
   let totalMajor = 0;
   let totalNit = 0;
@@ -45,19 +47,68 @@ try {
     const content = readArtifactSafe(payload, lens.key);
     if (!content.trim()) {
       if (!lens.optional) {
-        summaryRows.push(`| ${lens.label} | 0 | 0 | 0 | ausente |`);
+        formatErrors.push({
+          stage: lens.stage,
+          verdict: lens.verdict,
+          label: lens.label,
+          details: ["Artefato obrigatório da lente ausente ou vazio."],
+        });
+        summaryRows.push(`| ${lens.label} | 0 | 0 | 0 | ausente (erro) |`);
       }
       continue;
     }
 
-    const findingsBody =
-      extractSectionByH2(content, ["Achados", "Achados de Compreensão", "Findings"]) || content;
-    const parsed = parseStructuredFindings(findingsBody);
+    const achadosNames = ["Achados", "Achados de Compreensão", "Findings"];
+    const sectionCount = countSectionsByH2(content, achadosNames);
+    if (sectionCount > 1) {
+      formatErrors.push({
+        stage: lens.stage,
+        verdict: lens.verdict,
+        label: lens.label,
+        details: [
+          `Seção de achados duplicada (${sectionCount} ocorrências de \`## Achados\` / equivalentes). Consolide todos os achados em uma única seção \`## Achados\`.`,
+        ],
+      });
+      summaryRows.push(`| ${lens.label} | 0 | 0 | 0 | seção duplicada |`);
+      continue;
+    }
+
+    const findingsBody = extractSectionByH2(content, achadosNames);
+    if (!findingsBody) {
+      formatErrors.push({
+        stage: lens.stage,
+        verdict: lens.verdict,
+        label: lens.label,
+        details: ["Seção obrigatória `## Achados` ausente ou vazia."],
+      });
+      summaryRows.push(`| ${lens.label} | 0 | 0 | 0 | formato inválido |`);
+      continue;
+    }
+
+    const strict = parseLensFindingsStrict(findingsBody);
+    if (strict.malformedLines.length > 0 || strict.missingDeclaration) {
+      const details = [];
+      if (strict.missingDeclaration) {
+        details.push("`## Achados` sem achados estruturados e sem declaração explícita de ausência.");
+      }
+      for (const bad of strict.malformedLines) {
+        details.push(`Linha fora do contrato: ${bad}`);
+      }
+      formatErrors.push({
+        stage: lens.stage,
+        verdict: lens.verdict,
+        label: lens.label,
+        details,
+      });
+      summaryRows.push(`| ${lens.label} | 0 | 0 | 0 | formato inválido |`);
+      continue;
+    }
+
     let b = 0;
     let m = 0;
     let n = 0;
 
-    for (const item of parsed) {
+    for (const item of strict.findings) {
       if (item.severity === "Blocker") b += 1;
       else if (item.severity === "Major") m += 1;
       else if (item.severity === "Nit") n += 1;
@@ -89,6 +140,39 @@ try {
       pathRef,
       body: `### ${lens.label}\n\n${content.trim()}`,
     });
+  }
+
+  if (formatErrors.length > 0) {
+    const firstError = formatErrors[0];
+    const errorLines = formatErrors.flatMap((err) => [
+      `### ${err.label}`,
+      ...err.details.map((d) => `- ${d}`),
+      "",
+    ]);
+    const report = [
+      "# Relatório Consolidado de Revisão Goldfish (EGM) — Recusado por Formato",
+      "",
+      "## Verificação de Intenção (Intent Check)",
+      "### O que isto propõe",
+      proposes,
+      "",
+      "### Como o sistema atual funciona segundo este documento",
+      existingSystem,
+      "",
+      "## Resumo de Severidade",
+      "| Lente Goldfish | 🔴 Blocker | 🟡 Major | 🟢 Nit | Origem |",
+      "| --- | ---: | ---: | ---: | --- |",
+      ...summaryRows,
+      "",
+      "## Matriz de Rastreabilidade",
+      "Consolidação recusada: uma ou mais lentes emitiram achados fora do formato obrigatório `- [Blocker|Major|Nit] (<seção/citação ou evidência não verificada>): <descrição>` ou omitiram declaração explícita de ausência.",
+      "",
+      "## Achados Consolidados por Lente",
+      ...errorLines,
+      `VERDICT: ${firstError.verdict}`,
+    ].join("\n");
+    process.stdout.write(report);
+    process.exit(0);
   }
 
   const orderedFindings = [...dedupeMap.values()].sort((a, b) => {
@@ -140,18 +224,18 @@ try {
     );
   }
 
+  const verdictLine = "\n\nVERDICT: ok";
   const fullAppendix = appendixBlocks.map((b) => b.body).join("\n\n---\n\n") || "(nenhum achado registrado)";
-  const combined = `${corePart}\n${fullAppendix}`;
+  const combined = `${corePart}\n${fullAppendix}${verdictLine}`;
   if (Buffer.byteLength(combined, "utf8") <= MAX_OUTPUT_BYTES) {
-    console.log(combined);
+    process.stdout.write(combined);
   } else {
-    const notice =
-      "\n\n*(Anexo narrativo por lente resumido por limite de 240 KiB; todos os achados `F-001..F-" +
-      String(orderedFindings.length).padStart(3, "0") +
-      "` permanecem íntegros na Matriz de Rastreabilidade acima e os relatórios completos permanecem nos caminhos listados em Resumo de Severidade.)*";
-    const budget = MAX_OUTPUT_BYTES - coreBytes - Buffer.byteLength(notice, "utf8") - 16;
-    const sliced = safeSliceUtf8(fullAppendix, Math.max(0, budget));
-    console.log(`${corePart}\n${sliced.text}${notice}`);
+    const budget = MAX_OUTPUT_BYTES - coreBytes - Buffer.byteLength(verdictLine, "utf8") - 256;
+    const clipped = safeSliceUtf8(fullAppendix, Math.max(0, budget)).text;
+    const refs = appendixBlocks.map((b) => `- ${b.label}: \`${b.pathRef}\``).join("\n");
+    process.stdout.write(
+      `${corePart}\n${clipped}\n\n### Referências integrais das lentes\n${refs}${verdictLine}`,
+    );
   }
 } catch (error) {
   console.error("Falha ao consolidar revisão Goldfish:", error instanceof Error ? error.message : String(error));

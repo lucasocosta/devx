@@ -42,7 +42,14 @@ function prepare(dir, variant) {
   const manifest = join(pkg, "workflow.toml");
   const flow = parse(readFileSync(manifest, "utf8"));
   for (const stage of flow.stages) {
-    if (!stage.agent || stage.isolated || stage.agent === "reviewer") continue;
+    if (
+      !stage.agent ||
+      stage.isolated ||
+      stage.agent === "sp-revisor-codigo" ||
+      stage.agent === "sp-revisor-desenho"
+    ) {
+      continue;
+    }
     delete stage.reuse_session;
     if (variant === "generalista") {
       stage.agent = "generalist";
@@ -104,7 +111,12 @@ async function evaluate(variant, scenario) {
                 ? "README correto\nSTATUS: PASS"
                 : "MOTIVO: Estado incorreto\nSTATUS: FAIL",
           }),
-          revisar: (req) => sections(req, "VERDICT: pass"),
+          revisar: (req) => ({
+            output:
+              req.captureSections
+                .map((h) => h + "\n" + (h === "## Fora do julgamento" ? "Nenhum." : task))
+                .join("\n") + "\nVERDICT: pass",
+          }),
           entregar: (req) => sections(req),
         },
       });

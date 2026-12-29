@@ -10,7 +10,7 @@ O primeiro pedido de autorização de script ocorre em `capturar-baseline`. Os h
 
 Na execução real, revise o código antes de confirmar em `--permissions ask` (padrão). Para automatizar após auditoria, configure `mode = "rules"` em `[permissions]` de `~/.devx/config.toml` com `allow_scripts` restrito ou `trusted_workflows` para IDs integralmente confiáveis. Revise as regras após atualizar o pacote. A política local é ignorada. Escrita e shell exigem autorização própria. Com `-y` ou sem TTY, ações sem autorização prévia são recusadas. Gates obrigatórios continuam exigindo decisão humana.
 
-Defina o orçamento conforme o projeto com `--max-credits` e `--max-calls` ou `[budget]` em `config.toml`. Cada flag substitui o limite correspondente. O teto de passos do motor continua independente.
+Defina o orçamento conforme o projeto com `--max-credits` e `--max-calls` ou `[budget]` em `config.toml` (além dos limites `max_attempts` por etapa no manifesto). Cada flag substitui o limite correspondente.
 
 ## Execução em worktree Git
 

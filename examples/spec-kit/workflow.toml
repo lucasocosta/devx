@@ -1,7 +1,7 @@
 id = "spec-kit-devx"
 name = "Spec Kit: desenvolvimento por especificação"
 description = "Especifica com entrevista interativa, clarifica, planeja e audita por veredito, decompõe, implementa com reuso de sessão, verifica e converge."
-version = "2.0.1"
+version = "2.1.0"
 
 [artifacts]
 dir = ".devx/specs/{{run_slug}}"
@@ -13,7 +13,7 @@ verify-and-test = "builtin:verify-and-test"
 id = "constitution"
 title = "Propor governança"
 max_attempts = 3
-agent = "architect"
+agent = "sdd-governanca"
 skills = ["sdd-spec"]
 ask_user = true
 prompt_template = """
@@ -41,7 +41,7 @@ required_sections = ["## Princípios", "## Governança", "## Impacto"]
 id = "spec"
 title = "Especificar a funcionalidade"
 max_attempts = 3
-agent = "planner"
+agent = "sdd-especificador"
 skills = ["sdd-spec"]
 ask_user = true
 prompt_template = """
@@ -72,7 +72,7 @@ required_sections = ["## Histórias e Cenários", "## Requisitos", "## Critério
 id = "clarify"
 title = "Esclarecer ambiguidades"
 max_attempts = 3
-agent = "architect"
+agent = "sdd-especificador"
 skills = ["sdd-spec"]
 ask_user = true
 prompt_template = """
@@ -111,7 +111,7 @@ required_sections = ["## Esclarecimentos", "## Cobertura", "## Pendências"]
 id = "plan"
 title = "Planejar solução e desenho"
 max_attempts = 4
-agent = "architect"
+agent = "sdd-arquiteto"
 skills = ["sdd-design"]
 prompt_template = """
 Consolide plano e documentos de desenho em seções de UMA captura. Consulte `spec`, `clarify` (se presente), `constitution` e `{{user_inputs}}`. Inclua requisitos efetivos e regras normativas para verificação independente; não replique toda a spec.
@@ -158,10 +158,10 @@ required_sections = ["## Requisitos Efetivos e Governança", "## Contexto Técni
 id = "tasks"
 title = "Decompor por história"
 max_attempts = 3
-agent = "planner"
+agent = "sdd-planejador-tarefas"
 skills = ["sdd-design"]
 prompt_template = """
-Gere tarefas completas por história, dependências, arquivos e critérios independentes. Considere `spec`, `clarify` (se presente) e `plan`. Referencie definições canônicas de campos no plano. Não altere o plano nem a especificação.
+Gere tarefas completas por história (`T001`, `T002`, ...), dependências, arquivos e critérios independentes. Considere `spec`, `clarify` (se presente), `constitution` (se presente; caso pulada, confira a governança vigente do repositório como `AGENTS.md` e registre sua ausência se não existir) e `plan`. Referencie definições canônicas de campos no plano. Não altere o plano nem a especificação.
 Tarefa: {{task}}
 Feedback recebido:
 {{feedback}}
@@ -174,6 +174,11 @@ required = true
 
 [[stages.inputs]]
 key = "clarify"
+inject = "path"
+required = false
+
+[[stages.inputs]]
+key = "constitution"
 inject = "path"
 required = false
 
@@ -193,7 +198,7 @@ required_sections = ["## Tarefas", "## Dependências", "## Estratégia"]
 id = "checklist"
 title = "Checklist de qualidade dos requisitos"
 max_attempts = 3
-agent = "reviewer"
+agent = "sdd-auditor-spec"
 skills = ["sdd-review"]
 ask_user = true
 prompt_template = """
@@ -242,10 +247,11 @@ required_sections = ["## Checklist", "## Decisões do Revisor"]
 id = "analysis"
 title = "Analisar consistência documental"
 max_attempts = 3
-agent = "reviewer"
+agent = "sdd-auditor-spec"
+read_only = true
 skills = ["sdd-review"]
 prompt_template = """
-Analise consistência e cobertura incluindo campos restritos no plano, `clarify` (se presente) e `tasks`. Não edite documentos.
+Analise consistência e cobertura incluindo `constitution` diretamente (se presente; caso pulada, verifique a governança vigente do repositório como `AGENTS.md` e registre explicitamente sua ausência — nunca confie apenas no resumo do plano), campos restritos no plano, `clarify` (se presente) e `tasks`. Não edite documentos.
 Encerre com uma linha isolada:
 - `VERDICT: pass` sem achados CRITICAL/HIGH pendentes;
 - `VERDICT: ajustar_plano` quando houver inconsistência corrigível no plano;
@@ -274,6 +280,11 @@ required = true
 
 [[stages.inputs]]
 key = "clarify"
+inject = "path"
+required = false
+
+[[stages.inputs]]
+key = "constitution"
 inject = "path"
 required = false
 
@@ -317,8 +328,8 @@ required_sections = ["## Baseline"]
 id = "implementation"
 title = "Implementar tarefas aprovadas"
 max_attempts = 3
-agent = "developer"
-skills = []
+agent = "sdd-implementador"
+skills = ["sdd-implement"]
 reuse_session = true
 prompt_template = """
 Preserve alterações alheias da baseline. Leia entradas por caminho (incluindo `clarify` e delta publicado em `convergence`, se houver). Implemente na stack real, preservando o cwd. Execute tarefas em ordem e testes solicitados antes do código quando houver TDD. Nunca altere os documentos aprovados nem marcadores de checklist. Registre progresso T-ID e evidências em sua captura; remediações vindas de convergência são deltas cumulativos preservando IDs anteriores.
@@ -447,12 +458,13 @@ required_sections = ["## Resumo do Diff", "## Diff Completo", "## Arquivos Novos
 id = "convergence"
 title = "Convergir e revisar entrega"
 max_attempts = 3
-agent = "reviewer"
+agent = "sdd-auditor-convergencia"
+read_only = true
 skills = ["sdd-review"]
 prompt_template = """
-Confronte intenção (`spec`, `clarify`, `plan`, `tasks`), o diff pós-testes (`diff_evidencia`), o progresso da implementação e `test_report`. Não edite nada. Registre achados, métricas e, se houver lacunas reais, proponha SOMENTE delta de tarefas novas com IDs cumulativos após o maior T-ID já visto.
+Confronte intenção (`spec`, `clarify`, `constitution` diretamente quando presente — se pulada, verifique a governança vigente do repositório e registre sua ausência —, `plan`, `tasks`), o diff pós-testes (`diff_evidencia`), o progresso da implementação e `test_report`. Não edite nada. Registre achados, métricas e, em `## Delta de Tarefas`, se houver lacunas reais, proponha SOMENTE delta de tarefas novas com IDs cumulativos (`T001`, `T002`, ...) após o maior ID já visto; se não houver lacunas (`convergido` ou `reverificar`), escreva exatamente `Nenhuma tarefa nova.` nessa seção da captura (mantendo `tasks.md` intocado).
 Considere o plano como intenção aprovada e a implementação como registro do momento da alteração. Para cada critério, aceite evidência posterior do test_report atual que comprove o mesmo comportamento na versão em revisão, inclusive confirmação humana explícita. Uma pendência anterior assim resolvida não exige retrabalho. Registre a resolução na revisão. Não peça reescrita de registros históricos. Se houve mudança relevante ou falha ainda aberta, exija nova comprovação.
-tasks.md é o plano original. Verifique cada T-ID pelo progresso em implementation e pelo relatório atual. Uma caixa desmarcada sozinha não indica trabalho pendente. Só gere delta para lacunas reais da entrega.
+tasks.md é o plano original. Verifique cada tarefa (`T001`, `T002`, ...) pelo progresso em implementation e pelo relatório atual. Uma caixa desmarcada sozinha não indica trabalho pendente. Só gere delta para lacunas reais da entrega.
 Encerre com uma linha isolada:
 - `VERDICT: reverificar` se faltar apenas evidência essencial. Indique o critério e a verificação necessária para o tester.
 - `VERDICT: convergido` somente sem lacunas e com testes comprovados;
@@ -480,6 +492,11 @@ required = true
 
 [[stages.inputs]]
 key = "clarify"
+inject = "path"
+required = false
+
+[[stages.inputs]]
+key = "constitution"
 inject = "path"
 required = false
 

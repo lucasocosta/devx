@@ -142,6 +142,30 @@ export function listH2Headings(text) {
   return headings;
 }
 
+export function countSectionsByH2(text, candidateHeadings) {
+  const targets = (Array.isArray(candidateHeadings) ? candidateHeadings : [candidateHeadings]).map(normalizeHeading);
+  const lines = normalizeNewlines(text).split("\n");
+  let fence = null;
+  let count = 0;
+  for (const line of lines) {
+    if (!fence) {
+      const opened = parseFenceOpen(line);
+      if (opened) {
+        fence = opened;
+        continue;
+      }
+      if (/^\s*>/.test(line)) continue;
+      const m = line.match(/^ {0,3}##\s+(.+?)\s*$/);
+      if (m && targets.includes(normalizeHeading(m[1]))) {
+        count += 1;
+      }
+    } else if (isFenceClose(line, fence)) {
+      fence = null;
+    }
+  }
+  return count;
+}
+
 /**
  * Extracts full multi-line body of a level-2 Markdown section (`## Heading`),
  * safely ignoring headings inside fenced code blocks and reading until the next
@@ -162,7 +186,7 @@ export function extractSectionByH2(text, candidateHeadings) {
         if (capturing) collected.push(line);
         continue;
       }
-      const m = line.match(/^##\s+(.+?)\s*$/);
+      const m = line.match(/^ {0,3}##\s+(.+?)\s*$/);
       if (m) {
         const normalized = normalizeHeading(m[1]);
         if (capturing) break;
@@ -218,32 +242,68 @@ export function normalizeSeverity(raw) {
   return null;
 }
 
+const EXPLICIT_NONE_RE =
+  /^(?:[-*]\s+)?(?:\*\*)?(?:nenhum(?:\s+achado(?:\s+(?:bloqueante|relevante|de\s+compreensão|estruturado))?(?:\s+(?:ou\s+relevante|registrado|encontrado|identificado))?)?|nenhuma(?:\s+(?:falsa\s+concessão|contradição|falha|lacuna|pendência|divergência)(?:\s+(?:detectada|encontrada|identificada|registrada))?)?|sem\s+achados?(?:\s+(?:bloqueantes|relevantes))?|none|no\s+(?:findings|issues|additional\s+findings)|n\/a|\(nenhum\))\.?(?:\*\*)?$/iu;
+
+const STRUCTURED_FINDING_RE =
+  /^\s*(?:[-*]|\d+\.)\s+(?:[🔴🟡🟢]\s*)?(?:\*\*)?\[(Blocker|Major|Nit)\](?:\*\*)?\s*\(([^)]+)\)\s*(?::|—|--|-)\s*(.+)$/iu;
+
 /**
- * Parses structured finding bullets outside fenced code blocks and blockquotes:
- *   - [Blocker] (Escopo): Descrição
- *   - **[Major]** (Escopo): Descrição
- *   - 🔴 [Blocker] (Escopo) — Descrição
- * Deliberately ignores prose such as "Nenhum Blocker encontrado."
+ * Parses `## Achados` strictly:
+ * - Accepts well-formed `- [Blocker|Major|Nit] (<escopo/citação>): <descrição>` bullets.
+ * - Accepts explicit absence declarations when no findings are present.
+ * - Flags ANY malformed finding line (e.g., missing scope parentheses, empty description,
+ *   unstructured prose/bullets, or mixing findings with explicit-none) in `malformedLines`
+ *   so no Blocker/Major can be silently dropped.
  */
-export function parseStructuredFindings(text) {
+export function parseLensFindingsStrict(text) {
   const clean = stripFencesAndQuotes(text);
   const findings = [];
-  const lineRe =
-    /^\s*(?:[-*]|\d+\.)\s+(?:[🔴🟡🟢]\s*)?(?:\*\*)?\[(Blocker|Major|Nit)\](?:\*\*)?\s*(?:\(([^)]+)\)\s*(?::|—|--|-)?\s*|(?::|—|--)\s*)(.+)$/iu;
+  const malformedLines = [];
+  let explicitNone = false;
 
   for (const rawLine of clean.split("\n")) {
-    const m = rawLine.match(lineRe);
-    if (!m) continue;
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (/^#{3,6}\s+/.test(trimmed) || /^---+$/.test(trimmed) || /^\*\([^)]+\)\*$/.test(trimmed)) {
+      continue;
+    }
+    if (EXPLICIT_NONE_RE.test(trimmed)) {
+      explicitNone = true;
+      continue;
+    }
+    const m = trimmed.match(STRUCTURED_FINDING_RE);
+    if (!m) {
+      malformedLines.push(trimmed);
+      continue;
+    }
     const severity = normalizeSeverity(m[1]);
-    if (!severity) continue;
-    const scope = (m[2] || "Geral").replace(/\s+/g, " ").trim();
-    const description = m[3].replace(/\s+/g, " ").trim();
-    if (!description) continue;
-    // Ignora apenas placeholders literalmente vazios (NUNCA frases reais como "Nenhuma proteção contra...")
-    if (/^(?:nenhum|nenhuma|none|n\/a|nenhum achado(?:\s+de\s+compreensão)?)\.?\s*$/i.test(description)) continue;
+    const scope = (m[2] || "").replace(/\s+/g, " ").trim();
+    const description = (m[3] || "").replace(/\s+/g, " ").trim();
+    if (!severity || !scope || !description) {
+      malformedLines.push(trimmed);
+      continue;
+    }
+    if (/^(?:nenhum|nenhuma|none|n\/a|nenhum achado(?:\s+de\s+compreensão)?)\.?\s*$/i.test(description)) {
+      malformedLines.push(trimmed);
+      continue;
+    }
     findings.push({ severity, scope, description });
   }
-  return findings;
+
+  if (explicitNone && findings.length > 0) {
+    malformedLines.push("Declaração de ausência de achados misturada com achados estruturados.");
+  }
+
+  const missingDeclaration = findings.length === 0 && !explicitNone && malformedLines.length === 0;
+  return { findings, explicitNone, malformedLines, missingDeclaration };
+}
+
+/**
+ * Parses structured finding bullets outside fenced code blocks and blockquotes.
+ */
+export function parseStructuredFindings(text) {
+  return parseLensFindingsStrict(text).findings;
 }
 
 export function escapeMarkdownCell(value) {

@@ -22,7 +22,7 @@ O primeiro pedido de autorização de script ocorre em `aprovar-desenho`. O paco
 
 Na execução real, revise o código antes de confirmar em `--permissions ask` (padrão). Para automatizar após auditoria, configure `mode = "rules"` em `[permissions]` de `~/.devx/config.toml` com `allow_scripts` restrito ou `trusted_workflows` para IDs integralmente confiáveis. Revise as regras após atualizar o pacote. A política local é ignorada. Escrita e shell exigem autorização própria. Com `-y` ou sem TTY, ações sem autorização prévia são recusadas. Gates obrigatórios continuam exigindo decisão humana.
 
-Defina o orçamento conforme o projeto com `--max-credits` e `--max-calls` ou `[budget]` em `config.toml`. Cada flag substitui o limite correspondente. O teto de passos do motor continua independente.
+Defina o orçamento conforme o projeto com `--max-credits` e `--max-calls` ou `[budget]` em `config.toml` (além dos limites `max_attempts` por etapa no manifesto). Cada flag substitui o limite correspondente.
 
 ## Execução em worktree Git
 
@@ -67,13 +67,13 @@ usa o caminho executing-plans e não reproduz todo o harness nem a variante cara
 
 ## Custo e adaptações
 
-O desenho é um rascunho até a aprovação após a revisão opcional. Rejeite com orientações para voltar ao desenho. Só a versão aprovada segue como `spec`. A rota Native é fixa. O agente deixa integração e limpeza para decisão humana na finalização ou depois dela.
+O desenho é um rascunho até a aprovação após a revisão opcional. Rejeite com orientações para voltar ao desenho. Só a versão aprovada segue como `spec`. Nota sobre adaptação: na fonte original (`brainstorming`), a aprovação do desenho é sempre humana; aqui `aprovar-desenho` usa um gate padrão (`gate = "approval"`) para permitir simulações com `-y`, enquanto `revisar-desenho` e `revisar` mantêm gates obrigatórios (`gate_allow_skip = false`) quando escalados. A rota Native é fixa. O agente deixa integração e limpeza para decisão humana na finalização ou depois dela.
 
 São 9 etapas raiz por padrão e 10 com revisão do desenho. Com o tester filho, o percurso custa 10 ou 11 passos. Cada volta por `fix` custa mais 5 passos. Implementação, verificação, coleta e revisão permitem até quatro tentativas cada.
 
 ### Evidência e limites
 
-O script compara o commit inicial com a árvore atual, mesmo sem novos commits. Inclui o efeito líquido de alterações preparadas e locais, lista arquivos não rastreados para leitura e sinaliza cortes por tamanho. Arquivos alterados antes da execução podem aparecer no diff. Confira a baseline para atribuir mudanças. O filtro por nome omite o conteúdo de `.devx/`, arquivos de ambiente e padrões sensíveis comuns. Nomes omitidos podem aparecer no inventário. Não há detecção de segredos embutidos em arquivos comuns. Fora de um repositório, o script registra `VCS: NO_VCS` e dispensa o diff. O revisor inspeciona diretamente o código e os testes, sem exigir inventário ou snapshots. Falhas do Git em um repositório continuam interrompendo a coleta. O mock simula scripts e hooks.
+O script compara o commit inicial com a árvore atual, mesmo sem novos commits (incluindo repositórios `UNBORN` sem commit inicial, listando arquivos novos/alterados e respeitando a baseline). Inclui o efeito líquido de alterações preparadas e locais, lista arquivos não rastreados para leitura e sinaliza cortes por tamanho. Arquivos alterados antes da execução podem aparecer no diff. Confira a baseline para atribuir mudanças. O filtro por nome omite o conteúdo de `.devx/`, arquivos de ambiente e padrões sensíveis comuns (ocultando nomes de segredos e hardlinks). Não há detecção de segredos embutidos em arquivos comuns. Fora de um repositório, o script registra `VCS: NO_VCS` com manifesto v2 (SHA-256 em streaming) e gera pseudo-diff seguro para arquivos criados ou modificados desde a baseline; o revisor combina essa evidência com a inspeção direta de código e testes, sem exigir Git. Falhas do Git em um repositório continuam interrompendo a coleta. O mock simula scripts e hooks.
 
 ## Limites da validação
 
