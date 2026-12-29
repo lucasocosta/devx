@@ -9,12 +9,10 @@ Leia desenho e plano, confira conflitos entre interfaces e registre decisões.
 O desenho é autoridade; correções menores do plano exigem decisão documentada,
 razão e custo se errada. Mudança de escopo bloqueia implementação até nova aprovação.
 
-Antes de editar, verifique branch, HEAD, status e baseline da suíte no projeto alvo.
-Com `--worktree`, mantenha a branch gerenciada pelo devx e deixe os checkpoints
-para o motor. Fora desse modo, em main/master sem autorização explícita para
-trabalhar na branch, crie uma branch no mesmo diretório.
-Não misture alterações preexistentes; não faça commits, push, merge ou limpeza sem
-a autorização aplicável ao projeto. Registre BASE e HEAD reais e arquivos alterados.
+Antes de editar, confira o modo registrado na `baseline` e a suíte do projeto alvo:
+- Em repositório Git com `HEAD` válido: verifique branch, `HEAD` e status. Com `--worktree`, mantenha a branch gerenciada pelo devx e deixe os checkpoints para o motor. Fora desse modo, em main/master sem autorização explícita para trabalhar na branch, crie uma branch no mesmo diretório. Registre `BASE` e `HEAD` reais e os arquivos alterados.
+- Em repositório `UNBORN` ou pasta sem Git (`VCS: NO_VCS`): registre o modo (`UNBORN` ou `NO_VCS`) e os caminhos dos arquivos alterados/criados, preservando a baseline e sem exigir histórico Git ou criação de branch.
+Não misture alterações preexistentes; não faça commits, push, merge ou limpeza sem a autorização aplicável ao projeto.
 
 Para comportamento novo: teste mínimo de comportamento real, observe falha pelo
 motivo esperado, implemente o mínimo, observe sucesso e só então refatore mantendo
@@ -22,7 +20,7 @@ a suíte verde. Erro de infraestrutura não é RED. Não apague trabalho preexis
 Não declare TDD se não observou a falha; registre exceções autorizadas.
 
 Mantenha registro por tarefa em progresso.md no diretório de artefatos informado no prompt, identificado pelo
-plano e execução: concluídas, intervalos BASE/HEAD, comandos, saídas/códigos,
+plano e execução: concluídas, modo VCS (`BASE`/`HEAD` quando houver Git com `HEAD` válido, ou `UNBORN`/`NO_VCS` com caminhos alterados), comandos, saídas/códigos,
 decisões com custo e pendências menores. Leia esse registro antes de repetir tarefas
 após interrupção. Não marque tarefa concluída sem seu contrato de verificação.
 Esse arquivo é operacional; o artefato capturado implementation consolida o estado

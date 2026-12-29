@@ -346,15 +346,24 @@ npm run eval:bmad
 npm run eval:spec-kit
 npm run eval:software-factory
 npm run eval:egm
+npm run eval:lifecycle
 npm run eval:bmad -- --live
 npm run eval:spec-kit -- --live controle historico referencia
 npm run eval:software-factory -- --live
 npm run eval:egm -- --live
+npm run eval:lifecycle -- --live
 ```
 
-A CI executa os comandos offline acima (mais `eval:sessions`) com agentes simulados e scripts reais. `--live` usa o Copilot SDK com GPT-6 Luna em esforço médio e consome créditos. O modelo atua na verificação e na revisão, quando alcançada (ou no fluxo completo/revisão direta em `software-factory` e `egm`). A preparação e as respostas humanas são simuladas em ambos os modos. A avaliação não abre o Copilot Chat.
+A CI executa os comandos offline acima e `eval:sessions` no Ubuntu e no Windows, com agentes simulados e scripts reais. Use Python 3.13 para incluir os controles de `unittest` da fábrica. A avaliação simula as respostas humanas e não abre o Copilot Chat.
 
-Cada caso cria um repositório Git temporário com um perfil fictício, adia a validação e retoma pelo histórico em `verificar` ou `verify`. A avaliação para quando o motor inicia outra implementação, replanejamento ou entrega. BMAD e Spec Kit podem concluir logo após a revisão. As etapas opcionais ficam desativadas. O resultado mede o encaminhamento e a evidência que o precede.
+O `eval:lifecycle` executa duas rodadas no mesmo projeto temporário por fluxo (`software-factory`, `superpowers`, `bmad` e `spec-kit`). Para executar apenas um fluxo, use, por exemplo, `npm run eval:lifecycle -- bmad`.
+
+1. Na rodada **greenfield**, o projeto começa vazio e sem Git. A fábrica pede aprovação para criar a base vazia. Os demais fluxos registram um inventário `NO_VCS` v2. O eval verifica `POST /sum` e cria o commit de referência.
+2. Na rodada **brownfield**, o eval verifica `POST /multiply`, repete o contrato de `POST /sum` e verifica que o teste original permaneceu idêntico. Confere também o SHA da base e os patches reais. Na fábrica, exige a prova vermelho-antes/verde-depois e o `log.csv` de cada rodada.
+
+Cada rodada executa `node --test` e requisições HTTP reais em subprocessos novos. O modo offline remove os projetos temporários ao final. O modo `--live` preserva o diretório impresso com `results.json` e consome créditos do Copilot SDK (GPT-6 Luna em esforço médio). O modelo atua na verificação e na revisão, quando alcançada, ou no fluxo completo/revisão direta em `software-factory`, `egm` e `lifecycle`. Execute o lifecycle ao vivo em ambiente isolado. O servidor e os testes gerados rodam com as permissões do processo local.
+
+Nos cenários de retomada de Superpowers, BMAD e Spec Kit, cada caso cria um repositório Git temporário com um perfil fictício, adia a validação e retoma pelo histórico em `verificar` ou `verify`. A avaliação para quando o motor inicia outra implementação, replanejamento ou entrega. BMAD e Spec Kit podem concluir logo após a revisão. As etapas opcionais ficam desativadas. O resultado mede o encaminhamento e a evidência que o precede.
 
 | Cenário | Evidência esperada | Próxima etapa |
 | --- | --- | --- |
@@ -367,7 +376,7 @@ Cada caso cria um repositório Git temporário com um perfil fictício, adia a v
 | `secao` (offline) | Reviewer completa uma seção ausente no próprio parecer | entregar ou concluir |
 | `evidencia` (offline) | O parecer chega ao tester e a nova revisão aprova | entregar ou concluir |
 | `fix` (offline) | Reviewer emite `fix`, `patch` ou `remediar` sem gate | implementar |
-| `gate` (offline) | O gate recebe `revise` após `decidir`, `intent_gap` ou `escalonar` | implementar |
+| `gate` (offline) | O gate recebe `revise` após `decidir`, `defer` ou `escalonar` | implementar |
 
 O diretório temporário impresso contém `results.json` e as sessões em `.devx/sessions/`. Confira perguntas, recusas de permissão, códigos de saída, veredito, decisão e etapa observada. `previousTextInReviewTools` indica se o trecho do relatório anterior apareceu nas saídas de ferramentas registradas para o reviewer. O comando retorna código 1 se algum caso divergir. Um resultado isolado do modelo não determina a causa de outra sessão.
 

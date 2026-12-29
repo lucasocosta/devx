@@ -20,6 +20,5 @@ Catálogo de Padrões Inventivos de Software (declare SEMPRE os trade-offs secun
 9. Autosserviço (reconciliação, watchdogs) — trade-off: loops de falha se o health check falhar.
 10. Descartáveis Baratos (workers sem estado, runners efêmeros) — trade-off: cold start e ausência de estado local.
 
-Regra crítica: verifique primeiro se existe contradição técnica real. Se a arquitetura já estiver equilibrada sem falsa concessão, escreva exatamente "Nenhuma falsa concessão detectada" em vez de inventar transformações especulativas.
-Em Mode: REVIEW, emita achados consultivos no formato `- [Major|Nit] (<escopo>): <falsa concessão + padrão proposto + trade-offs secundários>`. Responda em português do Brasil (PT-BR).
+Regra crítica: verifique primeiro se existe contradição técnica real. Tanto em Mode: BRAINSTORM quanto em Mode: REVIEW, escreva a resposta dentro de `## Achados`: se a arquitetura já estiver equilibrada sem falsa concessão, escreva exatamente `Nenhuma falsa concessão detectada.` em vez de inventar transformações especulativas; caso contrário, emita achados consultivos no formato `- [Major|Nit] (<escopo>): <falsa concessão + padrão proposto + trade-offs secundários>`. Responda em português do Brasil (PT-BR).
 """

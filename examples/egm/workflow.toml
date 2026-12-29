@@ -108,8 +108,9 @@ agent = "egm-inventive-catalyst"
 prompt_template = """
 Mode: BRAINSTORM
 Tarefa: {{task}}
-Identifique falsas concessões ou contradições técnicas em `concepts_brief` e proponha padrões do catálogo com trade-offs secundários explícitos. Se não houver contradição real, declare exatamente: "Nenhuma falsa concessão detectada".
-Quando houver achados, emita-os no formato `- [Major|Nit] (<escopo>): <descrição>`.
+Identifique falsas concessões ou contradições técnicas em `concepts_brief` e proponha padrões do catálogo com trade-offs secundários explícitos.
+Em `## Achados`, se não houver contradição real, escreva exatamente: `Nenhuma falsa concessão detectada.`
+Quando houver achados, emita cada linha dentro de `## Achados` no formato obrigatório `- [Major|Nit] (<escopo>): <falsa concessão + padrão + trade-offs secundários>`.
 """
 
 [[stages.branches.inputs]]
@@ -340,8 +341,9 @@ agent = "egm-inventive-catalyst"
 prompt_template = """
 Mode: REVIEW
 Audite `design_draft` buscando falsas concessões ou contradições técnicas tratadas como inevitáveis.
-Se a arquitetura já estiver equilibrada sem falsa concessão real, escreva exatamente: "Nenhuma falsa concessão detectada".
-Caso contrário, em `## Achados`, liste cada achado no formato obrigatório:
+Dentro de `## Achados`:
+- Se a arquitetura já estiver equilibrada sem falsa concessão real, escreva exatamente: `Nenhuma falsa concessão detectada.`
+- Caso contrário, liste cada achado no formato obrigatório:
 `- [Major|Nit] (<escopo>): <falsa concessão + padrão do catálogo + trade-offs secundários>`
 """
 
@@ -406,7 +408,7 @@ description = "Executa em paralelo e contexto isolado os 3 revisores Goldfish do
 kind = "parallel"
 isolated = true
 concurrency = 3
-max_attempts = 3
+max_attempts = 4
 
 [[stages.branches]]
 id = "critico-design"
@@ -415,9 +417,10 @@ agent = "egm-design"
 skills = ["egm-padrao-spec"]
 prompt_template = """
 Mode: REVIEW
+Alvo ativo: **Especificação e Arquitetura** de `design_draft` (trate o Plano de Implementação apenas como contexto de suporte).
 Audite a especificação em `design_draft` contra o Padrão de Especificação de Funcionalidade (`egm-padrao-spec`): motivação, regra das alternativas, premissas sem prova, modos de falha, segurança, escalabilidade e limites.
-Em `## Achados`, liste cada achado no formato obrigatório:
-`- [Blocker|Major|Nit] (<seção/citação>): <achado e recomendação>`
+Em `## Achados`, liste cada achado no formato obrigatório (ou `Nenhum achado bloqueante ou relevante.` se limpo):
+`- [Blocker|Major|Nit] (<seção/citação ou evidência não verificada>): <achado e recomendação>`
 """
 
 [[stages.branches.inputs]]
@@ -438,8 +441,9 @@ agent = "egm-structural"
 skills = ["egm-padrao-spec"]
 prompt_template = """
 Mode: REVIEW
+Alvo ativo: **Especificação e Arquitetura** de `design_draft` (trate o Plano de Implementação apenas como contexto).
 Audite a estrutura de `design_draft` contra o Padrão de Especificação (`egm-padrao-spec`): seções obrigatórias, hierarquia sequencial de títulos (sem pular níveis), sintaxe Markdown, tabelas e integridade de links.
-Em `## Achados`, liste cada achado no formato obrigatório:
+Em `## Achados`, liste cada achado no formato obrigatório (ou `Nenhum achado bloqueante ou relevante.` se limpo):
 `- [Blocker|Major|Nit] (<seção/elemento>): <descrição objetiva>`
 """
 
@@ -460,10 +464,11 @@ title = "Editor Técnico de Estilo"
 agent = "egm-style"
 prompt_template = """
 Mode: REVIEW
+Alvo ativo: **Especificação e Arquitetura** de `design_draft` (a revisão editorial do Plano ocorre no Estágio 9).
 Audite clareza, concisão, objetividade e calibração de afirmações em `design_draft`.
 Respeite a guarda de sintaxe estruturada (não reescreva marcadores normativos, `Rejeitada pelo autor:`, checkboxes ou blocos de código/diagramas).
 Para ressalvas defensivas ou afirmações sem evidência, classifique cada item como `DROP`, `CALIBRATE` ou `RELOCATE`.
-Em `## Achados`, liste cada achado no formato obrigatório:
+Em `## Achados`, liste cada achado no formato obrigatório (ou `Nenhum achado bloqueante ou relevante.` se limpo):
 `- [Blocker|Major|Nit] (<seção>): <descrição e ação editorial>`
 """
 
@@ -489,11 +494,11 @@ skills = ["egm-padrao-zoom-out"]
 optional = true
 optional_default = "run"
 optional_message = "Executar Estágio 8 (Zoom Out Intermediário) antes da Revisão de Prontidão de Implementação?"
-max_attempts = 2
+max_attempts = 4
 prompt_template = """
 Mode: REVIEW
 Audite `design_draft` comparando-o com `zoom_out_report` sob o Padrão Zoom Out. Verifique se o detalhamento adicionou complexidade, abstrações especulativas ou fugas de escopo que contrariam a simplicidade inicial.
-Em `## Achados`, liste cada achado no formato obrigatório:
+Em `## Achados`, liste cada achado no formato obrigatório (ou `Nenhum achado bloqueante ou relevante.` se limpo):
 `- [Blocker|Major|Nit] (<seção>): <justificativa objetiva>`
 """
 
@@ -520,7 +525,7 @@ description = "Executa em paralelo e contexto isolado os 3 revisores Goldfish do
 kind = "parallel"
 isolated = true
 concurrency = 3
-max_attempts = 3
+max_attempts = 4
 
 [[stages.branches]]
 id = "prontidao-implementacao"
@@ -529,10 +534,11 @@ agent = "egm-implementation-readiness"
 skills = ["egm-padrao-prontidao"]
 prompt_template = """
 Mode: REVIEW
+Alvo ativo: **Plano Detalhado de Implementação e Plano de Verificação** de `design_draft` (use a Especificação apenas como contexto de intenção).
 Audite o Plano Detalhado de Implementação e o Plano de Verificação de `design_draft` contra o Padrão de Prontidão (`egm-padrao-prontidao`).
 Aplique a Regra de Decisão Zero: sinalize qualquer escolha arquitetural, esquema, assinatura, arquivo alvo (`Create`/`Modify`/`Delete`) ou caso extremo deixado em aberto para o implementador adivinhar.
-Em `## Achados`, liste cada achado no formato obrigatório:
-`- [Blocker|Major|Nit] (<seção/arquivo>): <orientação concreta>`
+Em `## Achados`, liste cada achado no formato obrigatório (ou `Nenhum achado bloqueante ou relevante.` se limpo):
+`- [Blocker|Major|Nit] (<seção/arquivo ou evidência não verificada>): <orientação concreta>`
 """
 
 [[stages.branches.inputs]]
@@ -553,10 +559,11 @@ agent = "egm-codebase-details"
 skills = ["egm-padrao-prontidao"]
 prompt_template = """
 Mode: REVIEW
+Alvo ativo: **Plano Detalhado de Implementação e afirmações técnicas sobre o código** em `design_draft` (usando a Especificação como contexto).
 Compare `design_draft` com os arquivos reais do repositório usando `view`, `grep` e `glob`.
 Reporte como Blocker qualquer afirmação que contradiga o código atual ou referência a arquivo/símbolo declarado como existente que não existe. Arquivos marcados como `Create` não são defeito. Se o plano omitir marcações `Create`/`Modify`/`Delete`, reporte uma vez como Major.
-Em `## Achados`, liste cada achado no formato obrigatório:
-`- [Blocker|Major|Nit] (<arquivo/símbolo>): <evidência e divergência>`
+Em `## Achados`, liste cada achado no formato obrigatório (ou `Nenhum achado bloqueante ou relevante.` se limpo):
+`- [Blocker|Major|Nit] (<arquivo/símbolo ou evidência não verificada>): <evidência e divergência>`
 """
 
 [[stages.branches.inputs]]
@@ -576,8 +583,9 @@ title = "Editor de Estilo (Plano de Implementação)"
 agent = "egm-style"
 prompt_template = """
 Mode: REVIEW
+Alvo ativo: **Plano Detalhado de Implementação e Plano de Verificação** de `design_draft` (usando a Especificação como contexto).
 Audite clareza, precisão e ausência de ambiguidade ou adjetivos vagos especificamente no Plano Detalhado de Implementação e no Plano de Verificação de `design_draft`.
-Em `## Achados`, liste cada achado no formato obrigatório:
+Em `## Achados`, liste cada achado no formato obrigatório (ou `Nenhum achado bloqueante ou relevante.` se limpo):
 `- [Blocker|Major|Nit] (<seção>): <descrição e ação editorial>`
 """
 
@@ -595,11 +603,20 @@ required_sections = ["## Achados"]
 [[stages]]
 id = "consolidar-revisao"
 title = "Consolidar Relatório Goldfish"
-description = "Agrega determinísticamente todas as lentes Goldfish em consolidated_review_report.md, destacando o Intent Check verbatim completo do Estágio 6, contagem estruturada de severidade e Matriz de Rastreabilidade com IDs F-NNN."
+description = "Agrega determinísticamente todas as lentes Goldfish em consolidated_review_report.md, recusando linhas malformadas e devolvendo à lente com erro antes de gerar a Matriz de Rastreabilidade com IDs F-NNN."
 kind = "script"
 script = "scripts/consolidar-revisao.mjs"
 timeout_ms = 60000
-max_attempts = 3
+max_attempts = 4
+verdict_field = "VERDICT"
+
+[stages.on]
+ok = "next"
+corrigir_zoom_out = "revisao-zoom-out"
+corrigir_compreensao = "teste-compreensao"
+corrigir_critica = "revisao-critica"
+corrigir_zoom_intermediario = "zoom-out-intermediario"
+corrigir_prontidao = "revisao-prontidao"
 
 [[stages.inputs]]
 key = "zoom_out_report"

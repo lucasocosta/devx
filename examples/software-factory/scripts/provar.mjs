@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import {
   escapeMarkdownInline,
   git,
@@ -257,7 +258,7 @@ function loadProvePolicyFromBase(baseHead) {
   return null;
 }
 
-function resolveTrustedCommands(baseHead, testFileRel, orderText, implText, prefix = "") {
+function resolveTrustedCommands(baseHead, testFileRel, orderText, implText, prefix = "", { pedidoHumanApproved = false } = {}) {
   const basePolicy = loadProvePolicyFromBase(baseHead);
   if (basePolicy) {
     const p = basePolicy.policy;
@@ -272,10 +273,15 @@ function resolveTrustedCommands(baseHead, testFileRel, orderText, implText, pref
     return { testArgv, suiteArgv: p.suite_argv, source: basePolicy.source };
   }
 
-  // Ordem de confiança: pedido aprovado pelo humano > preset seguro inferido.
-  // NUNCA aceita TEST_CMD/SUITE_CMD arbitrários de implementation.md!
+  // Ordem de confiança: pedido aprovado interativamente pelo humano > preset seguro inferido.
+  // NUNCA aceita TEST_CMD/SUITE_CMD arbitrários de implementation.md, nem de order.md sem aprovação humana verificável!
   const orderTestCmd = extractSingleMarker(orderText, "TEST_CMD");
   const orderSuiteCmd = extractSingleMarker(orderText, "SUITE_CMD");
+  if ((orderTestCmd || orderSuiteCmd) && !pedidoHumanApproved) {
+    throw new Error(
+      "TEST_CMD/SUITE_CMD em order.md exigem aprovação humana interativa na etapa pedido nesta execução (não aceita -y/autoApprove, skip, pré-carga ou retomada sem reconfirmar pedido). Reconfirme pedido interativamente ou versione os comandos em factory/prove.json na BASE_HEAD.",
+    );
+  }
   const presetName = (extractSingleMarker(orderText, "RUNNER") || extractSingleMarker(implText, "RUNNER")).toLowerCase();
 
   let testArgv = orderTestCmd ? splitTrustedCommand(orderTestCmd) : null;
@@ -461,24 +467,38 @@ function detectPositiveTestPass(out, testFileRel, cwd) {
   return { recognized: false, passed: 0, runner: "unknown" };
 }
 
-function analyzeTestExecution(res, phase, { testFileRel = "", cwd = process.cwd() } = {}) {
+// unittest também conta asserções de fixtures como failures. Cada FAIL precisa
+// passar pelo corpo indicado no cabeçalho, inclusive em subTest e falhas mistas.
+// Isso cobre aliases de setUp e callbacks de addCleanup sem nome especial.
+function hasOnlyUnittestBodyFailures(out) {
+  const summary = out.match(/^FAILED\s*\(([^)]+)\)/m)?.[1] ?? "";
+  const count = Number(summary.match(/(?:^|,\s*)failures=(\d+)\b/)?.[1]);
+  if (!count || /(?:errors|unexpected successes)=[1-9]/.test(summary)) return false;
+  const failures = out.split(/^FAIL: /m).slice(1);
+  return failures.length === count && failures.every((failure) => {
+    const method = failure.match(/^([^\s(]+)/)?.[1];
+    const frames = failure.matchAll(/^\s*File "[^\r\n]+", line \d+, in (\S+)\s*$/gm);
+    return Array.from(frames).some((frame) => frame[1] === method);
+  });
+}
+
+function analyzeTestExecution(res, phase, { testFileRel = "", cwd = process.cwd(), unittest = false } = {}) {
   if (res.timedOut) return { ok: false, infraError: `Tempo limite excedido (${phase}).` };
   if (res.spawnFailed || res.exitCode === 127) return { ok: false, infraError: `Falha ao iniciar executor (${phase}): ${lastLines(res.output, 5)}` };
   if (res.signal) return { ok: false, infraError: `Processo encerrado por sinal ${res.signal} (${phase}).` };
 
-  const out = res.output;
+  const out = stripVTControlCharacters(res.output);
   const nodeCounts = parseNodeTestCounts(out);
 
-  // Detecta ausência de dependências / erro de sintaxe / módulo inexistente / ENOENT de fixture nova na base (falso vermelho!)
+  // Detecta ausência de dependências / erro de sintaxe / módulo inexistente / ENOENT / FileNotFoundError / falha em setUp/tearDown na base (falso vermelho!)
   const infraBeforeFailure =
-    /(?:ERR_MODULE_NOT_FOUND|Cannot find module|Cannot find package|ModuleNotFoundError|ImportError|SyntaxError:|ENOENT:\s*no such file or directory)/i.test(
-      out,
-    );
+    /(?:ERR_MODULE_NOT_FOUND|Cannot find module|Cannot find package|ModuleNotFoundError|ImportError|SyntaxError:|ENOENT:\s*no such file or directory|FileNotFoundError:|IsADirectoryError:|PermissionError:)/i.test(out) ||
+    /^(?:ERROR: |[ \t]*File "[^\r\n]+", line \d+, in )(?:async)?(?:setUp|tearDown)(?:Class|Module)?\b/m.test(out);
   if (phase === "before" && res.exitCode !== 0 && infraBeforeFailure) {
     return {
       ok: false,
       infraError:
-        "O teste falhou na base por erro de sintaxe, fixture ou módulo/dependência ausente (não por falha funcional da asserção). Garanta que importa apenas APIs existentes na base ou teste via comportamento observável.",
+        "O teste falhou na base por erro de sintaxe, preparação (setUp), fixture ou módulo/dependência ausente (não por falha funcional da asserção). Garanta que o teste de prova seja autossuficiente ou use apenas APIs e fixtures já existentes na base.",
     };
   }
 
@@ -499,6 +519,14 @@ function analyzeTestExecution(res, phase, { testFileRel = "", cwd = process.cwd(
           "O arquivo de teste encerrou com erro na base sem registrar falha de caso de teste (# fail 0). Corrija erros de inicialização/setup fora das asserções.",
       };
     }
+    const isUnittestOutput = /^Ran\s+[1-9]\d*\s+tests?\s+in\b/m.test(out) && /^FAILED\s*\(/m.test(out);
+    if ((unittest && !isUnittestOutput) || (isUnittestOutput && !hasOnlyUnittestBodyFailures(out))) {
+      return {
+        ok: false,
+        infraError:
+          "O unittest não comprovou falha limpa de asserção no corpo de cada teste. Confira o traceback e corrija erros de preparação, fixtures ou limpeza.",
+      };
+    }
     return { ok: true };
   }
 
@@ -510,9 +538,10 @@ function analyzeTestExecution(res, phase, { testFileRel = "", cwd = process.cwd(
     };
   }
   const nodeZeroPass = nodeCounts !== null && (nodeCounts.pass === 0 || (nodeCounts.pass !== null && nodeCounts.pass < 1));
-  const pySkippedAll = /\(skipped=\d+\)/i.test(out) && !/Ran\s+[1-9]\d*\s+test[\s\S]*\bOK\b(?!.*skipped)/i.test(out);
+  // Para unittest, detectPositiveTestPass desconta os skips do total.
+  // "OK (skipped=1)" também ocorre quando outros casos passaram.
   const pytestSkippedAll = /\b\d+\s+skipped\b/i.test(out) && !/\b[1-9]\d*\s+passed\b/i.test(out);
-  if (nodeZeroPass || pySkippedAll || pytestSkippedAll) {
+  if (nodeZeroPass || pytestSkippedAll) {
     return {
       ok: false,
       infraError: `Nenhum caso de teste passou de verdade em ${phase} (pass=0 ou todos os testes foram pulados com skip/todo).`,
@@ -679,9 +708,19 @@ try {
     process.exit(0);
   }
 
+  const pedidoDecision = payload.stageDecisions?.pedido;
+  const pedidoHumanApproved = Boolean(
+    pedidoDecision &&
+      pedidoDecision.status === "passed" &&
+      pedidoDecision.gateAction === "approve" &&
+      pedidoDecision.autoApproved === false,
+  );
+
   let resolved;
   try {
-    resolved = resolveTrustedCommands(baseHead, testFileRel, orderText, implText, gitState.prefix);
+    resolved = resolveTrustedCommands(baseHead, testFileRel, orderText, implText, gitState.prefix, {
+      pedidoHumanApproved,
+    });
   } catch (err) {
     saveLoopState(stateRel, state);
     emitReport({
@@ -777,7 +816,11 @@ try {
     }
 
     beforeSummary = `Origem: ${cmdSource} · Comando: \`${testArgv.join(" ")}\` em \`${baseHead.slice(0, 8)}\` · exit=${beforeRes.exitCode}\n\`\`\`text\n${lastLines(beforeRes.output, 20) || "(sem saída)"}\n\`\`\``;
-    const beforeCheck = analyzeTestExecution(beforeRes, "before", { testFileRel, cwd: oldWorkDir });
+    const beforeCheck = analyzeTestExecution(beforeRes, "before", {
+      testFileRel,
+      cwd: oldWorkDir,
+      unittest: testArgv[1] === "-m" && testArgv[2] === "unittest",
+    });
     if (!beforeCheck.ok) {
       const afterSummaryEarly = `Comando: \`${testArgv.join(" ")}\` no código atual · exit=${afterRes.exitCode}\n\`\`\`text\n${lastLines(afterRes.output, 20) || "(sem saída)"}\n\`\`\``;
       refuseWithBrake(

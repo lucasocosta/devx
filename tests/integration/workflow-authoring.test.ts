@@ -319,6 +319,54 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
       expect(check.errors).toEqual([]);
       expect(check.valid).toBe(true);
 
+      // Cada exemplo instalável deve usar agentes próprios do pacote (não os built-ins genéricos)
+      const genericBuiltins = new Set(["planner", "architect", "developer", "reviewer", "tester"]);
+      expect(entry!.privateAgentDir, `${ex.id} deve possuir pasta privada agents/`).toBeTruthy();
+      const privateAgents = new AgentRegistry([entry!.privateAgentDir!]);
+      await privateAgents.discover();
+      const referencedAgents = entry!.workflow.stages.flatMap((stage) => {
+        if (stage.kind === "parallel") return stage.branches.map((b) => b.agent);
+        return stage.agent ? [stage.agent] : [];
+      });
+      expect(referencedAgents.length).toBeGreaterThan(0);
+      for (const agentId of referencedAgents) {
+        expect(genericBuiltins.has(agentId), `${ex.id} não deve usar agente genérico "${agentId}"`).toBe(false);
+        const def = await privateAgents.loadAgent(agentId, {});
+        expect(def, `${ex.id} deve declarar agente local "${agentId}"`).toBeDefined();
+        if (def!.role === "developer") {
+          expect(def!.tools, `${ex.id}/${agentId} escritor deve omitir tools`).toBeUndefined();
+        } else {
+          expect(def!.tools, `${ex.id}/${agentId} leitor deve restringir tools`).toEqual(["view", "grep", "glob"]);
+        }
+        expect(def!.default_skills, `${ex.id}/${agentId} deve manter default_skills vazio`).toEqual([]);
+      }
+      for (const stage of entry!.workflow.stages) {
+        if (stage.kind === "agent") {
+          expect(stage.skills, `${ex.id}/${stage.id} não deve acoplar typescript-engineering`).not.toContain("typescript-engineering");
+        }
+      }
+      if (ex.id === "entrega-adaptativa") {
+        const parallel = entry!.workflow.stages.find((s) => s.id === "lentes-revisao");
+        expect(parallel?.kind).toBe("parallel");
+        const blind = parallel?.kind === "parallel" ? parallel.branches.find((b) => b.id === "lente-cega") : undefined;
+        expect(blind?.isolated).toBe(true);
+        expect(blind?.skills).not.toContain("code-review");
+        expect(blind?.inputs.map((i) => i.key)).toEqual(["diff_evidencia"]);
+      }
+      if (ex.id === "superpowers-devx") {
+        const builderCheck = entry!.workflow.stages.find((s) => s.id === "revisar-desenho");
+        expect(builderCheck?.isolated).toBe(true);
+        expect(builderCheck?.read_only).toBe(true);
+        expect(builderCheck?.skills).toEqual([]);
+        expect(builderCheck?.prompt_template).not.toContain("{{task}}");
+      }
+      if (ex.id === "spec-kit-devx") {
+        for (const sid of ["tasks", "analysis", "convergence"]) {
+          const st = entry!.workflow.stages.find((s) => s.id === sid);
+          expect(st?.inputs.some((i) => i.key === "constitution" && i.required === false), `${sid} deve receber constitution`).toBe(true);
+        }
+      }
+
       exampleRuntime.calls.length = 0;
       const defaultRun = await engine.run({
         workingDirectory,
@@ -329,14 +377,69 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
       expect(defaultRun.status).toBe("completed");
       expect(exampleRuntime.calls.find(call => call.workflowId === "verify-and-test")?.askUser).toBe(true);
 
+      exampleRuntime.calls.length = 0;
       const fullRun = await engine.run({
         workingDirectory,
-        task: `Validar exemplo ${ex.dir} com opcionais`,
+        task: `Validar exemplo ${ex.dir} com opcionais SENHA_UNICA_TASK_${ex.dir}`,
         workflowId: ex.id,
         autoApprove: true,
         includeOptionalStages: ex.optionals,
       });
       expect(fullRun.status).toBe("completed");
+      if (ex.id === "superpowers-devx") {
+        const builderCall = exampleRuntime.calls.find((c) => c.stageId === "revisar-desenho");
+        expect(builderCall).toBeDefined();
+        expect(builderCall!.prompt).not.toContain(`SENHA_UNICA_TASK_${ex.dir}`);
+      }
+      if (ex.id === "spec-kit-devx") {
+        for (const sid of ["tasks", "analysis", "convergence"]) {
+          const call = exampleRuntime.calls.find((c) => c.stageId === sid);
+          expect(call?.prompt, `${sid} deve receber caminho de constitution.md`).toContain("constitution.md");
+        }
+      }
+    }
+
+    // Valida também referências e agentes privados em software-factory e egm
+    for (const extra of [
+      { dir: "software-factory", id: "software-factory" },
+      { dir: "egm", id: "egm-design-review" },
+    ]) {
+      const installed = await store.add(path.join(REPO_ROOT, "examples", extra.dir));
+      expect(installed.id).toBe(extra.id);
+    }
+    await workflowRegistry.discover();
+    const genericBuiltinsExtra = new Set(["planner", "architect", "developer", "reviewer", "tester"]);
+    for (const extraId of ["software-factory", "egm-design-review"]) {
+      const entry = workflowRegistry.getEntry(extraId);
+      expect(entry?.sourceKind).toBe("installed");
+      const check = await workflowRegistry.validateReferences(
+        entry!.workflow,
+        agentRegistry,
+        skillRegistry,
+        toolRegistry,
+        { validateToolDefinitions: true, validateMcpDefinitions: true, mcpRegistry },
+      );
+      expect(check.errors).toEqual([]);
+      expect(check.valid).toBe(true);
+      expect(entry!.privateAgentDir, `${extraId} deve possuir pasta privada agents/`).toBeTruthy();
+      const privateAgents = new AgentRegistry([entry!.privateAgentDir!]);
+      await privateAgents.discover();
+      const referencedAgents = entry!.workflow.stages.flatMap((stage) => {
+        if (stage.kind === "parallel") return stage.branches.map((b) => b.agent);
+        return stage.agent ? [stage.agent] : [];
+      });
+      expect(referencedAgents.length).toBeGreaterThan(0);
+      for (const agentId of referencedAgents) {
+        expect(genericBuiltinsExtra.has(agentId), `${extraId} não deve usar agente genérico "${agentId}"`).toBe(false);
+        const def = await privateAgents.loadAgent(agentId, {});
+        expect(def, `${extraId} deve declarar agente local "${agentId}"`).toBeDefined();
+        if (def!.role === "developer") {
+          expect(def!.tools, `${extraId}/${agentId} escritor deve omitir tools`).toBeUndefined();
+        } else {
+          expect(def!.tools, `${extraId}/${agentId} leitor deve restringir tools`).toEqual(["view", "grep", "glob"]);
+        }
+        expect(def!.default_skills).toEqual([]);
+      }
     }
   });
 
@@ -363,6 +466,38 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
     expect(hook("superpowers/scripts/conferir-contrato.mjs", "delivery", {
       artifacts: { test_report: "- **STATUS:** PASS", review: "VERDICT: pass\n- **VERDICT: fix**" },
     })).toBe(1);
+    expect(hook("superpowers/scripts/conferir-contrato.mjs", "exclusions", {
+      artifacts: { review: "## Fora do julgamento\n- FJ-1: Timeout de rede sem especificação\n- FJ-2: Migração de registros históricos\n" },
+      output: "## Entrega\nOK\n## Evidências\nOK\n## Decisões e pendências\n- FJ-1 — Decisão: aceito fora; Custo se errada: retries podem travar.\n- FJ-2 — Decisão: · Custo se errada:\n## Integração\nManter",
+    })).toBe(1);
+    expect(hook("superpowers/scripts/conferir-contrato.mjs", "exclusions", {
+      artifacts: { review: "## Fora do julgamento\n- FJ-1: Timeout de rede sem especificação\n- FJ-2: Migração de registros históricos\n" },
+      output: "## Entrega\nOK\n## Evidências\nOK\n## Decisões e pendências\n- FJ-1 — Decisão: aceito fora; Custo se errada: retries podem travar.\n- FJ-2 — Decisão: aceito fora · Custo se errada:\n## Integração\nManter",
+    })).toBe(1);
+    expect(hook("superpowers/scripts/conferir-contrato.mjs", "exclusions", {
+      artifacts: { review: "## Fora do julgamento\n- FJ-1: Timeout de rede sem especificação\n- FJ-2: Migração de registros históricos\n" },
+      output: "## Entrega\nOK\n## Evidências\nOK\n## Decisões e pendências\n- FJ-1 — Decisão: aceito fora; Custo se errada: retries podem travar.\n- FJ-2 — Decisão: · Custo se errada: registros ficam sem campo novo.\n## Integração\nManter",
+    })).toBe(1);
+    expect(hook("superpowers/scripts/conferir-contrato.mjs", "exclusions", {
+      artifacts: { review: "## Fora do julgamento\n- Timeout de rede sem especificação\n- Migração de registros históricos\n" },
+      output: "## Entrega\nOK\n## Evidências\nOK\n## Decisões e pendências\nNenhuma.\n## Integração\nManter",
+    })).toBe(1);
+    expect(hook("superpowers/scripts/conferir-contrato.mjs", "exclusions", {
+      artifacts: { review: "## Fora do julgamento\n- Timeout de rede sem especificação\n- Migração de registros históricos\n" },
+      output: "## Entrega\nOK\n## Evidências\nOK\n## Decisões e pendências\n- Timeout de rede: mantido fora; custo se errado: retries podem travar.\n## Integração\nManter",
+    })).toBe(1);
+    expect(hook("superpowers/scripts/conferir-contrato.mjs", "exclusions", {
+      artifacts: { review: "## Fora do julgamento\n- Timeout de rede sem especificação\n- Migração de registros históricos\n" },
+      output: "## Entrega\nOK\n## Evidências\nOK\n## Decisões e pendências\n- Usar a branch principal para integração.\n## Integração\nManter",
+    })).toBe(1);
+    expect(hook("superpowers/scripts/conferir-contrato.mjs", "exclusions", {
+      artifacts: { review: "## Fora do julgamento\n- FJ-1: Timeout de rede sem especificação\n- FJ-2: Migração de registros históricos\n" },
+      output: "## Entrega\nOK\n## Evidências\nOK\n## Decisões e pendências\n- FJ-1 — Decisão: aceito fora; Custo se errada: retries podem travar.\n- FJ-1 — Decisão: duplicado; Custo se errada: risco.\n## Integração\nManter",
+    })).toBe(1);
+    expect(hook("superpowers/scripts/conferir-contrato.mjs", "exclusions", {
+      artifacts: { review: "## Fora do julgamento\n- Timeout de rede sem especificação\n- Migração de registros históricos\n" },
+      output: "## Entrega\nOK\n## Evidências\nOK\n## Decisões e pendências\n- Timeout de rede: mantido fora nesta entrega; custo se errado: retries podem travar.\n- Migração de registros históricos: aceito fora; custo se errado: registros antigos ficam sem campo novo.\n## Integração\nManter",
+    })).toBe(0);
     expect(hook("bmad/scripts/checar-contrato.mjs", "plan", { artifacts: { plan: "~~~\nPRONTO: SIM\nPENDENCIAS: 0\n~~~" } })).toBe(1);
     expect(hook("bmad/scripts/checar-contrato.mjs", "review", { verdict: "pass", output: "VERDICT: patch" })).toBe(1);
   });
@@ -373,10 +508,17 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
     const run = (mode: string, baseline?: string) => spawnSync(process.execPath, [script, mode], {
       cwd, encoding: "utf8", input: JSON.stringify({ artifacts: { baseline } }),
     });
+    await writeFile(path.join(cwd, "base.ts"), "export const a = 1;\n");
     const semGit = run("baseline").stdout;
+    await writeFile(path.join(cwd, "base.ts"), "export const a = 2;\n");
+    await writeFile(path.join(cwd, "criado.ts"), "export const b = 3;\n");
     const bypass = run("diff", semGit);
     expect(bypass.status).toBe(0);
     expect(bypass.stdout).toContain("VCS: NO_VCS");
+    expect(bypass.stdout).toContain("export const a = 2;");
+    expect(bypass.stdout).toContain("+export const b = 3;");
+    await rm(path.join(cwd, "base.ts"));
+    await rm(path.join(cwd, "criado.ts"));
     if (dir === "superpowers") {
       expect(bypass.stdout).toContain("VCS: NO_VCS");
       expect(bypass.stdout).not.toContain("indisponível");
@@ -451,15 +593,171 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
     const homeDir = await makeTempDir("devx-bmad-home-");
     const workingDirectory = await makeTempDir("devx-bmad-work-");
     await new WorkflowStore({ homeDir }).add(path.join(REPO_ROOT, "examples/bmad"));
+    if (cause === "intent_gap") {
+      // 1. Com autoApprove (-y) e sem decisão humana, intent_gap NÃO pode concluir (plano-pronto recusa!)
+      let autoReviews = 0;
+      const autoRuntime = new MockAgentRuntime({
+        scripts: {
+          planejar: async req => ({
+            output: [...(req.captureSections ?? []), "PRONTO: SIM", "PENDENCIAS: 0"].join("\n"),
+          }),
+          test: { output: "STATUS: PASS" },
+          revisar: async req => {
+            autoReviews += 1;
+            const v = autoReviews === 1 ? "intent_gap" : "pass";
+            const extra = v === "intent_gap"
+              ? ["MOTIVO: Critério de aceite ambíguo.", "KEEP: preservar KIT_AUDIT_728"]
+              : [];
+            return { output: [...(req.captureSections ?? []), ...extra, "VERDICT: " + v].join("\n") };
+          },
+        },
+      });
+      const autoWorkDir = await makeTempDir("devx-bmad-ig-auto-");
+      const autoHarness = createHarness({ workingDirectory: autoWorkDir, homeDir, runtime: autoRuntime, scriptExecutor: new LocalScriptExecutor() });
+      const autoState = await autoHarness.engine.run({
+        permissions: { mode: "approve-all" },
+        workingDirectory: autoWorkDir,
+        workflowId: "entrega-adaptativa",
+        task: "Verificar intent_gap sem humano",
+        autoApprove: true,
+        skipOptionalStages: ["descobrir", "ux", "arquitetura", "retrospectiva"],
+      });
+      expect(autoState.status).toBe("failed");
+
+      // 2. Com defer em ask_user de planejar (bloqueio), retomar em revisar (com ou sem feedback) ou em planejar com -y DEVE recusar;
+      //    retomar em planejar COM decisão humana + aprovação interativa preserva KEEP e atualiza critério de aceite -> completed!
+      let deferPlanCalls = 0;
+      let deferReviews = 0;
+      let sofiaSawKeep = false;
+      let sofiaSawReviewPath = false;
+      const deferWorkDir = await makeTempDir("devx-bmad-ig-defer-");
+      const deferRuntime = new MockAgentRuntime({
+        scripts: {
+          planejar: async req => {
+            deferPlanCalls += 1;
+            if (deferPlanCalls === 2) {
+              if (req.prompt.includes("KIT_AUDIT_728")) sofiaSawKeep = true;
+              if (req.prompt.includes("review.md")) sofiaSawReviewPath = true;
+              return {
+                askUser: [{ question: "Qual regra de arredondamento adotar?", allowFreeform: true }],
+                output: [...(req.captureSections ?? []), "PRONTO: NAO", "PENDENCIAS: 1"].join("\n"),
+              };
+            }
+            const kept = req.prompt.includes("KIT_AUDIT_728") ? "KEEP: preservar KIT_AUDIT_728" : "";
+            const decision = req.prompt.includes("half-up") ? "Critério atualizado: half-up." : "";
+            return {
+              output: [...(req.captureSections ?? []), kept, decision, "PRONTO: SIM", "PENDENCIAS: 0"].filter(Boolean).join("\n"),
+            };
+          },
+          test: { output: "STATUS: PASS" },
+          revisar: async req => {
+            deferReviews += 1;
+            const v = deferReviews === 1 ? "intent_gap" : "pass";
+            const extra = v === "intent_gap"
+              ? ["MOTIVO: Critério de aceite ambíguo.", "KEEP: preservar KIT_AUDIT_728"]
+              : [];
+            return { output: [...(req.captureSections ?? []), ...extra, "VERDICT: " + v].join("\n") };
+          },
+        },
+      });
+      const deferHarness = createHarness({ workingDirectory: deferWorkDir, homeDir, runtime: deferRuntime, scriptExecutor: new LocalScriptExecutor() });
+      const blockedState = await deferHarness.engine.run({
+        permissions: { mode: "approve-all" },
+        workingDirectory: deferWorkDir,
+        workflowId: "entrega-adaptativa",
+        task: "Verificar intent_gap bloqueado",
+        skipOptionalStages: ["descobrir", "ux", "arquitetura", "retrospectiva"],
+        approvalHandler: async () => ({ action: "approve" }),
+        userInputHandler: async () => ({ deferred: true, answer: "", wasFreeform: false }),
+      });
+      expect(blockedState.status).toBe("blocked");
+      expect(blockedState.blocker?.stageId).toBe("planejar");
+      expect(sofiaSawKeep).toBe(true);
+      expect(sofiaSawReviewPath).toBe(true);
+
+      const saved = await deferHarness.sessionStore.get(blockedState.runId);
+      const { buildResumePlan } = await import("../../src/index.js");
+
+      // 2a. Retomar pulando para revisar com plan.md copiado na raiz e as outras 4 entradas diretas obrigatórias (5 no total) -> hook verificar-intent-gap-resolvido RECUSA!
+      const copiedPlan = path.join(deferWorkDir, "plan-copia.md");
+      await writeFile(copiedPlan, await readFile(path.join(blockedState.artifactsDir, "plan.md"), "utf8"));
+      const preloadReviewArtifacts: Record<string, string> = {
+        plan: copiedPlan,
+        implementation: path.join(blockedState.artifactsDir, "implementation.md"),
+        test_report: path.join(blockedState.artifactsDir, "test-report.md"),
+        parecer_cego: path.join(blockedState.artifactsDir, "parecer-cego.md"),
+        parecer_cobertura: path.join(blockedState.artifactsDir, "parecer-cobertura.md"),
+      };
+      const skipToReviewPlan = await buildResumePlan(saved!, {
+        fromStage: "revisar",
+        feedback: "tentando pular Sofia",
+        overrideKeys: Object.keys(preloadReviewArtifacts),
+      });
+      const skipToReviewRes = await deferHarness.engine.run({
+        ...skipToReviewPlan,
+        initialArtifacts: { ...skipToReviewPlan.initialArtifacts, ...preloadReviewArtifacts },
+        workingDirectory: deferWorkDir,
+        permissions: { mode: "approve-all" },
+        autoApprove: true,
+        skipOptionalStages: ["descobrir", "ux", "arquitetura", "retrospectiva"],
+      });
+      expect(skipToReviewRes.status).toBe("failed");
+      const skipReviewErr = skipToReviewRes.stageResults.find((r) => r.stageId === "revisar")?.error ?? "";
+      expect(skipReviewErr).toContain("verificar-intent-gap-resolvido");
+      expect(skipReviewErr).toContain("Há intent_gap pendente");
+
+      // 2b. Retomar em planejar sem decisão humana (tanto com autoApprove quanto com callback apenas aprovando após defer!) -> plano-pronto RECUSA!
+      const noDecisionPlan = await buildResumePlan(saved!, {});
+      const noDecisionRes = await deferHarness.engine.run({
+        ...noDecisionPlan,
+        workingDirectory: deferWorkDir,
+        permissions: { mode: "approve-all" },
+        autoApprove: true,
+        skipOptionalStages: ["descobrir", "ux", "arquitetura", "retrospectiva"],
+      });
+      expect(noDecisionRes.status).toBe("failed");
+
+      const approveWithoutDecisionRes = await deferHarness.engine.run({
+        ...noDecisionPlan,
+        workingDirectory: deferWorkDir,
+        permissions: { mode: "approve-all" },
+        skipOptionalStages: ["descobrir", "ux", "arquitetura", "retrospectiva"],
+        approvalHandler: async () => ({ action: "approve" }),
+      });
+      expect(approveWithoutDecisionRes.status).toBe("failed");
+
+      // 2c. Retomar em planejar COM decisão humana + aprovação interativa -> Sofia atualiza plano com half-up + KEEP -> completed!
+      const validResumePlan = await buildResumePlan(saved!, {
+        feedback: "Decisão humana: adotar arredondamento half-up e preservar KIT_AUDIT_728.",
+      });
+      const resumed = await deferHarness.engine.run({
+        ...validResumePlan,
+        workingDirectory: deferWorkDir,
+        permissions: { mode: "approve-all" },
+        includeOptionalStages: ["retrospectiva"],
+        skipOptionalStages: ["descobrir", "ux", "arquitetura"],
+        approvalHandler: async () => ({ action: "approve" }),
+      });
+      expect(resumed.status, resumed.stageResults.at(-1)?.error).toBe("completed");
+      expect(resumed.artifacts.plan).toContain("half-up");
+      expect(resumed.artifacts.plan).toContain("KIT_AUDIT_728");
+      return;
+    }
+
+    let reviewCalls = 0;
     const runtime = new MockAgentRuntime({
       scripts: {
         planejar: async req => ({
           output: [...(req.captureSections ?? []), "PRONTO: SIM", "PENDENCIAS: 0"].join("\n"),
         }),
         test: { output: "STATUS: PASS" },
-        revisar: async req => ({
-          output: [...(req.captureSections ?? []), "VERDICT: " + (req.attempt === 1 ? cause : "pass")].join("\n"),
-        }),
+        revisar: async req => {
+          reviewCalls += 1;
+          const v = reviewCalls === 1 ? cause : "pass";
+          return {
+            output: [...(req.captureSections ?? []), "VERDICT: " + v].join("\n"),
+          };
+        },
       },
     });
     const { engine } = createHarness({ workingDirectory, homeDir, runtime, scriptExecutor: new LocalScriptExecutor() });
@@ -600,8 +898,8 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
           return {
             output:
               spRevCalls === 1
-                ? "## Achados\nBloqueante\n## Fora do julgamento\nN\n## Veredito\nVERDICT: fix"
-                : "## Achados\nNenhum\n## Fora do julgamento\nN\n## Veredito\nVERDICT: pass",
+                ? "## Achados\nBloqueante\n## Fora do julgamento\nNenhum\n## Veredito\nVERDICT: fix"
+                : "## Achados\nNenhum\n## Fora do julgamento\nNenhum\n## Veredito\nVERDICT: pass",
           };
         },
         entregar: {
@@ -691,4 +989,200 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
       "resumed",
     ]);
   }, 90000);
+
+  it("fixa matriz independente completa dos 33 agentes privados e 49 atribuições dos 5 pacotes de exemplo (B2)", async () => {
+    const RO = ["view", "grep", "glob"];
+    const expectedPackages: Record<
+      string,
+      {
+        dir: string;
+        agents: Record<string, { role: string; tools: string[] | undefined }>;
+        assignments: Record<
+          string,
+          { agent: string; skills: string[]; optional_skills: string[]; isolated: boolean; read_only: boolean }
+        >;
+      }
+    > = {
+      "software-factory": {
+        dir: "software-factory",
+        agents: {
+          "especificador-fabrica": { role: "planner", tools: RO },
+          "construtor-fabrica": { role: "developer", tools: undefined },
+          "revisor-fabrica": { role: "reviewer", tools: RO },
+          "curador-fabrica": { role: "reviewer", tools: RO },
+        },
+        assignments: {
+          pedido: { agent: "especificador-fabrica", skills: ["repo-analysis"], optional_skills: [], isolated: false, read_only: false },
+          construir: { agent: "construtor-fabrica", skills: ["fabrica-construir"], optional_skills: ["repo-analysis", "typescript-engineering"], isolated: false, read_only: false },
+          revisar: { agent: "revisor-fabrica", skills: ["fabrica-revisar"], optional_skills: [], isolated: true, read_only: true },
+          "fechar-circulo": { agent: "curador-fabrica", skills: [], optional_skills: [], isolated: true, read_only: true },
+        },
+      },
+      "superpowers-devx": {
+        dir: "superpowers",
+        agents: {
+          "sp-estrategista": { role: "architect", tools: RO },
+          "sp-revisor-desenho": { role: "reviewer", tools: RO },
+          "sp-planejador": { role: "planner", tools: RO },
+          "sp-executor": { role: "developer", tools: undefined },
+          "sp-revisor-codigo": { role: "reviewer", tools: RO },
+        },
+        assignments: {
+          desenhar: { agent: "sp-estrategista", skills: ["repo-analysis", "descobrir-e-planejar"], optional_skills: [], isolated: false, read_only: false },
+          "revisar-desenho": { agent: "sp-revisor-desenho", skills: [], optional_skills: [], isolated: true, read_only: true },
+          planejar: { agent: "sp-planejador", skills: ["implementation-planning", "descobrir-e-planejar"], optional_skills: [], isolated: false, read_only: false },
+          implementar: { agent: "sp-executor", skills: ["executar-com-evidencias"], optional_skills: [], isolated: false, read_only: false },
+          revisar: { agent: "sp-revisor-codigo", skills: ["code-review", "revisar-e-entregar"], optional_skills: [], isolated: false, read_only: true },
+          entregar: { agent: "sp-planejador", skills: ["revisar-e-entregar"], optional_skills: [], isolated: false, read_only: true },
+        },
+      },
+      "entrega-adaptativa": {
+        dir: "bmad",
+        agents: {
+          "bmad-analista": { role: "planner", tools: RO },
+          "bmad-designer-ux": { role: "architect", tools: RO },
+          "bmad-arquiteto": { role: "architect", tools: RO },
+          "bmad-po": { role: "planner", tools: RO },
+          "bmad-dev": { role: "developer", tools: undefined },
+          "bmad-revisor-cego": { role: "reviewer", tools: RO },
+          "bmad-revisor-cobertura": { role: "reviewer", tools: RO },
+          "bmad-triador": { role: "reviewer", tools: RO },
+        },
+        assignments: {
+          descobrir: { agent: "bmad-analista", skills: ["repo-analysis", "entrega-planejamento"], optional_skills: [], isolated: false, read_only: false },
+          ux: { agent: "bmad-designer-ux", skills: ["entrega-planejamento"], optional_skills: [], isolated: false, read_only: false },
+          arquitetura: { agent: "bmad-arquiteto", skills: ["repo-analysis", "entrega-planejamento"], optional_skills: [], isolated: false, read_only: false },
+          planejar: { agent: "bmad-po", skills: ["repo-analysis", "entrega-planejamento"], optional_skills: [], isolated: false, read_only: false },
+          implementar: { agent: "bmad-dev", skills: ["entrega-construcao"], optional_skills: [], isolated: false, read_only: false },
+          "lentes-revisao/lente-cega": { agent: "bmad-revisor-cego", skills: ["entrega-revisao"], optional_skills: [], isolated: true, read_only: true },
+          "lentes-revisao/lente-cobertura": { agent: "bmad-revisor-cobertura", skills: ["entrega-revisao"], optional_skills: [], isolated: false, read_only: true },
+          revisar: { agent: "bmad-triador", skills: ["entrega-revisao"], optional_skills: [], isolated: false, read_only: true },
+          retrospectiva: { agent: "bmad-triador", skills: ["entrega-revisao"], optional_skills: [], isolated: false, read_only: true },
+        },
+      },
+      "spec-kit-devx": {
+        dir: "spec-kit",
+        agents: {
+          "sdd-governanca": { role: "architect", tools: RO },
+          "sdd-especificador": { role: "planner", tools: RO },
+          "sdd-arquiteto": { role: "architect", tools: RO },
+          "sdd-planejador-tarefas": { role: "planner", tools: RO },
+          "sdd-implementador": { role: "developer", tools: undefined },
+          "sdd-auditor-spec": { role: "reviewer", tools: RO },
+          "sdd-auditor-convergencia": { role: "reviewer", tools: RO },
+        },
+        assignments: {
+          constitution: { agent: "sdd-governanca", skills: ["sdd-spec"], optional_skills: [], isolated: false, read_only: false },
+          spec: { agent: "sdd-especificador", skills: ["sdd-spec"], optional_skills: [], isolated: false, read_only: false },
+          clarify: { agent: "sdd-especificador", skills: ["sdd-spec"], optional_skills: [], isolated: false, read_only: false },
+          plan: { agent: "sdd-arquiteto", skills: ["sdd-design"], optional_skills: [], isolated: false, read_only: false },
+          tasks: { agent: "sdd-planejador-tarefas", skills: ["sdd-design"], optional_skills: [], isolated: false, read_only: false },
+          checklist: { agent: "sdd-auditor-spec", skills: ["sdd-review"], optional_skills: [], isolated: false, read_only: false },
+          analysis: { agent: "sdd-auditor-spec", skills: ["sdd-review"], optional_skills: [], isolated: false, read_only: true },
+          implementation: { agent: "sdd-implementador", skills: ["sdd-implement"], optional_skills: [], isolated: false, read_only: false },
+          convergence: { agent: "sdd-auditor-convergencia", skills: ["sdd-review"], optional_skills: [], isolated: false, read_only: true },
+        },
+      },
+      "egm-design-review": {
+        dir: "egm",
+        agents: {
+          "egm-elephant": { role: "architect", tools: RO },
+          "egm-zoom-out": { role: "reviewer", tools: RO },
+          "egm-design": { role: "reviewer", tools: RO },
+          "egm-inventive-catalyst": { role: "reviewer", tools: RO },
+          "egm-structural": { role: "reviewer", tools: RO },
+          "egm-comprehension": { role: "reviewer", tools: RO },
+          "egm-implementation-readiness": { role: "reviewer", tools: RO },
+          "egm-codebase-details": { role: "reviewer", tools: RO },
+          "egm-style": { role: "reviewer", tools: RO },
+        },
+        assignments: {
+          brainstorm: { agent: "egm-elephant", skills: ["egm-elefante"], optional_skills: [], isolated: false, read_only: true },
+          "lentes-brainstorm/brainstorm-zoom-out": { agent: "egm-zoom-out", skills: [], optional_skills: [], isolated: false, read_only: true },
+          "lentes-brainstorm/brainstorm-design": { agent: "egm-design", skills: [], optional_skills: [], isolated: false, read_only: true },
+          "lentes-brainstorm/brainstorm-inventive": { agent: "egm-inventive-catalyst", skills: [], optional_skills: [], isolated: false, read_only: true },
+          "lentes-brainstorm/brainstorm-structural": { agent: "egm-structural", skills: [], optional_skills: [], isolated: false, read_only: true },
+          "lentes-brainstorm/brainstorm-ux": { agent: "egm-comprehension", skills: [], optional_skills: [], isolated: false, read_only: true },
+          "lentes-brainstorm/brainstorm-migration": { agent: "egm-implementation-readiness", skills: [], optional_skills: [], isolated: false, read_only: true },
+          "lentes-brainstorm/brainstorm-observability": { agent: "egm-codebase-details", skills: [], optional_skills: [], isolated: false, read_only: true },
+          rascunho: { agent: "egm-elephant", skills: ["egm-elefante", "egm-padrao-spec", "egm-padrao-prontidao"], optional_skills: [], isolated: false, read_only: true },
+          "revisao-zoom-out/zoom-out": { agent: "egm-zoom-out", skills: ["egm-padrao-zoom-out"], optional_skills: [], isolated: true, read_only: true },
+          "revisao-zoom-out/catalisador-inventivo": { agent: "egm-inventive-catalyst", skills: [], optional_skills: [], isolated: true, read_only: true },
+          "teste-compreensao": { agent: "egm-comprehension", skills: [], optional_skills: [], isolated: true, read_only: true },
+          "revisao-critica/critico-design": { agent: "egm-design", skills: ["egm-padrao-spec"], optional_skills: [], isolated: true, read_only: true },
+          "revisao-critica/estrutural": { agent: "egm-structural", skills: ["egm-padrao-spec"], optional_skills: [], isolated: true, read_only: true },
+          "revisao-critica/estilo": { agent: "egm-style", skills: [], optional_skills: [], isolated: true, read_only: true },
+          "zoom-out-intermediario": { agent: "egm-zoom-out", skills: ["egm-padrao-zoom-out"], optional_skills: [], isolated: true, read_only: true },
+          "revisao-prontidao/prontidao-implementacao": { agent: "egm-implementation-readiness", skills: ["egm-padrao-prontidao"], optional_skills: [], isolated: true, read_only: true },
+          "revisao-prontidao/detalhes-codigo": { agent: "egm-codebase-details", skills: ["egm-padrao-prontidao"], optional_skills: [], isolated: true, read_only: true },
+          "revisao-prontidao/estilo-plano": { agent: "egm-style", skills: [], optional_skills: [], isolated: true, read_only: true },
+          resolver: { agent: "egm-elephant", skills: ["egm-resolver"], optional_skills: [], isolated: false, read_only: true },
+          "relatorio-drift": { agent: "egm-codebase-details", skills: ["egm-drift"], optional_skills: [], isolated: false, read_only: true },
+        },
+      },
+    };
+
+    const homeDir = await makeTempDir("devx-matrix-home-");
+    const workingDirectory = await makeTempDir("devx-matrix-work-");
+    const store = new WorkflowStore({ homeDir });
+    for (const cfg of Object.values(expectedPackages)) {
+      await store.add(path.join(REPO_ROOT, "examples", cfg.dir));
+    }
+    const { workflowRegistry } = createHarness({ workingDirectory, homeDir, mock: true });
+    await workflowRegistry.discover();
+
+    let totalAgents = 0;
+    let totalAssignments = 0;
+    for (const [wfId, cfg] of Object.entries(expectedPackages)) {
+      const entry = workflowRegistry.getEntry(wfId)!;
+      expect(entry.privateAgentDir).toBeTruthy();
+      const privateAgents = new AgentRegistry([entry.privateAgentDir!]);
+      await privateAgents.discover();
+
+      // Conjunto exato de IDs privados (sem ausentes nem órfãos)
+      const actualIds = [...privateAgents.listAvailableIds()].sort();
+      const expectedIds = Object.keys(cfg.agents).sort();
+      expect(actualIds, `${wfId}: conjunto exato de agentes privados`).toEqual(expectedIds);
+      totalAgents += actualIds.length;
+
+      for (const [agentId, spec] of Object.entries(cfg.agents)) {
+        const def = await privateAgents.loadAgent(agentId, {});
+        expect(def.role, `${wfId}/${agentId}: role`).toBe(spec.role);
+        expect(def.tools, `${wfId}/${agentId}: tools`).toEqual(spec.tools);
+        expect(def.default_skills, `${wfId}/${agentId}: default_skills`).toEqual([]);
+      }
+
+      // Matriz exata de atribuições (etapas + branches paralelas)
+      const actualAssignments: Record<
+        string,
+        { agent: string; skills: string[]; optional_skills: string[]; isolated: boolean; read_only: boolean }
+      > = {};
+      for (const stage of entry.workflow.stages) {
+        if (stage.kind === "parallel") {
+          for (const branch of stage.branches) {
+            actualAssignments[`${stage.id}/${branch.id}`] = {
+              agent: branch.agent,
+              skills: branch.skills,
+              optional_skills: branch.optional_skills,
+              isolated: Boolean(branch.isolated ?? stage.isolated ?? false),
+              read_only: true,
+            };
+          }
+        } else if (stage.kind === "agent" && stage.agent) {
+          actualAssignments[stage.id] = {
+            agent: stage.agent,
+            skills: stage.skills,
+            optional_skills: stage.optional_skills,
+            isolated: Boolean(stage.isolated ?? false),
+            read_only: Boolean(stage.read_only ?? false),
+          };
+        }
+      }
+      expect(actualAssignments, `${wfId}: matriz exata de atribuições`).toEqual(cfg.assignments);
+      totalAssignments += Object.keys(actualAssignments).length;
+    }
+
+    expect(totalAgents).toBe(33);
+    expect(totalAssignments).toBe(49);
+  });
 });

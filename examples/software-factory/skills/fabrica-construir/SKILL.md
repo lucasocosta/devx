@@ -37,4 +37,4 @@ Inclua obrigatoriamente:
   - `RUNNER: <node-test|python-unittest|pytest|vitest|npm-test>` (opcional; comandos customizados só são aceitos quando aprovados pelo humano em `order.md` ou definidos em `factory/prove.json` / `.factory-prove.json` na `BASE_HEAD`)
 - `## Desfazer`: como reverter com segurança (ex.: `git revert <commit>, sem migrações ou limpeza adicional`).
 - Em retorno de guarda, prova ou revisão, corrija apenas as recusas/itens ainda abertos sem regressão nas demais verificações.
-- Encerre com uma linha isolada `VERDICT: pronto` (depois de uma linha em branco).
+- Encerre com uma linha isolada `VERDICT: pronto` (depois de uma linha em branco) **somente** quando a implementação tiver sido concluída dentro do escopo. Se alguma condição de parada da Seção 1 ocorrer, `VERDICT: bloquear` tem precedência absoluta (nunca emita `VERDICT: pronto` junto com `VERDICT: bloquear`).

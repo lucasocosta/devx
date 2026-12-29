@@ -21,6 +21,7 @@ const mockScenarios = [
   "review-direto-ingles-e-drift",
   "lentes-brainstorm-7-e-licenca",
   "greenfield-sem-git",
+  "achado-malformado-e-matriz-vazia",
 ];
 
 const liveScenarios = ["review-direto-real"];
@@ -323,6 +324,7 @@ async function runMockScenario(store, name) {
   const brainstormBranchesSeen = new Set();
   let draftRound = 0;
   let compRound = 0;
+  let criticDesignRound = 0;
   let resolveRound = 0;
   let reviewPass = 0;
 
@@ -397,9 +399,10 @@ async function runMockScenario(store, name) {
           name === "fluxo-completo-e-isolamento" ||
           name === "review-direto-ingles-e-drift" ||
           name === "lentes-brainstorm-7-e-licenca" ||
-          name === "greenfield-sem-git"
+          name === "greenfield-sem-git" ||
+          name === "achado-malformado-e-matriz-vazia"
         ) {
-          return { output: goldfishReport("Nenhum Blocker encontrado. Nenhuma simplificação pendente.") };
+          return { output: goldfishReport("Nenhum achado bloqueante ou relevante.") };
         }
         if (name === "blocker-negacao-emoji-e-frase-matriz") {
           return {
@@ -440,7 +443,8 @@ async function runMockScenario(store, name) {
           name === "fluxo-completo-e-isolamento" ||
           name === "review-direto-ingles-e-drift" ||
           name === "lentes-brainstorm-7-e-licenca" ||
-          name === "greenfield-sem-git"
+          name === "greenfield-sem-git" ||
+          name === "achado-malformado-e-matriz-vazia"
         ) {
           return { output: validMultiParagraphComprehension("Nenhum achado de compreensão.") };
         }
@@ -453,16 +457,59 @@ async function runMockScenario(store, name) {
         if (req.projectContext?.promptBlock?.includes(sentinel) || req.prompt.includes(sentinel)) {
           goldfishSawSentinel = true;
         }
+        if (name === "achado-malformado-e-matriz-vazia") {
+          if (criticDesignRound === 0) {
+            criticDesignRound += 1;
+            // Blocker sem (seção/citação) — deve ser recusado por consolidar-revisao e voltar para revisao-critica!
+            return { output: goldfishReport("- [Blocker] Falta contrato de autenticação.") };
+          }
+          if (criticDesignRound === 1) {
+            criticDesignRound += 1;
+            // Duas seções ## Achados (segunda recuada com 2 espaços contendo Blocker!) — DEVE ser recusado!
+            return {
+              output: [
+                "## Achados",
+                "",
+                "Nenhum achado bloqueante ou relevante.",
+                "",
+                "## Observações",
+                "",
+                "  ## Achados",
+                "- [Blocker] (Plano Técnico): Falta contrato de autenticação.",
+              ].join("\n"),
+            };
+          }
+          if (criticDesignRound === 2) {
+            criticDesignRound += 1;
+            // Mistura linha válida com Blocker malformado — ainda deve ser recusado!
+            return {
+              output: goldfishReport(
+                [
+                  "- [Major] (Plano Técnico): Detalhar timeout de HTTP.",
+                  "- [Blocker] Falta contrato de autenticação.",
+                ].join("\n"),
+              ),
+            };
+          }
+          return {
+            output: goldfishReport(
+              [
+                "- [Major] (Plano Técnico): Detalhar timeout de HTTP.",
+                "- [Blocker] (Plano Técnico): Falta contrato de autenticação.",
+              ].join("\n"),
+            ),
+          };
+        }
         if (
           name === "fluxo-completo-e-isolamento" ||
           name === "review-direto-ingles-e-drift" ||
           name === "lentes-brainstorm-7-e-licenca" ||
           name === "greenfield-sem-git"
         ) {
-          return { output: goldfishReport("Nenhum Blocker encontrado.") };
+          return { output: goldfishReport("Nenhum achado bloqueante ou relevante.") };
         }
         if (name === "loop-revisar-rascunho" && reviewPass >= 2) {
-          return { output: goldfishReport("Retenção de 30 dias documentada. Nenhum achado pendente.") };
+          return { output: goldfishReport("Nenhum achado bloqueante ou relevante.") };
         }
         if (name === "blocker-negacao-emoji-e-frase-matriz") {
           return {
@@ -477,38 +524,38 @@ async function runMockScenario(store, name) {
         if (req.projectContext?.promptBlock?.includes(sentinel) || req.prompt.includes(sentinel)) {
           goldfishSawSentinel = true;
         }
-        return { output: goldfishReport("Estrutura conforme o padrão. Nenhum Blocker encontrado.") };
+        return { output: goldfishReport("Nenhum achado bloqueante ou relevante.") };
       },
       estilo: (req) => {
         if (req.projectContext?.promptBlock?.includes(sentinel) || req.prompt.includes(sentinel)) {
           goldfishSawSentinel = true;
         }
-        return { output: goldfishReport("Texto objetivo. Nenhum achado.") };
+        return { output: goldfishReport("Nenhum achado bloqueante ou relevante.") };
       },
       "zoom-out-intermediario": (req) => {
         if (req.projectContext?.promptBlock?.includes(sentinel) || req.prompt.includes(sentinel)) {
           goldfishSawSentinel = true;
         }
         stage8Executed = true;
-        return { output: goldfishReport("Sem complexidade adicional. Nenhum achado.") };
+        return { output: goldfishReport("Nenhum achado bloqueante ou relevante.") };
       },
       "prontidao-implementacao": (req) => {
         if (req.projectContext?.promptBlock?.includes(sentinel) || req.prompt.includes(sentinel)) {
           goldfishSawSentinel = true;
         }
-        return { output: goldfishReport("Plano acionável e completo.") };
+        return { output: goldfishReport("Nenhum achado bloqueante ou relevante.") };
       },
       "detalhes-codigo": (req) => {
         if (req.projectContext?.promptBlock?.includes(sentinel) || req.prompt.includes(sentinel)) {
           goldfishSawSentinel = true;
         }
-        return { output: goldfishReport("Nenhuma contradição com o código atual.") };
+        return { output: goldfishReport("Nenhum achado bloqueante ou relevante.") };
       },
       "estilo-plano": (req) => {
         if (req.projectContext?.promptBlock?.includes(sentinel) || req.prompt.includes(sentinel)) {
           goldfishSawSentinel = true;
         }
-        return { output: goldfishReport("Texto direto e objetivo.") };
+        return { output: goldfishReport("Nenhum achado bloqueante ou relevante.") };
       },
       resolver: (req) => {
         resolveRound += 1;
@@ -592,6 +639,17 @@ async function runMockScenario(store, name) {
                 "- **F-001** [Major] — DECISION: PROPOSE FIX — Explicitar em ## Plano Técnico por que a tabela é nova.",
                 "- **F-002** [Major] — DECISION: ESCALATE — Prazo de retenção depende do jurídico.",
                 "- **F-003** [Nit] — DECISION: DECLINE — Nit menor.",
+              ].join("\n"),
+            }),
+          };
+        }
+
+        if (name === "achado-malformado-e-matriz-vazia") {
+          return {
+            output: resolveReport({
+              evalBody: [
+                "- **F-001** [Blocker] — DECISION: CONTEST — Contrato de autenticação HMAC-SHA256 já especificado em ## Plano Técnico.",
+                "- **F-002** [Major] — DECISION: CONTEST — Timeout de HTTP especificado na seção ## Plano Técnico.",
               ].join("\n"),
             }),
           };
@@ -780,6 +838,20 @@ async function runMockScenario(store, name) {
       judges.length === 1 &&
       judges[0].verdict === "escalar" &&
       /F-002/.test(state.blocker?.reason ?? "");
+  } else if (name === "achado-malformado-e-matriz-vazia") {
+    const consolidates = state.stageResults.filter((s) => s.stageId === "consolidar-revisao");
+    const consolidated = state.artifacts.consolidated_review_report ?? "";
+    ok =
+      state.status === "completed" &&
+      consolidates.length === 4 &&
+      consolidates[0].verdict === "corrigir_critica" &&
+      consolidates[1].verdict === "corrigir_critica" &&
+      consolidates[1].output.includes("duplicada") &&
+      consolidates[2].verdict === "corrigir_critica" &&
+      consolidates[3].verdict === "ok" &&
+      consolidated.includes("| F-001 | Blocker |") &&
+      consolidated.includes("| F-002 | Major |") &&
+      consolidated.includes("Falta contrato de autenticação.");
   } else if (name === "guardas-contrato-egm") {
     const drafts = state.stageResults.filter((s) => s.stageId === "rascunho");
     const comps = state.stageResults.filter((s) => s.stageId === "teste-compreensao");

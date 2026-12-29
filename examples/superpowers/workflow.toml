@@ -1,7 +1,7 @@
 id = "superpowers-devx"
 name = "Superpowers: desenvolvimento com evidências"
-description = "Desenho com entrevista interativa, plano verificável, TDD com reuso de sessão, diff quando houver Git, revisão por veredito e entrega preservada."
-version = "2.0.2"
+description = "Desenho com entrevista interativa, plano verificável, TDD com reuso de sessão, coleta de diff (Git com HEAD válido, UNBORN ou manifesto v2 sem Git), revisão por veredito e entrega preservada."
+version = "2.1.0"
 
 [artifacts]
 dir = ".devx/specs/{{run_slug}}"
@@ -12,7 +12,7 @@ verify-and-test = "builtin:verify-and-test"
 [[stages]]
 id = "desenhar"
 title = "Entender e desenhar"
-agent = "architect"
+agent = "sp-estrategista"
 skills = ["repo-analysis", "descobrir-e-planejar"]
 ask_user = true
 max_attempts = 3
@@ -36,9 +36,10 @@ required_sections = ["## Intenção", "## Abordagens", "## Restrições", "## Cr
 [[stages]]
 id = "revisar-desenho"
 isolated = true
+read_only = true
 title = "Conferir se o desenho permite construir"
-agent = "reviewer"
-skills = ["descobrir-e-planejar"]
+agent = "sp-revisor-desenho"
+skills = []
 max_attempts = 3
 optional = true
 optional_default = "skip"
@@ -48,11 +49,11 @@ gate_allow_skip = false
 on_reject = "desenhar"
 gate_message = "Há decisões em aberto no desenho que exigem escolha humana antes de planejar."
 prompt_template = """
-Tarefa: {{task}}
-Leia o desenho como construtor sem acesso à conversa. Liste somente lacunas relevantes ainda não respondidas, ordenadas por impacto. Ignore decisões razoavelmente delegadas.
+Domínio: engenharia de software.
+Leia apenas o documento de desenho (`rascunho`) como construtor sem acesso à conversa nem ao pedido original. Liste somente perguntas bloqueantes onde você teria de adivinhar e um palpite errado mudaria o plano, indicando para cada uma por que a resposta altera o plano, ordenadas por impacto. Ignore decisões razoavelmente delegadas ao construtor e nitpicks de redação.
 Encerre com uma linha isolada:
-- `VERDICT: pass` quando o desenho está pronto para orientar o plano;
-- `VERDICT: revisar` quando há lacunas claras que o arquiteto deve corrigir no desenho;
+- `VERDICT: pass` quando nada importante ficou em aberto e o desenho está pronto para orientar o plano;
+- `VERDICT: revisar` quando há lacunas claras que o estrategista deve corrigir no desenho;
 - `VERDICT: bloqueio` quando há dilema de produto/escopo que exige decisão humana no gate.
 Feedback anterior:
 {{feedback}}
@@ -99,7 +100,7 @@ required_sections = ["## Intenção", "## Abordagens", "## Restrições", "## Cr
 [[stages]]
 id = "planejar"
 title = "Planejar entregas testáveis"
-agent = "planner"
+agent = "sp-planejador"
 skills = ["implementation-planning", "descobrir-e-planejar"]
 max_attempts = 3
 gate = "approval"
@@ -151,7 +152,7 @@ required_sections = ["## Baseline"]
 [[stages]]
 id = "implementar"
 title = "Implementar por TDD e registrar evidências"
-agent = "developer"
+agent = "sp-executor"
 skills = ["executar-com-evidencias"]
 reuse_session = true
 max_attempts = 4
@@ -239,7 +240,8 @@ required_sections = ["## Resumo do Diff"]
 [[stages]]
 id = "revisar"
 title = "Revisar diff, impacto e aderência"
-agent = "reviewer"
+agent = "sp-revisor-codigo"
+read_only = true
 skills = ["code-review", "revisar-e-entregar"]
 max_attempts = 4
 gate = "none"
@@ -299,15 +301,18 @@ required_sections = ["## Achados", "## Fora do julgamento", "## Veredito"]
 [[stages]]
 id = "entregar"
 title = "Preparar entrega preservando a branch"
-agent = "planner"
+agent = "sp-planejador"
+read_only = true
 skills = ["revisar-e-entregar"]
 max_attempts = 2
 gate = "approval"
-on_reject = "entregar"
-gate_message = "Revise o relatório de entrega; rejeite com ajustes ou aprove para concluir preservando a branch."
+on_reject = "implementar"
+gate_message = "Revise o relatório de entrega e cada decisão sobre 'Fora do julgamento'; aprove para concluir preservando a branch ou rejeite com ajustes para devolver à implementação."
 prompt_template = """
 Tarefa: {{task}}
-Produza o relatório de entrega e opções de integração para operação posterior. Não execute integração ou limpeza. Copie todas as decisões e pendências do resumo de implementação e revisão, com consequências. Somente declare conclusão com verificação e revisão aprovadas.
+Produza o relatório de entrega e opções de integração para operação posterior. Não execute integração ou limpeza.
+Regra obrigatória sobre `## Fora do julgamento` em `review`: para CADA comportamento listado ali pelo revisor (identificado por `FJ-1`, `FJ-2`, ... ou por linha), registre uma linha dedicada em `## Decisões e pendências` no formato `- FJ-N — Decisão: <aceitar fora de escopo | reclassificar/corrigir> · Custo se errada: <impacto>`, sem omitir nem duplicar nenhum item; se qualquer item oculto exigir correção bloqueante, destaque isso claramente para rejeição do gate humano rumo à implementação.
+Copie todas as decisões e pendências do resumo de implementação e revisão, com consequências. Somente declare conclusão com verificação e revisão aprovadas.
 Feedback de devolução:
 {{feedback}}
 """
@@ -342,3 +347,8 @@ required_sections = ["## Entrega", "## Evidências", "## Decisões e pendências
 name = "conferir-contrato"
 script = "scripts/conferir-contrato.mjs"
 args = ["delivery"]
+
+[[stages.after]]
+name = "conferir-exclusoes"
+script = "scripts/conferir-contrato.mjs"
+args = ["exclusions"]

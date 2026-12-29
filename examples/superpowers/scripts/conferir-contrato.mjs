@@ -39,6 +39,156 @@ function readArtifact(payload, key) {
   return readFileSync(target, "utf8");
 }
 
+function extractH2(text, title) {
+  const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
+  const target = title.trim().toLowerCase();
+  let inside = false;
+  const out = [];
+  for (const line of lines) {
+    const m = line.match(/^##\s+(.+?)\s*$/);
+    if (m) {
+      if (inside) break;
+      if (m[1].trim().toLowerCase() === target) inside = true;
+      continue;
+    }
+    if (inside) out.push(line);
+  }
+  return out.join("\n").trim();
+}
+
+const NONE_BODY_RE =
+  /^(?:[-*]\s+)?(?:\*\*)?(?:nenhum|nenhuma|nada|none|n\/a|\(nenhum\)|sem\s+(?:itens?|pendências?|decisões?|exclusões?))\.?(?:\*\*)?$/i;
+
+const STOP_WORDS = new Set([
+  "para", "como", "mais", "sem", "com", "dos", "das", "nos", "nas", "pelo", "pela", "fora",
+  "plano", "spec", "desenho", "item", "itens", "motivo", "decisao", "decisoes", "custo",
+  "risco", "impacto", "consequencia", "aceito", "aceita", "mantido", "mantida", "errada",
+  "errado", "deixado", "deixada", "julgamento", "revisao", "entrega", "nesta", "neste",
+  "sobre", "entre", "quando", "caso", "pode", "podem", "nao", "uma", "por",
+]);
+
+function normalizeTokens(text) {
+  return String(text ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length >= 4 && !STOP_WORDS.has(w));
+}
+
+function extractExclusionId(line) {
+  const m = line.match(/\bFJ-0*([1-9]\d*)\b/i);
+  return m ? `FJ-${Number(m[1])}` : null;
+}
+
+function hasDecisionAndCost(line) {
+  const norm = String(line ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+
+  const costLabelRe = /(?:custo(?:\s+se\s+errad[ao])?|risco|consequencia|impacto|efeito)\s*:/i;
+  const costMatch = norm.match(costLabelRe);
+  if (!costMatch || costMatch.index === undefined) return false;
+  const afterCost = norm.slice(costMatch.index + costMatch[0].length).replace(/[·|;.,:\-—\s]+/g, " ").trim();
+  if (!/[a-z0-9]{2,}/.test(afterCost)) return false;
+
+  const beforeCost = norm.slice(0, costMatch.index);
+  const decLabelMatch = beforeCost.match(/\bdecis(?:ao|oes)\s*:/i);
+  if (decLabelMatch && decLabelMatch.index !== undefined) {
+    const afterDec = beforeCost
+      .slice(decLabelMatch.index + decLabelMatch[0].length)
+      .replace(/[·|;.,:\-—\s]+/g, " ")
+      .trim();
+    return /[a-z0-9]{2,}/.test(afterDec);
+  }
+
+  return /\b(?:aceit[ao]|mantid[ao]|descartad[ao]|reclassific|corrig|adiad[ao]|fora\s+de\s+escopo|escopo\s+futuro)\b/.test(
+    beforeCost,
+  );
+}
+
+function verifyExclusionsRuled(reviewText, deliveryText) {
+  const declinedBody = extractH2(reviewText, "Fora do julgamento");
+  const declinedLines = declinedBody
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => Boolean(l) && !/^###/.test(l) && !NONE_BODY_RE.test(l));
+  if (declinedLines.length === 0) return;
+
+  const decisionsBody = extractH2(deliveryText, "Decisões e pendências");
+  const decisionLines = decisionsBody
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => Boolean(l) && !/^###/.test(l) && !NONE_BODY_RE.test(l));
+
+  if (decisionLines.length === 0) {
+    throw new Error(
+      "A revisão listou itens em `## Fora do julgamento`, mas `## Decisões e pendências` não registrou decisão nem custo para cada exclusão.",
+    );
+  }
+
+  // Rejeita IDs FJ-n duplicados nas decisões
+  const seenDecisionIds = new Map();
+  for (const line of decisionLines) {
+    const id = extractExclusionId(line);
+    if (id) {
+      seenDecisionIds.set(id, (seenDecisionIds.get(id) ?? 0) + 1);
+      if (seenDecisionIds.get(id) > 1) {
+        throw new Error(`Decisão duplicada em \`## Decisões e pendências\` para a exclusão ${id}.`);
+      }
+    }
+  }
+
+  const usedDecisionIdx = new Set();
+  const missing = [];
+  for (let i = 0; i < declinedLines.length; i++) {
+    const exclLine = declinedLines[i];
+    const expectedId = extractExclusionId(exclLine) ?? `FJ-${i + 1}`;
+    const exclTokens = [...new Set(normalizeTokens(exclLine))];
+
+    let matchedIdx = -1;
+    // 1. Correspondência explícita por ID FJ-n
+    for (let j = 0; j < decisionLines.length; j++) {
+      if (usedDecisionIdx.has(j)) continue;
+      if (extractExclusionId(decisionLines[j]) === expectedId) {
+        matchedIdx = j;
+        break;
+      }
+    }
+    // 2. Fallback por tokens significativos da exclusão (quando o revisor não colocou ID FJ-n)
+    if (matchedIdx < 0 && !extractExclusionId(exclLine) && exclTokens.length > 0) {
+      const minOverlap = exclTokens.length >= 2 ? 2 : 1;
+      for (let j = 0; j < decisionLines.length; j++) {
+        if (usedDecisionIdx.has(j)) continue;
+        if (extractExclusionId(decisionLines[j])) continue;
+        const decTokens = new Set(normalizeTokens(decisionLines[j]));
+        const overlap = exclTokens.filter((t) => decTokens.has(t)).length;
+        if (overlap >= minOverlap) {
+          matchedIdx = j;
+          break;
+        }
+      }
+    }
+
+    if (matchedIdx < 0) {
+      missing.push(`${expectedId} ("${exclLine.slice(0, 80)}") — sem decisão correspondente`);
+      continue;
+    }
+    usedDecisionIdx.add(matchedIdx);
+    if (!hasDecisionAndCost(decisionLines[matchedIdx])) {
+      missing.push(`${expectedId} ("${exclLine.slice(0, 80)}") — faltou explicitar decisão E custo se errada`);
+    }
+  }
+
+  if (missing.length > 0) {
+    throw new Error(
+      `Exclusões de \`## Fora do julgamento\` sem decisão completa (decisão + custo se errada) em \`## Decisões e pendências\`: ${missing.join("; ")}.`,
+    );
+  }
+}
+
 try {
   const payload = JSON.parse(readFileSync(0, "utf8"));
   const mode = process.argv[2];
@@ -57,6 +207,20 @@ try {
     if (!lastStatus || lastStatus[1].toUpperCase() !== "PASS") {
       throw new Error("test_report não comprova STATUS: PASS; corrija e verifique antes da entrega.");
     }
+  } else if (mode === "exclusions") {
+    let reviewText = "";
+    if (payload.artifacts?.review || payload.artifactPaths?.review) {
+      reviewText = readArtifact(payload, "review");
+    } else if (typeof payload.artifactsDir === "string" && payload.artifactsDir.trim()) {
+      reviewText = readArtifact(
+        { artifactPaths: { review: `${payload.artifactsDir.replace(/\/+$/, "")}/review.md` } },
+        "review",
+      );
+    }
+    const deliveryText = typeof payload.output === "string" && payload.output.trim()
+      ? payload.output
+      : readArtifact(payload, "delivery");
+    verifyExclusionsRuled(reviewText, deliveryText);
   } else {
     throw new Error("Modo desconhecido.");
   }

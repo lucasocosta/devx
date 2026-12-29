@@ -1,6 +1,6 @@
 # Elephant-Goldfish Model (`egm-design-review`)
 
-Conversão completa e auto-contida do [google/elephant-goldfish-model](https://github.com/google/elephant-goldfish-model) (EGM) para o `devx`, seguindo o princípio central: **"Desenhe com um Elefante. Revise com Peixes-Dourados."**
+Adaptação auto-contida do núcleo de design e revisão do [google/elephant-goldfish-model](https://github.com/google/elephant-goldfish-model) (EGM) para o `devx`, seguindo o princípio central: **"Desenhe com um Elefante. Revise com Peixes-Dourados."**
 
 > Licença Apache 2.0 integral preservada em [`LICENSE`](./LICENSE) e aviso de atribuição/modificações da Seção 4 em [`NOTICE`](./NOTICE). Este pacote é uma adaptação independente para o harness `devx`.
 
@@ -21,7 +21,7 @@ devx run "Adicionar entrega de webhooks com retry e idempotência" -w egm-design
 
 ### Revisar um documento de design já existente (equivale ao `/egm-review`)
 
-Aceita documentos pré-carregados tanto no formato PT-BR quanto no formato oficial em inglês do EGM (`## Overview`, `## The Problem`, `## Alternatives Considered`, etc.):
+Aceita documentos pré-carregados tanto no formato PT-BR quanto no formato oficial em inglês do EGM (`## Overview`, `## The Problem`, `## Alternatives Considered`, etc.). Como o fluxo executa todos os estágios de revisão (incluindo o Estágio 9 de prontidão de implementação), a revisão direta espera um documento completo contendo especificação e plano de implementação (diferente do `/egm-review` original, que pode pular o Estágio 9 quando não há plano detalhado):
 
 ```sh
 devx run "Revisar design de webhooks" -w egm-design-review \

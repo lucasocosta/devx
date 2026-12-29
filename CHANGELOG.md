@@ -3,6 +3,29 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [2.5.0] - 2026-12-28
+
+### Adicionado
+
+- **33 agentes privados dedicados nos 5 pacotes de exemplo (`examples/*/agents/*.toml`) e 18 skills locais:** eliminação completa do uso de agentes genéricos embutidos nos workflows distribuídos, com papéis, personas, guardrails e skills validados contra os frameworks oficiais de origem:
+  - `software-factory` (`v1.2.0`): 4 agentes (`especificador-fabrica`, `construtor-fabrica`, `revisor-fabrica`, `curador-fabrica`).
+  - `superpowers-devx` (`v2.1.0`): 5 agentes (`sp-estrategista`, `sp-revisor-desenho`, `sp-planejador`, `sp-executor`, `sp-revisor-codigo`).
+  - `entrega-adaptativa` / BMAD v7 (`v2.1.0`): 8 agentes (`bmad-analista`, `bmad-designer-ux`, `bmad-arquiteto`, `bmad-po` Sofia, `bmad-dev`, `bmad-revisor-cego`, `bmad-revisor-cobertura`, `bmad-triador`).
+  - `spec-kit-devx` (`v2.1.0`): 7 agentes (`sdd-governanca`, `sdd-especificador`, `sdd-arquiteto`, `sdd-planejador-tarefas`, `sdd-implementador`, `sdd-auditor-spec`, `sdd-auditor-convergencia`) e nova skill local `sdd-implement`.
+  - `egm-design-review`: 9 agentes (`egm-elephant` + 8 Goldfish) com contratos revisados.
+- **Novo eval de ciclo completo Greenfield → Brownfield (`evals/lifecycle.mjs` / `npm run eval:lifecycle`):** encadeia duas rodadas reais no **mesmo repositório** para os quatro fluxos de código (`software-factory`, `superpowers`, `bmad` e `spec-kit`) — Rodada 1 **greenfield** (pasta vazia sem `.git` → criar API HTTP Node 22 com `POST /sum` validada via requisições HTTP reais em subprocesso isolado + `node --test`) seguida de commit base e Rodada 2 **brownfield** (adicionar `POST /multiply` preservando `POST /sum`, com prova vermelho-antes/verde-depois na `software-factory` e checagem HTTP real das duas rotas). Incluído na CI (`.github/workflows/ci.yml`) com Node 22 e Python 3.13 em `ubuntu-latest` e `windows-latest`.
+- **Matriz independente de regressão de agentes e atribuições (`tests/integration/workflow-authoring.test.ts`):** valida os 33 agentes privados e as 49 atribuições de etapas/branches dos cinco pacotes contra desvios de papel, ferramentas, isolamento e skills.
+
+### Corrigido
+
+- **Autorização humana obrigatória para comandos customizados na `software-factory` (`provar.mjs`):** execução de `TEST_CMD`/`SUITE_CMD` definidos em `order.md` agora exige decisão autoritativa de aprovação humana interativa na etapa `pedido` (`autoApproved === false`), bloqueando `-y`, `skip`, `--from-stage` e retomadas não confirmadas; prompts de `especificador-fabrica` e `construtor-fabrica` esclarecem o uso de `TEST_CMD`/`SUITE_CMD` e a distinção brownfield vs. greenfield.
+- **Detecção de falsas provas em `python-unittest` (`provar.mjs`):** rejeita falhas na base causadas por `FileNotFoundError`, `IsADirectoryError`, `PermissionError`, `setUp`/`tearDown`/`asyncSetUp`/`asyncTearDown`/`addCleanup`, erros sem falha de asserção (`FAILED (errors=...)`) e saída sem frame do corpo de teste, preservando testes funcionais com `subTest` e casos parcialmente pulados (`eval:software-factory` ampliado para 23 cenários).
+- **Ciclo `intent_gap` e `defer` no BMAD (`checar-contrato.mjs`):** `revisar` roteia `intent_gap` para `planejar` e `defer` para `gate`; pendência persistida em `intent-gap.json` bloqueia `pre-review`, ignora respostas adiadas/canceladas e exige decisão humana explícita, aprovação interativa e preservação de itens `KEEP:` antes de prosseguir.
+- **Reconciliação de exclusões no Superpowers (`conferir-contrato.mjs`):** etapa `entregar` (`read_only = true`) exige decisão e custo/risco não vazios 1-para-1 para cada item `FJ-N` de `## Fora do julgamento`.
+- **Parser estrito de achados no EGM (`_markdown.mjs` / `consolidar-revisao.mjs`):** recusa `## Achados` ausente, vazio ou duplicado (incluindo recuos CommonMark de 0–3 espaços) e qualquer linha de achado malformada, devolvendo à lente infratora (`eval:egm` ampliado para 10 cenários).
+- **Verificação de texto/documentação no `tester` e `verify-and-test`:** orienta a preferir ferramentas de leitura (`view`/`grep`/`glob`) em alterações puramente textuais em vez de scripts `python`/`node` via shell, e a citar explicitamente no `MOTIVO:` o arquivo, campo ou critério que falhou.
+- **Endurecimento de `evals/workflows.mjs`:** parser YAML real para frontmatter, validação estrita da causa de ausência de `description`, evidência de confirmação humana no `test_report` atual e sentinela `AGENTS.md` rastreada no commit base do BMAD.
+
 ## [2.4.1] - 2026-12-28
 
 ### Adicionado

@@ -6,7 +6,7 @@ Workflow auto-contido para o `devx` baseado no playbook *"Como construir uma fá
 
 ## Instalação e uso
 
-Requer Node.js 22+, Git e `devx` com agentes/skills built-in (`planner`, `developer`, `repo-analysis`).
+Requer Node.js 22+, Git e `devx` (o pacote já traz seus 4 agentes próprios em `agents/`: `especificador-fabrica`, `construtor-fabrica`, `revisor-fabrica` e `curador-fabrica`, além da skill built-in `repo-analysis`).
 
 ```sh
 devx workflow add ./examples/software-factory
@@ -24,7 +24,7 @@ devx run 'O total do carrinho ignora quantidade: duas canecas de $5 devem custar
 Para usar um **segundo modelo diferente** no revisor independente (recomendado pelo playbook):
 
 ```sh
-devx models set developer=claude-sonnet-4.5
+devx models set construtor-fabrica=claude-sonnet-4.5
 devx models set revisor-fabrica=gpt-5.4
 ```
 
@@ -49,8 +49,8 @@ devx run 'Sua tarefa' -w software-factory --worktree --run-optional fechar-circu
 | Etapa | Tipo | Papel no playbook |
 | --- | --- | --- |
 | `capturar-baseline` | `script` | Fixa `BASE_HEAD`, branch e arquivos pré-existentes fora do loop de correção |
-| `pedido` | `agent` (`planner`, `ask_user`, gate) | Estrutura o pedido (`Quem sofre`, `Agora`, `Quero`, `Prova`, `Não faça`, `Tamanho`) ou bloqueia se ambíguo |
-| `construir` | `agent` (`developer`, `reuse_session`) | Implementa a mudança e o teste de prova (`TEST_FILE:` + `RUNNER:` opcional) |
+| `pedido` | `agent` (`especificador-fabrica`, `ask_user`, gate) | Estrutura o pedido (`Quem sofre`, `Agora`, `Quero`, `Prova`, `Não faça`, `Tamanho`) ou bloqueia se ambíguo |
+| `construir` | `agent` (`construtor-fabrica`, `reuse_session`) | Implementa a mudança e o teste de prova (`TEST_FILE:` + `RUNNER:` opcional) |
 | `checar-limites` | `script` (`guarda-limites.mjs`) | Impede editar `factory/`, `.factory-risk.json`, `.factory-prove.json`, links simbólicos fora do repo ou remover/desativar (`.skip`/`.todo`) asserções de testes existentes contra `BASE_HEAD` |
 | `provar` | `script` (`provar.mjs`) | Roda o teste novo em worktree `--detach` no `BASE_HEAD` (**exigindo falha funcional real**, recusando erros de sintaxe/módulo ausente/0 testes), no código atual (**exigindo sucesso com ≥1 teste**) e na suíte completa; aplica o **freio de mesmo problema 2×** (`VERDICT: travado -> block`) |
 | `coletar-diff` | `script` (`baseline-e-diff.mjs`) | Gera diff filtrado pós-prova (excluindo `.devx/` e padrões de segredos) para o revisor somente leitura |
@@ -59,7 +59,7 @@ devx run 'Sua tarefa' -w software-factory --worktree --run-optional fechar-circu
 | `julgar-revisao` | `script` (`julgar-revisao.mjs`) | Valida determinísticamente `SCORE: 1..5` e itens `- <arquivo>:<linha> — <mudança>`, roteia `5 -> next`, `< 5 -> construir`, `BLOCK_HUMAN -> block` e aplica o **freio de mesma recusa 2×** (`VERDICT: travado -> block`) |
 | `entregar` | `script` (`gerar-cartao.mjs`, `gate_allow_skip = false`) | Gera o **Cartão de 10 segundos** (`card.md`, com comando `gh pr create` com escape POSIX seguro) e exige aprovação humana obrigatória (`on_reject -> construir`) |
 | `registrar-placar` | `script` (`registrar-placar.mjs`) | Executa **somente após a aprovação humana** de `entregar`, gravando uma única linha idempotente no placar `log.csv` |
-| `fechar-circulo` | `agent` (`optional = true`) | Propõe até 1 regra nova concreta (para `AGENTS.md`, classificador ou testes) a partir das falhas da execução |
+| `fechar-circulo` | `agent` (`curador-fabrica`, `optional = true`) | Propõe até 1 regra nova concreta (para `AGENTS.md`, classificador ou testes) a partir das falhas da execução |
 
 ## Modelo de confiança para comandos de prova (`provar.mjs`)
 
