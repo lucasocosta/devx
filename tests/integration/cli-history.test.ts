@@ -40,9 +40,11 @@ describe("CLI history and resume commands", () => {
     expect(r1.fromStage).toBe("test");
     expect(r1.mock).toBe(true);
 
-    const r2 = parseCliArgs(["history", "resume", "run-xyz789"]);
+    const r2 = parseCliArgs(["history", "resume", "run-xyz789", "--new-run"]);
     expect(r2.command).toBe("resume");
     expect(r2.resumeTarget).toBe("run-xyz789");
+    expect(r2.newRun).toBe(true);
+    expect(() => parseCliArgs(["run", "tarefa", "--new-run"])).toThrow();
 
     expect(() => parseCliArgs(["history", "--limit", "0"])).toThrow(/Valor inválido para --limit/);
     expect(() => parseCliArgs(["history", "--status", "bogus"])).toThrow(/Valor inválido para --status/);
@@ -208,17 +210,27 @@ describe("CLI history and resume commands", () => {
       expect(output).toContain("[fim] workflow concluído");
 
       const allAfter = await store.list({ workingDirectory: projectDir });
-      const resumed = allAfter.find((s) => s.resumedFromRunId === "run-fail9999");
+      expect(allAfter).toHaveLength(1);
+      const resumed = allAfter.find((s) => s.runId === "run-fail9999");
       expect(resumed).toBeDefined();
       expect(resumed!.status).toBe("completed");
+      expect(resumed!.resumeCount).toBe(1);
+      logs.length = 0;
+      expect(await runCli(["history", "show", "run-fail9999"])).toBe(0);
+      const showResumed = logs.join("\n");
+      expect(showResumed).toContain("Retomadas:  1 na mesma execução");
+      expect(showResumed).toContain('── Retomando em "Testar e Verificar" (#1) ──');
+      expect(showResumed.indexOf('── Retomando em "Testar e Verificar" (#1) ──')).toBeLessThan(
+        showResumed.indexOf("✓ Testar e Verificar (test)"),
+      );
       await rm(projectDir, { recursive: true, force: true });
-      expect(await runCli(["resume", "fail9999", "--mock", "-y"])).toBe(1);
+      expect(await runCli(["resume", "fail9999", "--from-stage", "test", "--mock", "-y"])).toBe(1);
       expect(errSpy).toHaveBeenCalledWith(expect.stringContaining("--cwd"));
       await mkdir(path.join(otherProjectDir, ".devx"));
       await writeFile(path.join(otherProjectDir, ".devx/config.toml"), '[project_context]\nfiles=["new.md"]');
       await writeFile(path.join(otherProjectDir, "new.md"), "Novas instruções");
       logs.length = 0;
-      expect(await runCli(["resume", "fail9999", "--mock", "-y", "--cwd", otherProjectDir])).toBe(0);
+      expect(await runCli(["resume", "fail9999", "--from-stage", "test", "--mock", "-y", "--cwd", otherProjectDir])).toBe(0);
       expect(await store.list({ workingDirectory: otherProjectDir })).toHaveLength(1);
       expect(logs.join("\n")).toContain("[contexto] new.md");
     } finally {
@@ -263,13 +275,18 @@ it("o aviso da retomada lista só os artefatos que o motor carrega", async () =>
     vi.spyOn(console, "error").mockImplementation((...args) => { logs.push(args.map(String).join(" ")); })];
   const banner = async (...args: string[]) => {
     logs.length = 0;
-    expect(await runCli(["resume", "run-cadeia02", ...args, "--mock", "--headless", "-y"]), logs.join("\n")).toBe(0);
+    expect(await runCli(["resume", "run-cadeia02", "--new-run", ...args, "--mock", "--headless", "-y"]), logs.join("\n")).toBe(0);
     const line = logs.find(item => item.startsWith("[retomada] sessão"))!;
     const loaded = logs.filter(item => item.endsWith("(pré-carregado)")).map(item => item.trim().split(" ")[1]);
     expect(line.split("artefatos=")[1]!.split(", ").map(item => item.split("(")[0])).toEqual(loaded);
     return line;
   };
   try {
+    expect(await runCli(["resume", "run-cadeia02", "--workflow", "quick-fix", "--mock", "--headless", "-y"])).toBe(0);
+    const changed = (await store.list({ workingDirectory: projectDir })).find(item => item.workflowId === "quick-fix");
+    expect(changed?.runId).not.toBe(second.runId);
+    expect(changed?.resumedFromRunId).toBe(second.runId);
+    expect((await store.get(second.runId))?.status).toBe("failed");
     expect(await banner("--from-stage", "plan"))
       .toBe('[retomada] sessão run-cadeia02 → etapa "plan" | artefatos=plan(histórico), notas(histórico)');
     expect(await banner())

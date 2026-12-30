@@ -69,9 +69,10 @@ const WORKTREE_STRUCTURE = {
 };
 const RECORD_STRUCTURE = {
     ...SUMMARY_STRUCTURE,
-    artifactsDir: true,
+    artifactsDir: true, publishedArtifactPaths: LIST,
     worktree: WORKTREE_STRUCTURE,
     stages: { "*": { id: true, agent: true, mandatoryApprovals: { "*": { id: true, bypasses: LIST } } } },
+    stageDecisions: { "*": { status: true, gateAction: true } },
     stageRuns: { "*": {
             ...SCOPE, key: true, agentId: true, childWorkflowId: true, verdictTarget: true, lastCompletedToolId: true,
             requiredSkills: LIST, optionalSkills: LIST, invokedSkills: LIST, loadedSkills: { "*": { id: true } },
@@ -131,6 +132,8 @@ const usageSchema = z.object({
 const sessionMetadata = z.object({
     version: z.literal(SESSION_RECORD_VERSION),
     runId: SessionIdSchema,
+    resumedFromRunId: SessionIdSchema.optional(),
+    resumeCount: z.number().int().nonnegative().optional(),
     workingDirectory: z.string().min(1),
     task: z.string(),
     workflowId: z.string(),
@@ -169,6 +172,14 @@ const recordSchema = sessionMetadata.extend({
         mandatoryApprovals: z.array(z.object({ id: z.string(), bypasses: z.array(z.string()).optional() })).optional(),
         optional: z.boolean().optional(), optionalDefault: z.enum(["run", "skip"]).optional(),
     })),
+    artifactsDir: z.string().min(1).optional(),
+    publishedArtifactPaths: z.array(z.string()).optional(),
+    stageDecisions: z.record(z.string(), z.object({
+        status: z.enum(["passed", "blocked", "failed", "skipped", "aborted"]),
+        attempt: z.number().int().nonnegative(),
+        gateAction: z.enum(["approve", "revise", "skip", "abort"]).optional(),
+        autoApproved: z.boolean(),
+    })).optional(),
     pendingJump: z.object({ target: z.string(), feedback: z.string(), source: z.string().optional() }).optional(),
     pendingReviews: z.array(z.object({
         path: z.array(z.object({ stage: z.string(), item: z.string().optional() })).min(1), feedback: z.string(),
@@ -203,7 +214,10 @@ const recordSchema = sessionMetadata.extend({
         origin: z.enum(["auto", "configured"]),
     })).optional(),
     artifacts: z.record(z.string(), z.string()),
-    artifactRecords: z.record(z.string(), z.object({ content: z.string(), path: z.string().optional(), relativePath: z.string().optional() })),
+    artifactRecords: z.record(z.string(), z.object({
+        key: z.string(), content: z.string(), path: z.string().optional(), relativePath: z.string().optional(),
+        stageId: z.string().optional(), source: z.enum(["stage-capture", "stage-file", "preloaded"]),
+    })),
     draftArtifacts: z.array(z.object({
         key: z.string(), relativePath: z.string(), backupPath: z.string().optional(),
     })).optional(),
@@ -394,7 +408,7 @@ export function computeResumePoint(record) {
         const hasContent = Boolean(artifact.content?.trim()) || Boolean(artifact.path) || Boolean(artifact.relativePath);
         if (!hasContent)
             continue;
-        if (!artifact.stageId || artifact.source === "preloaded" || priorStageIds.has(artifact.stageId)) {
+        if (!artifact.stageId || priorStageIds.has(artifact.stageId)) {
             availableArtifacts.push(key);
         }
     }
@@ -464,6 +478,7 @@ export function summarizeSessionRecord(record) {
         version: SESSION_RECORD_VERSION,
         runId: record.runId,
         ...(record.resumedFromRunId ? { resumedFromRunId: record.resumedFromRunId } : {}),
+        ...(record.resumeCount ? { resumeCount: record.resumeCount } : {}),
         workingDirectory: normalizeWorkingDirectory(record.workingDirectory),
         task: task.length > MAX_SUMMARY_TASK_CHARS
             ? `${task.slice(0, MAX_SUMMARY_TASK_CHARS - 3)}...`
@@ -509,7 +524,7 @@ export function summarizeSessionRecord(record) {
                 },
             }
             : {}),
-        ...(record.error ? { error: record.error } : {}),
+        ...(record.error ? { error: truncateText(record.error, MAX_TOOL_SUMMARY_CHARS) } : {}),
     };
 }
 export async function buildResumePlan(session, options = {}) {
@@ -566,6 +581,7 @@ export async function buildResumePlan(session, options = {}) {
     const loadedArtifacts = [];
     const records = session.artifactRecords ?? {};
     const overridden = new Set(options.overrideKeys);
+    const changed = new Set(overridden);
     const loadSnapshot = (key, content) => {
         if (content.length > MAX_ARTIFACT_CONTENT_CHARS && content.endsWith(" caracteres truncados no histórico]")) {
             throw new Error(`O artefato "${key}" foi truncado no histórico. Informe --artifact ${key}=<caminho>.`);
@@ -574,7 +590,7 @@ export async function buildResumePlan(session, options = {}) {
         loadedArtifacts.push({ key, source: "snapshot" });
     };
     for (const [key, artifact] of Object.entries(records)) {
-        const eligible = !artifact.stageId || artifact.source === "preloaded" || priorStageIds.has(artifact.stageId);
+        const eligible = artifact.stageId ? priorStageIds.has(artifact.stageId) : true;
         if (!eligible || overridden.has(key))
             continue;
         const candidatePath = artifact.relativePath
@@ -589,6 +605,8 @@ export async function buildResumePlan(session, options = {}) {
                 ? await readArtifactFileIfExists(path.resolve(artifactBaseDir, draft.backupPath), artifactBaseDir).catch(() => undefined)
                 : artifact.content;
             if (approved?.trim()) {
+                if (approved !== artifact.content)
+                    changed.add(key);
                 loadSnapshot(key, approved);
                 continue;
             }
@@ -597,6 +615,8 @@ export async function buildResumePlan(session, options = {}) {
             // Apply the same containment, symlink and hardlink checks as the engine before reading.
             const disk = await readArtifactFileIfExists(candidatePath, artifactBaseDir).catch(() => undefined);
             if (disk?.trim()) {
+                if (disk !== artifact.content)
+                    changed.add(key);
                 const rel = path.relative(artifactBaseDir, candidatePath).split(path.sep).join("/");
                 initialArtifacts[key] = { path: rel };
                 loadedArtifacts.push({ key, source: "disk", path: rel });
@@ -633,8 +653,33 @@ export async function buildResumePlan(session, options = {}) {
         describeReviews(reviews.filter(({ path: [step] }) => step.stage === fromStage)),
         userFeedback,
     ].filter(Boolean).join("\n\n");
+    const continueInPlace = !options.newRun && session.status !== "completed";
+    const initialStageStatuses = {};
+    const initialStageDecisions = {};
+    // Alterações no disco também invalidam o consentimento para a versão anterior.
+    let earliestOverriddenStageIdx = cwd === normalizeWorkingDirectory(session.workingDirectory) ? Infinity : 0;
+    for (const key of changed) {
+        const index = session.stages.findIndex(stage => stage.id === records[key]?.stageId);
+        earliestOverriddenStageIdx = Math.min(earliestOverriddenStageIdx, Math.max(0, index));
+    }
+    if (continueInPlace && targetIdx > 0) {
+        for (let i = 0; i < targetIdx; i++) {
+            const st = session.stages[i];
+            initialStageStatuses[st.id] = st.status === "completed" ? "completed" : "skipped";
+            const decision = session.stageDecisions?.[st.id];
+            if (i < earliestOverriddenStageIdx && st.status === "completed" && decision?.status === "passed" &&
+                decision.autoApproved === false && (!decision.gateAction || decision.gateAction === "approve")) {
+                initialStageDecisions[st.id] = structuredClone(decision);
+            }
+        }
+    }
     return {
         sourceRunId: session.runId,
+        continueInPlace,
+        ...(continueInPlace ? { continueRunId: session.runId } : {}),
+        ...(continueInPlace && session.artifactsDir ? { continueArtifactsDir: session.artifactsDir } : {}),
+        ...(Object.keys(initialStageStatuses).length > 0 ? { initialStageStatuses } : {}),
+        ...(Object.keys(initialStageDecisions).length > 0 ? { initialStageDecisions } : {}),
         initialUsageKeys: session.usageKeys?.slice(),
         ...(session.userInputs?.length ? { initialUserInputs: [...session.userInputs] } : {}),
         ...(Object.keys(eligibleForEach).length > 0 ? { initialForEachCheckpoints: eligibleForEach } : {}),
@@ -656,7 +701,7 @@ export async function buildResumePlan(session, options = {}) {
         fromStageTitle,
         ...(session.worktree?.enabled ? { worktree: structuredClone(session.worktree) } : {}),
         initialArtifacts,
-        resumedFromRunId: session.runId,
+        ...(continueInPlace ? {} : { resumedFromRunId: session.runId }),
         loadedArtifacts,
     };
 }
@@ -670,11 +715,22 @@ function appendBoundedTool(stage, tool) {
     stage.omittedTools = (stage.omittedTools ?? 0) + 1;
     stage.tools.push(tool);
 }
+export function uniqueStageKey(base, keys, resumeCount = 0) {
+    if (!keys.has(base))
+        return base;
+    let suffix = resumeCount || 1;
+    while (keys.has(`${base}@r${suffix}`))
+        suffix++;
+    return `${base}@r${suffix}`;
+}
 export class SessionRecorder {
     store;
     defaultWorkingDirectory;
     defaultRuntimeName;
     defaultSandboxKind;
+    continueSession;
+    accumulatedDurationMs = 0;
+    segmentStartedAtMs = 0;
     record = null;
     stageRunByKey = new Map();
     latestStageKeyById = new Map();
@@ -694,6 +750,7 @@ export class SessionRecorder {
         this.defaultWorkingDirectory = normalizeWorkingDirectory(meta.workingDirectory);
         this.defaultRuntimeName = meta.runtimeName;
         this.defaultSandboxKind = meta.sandboxKind;
+        this.continueSession = meta.continueSession;
     }
     get currentRecord() {
         return this.record;
@@ -741,9 +798,14 @@ export class SessionRecorder {
     }
     buildSnapshot() {
         const rec = this.record;
-        const startMs = parseTimestampMs(rec.startedAt);
         const endMs = rec.finishedAt ? parseTimestampMs(rec.finishedAt) : Date.now();
-        rec.durationMs = startMs > 0 ? Math.max(0, endMs - startMs) : rec.durationMs;
+        if (this.segmentStartedAtMs > 0) {
+            rec.durationMs = this.accumulatedDurationMs + Math.max(0, endMs - this.segmentStartedAtMs);
+        }
+        else {
+            const startMs = parseTimestampMs(rec.startedAt);
+            rec.durationMs = startMs > 0 ? Math.max(0, endMs - startMs) : rec.durationMs;
+        }
         rec.resumePoint = computeResumePoint(rec);
         return rec;
     }
@@ -785,6 +847,110 @@ export class SessionRecorder {
                 this.stageTitles.set(st.id, st.title);
             }
             const fromIdx = event.stages.findIndex((s) => s.id === event.fromStage);
+            if (event.resumedInPlace && this.continueSession && this.continueSession.runId === event.runId) {
+                const rec = structuredClone(this.continueSession);
+                rec.usageByModel = Object.assign(Object.create(null), rec.usageByModel);
+                this.accumulatedDurationMs = Math.max(0, rec.durationMs ?? 0);
+                this.segmentStartedAtMs = parseTimestampMs(event.timestamp) || Date.now();
+                this.timelineCounter = rec.timeline.reduce((max, entry) => Math.max(max, Number(entry.id?.match(/^(?:ev|tl)-(\d+)$/)?.[1] ?? 0)), rec.timeline.length);
+                for (const sr of rec.stageRuns) {
+                    this.stageRunByKey.set(sr.key, sr);
+                    if (!sr.parentStageKey)
+                        this.latestStageKeyById.set(sr.stageId, sr.key);
+                }
+                rec.status = "running";
+                delete rec.finishedAt;
+                delete rec.error;
+                delete rec.blocker;
+                rec.resumeCount = event.resumeCount ?? ((rec.resumeCount ?? 0) + 1);
+                rec.workingDirectory = workingDirectory;
+                rec.workflowName = event.workflowName;
+                rec.complexity = event.complexity;
+                rec.task = event.task;
+                rec.artifactsDir = event.artifactsDir;
+                rec.projectContextSources = event.projectContextSources;
+                if (event.attachments?.length)
+                    rec.attachments = [...(rec.attachments ?? []), ...event.attachments];
+                rec.runtimeName = runtimeName;
+                rec.simulated = isSimulatedRuntime(runtimeName);
+                rec.sandboxKind = sandboxKind;
+                for (const key of rec.usageKeys ?? [])
+                    this.seenUsageIds.add(key);
+                if (this.seenUsageIds.size)
+                    rec.usageKeys = [...this.seenUsageIds];
+                if (event.budget)
+                    rec.budget = event.budget;
+                if (event.worktree)
+                    rec.worktree = structuredClone(event.worktree);
+                if (event.pendingJump)
+                    rec.pendingJump = event.pendingJump;
+                else
+                    delete rec.pendingJump;
+                if (event.pendingReviews?.length)
+                    rec.pendingReviews = structuredClone(event.pendingReviews);
+                else
+                    delete rec.pendingReviews;
+                if (event.userInputs?.length)
+                    rec.userInputs = [...event.userInputs];
+                if (event.forEachCheckpoints && Object.keys(event.forEachCheckpoints).length > 0) {
+                    rec.forEachCheckpoints = structuredClone(event.forEachCheckpoints);
+                }
+                else {
+                    delete rec.forEachCheckpoints;
+                }
+                if (event.reusableSessions && Object.keys(event.reusableSessions).length > 0) {
+                    rec.reusableSessions = structuredClone(event.reusableSessions);
+                }
+                else
+                    delete rec.reusableSessions;
+                const effectiveFromIdx = fromIdx >= 0 ? fromIdx : 0;
+                rec.stages = event.stages.map((s, idx) => {
+                    const prevStage = rec.stages.find((p) => p.id === s.id);
+                    const preservedStatus = idx < effectiveFromIdx
+                        ? (event.initialStageStatuses?.[s.id] ?? prevStage?.status ?? "skipped")
+                        : "pending";
+                    return {
+                        id: s.id,
+                        title: s.title,
+                        agent: s.agent,
+                        gate: s.gate,
+                        gateAllowSkip: s.gateAllowSkip,
+                        ...(s.mandatoryApprovals ? { mandatoryApprovals: structuredClone(s.mandatoryApprovals) } : {}),
+                        kind: s.kind,
+                        ...(s.optional ? { optional: true, optionalDefault: s.optionalDefault } : {}),
+                        ...(idx < effectiveFromIdx && prevStage?.model ? { model: prevStage.model } : {}),
+                        ...(idx < effectiveFromIdx && prevStage?.reasoningEffort ? { reasoningEffort: prevStage.reasoningEffort } : {}),
+                        ...(idx < effectiveFromIdx && prevStage?.attempt ? { attempt: prevStage.attempt } : {}),
+                        ...(idx < effectiveFromIdx && prevStage?.durationMs !== undefined ? { durationMs: prevStage.durationMs } : {}),
+                        status: preservedStatus,
+                    };
+                });
+                // O motor reemite somente os artefatos válidos. Preserve separadamente os
+                // caminhos publicados para poder restaurá-los se um novo rascunho for recusado.
+                const published = new Set(rec.publishedArtifactPaths);
+                for (const { relativePath } of Object.values(rec.artifactRecords)) {
+                    if (relativePath)
+                        published.add(relativePath);
+                }
+                for (const draft of rec.draftArtifacts ?? [])
+                    if (!draft.backupPath)
+                        published.delete(draft.relativePath);
+                if (published.size)
+                    rec.publishedArtifactPaths = [...published];
+                else
+                    delete rec.publishedArtifactPaths;
+                delete rec.draftArtifacts;
+                rec.artifacts = Object.create(null);
+                rec.artifactRecords = Object.create(null);
+                rec.stageDecisions = structuredClone(event.initialStageDecisions ?? {});
+                this.record = rec;
+                const fromTitle = event.fromStage ? (this.stageTitles.get(event.fromStage) ?? event.fromStage) : event.stages[0]?.title ?? "";
+                this.pushTimelineEvent("info", "retomada", `Retomando em "${fromTitle}" (#${rec.resumeCount})${event.resumeFeedback ? ` — ${event.resumeFeedback}` : ""}`, event.timestamp);
+                this.scheduleCheckpoint();
+                return;
+            }
+            this.accumulatedDurationMs = 0;
+            this.segmentStartedAtMs = parseTimestampMs(event.timestamp) || Date.now();
             this.record = {
                 version: SESSION_RECORD_VERSION,
                 runId: event.runId,
@@ -799,6 +965,7 @@ export class SessionRecorder {
                 simulated: isSimulatedRuntime(runtimeName),
                 sandboxKind,
                 status: "running",
+                ...(event.artifactsDir ? { artifactsDir: event.artifactsDir } : {}),
                 startedAt: event.timestamp,
                 durationMs: 0,
                 usage: createEmptyUsageMetrics(),
@@ -862,7 +1029,8 @@ export class SessionRecorder {
             case "stage.started": {
                 const startedAtMs = parseTimestampMs(event.timestamp) || Date.now();
                 const isChild = Boolean(event.parentStageKey);
-                const stageKey = event.callPath ?? `${event.stageId}#${event.attempt}`;
+                const baseStageKey = event.callPath ?? `${event.stageId}#${event.attempt}`;
+                const stageKey = uniqueStageKey(baseStageKey, this.stageRunByKey, rec.resumeCount);
                 const bufferKey = event.callPath ?? event.stageId;
                 if (!isChild) {
                     this.latestStageKeyById.set(event.stageId, stageKey);
@@ -892,7 +1060,7 @@ export class SessionRecorder {
                     ...(event.reasoningEffort ? { reasoningEffort: event.reasoningEffort } : {}),
                     ...(event.callPath ? { callPath: event.callPath } : {}),
                     ...(event.rootStageId ? { rootStageId: event.rootStageId } : {}),
-                    ...(event.parentStageKey ? { parentStageKey: event.parentStageKey } : {}),
+                    ...(event.parentStageKey ? { parentStageKey: this.stageRunByKey.get(event.parentStageKey)?.key ?? event.parentStageKey } : {}),
                     status: "running",
                     startedAt: event.timestamp,
                     startedAtMs,
@@ -911,6 +1079,7 @@ export class SessionRecorder {
                     toolCounts: { total: 0, ok: 0, error: 0 },
                     usage: createEmptyUsageMetrics(),
                 };
+                this.stageRunByKey.set(baseStageKey, stageRun);
                 this.stageRunByKey.set(stageKey, stageRun);
                 rec.stageRuns.push(stageRun);
                 rec.timeline.push({
@@ -970,7 +1139,7 @@ export class SessionRecorder {
                 current.toolCounts.total += 1;
                 appendBoundedTool(current, {
                     toolCallId: event.toolCallId,
-                    stageKey,
+                    stageKey: current.key,
                     stageId: event.stageId,
                     agentId: event.agentId,
                     toolName: event.toolName,
@@ -1011,7 +1180,7 @@ export class SessionRecorder {
                     current.toolCounts.total += 1;
                     appendBoundedTool(current, {
                         toolCallId: event.toolCallId,
-                        stageKey,
+                        stageKey: current.key,
                         stageId: event.stageId,
                         agentId: event.agentId,
                         toolName: event.toolName,
@@ -1196,7 +1365,7 @@ export class SessionRecorder {
             }
             case "usage.recorded": {
                 if (event.usageId) {
-                    const dedupeKey = JSON.stringify([event.sourceSessionId, event.usageId]);
+                    const dedupeKey = JSON.stringify([event.sourceSessionId || null, event.usageId]);
                     if (this.seenUsageIds.has(dedupeKey))
                         break;
                     this.seenUsageIds.add(dedupeKey);
@@ -1298,9 +1467,9 @@ export class SessionRecorder {
                     if (event.result.blocker) {
                         rec.blocker = {
                             ...event.result.blocker,
-                            reason: truncateText(event.result.blocker.reason, MAX_TOOL_SUMMARY_CHARS) ?? event.result.blocker.reason,
+                            reason: truncateText(event.result.blocker.reason, MAX_STAGE_OUTPUT_CHARS) ?? event.result.blocker.reason,
                             ...(event.result.blocker.actionRequired
-                                ? { actionRequired: truncateText(event.result.blocker.actionRequired, MAX_TOOL_SUMMARY_CHARS) }
+                                ? { actionRequired: truncateText(event.result.blocker.actionRequired, MAX_STAGE_OUTPUT_CHARS) }
                                 : {}),
                             ...(event.result.blocker.diagnosticPaths
                                 ? { diagnosticPaths: [...event.result.blocker.diagnosticPaths] }
@@ -1332,7 +1501,7 @@ export class SessionRecorder {
                 }
                 const stageKey = event.callPath ?? event.result.callPath ?? `${event.result.stageId}#${event.result.attempt}`;
                 const lookupKey = event.callPath ?? event.result.callPath ?? event.result.stageId;
-                if (this.activeStageKeys.get(lookupKey) === stageKey) {
+                if (this.activeStageKeys.get(lookupKey) === this.stageRunByKey.get(stageKey)?.key) {
                     this.activeStageKeys.delete(lookupKey);
                 }
                 const current = this.stageRunByKey.get(stageKey);
@@ -1437,6 +1606,9 @@ export class SessionRecorder {
                 }
                 if (event.state.artifactsDir)
                     rec.artifactsDir = event.state.artifactsDir;
+                if (event.state.stageDecisions) {
+                    rec.stageDecisions = structuredClone(event.state.stageDecisions);
+                }
                 if (event.state.usage && event.state.usage.calls > rec.usage.calls) {
                     rec.usage = { ...event.state.usage };
                 }
@@ -1459,9 +1631,9 @@ export class SessionRecorder {
                 if (event.state.blocker) {
                     rec.blocker = {
                         ...event.state.blocker,
-                        reason: truncateText(event.state.blocker.reason, MAX_TOOL_SUMMARY_CHARS) ?? event.state.blocker.reason,
+                        reason: truncateText(event.state.blocker.reason, MAX_STAGE_OUTPUT_CHARS) ?? event.state.blocker.reason,
                         ...(event.state.blocker.actionRequired
-                            ? { actionRequired: truncateText(event.state.blocker.actionRequired, MAX_TOOL_SUMMARY_CHARS) }
+                            ? { actionRequired: truncateText(event.state.blocker.actionRequired, MAX_STAGE_OUTPUT_CHARS) }
                             : {}),
                         ...(event.state.blocker.diagnosticPaths
                             ? { diagnosticPaths: [...event.state.blocker.diagnosticPaths] }
@@ -1470,13 +1642,13 @@ export class SessionRecorder {
                 }
                 if (event.state.status === "blocked") {
                     rec.error =
-                        truncateText(event.state.blocker?.reason || event.state.stopReason, MAX_TOOL_SUMMARY_CHARS) ||
+                        truncateText(event.state.blocker?.reason || event.state.stopReason, MAX_STAGE_OUTPUT_CHARS) ||
                             "Workflow bloqueado aguardando desbloqueio.";
                 }
                 else if (event.state.status === "failed" || event.state.status === "aborted") {
                     const last = event.state.stageResults.at(-1);
                     rec.error =
-                        truncateText(event.state.stopReason || last?.error, MAX_TOOL_SUMMARY_CHARS) ||
+                        truncateText(event.state.stopReason || last?.error, MAX_STAGE_OUTPUT_CHARS) ||
                             (last?.status === "failed" ? summarizeOutput(last.output) : undefined) ||
                             (event.state.status === "aborted"
                                 ? "Execução abortada."
@@ -1487,6 +1659,12 @@ export class SessionRecorder {
                 break;
             }
         }
+    }
+    setStageDecisions(decisions) {
+        if (!this.record)
+            return;
+        this.record.stageDecisions = structuredClone(decisions);
+        this.scheduleCheckpoint();
     }
     setDraftArtifacts(drafts) {
         if (!this.record)
@@ -1505,7 +1683,7 @@ export class SessionRecorder {
             const message = error instanceof Error ? error.message : String(error);
             this.record.status = isAbort ? "aborted" : "failed";
             this.record.finishedAt = new Date().toISOString();
-            this.record.error = truncateText(isAbort ? "Execução cancelada pelo usuário." : message, MAX_TOOL_SUMMARY_CHARS);
+            this.record.error = truncateText(isAbort ? "Execução cancelada pelo usuário." : message, MAX_STAGE_OUTPUT_CHARS);
             this.pushTimelineEvent("error", "workflow", isAbort ? "Execução cancelada pelo usuário." : `Erro inesperado: ${message}`, this.record.finishedAt);
             this.scheduleCheckpoint();
         }

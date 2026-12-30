@@ -1,12 +1,12 @@
 import { jsx as _jsx, jsxs as _jsxs, Fragment as _Fragment } from "react/jsx-runtime";
 import { GitWorktreeSandbox, sanitizeTerminalDiffText } from "../sandbox/git-worktree-sandbox.js";
 import { statusLabels, decisionLabels, optionalDecisionLabels } from "../core/labels.js";
-import { accumulateUsage, createEmptyUsageMetrics, formatAiCreditsBadge } from "../core/usage.js";
+import { accumulateUsage, createEmptyUsageMetrics, mergeUsageMetrics, formatAiCreditsBadge } from "../core/usage.js";
 import { useCallback, useEffect, useMemo, useLayoutEffect, useRef, useState } from "react";
 import stringWidth from "string-width";
 import { Box, useApp, useInput, useStdin, useStdout } from "ink";
 import { Text } from "./components/Text.js";
-import { buildResumePlan, computeResumePoint, normalizeWorkingDirectory, } from "../core/session-store.js";
+import { buildResumePlan, computeResumePoint, uniqueStageKey, normalizeWorkingDirectory, } from "../core/session-store.js";
 import { classifyTaskComplexity } from "../core/workflow-registry.js";
 import { DEFAULT_FALLBACK_MODELS } from "../runtime/agent-runtime.js";
 import { feedLayout, frameHeight, eraseLast, useTerminalSize } from "./input.js";
@@ -16,6 +16,7 @@ import { Header } from "./components/Header.js";
 import { StagePipeline, pipelineDetails } from "./components/StagePipeline.js";
 import { ActivityFeed, feedTabLabels, } from "./components/ActivityFeed.js";
 import { AgentModal, } from "./components/AgentModal.js";
+import { ErrorDetailModal } from "./components/ErrorDetailModal.js";
 import { ApprovalPrompt } from "./components/ApprovalPrompt.js";
 import { WorktreeFinalizePrompt } from "./components/WorktreeFinalizePrompt.js";
 import { UserInputPrompt } from "./components/UserInputPrompt.js";
@@ -113,6 +114,24 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
     const cancelledAtLogin = useRef(null);
     const saveVersion = useRef(0);
     const [errorMessage, setErrorMessage] = useState(null);
+    const [errorDetail, setErrorDetail] = useState(null);
+    const errorDetailRef = useRef(null);
+    const [errorModalOpen, setErrorModalOpen] = useState(false);
+    const errorModalOpenRef = useRef(false);
+    const setErrorBanner = useCallback((message, detail) => {
+        setErrorMessage(message);
+        const nextDetail = detail !== undefined
+            ? detail
+            : message
+                ? { kind: "error", reason: message }
+                : null;
+        errorDetailRef.current = nextDetail;
+        setErrorDetail(nextDetail);
+        if (!nextDetail) {
+            errorModalOpenRef.current = false;
+            setErrorModalOpen(false);
+        }
+    }, []);
     const [liveUsage, setSessionUsage] = useState(() => createEmptyUsageMetrics());
     // O teto vale por execução; o total acima soma todas as tarefas abertas nesta TUI.
     const [runUsage, setRunUsage] = useState(() => createEmptyUsageMetrics());
@@ -170,9 +189,14 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
     const activeShellAuthEntryRef = useRef(null);
     const entryCounterRef = useRef(0);
     const initialStartedRef = useRef(false);
+    const unmounted = useRef(false);
     const stageTitlesRef = useRef({});
     const stageGatesRef = useRef({});
     const latestStageKeyByIdRef = useRef({});
+    const stageKeyByBaseRef = useRef(new Map());
+    const stageRunKeysRef = useRef(new Set());
+    const resumeCountRef = useRef(0);
+    const countedRuns = useRef(new Set());
     const seenUsage = useRef(new Set());
     const activeAgentKeys = useRef(new Set());
     const activeStageKeys = useRef(new Map());
@@ -235,6 +259,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
         setScrollOffset((offset) => Math.min(offset, maxOffset));
     }, [maxOffset]);
     useEffect(() => () => {
+        unmounted.current = true;
         saveVersion.current++;
         cancelledAtLogin.current = null;
         runController.current?.abort();
@@ -323,6 +348,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
     isFullScreenRef.current = isFullScreen;
     const termColumnsRef = useRef(termColumns || 80);
     termColumnsRef.current = termColumns || 80;
+    const bannerRef = useRef(null);
     const nowMsRef = useRef(nowMs);
     nowMsRef.current = nowMs;
     // Load live models catalog asynchronously on mount if provided
@@ -507,7 +533,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
     const handleMouseEvent = useCallback((ev) => {
         if (!tracking.current || modelPickerOpenRef.current || mcpManagerOpenRef.current)
             return;
-        if (pendingWorktreeFinalizeRef.current || pendingShellAuthRef.current || pendingPermissionRef.current || pendingElicitationRef.current || pendingUserInputRef.current || pendingGateRef.current || historyOpenRef.current || inspectedAgentRef.current) {
+        if (pendingWorktreeFinalizeRef.current || pendingShellAuthRef.current || pendingPermissionRef.current || pendingElicitationRef.current || pendingUserInputRef.current || pendingGateRef.current || historyOpenRef.current || inspectedAgentRef.current || errorModalOpenRef.current) {
             modalMouse.current?.(ev);
             return;
         }
@@ -531,6 +557,22 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
         const detailsHeight = showDetailsRef.current ? detailsRef.current.height : 0;
         const feedTabRow = 9 + topOffset + detailsHeight;
         const feedStartRow = 11 + topOffset + detailsHeight;
+        // SGR é 1-based. O Yoga já levou em conta margens, parecer, compositor e resize.
+        const banner = bannerRef.current;
+        if (errorDetailRef.current && banner?.yogaNode) {
+            const { width, height } = banner.yogaNode.getComputedLayout();
+            let left = 0;
+            let top = 0;
+            for (let node = banner; node?.yogaNode; node = node.parentNode) {
+                left += node.yogaNode.getComputedLeft();
+                top += node.yogaNode.getComputedTop();
+            }
+            if (ev.x > left && ev.x <= left + width && ev.y > top && ev.y <= top + height) {
+                errorModalOpenRef.current = true;
+                setErrorModalOpen(true);
+                return;
+            }
+        }
         // 1. Click on StagePipeline stepper bar → open Agent Modal for clicked stage
         if (ev.y === stepperRow) {
             const regions = computeStagePipelineHitRegions(stagesRef.current, nowMsRef.current, 1, stagePipelineWidth(termColumnsRef.current));
@@ -635,8 +677,15 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
             ? AbortSignal.any([runOptions.signal, controller.signal])
             : controller.signal;
         const firstRun = !runController.current;
+        const effectiveContinueRunId = extra?.continueRunId ?? (firstRun ? runOptions.continueRunId : undefined);
+        const resumingSameRun = Boolean(effectiveContinueRunId &&
+            (currentRunIdRef.current === effectiveContinueRunId ||
+                viewingHistorySessionRef.current?.runId === effectiveContinueRunId));
+        const priorViewingSession = extra?.continueSession ?? viewingHistorySessionRef.current;
         runController.current = controller;
-        currentRunIdRef.current = undefined;
+        if (!resumingSameRun) {
+            currentRunIdRef.current = undefined;
+        }
         setLastVerdict(null);
         if (viewingHistorySessionRef.current) {
             viewingHistorySessionRef.current = null;
@@ -646,6 +695,8 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
         setHistoryOpen(false);
         mcpManagerOpenRef.current = false;
         setMcpManagerOpen(false);
+        errorModalOpenRef.current = false;
+        setErrorModalOpen(false);
         setActiveStageModel(selectedModel);
         setActiveEffort(selectedEffort);
         setEffortOverride(undefined);
@@ -657,32 +708,48 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
         setActiveTask(trimmed);
         setMode("running");
         setStatus("running");
-        setWorkflowId(explicitWorkflowId ?? "auto");
-        setWorkflowName("Selecionando workflow...");
-        setErrorMessage(null);
-        setStages([]);
-        setLoadedAgents([]);
-        setLoadedSkills([]);
-        setProjectContextSources([]);
-        setStageRuns({});
-        setTimeline([]);
-        setExpandedStages(new Map());
-        setExpandedTools(new Set());
-        setSelectedRowId(undefined);
-        selectedRowIdRef.current = undefined;
+        setErrorBanner(null, null);
         setInspectedAgent(null);
         inspectedAgentRef.current = null;
-        latestStageKeyByIdRef.current = {};
-        pendingStageSkillsRef.current = {};
-        setArtifacts([]);
         setActiveTab("feed");
         setScrollOffset(0);
         setStreamingText("");
         setComposerInput("");
         composerInputRef.current = "";
         setLastSentNote(null);
-        setRunStartedAtMs(startedNow);
-        setNowMs(startedNow);
+        if (!resumingSameRun) {
+            setWorkflowId(explicitWorkflowId ?? "auto");
+            setWorkflowName("Selecionando workflow...");
+            setStages([]);
+            setLoadedAgents([]);
+            setLoadedSkills([]);
+            setProjectContextSources([]);
+            setStageRuns({});
+            setTimeline([]);
+            setExpandedStages(new Map());
+            setExpandedTools(new Set());
+            setSelectedRowId(undefined);
+            selectedRowIdRef.current = undefined;
+            latestStageKeyByIdRef.current = {};
+            stageKeyByBaseRef.current.clear();
+            stageRunKeysRef.current.clear();
+            resumeCountRef.current = 0;
+            pendingStageSkillsRef.current = {};
+            setArtifacts([]);
+            setRunStartedAtMs(startedNow);
+            setNowMs(startedNow);
+        }
+        else if (priorViewingSession?.usage) {
+            setRunUsage(structuredClone(priorViewingSession.usage));
+            if (!countedRuns.current.has(priorViewingSession.runId)) {
+                setSessionUsage(prev => mergeUsageMetrics(prev, priorViewingSession.usage));
+            }
+            setLoadedAgents([...priorViewingSession.loadedAgents]);
+            setLoadedSkills([...priorViewingSession.loadedSkills]);
+            setRunStartedAtMs(startedNow - priorViewingSession.durationMs);
+            setArtifacts([]);
+            setNowMs(startedNow);
+        }
         engine
             .run({
             ...runOptions,
@@ -690,6 +757,10 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
                 sandboxKind === "git-worktree" ? new GitWorktreeSandbox({ homeDir: sessionStore?.homeDir }) : undefined),
             workingDirectory: extra?.workingDirectory ?? runOptions.workingDirectory,
             complexityOverride: extra?.complexityOverride ?? runOptions.complexityOverride,
+            continueRunId: effectiveContinueRunId,
+            continueArtifactsDir: extra?.continueArtifactsDir ?? (firstRun ? runOptions.continueArtifactsDir : undefined),
+            initialStageStatuses: extra?.initialStageStatuses ?? (firstRun ? runOptions.initialStageStatuses : undefined),
+            initialStageDecisions: extra?.initialStageDecisions ?? (firstRun ? runOptions.initialStageDecisions : undefined),
             initialFeedback: extra?.initialFeedback ?? (firstRun ? runOptions.initialFeedback : undefined),
             initialPendingReviews: extra?.initialPendingReviews ?? (firstRun ? runOptions.initialPendingReviews : undefined),
             initialUserInputs: extra?.initialUserInputs ?? (firstRun ? runOptions.initialUserInputs : undefined),
@@ -702,8 +773,8 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
             resumeBlockedStageId: extra?.resumeBlockedStageId ?? (firstRun ? runOptions.resumeBlockedStageId : undefined),
             resumeBlockedCallPath: extra?.resumeBlockedCallPath ?? (firstRun ? runOptions.resumeBlockedCallPath : undefined),
             resumeBlockedItemId: extra?.resumeBlockedItemId ?? (firstRun ? runOptions.resumeBlockedItemId : undefined),
-            includeOptionalStages: firstRun && !extra?.resumedFromRunId ? runOptions.includeOptionalStages : undefined,
-            skipOptionalStages: firstRun && !extra?.resumedFromRunId ? runOptions.skipOptionalStages : undefined,
+            includeOptionalStages: firstRun && !extra?.resumedFromRunId && !extra?.continueRunId ? runOptions.includeOptionalStages : undefined,
+            skipOptionalStages: firstRun && !extra?.resumedFromRunId && !extra?.continueRunId ? runOptions.skipOptionalStages : undefined,
             resumedFromRunId: extra?.resumedFromRunId ?? (firstRun ? runOptions.resumedFromRunId : undefined),
             task: trimmed,
             workflowId: explicitWorkflowId,
@@ -956,7 +1027,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
             const cancelled = controller.signal.aborted;
             const error = cancelled ? new Error("Execução cancelada no login MCP.")
                 : err instanceof Error ? err : new Error(String(err));
-            setErrorMessage(error.message);
+            setErrorBanner(error.message);
             setStatus(cancelled ? "aborted" : "failed");
             setNowMs(Date.now());
             setMode("finished");
@@ -993,7 +1064,19 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
         setActiveStageModel(session.modelsUsed.at(-1));
         setActiveEffort(session.stageRuns.at(-1)?.reasoningEffort);
         setStreamingText("");
-        setErrorMessage(session.blocker?.reason ?? session.error ?? null);
+        const histMsg = session.blocker?.reason ?? session.error ?? null;
+        setErrorBanner(histMsg, session.blocker
+            ? {
+                kind: "blocked",
+                reason: session.blocker.reason,
+                actionRequired: session.blocker.actionRequired,
+                stageId: session.blocker.stageId,
+                callPath: session.blocker.callPath,
+                diagnosticPaths: session.blocker.diagnosticPaths,
+            }
+            : histMsg
+                ? { kind: session.status === "blocked" ? "blocked" : "error", reason: histMsg }
+                : null);
         stageTitlesRef.current = Object.fromEntries(session.stages.map((s) => [s.id, s.title]));
         stageGatesRef.current = Object.fromEntries(session.stages.map((s) => [s.id, s.gate]));
         setStages(session.stages.map((s) => ({
@@ -1048,6 +1131,9 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
             }
         }
         latestStageKeyByIdRef.current = latestMap;
+        stageKeyByBaseRef.current.clear();
+        stageRunKeysRef.current = new Set(Object.keys(hydratedRuns));
+        resumeCountRef.current = session.resumeCount ?? 0;
         setStageRuns(hydratedRuns);
         let permissionIndex = 0;
         const hydratedTimeline = session.timeline.length > 0
@@ -1073,6 +1159,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
                 id: `hist-st-${idx}`,
                 stageKey: run.key,
             }));
+        entryCounterRef.current = hydratedTimeline.reduce((max, entry) => Math.max(max, Number(entry.id?.match(/^(?:ev|tl)-(\d+)$/)?.[1] ?? 0)), hydratedTimeline.length);
         setTimeline(hydratedTimeline);
         const hydratedArtifacts = [];
         for (const [key, rec] of Object.entries(session.artifactRecords ?? {})) {
@@ -1123,12 +1210,20 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
         attachmentsRef.current = [];
         setAttachments([]);
         setAttachmentNote(null);
+        if (plan.continueInPlace && (sourceHistory?.runId ?? sourceRunId) !== session.runId) {
+            openHistoricalSession(session);
+        }
         startWorkflowRunRef.current(plan.task, plan.workflowId, {
+            continueSession: plan.continueInPlace ? session : undefined,
             fromStage: plan.fromStage,
             automaticResume: plan.automaticResume,
             resumeBlockedStageId: plan.resumeBlockedStageId,
             resumeBlockedCallPath: plan.resumeBlockedCallPath,
             resumeBlockedItemId: plan.resumeBlockedItemId,
+            continueRunId: plan.continueRunId,
+            continueArtifactsDir: plan.continueArtifactsDir,
+            initialStageStatuses: plan.initialStageStatuses,
+            initialStageDecisions: plan.initialStageDecisions,
             initialArtifacts: plan.initialArtifacts,
             initialUserInputs: plan.initialUserInputs,
             initialForEachCheckpoints: plan.initialForEachCheckpoints,
@@ -1141,7 +1236,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
             workingDirectory: plan.workingDirectory,
             ...(plan.worktree ? { sandboxOverride: new GitWorktreeSandbox({ homeDir: sessionStore?.homeDir, existingWorktree: plan.worktree }) } : {}),
         });
-    }, [runOptions.workingDirectory, sessionStore]);
+    }, [runOptions.workingDirectory, sessionStore, openHistoricalSession]);
     const resumeHistoricalSessionRef = useRef(resumeHistoricalSession);
     resumeHistoricalSessionRef.current = resumeHistoricalSession;
     const otherPrompt = pendingShellAuth ?? pendingPermission ?? pendingElicitation ?? pendingUserInput
@@ -1203,7 +1298,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
             }
             setLastSentNote({ text: msg });
             void engine.intervene(msg).catch((error) => {
-                setErrorMessage(error instanceof Error ? error.message : String(error));
+                setErrorBanner(error instanceof Error ? error.message : String(error));
             });
             return true;
         }
@@ -1288,7 +1383,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
             setMouseEnabled((prev) => !prev);
             return;
         }
-        if (pendingWorktreeFinalizeRef.current || pendingUserInputRef.current || pendingGateRef.current || modelPickerOpenRef.current || historyOpenRef.current || mcpManagerOpenRef.current || inspectedAgentRef.current) {
+        if (pendingWorktreeFinalizeRef.current || pendingUserInputRef.current || pendingGateRef.current || modelPickerOpenRef.current || historyOpenRef.current || mcpManagerOpenRef.current || inspectedAgentRef.current || errorModalOpenRef.current) {
             modalInput.current?.(input, key);
             return;
         }
@@ -1316,7 +1411,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
                     resumeAdjustmentRef.current = null;
                     setResumeAdjustment(null);
                 })
-                    .catch((err) => setErrorMessage(String(err)));
+                    .catch((err) => setErrorBanner(String(err)));
                 return;
             }
         }
@@ -1456,6 +1551,11 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
             return;
         }
         // Shared navigation shortcuts in running & finished modes
+        if (key.ctrl && input === "e" && errorDetailRef.current) {
+            errorModalOpenRef.current = !errorModalOpenRef.current;
+            setErrorModalOpen(errorModalOpenRef.current);
+            return;
+        }
         if (key.ctrl && input === "d") {
             setShowDetails((prev) => !prev);
             return;
@@ -1603,7 +1703,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
                     }
                     else
                         await resumeHistoricalSessionRef.current(session);
-                })().catch((err) => setErrorMessage(err instanceof Error ? err.message : String(err)));
+                })().catch((err) => setErrorBanner(err instanceof Error ? err.message : String(err)));
                 return;
             }
             if (key.escape) {
@@ -1715,38 +1815,72 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
         return () => { internal_eventEmitter.off("input", onEnd); };
     }, [internal_eventEmitter]);
     useEffect(() => {
+        const resolveStageKey = (callPath, stageId, attempt) => {
+            const base = callPath ?? (stageId !== undefined && attempt !== undefined ? `${stageId}#${attempt}` : undefined);
+            if (base && stageKeyByBaseRef.current.has(base))
+                return stageKeyByBaseRef.current.get(base);
+            if (callPath)
+                return callPath;
+            return stageId ? latestStageKeyByIdRef.current[stageId] : undefined;
+        };
         const unsubscribe = engine.subscribe((event) => {
             switch (event.type) {
                 case "workflow.started":
                     currentRunIdRef.current = event.runId;
-                    seenUsage.current.clear();
+                    countedRuns.current.add(event.runId);
+                    seenUsage.current = new Set(event.usageKeys);
+                    setProjectContextSources(event.projectContextSources ?? []);
                     activeAgentKeys.current.clear();
                     activeStageKeys.current.clear();
                     setWorkflowId(event.workflowId);
                     setWorkflowName(event.workflowName);
                     setComplexity(event.complexity);
                     setLiveBudget(event.budget);
-                    setRunUsage(createEmptyUsageMetrics());
                     setWorktreeBranch(event.worktree?.branch);
                     setStatus("running");
-                    setProjectContextSources(event.projectContextSources ?? []);
                     stageTitlesRef.current = Object.fromEntries(event.stages.map((s) => [s.id, s.title]));
                     stageGatesRef.current = Object.fromEntries(event.stages.map((s) => [s.id, s.gate]));
-                    setStages(event.stages.map((s) => ({
-                        ...s,
-                        status: "pending",
-                    })));
-                    if (event.projectContextSources && event.projectContextSources.length > 0) {
-                        const names = event.projectContextSources
-                            .map((s) => `${s.relativePath}${s.truncated ? " (truncado)" : ""}`)
-                            .join(", ");
-                        pushTimelineEvent("info", "contexto", names, "projeto");
+                    if (event.resumedInPlace) {
+                        resumeCountRef.current = event.resumeCount ?? (resumeCountRef.current + 1);
+                        const fromIdx = Math.max(0, event.stages.findIndex((s) => s.id === event.fromStage));
+                        setStages((prev) => event.stages.map((s, idx) => {
+                            const existing = prev.find((p) => p.id === s.id);
+                            if (idx < fromIdx) {
+                                return {
+                                    ...(existing ?? s),
+                                    ...s,
+                                    status: event.initialStageStatuses?.[s.id] ?? existing?.status ?? "skipped",
+                                };
+                            }
+                            return { ...s, status: "pending" };
+                        }));
+                        const fromTitle = event.fromStage ? (stageTitlesRef.current[event.fromStage] ?? event.fromStage) : event.stages[0]?.title ?? "";
+                        pushTimelineEvent("info", "retomada", `Retomando em "${fromTitle}" (#${resumeCountRef.current})${event.resumeFeedback ? ` — ${event.resumeFeedback}` : ""}`);
+                    }
+                    else {
+                        stageKeyByBaseRef.current.clear();
+                        stageRunKeysRef.current.clear();
+                        resumeCountRef.current = 0;
+                        setRunUsage(createEmptyUsageMetrics());
+                        setStages(event.stages.map((s) => ({
+                            ...s,
+                            status: "pending",
+                        })));
+                        if (event.projectContextSources && event.projectContextSources.length > 0) {
+                            const names = event.projectContextSources
+                                .map((s) => `${s.relativePath}${s.truncated ? " (truncado)" : ""}`)
+                                .join(", ");
+                            pushTimelineEvent("info", "contexto", names, "projeto");
+                        }
                     }
                     break;
                 case "stage.started": {
                     const startedAtMs = Date.now();
                     const isChild = Boolean(event.parentStageKey);
-                    const stageKey = event.callPath ?? `${event.stageId}#${event.attempt}`;
+                    const baseStageKey = event.callPath ?? `${event.stageId}#${event.attempt}`;
+                    const stageKey = uniqueStageKey(baseStageKey, stageRunKeysRef.current, resumeCountRef.current);
+                    stageRunKeysRef.current.add(stageKey);
+                    stageKeyByBaseRef.current.set(baseStageKey, stageKey);
                     const bufferKey = event.callPath ?? event.stageId;
                     if (!isChild) {
                         latestStageKeyByIdRef.current[event.stageId] = stageKey;
@@ -1848,7 +1982,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
                 }
                 case "agent.message": {
                     setStreamingText("");
-                    const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
+                    const stageKey = resolveStageKey(event.callPath, event.stageId);
                     const summary = summarizeMessageText(event.content);
                     if (stageKey && summary) {
                         setStageRuns((prev) => {
@@ -1868,7 +2002,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
                     break;
                 }
                 case "tool.started": {
-                    const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
+                    const stageKey = resolveStageKey(event.callPath, event.stageId);
                     if (!stageKey)
                         break;
                     setStageRuns((prev) => {
@@ -1902,7 +2036,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
                     break;
                 }
                 case "tool.completed": {
-                    const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
+                    const stageKey = resolveStageKey(event.callPath, event.stageId);
                     if (!stageKey)
                         break;
                     setStageRuns((prev) => {
@@ -1950,7 +2084,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
                     break;
                 }
                 case "context.updated": {
-                    const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
+                    const stageKey = resolveStageKey(event.callPath, event.stageId);
                     if (!stageKey)
                         break;
                     setStageRuns((prev) => {
@@ -1977,7 +2111,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
                     break;
                 }
                 case "context.compacted": {
-                    const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
+                    const stageKey = resolveStageKey(event.callPath, event.stageId);
                     if (!stageKey)
                         break;
                     setStageRuns((prev) => {
@@ -2013,7 +2147,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
                 }
                 case "skill.invoked": {
                     setLoadedSkills((prev) => prev.includes(event.skillName) ? prev : [...prev, event.skillName]);
-                    const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
+                    const stageKey = resolveStageKey(event.callPath, event.stageId);
                     if (stageKey) {
                         setStageRuns((prev) => {
                             const current = prev[stageKey];
@@ -2031,7 +2165,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
                     break;
                 }
                 case "subagent.started": {
-                    const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
+                    const stageKey = resolveStageKey(event.callPath, event.stageId);
                     if (!stageKey)
                         break;
                     setStageRuns((prev) => {
@@ -2052,7 +2186,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
                     break;
                 }
                 case "subagent.completed": {
-                    const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
+                    const stageKey = resolveStageKey(event.callPath, event.stageId);
                     if (!stageKey)
                         break;
                     setStageRuns((prev) => {
@@ -2077,7 +2211,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
                     setStatus("awaiting_approval");
                     setStages((prev) => prev.map((s) => s.id === rootId ? { ...s, status: "awaiting_approval" } : s));
                     if (event.request.kind !== "optional_stage") {
-                        const stageKey = event.callPath ?? event.request.callPath ?? latestStageKeyByIdRef.current[event.request.stageId];
+                        const stageKey = resolveStageKey(event.callPath ?? event.request.callPath, event.request.stageId);
                         if (stageKey) {
                             setStageRuns((prev) => {
                                 const current = prev[stageKey];
@@ -2117,7 +2251,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
                         ? { ...s, status: isOptional && !event.parentStageKey ? "pending" : "running" }
                         : s));
                     if (!isOptional) {
-                        const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
+                        const stageKey = resolveStageKey(event.callPath, event.stageId);
                         if (stageKey) {
                             setStageRuns((prev) => {
                                 const current = prev[stageKey];
@@ -2142,14 +2276,14 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
                 }
                 case "usage.recorded": {
                     if (event.usageId) {
-                        const id = JSON.stringify([event.sourceSessionId, event.usageId]);
+                        const id = JSON.stringify([event.sourceSessionId || null, event.usageId]);
                         if (seenUsage.current.has(id))
                             break;
                         seenUsage.current.add(id);
                     }
                     setSessionUsage((prev) => accumulateUsage(prev, event));
                     setRunUsage((prev) => accumulateUsage(prev, event));
-                    const stageKey = event.callPath ?? latestStageKeyByIdRef.current[event.stageId];
+                    const stageKey = resolveStageKey(event.callPath, event.stageId);
                     if (stageKey) {
                         setStageRuns((prev) => {
                             const current = prev[stageKey];
@@ -2246,7 +2380,8 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
                             pushTimelineEvent("info", event.result.stageId, event.result.output);
                         break;
                     }
-                    const stageKey = event.callPath ?? event.result.callPath ?? `${event.result.stageId}#${event.result.attempt}`;
+                    const baseStageKey = event.callPath ?? event.result.callPath ?? `${event.result.stageId}#${event.result.attempt}`;
+                    const stageKey = resolveStageKey(event.callPath ?? event.result.callPath, event.result.stageId, event.result.attempt) ?? baseStageKey;
                     const lookupKey = event.callPath ?? event.result.callPath ?? event.result.stageId;
                     if (activeStageKeys.current.get(lookupKey) === stageKey) {
                         activeStageKeys.current.delete(lookupKey);
@@ -2273,10 +2408,15 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
                     });
                     if (!isChild) {
                         if (event.result.error) {
-                            setErrorMessage(event.result.error);
+                            setErrorBanner(event.result.error, {
+                                kind: nextStatus === "blocked" ? "blocked" : "error",
+                                reason: event.result.error,
+                                stageId: event.result.stageId,
+                                callPath: event.callPath ?? event.result.callPath,
+                            });
                         }
                         else {
-                            setErrorMessage(null);
+                            setErrorBanner(null, null);
                         }
                         const contents = Object.entries(event.result.artifactContents ?? {});
                         const content = contents.length
@@ -2308,16 +2448,33 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
                 case "workflow.completed":
                     setStatus(event.state.status);
                     if (event.state.status === "blocked") {
-                        setErrorMessage(event.state.blocker?.reason ||
+                        const reason = event.state.blocker?.reason ||
                             event.state.stopReason ||
-                            "Workflow bloqueado aguardando desbloqueio.");
+                            "Workflow bloqueado aguardando desbloqueio.";
+                        setErrorBanner(reason, {
+                            kind: "blocked",
+                            reason,
+                            actionRequired: event.state.blocker?.actionRequired,
+                            stageId: event.state.blocker?.stageId,
+                            callPath: event.state.blocker?.callPath,
+                            diagnosticPaths: event.state.blocker?.diagnosticPaths,
+                        });
                     }
                     else if (event.state.status === "failed" || event.state.status === "aborted") {
                         const last = event.state.stageResults.at(-1);
-                        setErrorMessage(event.state.stopReason ||
+                        const reason = event.state.stopReason ||
                             last?.error ||
                             (last?.status === "failed" && last.output) ||
-                            "Execução interrompida. Consulte a última etapa no histórico.");
+                            "Execução interrompida. Consulte a última etapa no histórico.";
+                        setErrorBanner(reason, {
+                            kind: "error",
+                            reason,
+                            stageId: last?.stageId,
+                            callPath: last?.callPath,
+                        });
+                    }
+                    else {
+                        setErrorBanner(null, null);
                     }
                     setStages((prev) => prev.map((stage) => ({
                         ...stage,
@@ -2331,12 +2488,23 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
         });
         if (hasInitialTask && !initialStartedRef.current) {
             initialStartedRef.current = true;
-            startWorkflowRunRef.current(runOptions.task, runOptions.workflowId);
+            const start = (session) => {
+                if (unmounted.current)
+                    return;
+                if (session)
+                    openHistoricalSession(session);
+                startWorkflowRunRef.current(runOptions.task, runOptions.workflowId);
+            };
+            if (runOptions.continueRunId && sessionStore) {
+                void sessionStore.get(runOptions.continueRunId).then(start, () => start());
+            }
+            else
+                start();
         }
         return () => {
             unsubscribe();
         };
-    }, [engine, hasInitialTask, openAgentModalForStageKey, pushTimelineEvent, runOptions.task, runOptions.workflowId]);
+    }, [engine, hasInitialTask, openAgentModalForStageKey, openHistoricalSession, pushTimelineEvent, runOptions.task, runOptions.workflowId, runOptions.continueRunId, sessionStore]);
     const handleResolveGate = (decision) => {
         const resolver = gateResolverRef.current;
         gateResolverRef.current = null;
@@ -2515,10 +2683,22 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
                     } }) })) : mode === "compose" ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: modelPickerOpen ? (_jsx(ModelPicker, { models: modelsCatalog, modalInput: modalInput, currentEffort: selectedEffort, currentModel: selectedModel, loading: loadingModels, onSelect: handleSelectModel, onCancel: () => {
                         modelPickerOpenRef.current = false;
                         setModelPickerOpen(false);
-                    } })) : (_jsx(ComposeView, { taskDraft: taskDraft, workflowChoices: workflowChoices, columns: termColumns, rows: termRows, isFullScreen: isFullScreen, stageScrollOffset: composeStageViewport.scrollOffset, selectedWorkflowChoice: selectedWorkflowChoice, selectedModel: selectedModel, reasoningEffort: selectedEffort, modelStatusNote: modelStatusNote, agentModelOverrides: runOptions.agentModelOverrides, availableWorkflows: availableWorkflows, detectedComplexity: adaptivePreview?.complexity, loadedCount: loadedAgents.length + loadedSkills.length, availableAgentsCount: availableAgentsCount, availableSkillsCount: availableSkillsCount, availableMcpCount: mcpCount, hasMcpManager: hasMcpManager, initialArtifacts: runController.current ? undefined : runOptions.initialArtifacts, attachments: attachments.map(toAttachmentMetadata), attachmentNote: attachmentNote, fromStage: runController.current ? undefined : runOptions.fromStage, workingDirectory: runOptions.workingDirectory, hasHistory: Boolean(sessionStore), autopilotEnabled: autopilotEnabled, autopilotNote: autopilotNote })) })) : inspectedAgent && inspectedStageRun ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(AgentModal, { stageRun: inspectedStageRun, initialTab: inspectedAgent.tab, initialToolCallId: inspectedAgent.toolCallId, workingDirectory: displayedDirectory, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, maxContentLines: agentModalRows, modalInput: modalInput, modalMouse: modalMouse, topRow: isFullScreen ? 4 : 5, onClose: () => {
+                    } })) : (_jsx(ComposeView, { taskDraft: taskDraft, workflowChoices: workflowChoices, columns: termColumns, rows: termRows, isFullScreen: isFullScreen, stageScrollOffset: composeStageViewport.scrollOffset, selectedWorkflowChoice: selectedWorkflowChoice, selectedModel: selectedModel, reasoningEffort: selectedEffort, modelStatusNote: modelStatusNote, agentModelOverrides: runOptions.agentModelOverrides, availableWorkflows: availableWorkflows, detectedComplexity: adaptivePreview?.complexity, loadedCount: loadedAgents.length + loadedSkills.length, availableAgentsCount: availableAgentsCount, availableSkillsCount: availableSkillsCount, availableMcpCount: mcpCount, hasMcpManager: hasMcpManager, initialArtifacts: runController.current ? undefined : runOptions.initialArtifacts, attachments: attachments.map(toAttachmentMetadata), attachmentNote: attachmentNote, fromStage: runController.current ? undefined : runOptions.fromStage, workingDirectory: runOptions.workingDirectory, hasHistory: Boolean(sessionStore), autopilotEnabled: autopilotEnabled, autopilotNote: autopilotNote })) })) : errorModalOpen && errorDetail ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ErrorDetailModal, { detail: errorDetail, maxContentLines: agentModalRows, modalInput: modalInput, modalMouse: modalMouse, onClose: () => {
+                        errorModalOpenRef.current = false;
+                        setErrorModalOpen(false);
+                    } }) })) : inspectedAgent && inspectedStageRun ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(AgentModal, { stageRun: inspectedStageRun, initialTab: inspectedAgent.tab, initialToolCallId: inspectedAgent.toolCallId, workingDirectory: displayedDirectory, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, maxContentLines: agentModalRows, modalInput: modalInput, modalMouse: modalMouse, topRow: isFullScreen ? 4 : 5, onClose: () => {
                         inspectedAgentRef.current = null;
                         setInspectedAgent(null);
-                    } }) })) : (_jsxs(_Fragment, { children: [_jsx(StagePipeline, { detailRows: detailRows, stages: stages, loadedAgents: viewingHistorySession?.loadedAgents ?? loadedAgents, loadedSkills: viewingHistorySession?.loadedSkills ?? loadedSkills, projectContextSources: viewingHistorySession ? viewingHistorySession.projectContextSources ?? [] : projectContextSources, totalAgentsCount: availableAgentsCount, totalSkillsCount: availableSkillsCount, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, showDetails: showDetails, usage: displayedUsage, budget: sessionBudget }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ActivityFeed, { streamRows: bounded ? layout.streamRows : undefined, maxVisible: visibleRows, rows: feedRows, selectedRowId: selectedRowId, streamingText: streamingText, activeAgent: activeAgent, spinnerFrame: SPINNER_FRAMES[spinnerIdx], artifacts: artifacts, activeTab: activeTab, scrollOffset: scrollOffset }) }), showVerdict ? _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["\u00DAltimo parecer: ", lastVerdict] }) : null, errorMessage ? (_jsx(Box, { borderStyle: "round", borderColor: status === "blocked" ? "yellow" : "red", paddingX: 1, marginTop: 1, width: "100%", children: _jsxs(Text, { color: status === "blocked" ? "yellow" : "red", wrap: "truncate-end", children: [status === "blocked" ? "Bloqueado: " : "Erro: ", errorMessage.replace(/\s+/g, " ")] }) })) : null, _jsx(InteractiveComposer, { mode: mode, value: composerInput, interactiveLoop: interactiveLoop, lastSentNote: lastSentNote, hasArtifacts: artifacts.length > 0, activeTab: activeTab, showDetails: showDetails, mouseEnabled: mouseEnabled, autopilotEnabled: autopilotEnabled, hasHistory: Boolean(sessionStore), hasMcpManager: hasMcpManager, resumeAdjustment: resumeAdjustment, canResume: Boolean(sessionStore && (viewingHistorySession ? activeHistoryResumePoint : currentRunIdRef.current && status !== "completed")), historySession: viewingHistorySession
+                    } }) })) : (_jsxs(_Fragment, { children: [_jsx(StagePipeline, { detailRows: detailRows, stages: stages, loadedAgents: viewingHistorySession?.loadedAgents ?? loadedAgents, loadedSkills: viewingHistorySession?.loadedSkills ?? loadedSkills, projectContextSources: viewingHistorySession ? viewingHistorySession.projectContextSources ?? [] : projectContextSources, totalAgentsCount: availableAgentsCount, totalSkillsCount: availableSkillsCount, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, showDetails: showDetails, usage: displayedUsage, budget: sessionBudget }), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ActivityFeed, { streamRows: bounded ? layout.streamRows : undefined, maxVisible: visibleRows, rows: feedRows, selectedRowId: selectedRowId, streamingText: streamingText, activeAgent: activeAgent, spinnerFrame: SPINNER_FRAMES[spinnerIdx], artifacts: artifacts, activeTab: activeTab, scrollOffset: scrollOffset }) }), showVerdict ? _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: ["\u00DAltimo parecer: ", lastVerdict] }) : null, errorMessage ? (() => {
+                        const blocked = errorDetail?.kind === "blocked";
+                        const prefix = blocked ? "Bloqueado: " : "Erro: ";
+                        const singleLine = sanitizeTerminalDiffText(errorMessage).replace(/\s+/g, " ");
+                        const innerWidth = Math.max(20, (termColumns || 80) - 6);
+                        const hasExtraDetail = Boolean(errorDetail?.actionRequired ||
+                            (errorDetail?.diagnosticPaths && errorDetail.diagnosticPaths.length > 0) ||
+                            stringWidth(prefix + singleLine) > innerWidth);
+                        return (_jsxs(Box, { ref: bannerRef, flexShrink: 0, borderStyle: "round", borderColor: blocked ? "yellow" : "red", paddingX: 1, marginTop: 1, width: "100%", justifyContent: "space-between", gap: 1, children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { color: blocked ? "yellow" : "red", wrap: "truncate-end", children: [prefix, singleLine] }) }), hasExtraDetail ? (_jsx(Box, { flexShrink: 0, children: _jsx(Text, { dimColor: true, children: "[Ctrl+E]" }) })) : null] }));
+                    })() : null, _jsx(InteractiveComposer, { mode: mode, value: composerInput, interactiveLoop: interactiveLoop, lastSentNote: lastSentNote, hasArtifacts: artifacts.length > 0, activeTab: activeTab, showDetails: showDetails, mouseEnabled: mouseEnabled, autopilotEnabled: autopilotEnabled, hasHistory: Boolean(sessionStore), hasMcpManager: hasMcpManager, resumeAdjustment: resumeAdjustment, canResume: Boolean(sessionStore && (viewingHistorySession ? activeHistoryResumePoint : currentRunIdRef.current && status !== "completed")), historySession: viewingHistorySession
                             ? {
                                 runId: viewingHistorySession.runId,
                                 resumableFromStage: activeHistoryResumePoint?.fromStage,

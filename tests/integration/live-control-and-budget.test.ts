@@ -555,9 +555,9 @@ prompt_template = "B: {{task}}"
         "resume", id, "--max-calls", String(limit), "--mock", "--headless", "-y",
       ]);
       expect(await resume(first!.runId, 1)).toBe(1);
-      const blocked = (await sessions.list({ workingDirectory: workDir })).find(s => s.resumedFromRunId === first!.runId)!;
-      expect(blocked.usage.calls).toBe(0);
-      expect(blocked.budget?.previousUsage?.calls).toBe(1);
+      const blocked = (await sessions.list({ workingDirectory: workDir })).find(s => s.runId === first!.runId)!;
+      expect(blocked.usage.calls).toBe(1);
+      expect(blocked.resumeCount).toBe(1);
       expect(await resume(blocked.runId, 2)).toBe(0);
 
       // 2) config.toml define max_calls = 2 -> sobrescreve workflow.toml -> passa (código 0)
@@ -665,7 +665,7 @@ prompt_template = "{{task}}"
 });
 
 it("soma toda a cadeia de retomadas no orçamento, mesmo quando as sessões anteriores não tinham teto", async () => {
-  const cadeia = async (tetos: Array<number | undefined>, apagar?: number) => {
+  const cadeia = async (tetos: Array<number | undefined>, apagar?: number, inPlaceFrom = Infinity) => {
     const homeDir = await makeTempDir("devx-cadeia-home-");
     const workDir = await makeTempDir("devx-cadeia-work-");
     const pkgDir = path.join(homeDir, "pkg-cadeia");
@@ -696,7 +696,7 @@ prompt_template = "Dois"
     for (const maxCalls of tetos) {
       const antes = runtime.calls.length;
       const plano = runId
-        ? await buildResumePlan((await sessionStore.get(runId))!, { homeDir })
+        ? await buildResumePlan((await sessionStore.get(runId))!, { homeDir, newRun: ids.length < inPlaceFrom })
         : { task: "Cadeia", workflowId: "cadeia", workingDirectory: workDir };
       const state = await engine.run({ ...plano, autoApprove: true, ...(maxCalls ? { maxCalls } : {}) });
       runId = state.runId;
@@ -707,6 +707,9 @@ prompt_template = "Dois"
     return sessoes;
   };
 
+  expect((await cadeia([undefined, undefined, 3, 4], undefined, 2)).slice(-2)).toEqual([
+    { anterior: 2, chamadas: 0 }, { anterior: 2, chamadas: 1 },
+  ]);
   expect(await cadeia([undefined, undefined, 3])).toEqual([
     { anterior: undefined, chamadas: 2 }, { anterior: undefined, chamadas: 1 }, { anterior: 3, chamadas: 0 },
   ]);
@@ -715,4 +718,31 @@ prompt_template = "Dois"
   expect((await cadeia([undefined, 3])).at(-1)).toEqual({ anterior: 2, chamadas: 1 });
   // Se a sessão mais antiga saiu do histórico, conta o que ainda existe.
   expect((await cadeia([undefined, undefined, 9], 2)).at(-1)).toEqual({ anterior: 1, chamadas: 1 });
+});
+
+it("na retomada o id local não colide com a sessão real r1 e o evento desta só conta uma vez", async () => {
+  const homeDir = await makeTempDir("devx-retomada-custo-");
+  const workingDirectory = await makeTempDir("devx-retomada-proj-");
+  const runtime = new MockAgentRuntime({ scripts: {
+    implement: req => {
+      for (let i = 0; i < 2; i++) req.emit({
+        type: "usage.recorded", timestamp: new Date().toISOString(), agentId: req.agent.id, stageId: req.stageId,
+        usageId: "mock-usage-quick-fix-implement-1", sourceSessionId: "r1", model: "modelo",
+        aiCredits: 1, aiCreditsStatus: "complete", inputTokens: 1, outputTokens: 2, cacheReadTokens: 0, reasoningTokens: 0,
+      });
+      return { status: "failed", output: "", error: "falha" };
+    },
+  } });
+  const { engine, sessionStore } = createHarness({ homeDir, workingDirectory, runtime });
+  const initial = await engine.run({ task: "teste", workingDirectory, workflowId: "quick-fix", autoApprove: true });
+  expect(initial.usage?.calls).toBe(3);
+  for (const calls of [5, 7]) {
+    const plan = await buildResumePlan((await sessionStore!.get(initial.runId))!);
+    const state = await engine.run({ ...plan, autoApprove: true, maxCalls: 7 });
+    const saved = (await sessionStore!.get(initial.runId))!;
+    expect(state.usage?.calls).toBe(calls);
+    expect(saved.usage).toEqual(state.usage);
+    expect(saved.usageKeys).toEqual([JSON.stringify(["r1", "mock-usage-quick-fix-implement-1"])]);
+    expect(saved.stageRuns.reduce((sum, run) => sum + run.usage.calls, 0)).toBe(calls);
+  }
 });

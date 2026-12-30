@@ -990,7 +990,8 @@ pass = "next"
   expect(result.status).toBe("completed");
   expect(next.calls[0]).toMatchObject({ stageId: "implement", attempt: 1 });
   expect(next.calls[0]?.prompt).toContain("ACHADO importante");
-  expect(result.resumedFromRunId).toBe(state.runId);
+  expect(result.runId).toBe(state.runId);
+  expect(result.resumeCount).toBe(1);
 });
 
 describe("validação humana no tester", () => {

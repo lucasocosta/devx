@@ -1,7 +1,7 @@
 id = "software-factory"
 name = "Fábrica de Software (Isolar, Construir, Provar, Entregar)"
 description = "Fábrica de software determinística baseada no playbook de Shubh Jain: pedido enxuto, construção com reuso de sessão, guarda de limites, prova vermelho-antes/verde-depois no BASE_HEAD, freio de erro repetido 2x, classificador de risco pela base, revisão independente 1-5 e cartão de entrega com placar pós-aprovação."
-version = "1.2.0"
+version = "1.2.1"
 
 [artifacts]
 dir = ".devx/specs/{{run_slug}}"

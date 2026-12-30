@@ -3,7 +3,7 @@ import type { ReasoningEffort, StageArtifactInput, StageArtifactOutput } from ".
 import type { McpRegistry } from "./mcp-registry.js";
 import type { SkillRegistry } from "./skill-registry.js";
 import type { ToolRegistry } from "./tool-registry.js";
-import type { ArtifactRecord, ElicitationHandler, ForEachStageCheckpoint, HarnessEventListener, RunAttachment, HumanApprovalHandler, InfiniteSessionsConfig, InterventionDelivery, PermissionPolicyConfig, PermissionPromptHandler, PendingReview, ReusableSessionEntry, RuntimeSandboxConfig, ShellAuthHandler, TaskComplexity, UserInputHandler, UserInputRecord, WorkflowRunState, WorktreeFinalizeAction, WorktreeFinalizeHandler } from "./types.js";
+import type { ArtifactRecord, StageDecisionSnapshot, ElicitationHandler, ForEachStageCheckpoint, HarnessEventListener, RunAttachment, HumanApprovalHandler, InfiniteSessionsConfig, InterventionDelivery, PermissionPolicyConfig, PermissionPromptHandler, PendingReview, ReusableSessionEntry, RuntimeSandboxConfig, ShellAuthHandler, StageStatus, TaskComplexity, UserInputHandler, UserInputRecord, WorkflowRunState, WorktreeFinalizeAction, WorktreeFinalizeHandler } from "./types.js";
 import { type WorkflowRegistry } from "./workflow-registry.js";
 import type { AgentRuntime } from "../runtime/agent-runtime.js";
 import { type ScriptExecutor } from "./script-executor.js";
@@ -93,9 +93,25 @@ export interface WorkflowRunOptions {
     infiniteSessions?: InfiniteSessionsConfig;
     issueId?: string;
     /**
-     * Optional prior session runId when resuming a previous execution.
+     * Optional prior session runId when resuming a previous execution as a new forked run.
      */
     resumedFromRunId?: string;
+    /**
+     * Optional existing runId to continue in-place (same runId, same session history and artifactsDir).
+     */
+    continueRunId?: string;
+    /**
+     * Optional existing artifacts directory to reuse when continuing a run in-place.
+     */
+    continueArtifactsDir?: string;
+    /**
+     * Preserved statuses of stages completed before `fromStage` when continuing in-place.
+     */
+    initialStageStatuses?: Record<string, StageStatus>;
+    /**
+     * Preserved authoritative stage decisions of stages completed before `fromStage` when continuing in-place.
+     */
+    initialStageDecisions?: Record<string, StageDecisionSnapshot>;
     initialUserInputs?: UserInputRecord[];
     initialForEachCheckpoints?: Record<string, ForEachStageCheckpoint>;
     initialUsageKeys?: string[];

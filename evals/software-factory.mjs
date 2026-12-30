@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -36,6 +37,8 @@ const mockScenarios = [
   "greenfield-bloqueadores-v2-hardlink-suite-head-vazio",
   "pedido-comando-exige-aprovacao-humana",
   "falsa-prova-unittest-erro-preparacao",
+  "greenfield-exclude-seguro",
+  "retomada-in-place-brownfield-e-exclude",
 ];
 
 const liveScenarios = ["fluxo-real-completo", "politica-risco-real"];
@@ -356,6 +359,8 @@ async function runMockScenario(store, name) {
     "greenfield-bloqueadores-v2-hardlink-suite-head-vazio",
     "pedido-comando-exige-aprovacao-humana",
     "falsa-prova-unittest-erro-preparacao",
+    "greenfield-exclude-seguro",
+    "retomada-in-place-brownfield-e-exclude",
   ]);
   if (customStandaloneScenarios.has(name)) {
     return runGreenfieldHardeningScenario(store, name, workingDirectory);
@@ -2043,6 +2048,224 @@ async function runGreenfieldHardeningScenario(store, name, workingDirectory) {
       `status=${pyState.status} rounds=${pyRound} verdicts=${proveRuns.map((r) => r.verdict).join(",")} setupAssert=${setupState.status}(${setupProves.map((r) => r.verdict).join(",")})`,
     );
     if (!ok) console.error("Detalhes:", { status: pyState.status, proveRuns, setupState: setupState.status, setupProves, setupRounds });
+    return { name, ok };
+  }
+
+  if (name === "greenfield-exclude-seguro") {
+    const run = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe" }).trim();
+    const init = cwd => {
+      const payload = {
+        artifactsDir: ".devx/specs/test", runId: "run-12345678",
+        stageDecisions: { "capturar-baseline": { status: "passed", gateAction: "approve", autoApproved: false } },
+      };
+      const script = mode => execFileSync(process.execPath, [join(source, "scripts/baseline-e-diff.mjs"), mode], {
+        cwd, input: JSON.stringify(payload), encoding: "utf8",
+      });
+      assert.match(script("baseline"), /VERDICT: precisa_git/);
+      return script("init");
+    };
+    for (const kind of ["crlf", "ausente", "separado", "worktree", "symlink", "diretorio", "hardlink"]) {
+      const cwd = mkSub(kind);
+      if (kind === "worktree") {
+        const main = mkSub("principal");
+        run(main, "init", "-q", "-b", "main");
+        run(main, "-c", "user.name=Eval", "-c", "user.email=eval@example.invalid", "commit", "--allow-empty", "-qm", "base");
+        run(main, "worktree", "add", "-q", "-b", "temp", cwd);
+        run(cwd, "switch", "--orphan", "nova");
+      } else {
+        run(cwd, "init", "-q", "-b", "main", ...(kind === "separado" ? ["--separate-git-dir", join(workingDirectory, "git separado")] : []));
+      }
+      const info = resolve(cwd, run(cwd, "rev-parse", "--git-common-dir"), "info");
+      const exclude = join(info, "exclude");
+      const outside = mkSub("externo-" + kind);
+      const target = join(outside, "exclude");
+      writeFileSync(target, "intacto");
+      rmSync(info, { recursive: true, force: true });
+      if (kind === "diretorio") symlinkSync(outside, info, "junction");
+      else if (kind !== "ausente") {
+        mkdirSync(info);
+        if (kind === "symlink") symlinkSync(target, exclude);
+        else if (kind === "hardlink") linkSync(target, exclude);
+        else writeFileSync(exclude, kind === "crlf" ? "# teste\r\n.devx/\r\n" : "# teste\r\n*.tmp");
+      }
+      const result = init(cwd);
+      assert.equal(readFileSync(target, "utf8"), "intacto");
+      if (["diretorio", "symlink", "hardlink"].includes(kind)) {
+        assert.match(result, /VERDICT: bloquear/);
+        assert.throws(() => run(cwd, "rev-parse", "--verify", "HEAD"));
+      } else {
+        assert.match(result, /VERDICT: pronto/);
+        const lines = readFileSync(exclude, "utf8");
+        assert.equal(lines.split(/\r?\n/).filter(line => line === ".devx/").length, 1);
+        if (kind !== "ausente") assert.ok(lines.endsWith("\r\n.devx/\r\n"));
+        run(cwd, "check-ignore", "-q", ".devx/");
+      }
+    }
+    console.log(name, "OK");
+    return { name, ok: true };
+  }
+
+  if (name === "retomada-in-place-brownfield-e-exclude") {
+    // Reproduz o fluxo real: Rodada 1 greenfield -> .devx/ adicionado em .git/info/exclude ->
+    // Rodada 2 bloqueia em capturar-baseline (arquivos sem commit sobre HEAD vazio) ->
+    // usuário faz git add -A && git commit (sem comitar .devx/!) -> retoma IN-PLACE na mesma run (mesmo runId e artifactsDir) ->
+    // falha proposital em construir na 1ª tentativa após pedido aprovado -> retoma IN-PLACE preservando stageDecisions.pedido -> completed!
+    const dir = join(root, name);
+    mkdirSync(dir, { recursive: true });
+    const writeLocal = (rel, content) => {
+      const abs = join(dir, rel);
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, content, "utf8");
+    };
+    const gitLocal = (...gitArgs) => execFileSync("git", gitArgs, { cwd: dir, stdio: "pipe" }).toString("utf8").trim();
+
+    // Rodada 1: greenfield (pasta vazia sem git)
+    const h1 = createHarness({
+      workingDirectory: dir,
+      homeDir: root,
+      workflowStore: store,
+      runtime: new MockAgentRuntime({
+        scripts: {
+          pedido: () => ({ output: standardOrder() }),
+          construir: () => {
+            writeLocal("package.json", JSON.stringify({ name: "sum-mul", private: true, type: "module", scripts: { test: "node --test" } }, null, 2) + "\n");
+            writeLocal("src/math.mjs", "export const sum = (nums) => nums.reduce((a, b) => a + b, 0);\n");
+            writeLocal(
+              "tests/sum.test.mjs",
+              'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { sum } from "../src/math.mjs";\ntest("sum", () => assert.equal(sum([2, 3]), 5));\n',
+            );
+            return { output: implOutput("tests/sum.test.mjs") };
+          },
+          revisar: () => ({ output: reviewOutput(5) }),
+        },
+      }),
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const st1 = await h1.engine.run({
+      task: "Criar soma greenfield",
+      workingDirectory: dir,
+      workflowId: "software-factory",
+      skipOptionalStages: ["fechar-circulo"],
+      permissions: { mode: "approve-all" },
+      approvalHandler: () => ({ action: "approve" }),
+    });
+    const excludeContent = readFileSync(join(dir, ".git", "info", "exclude"), "utf8");
+    const excludeHasDevx = excludeContent.split(/\r?\n/).some((l) => l.trim() === ".devx/");
+
+    // Rodada 2 (antes do commit): bloqueia em capturar-baseline
+    const h2 = createHarness({
+      workingDirectory: dir,
+      homeDir: root,
+      workflowStore: store,
+      runtime: new MockAgentRuntime({
+        scripts: {
+          pedido: () => ({ output: standardOrder("TEST_CMD: node --test tests/mul.test.mjs") }),
+          construir: () => ({ status: "failed", output: "falhou de propósito", error: "erro temporário" }),
+          revisar: () => ({ output: reviewOutput(5) }),
+        },
+      }),
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const st2Blocked = await h2.engine.run({
+      task: "Adicionar multiplicação",
+      workingDirectory: dir,
+      workflowId: "software-factory",
+      skipOptionalStages: ["fechar-circulo"],
+      permissions: { mode: "approve-all" },
+      approvalHandler: () => ({ action: "approve" }),
+    });
+
+    // Usuário faz git add -A && git commit (como no fluxo real) -> .devx/ NÃO pode entrar no commit!
+    gitLocal("add", "-A");
+    gitLocal("-c", "user.name=Eval", "-c", "user.email=eval@example.invalid", "commit", "-qm", "feat: api de soma");
+    const trackedFiles = gitLocal("ls-files").split(/\r?\n/).filter(Boolean);
+    const devxNotCommitted = !trackedFiles.some((f) => f.startsWith(".devx/"));
+    const brownfieldHead = gitLocal("rev-parse", "HEAD");
+
+    // Retomada 1 (in-place a partir de capturar-baseline): aprova pedido interativamente, falha em construir
+    const saved2Blocked = await h2.sessionStore.get(st2Blocked.runId);
+    const plan2a = await buildResumePlan(saved2Blocked, { workingDirectory: dir, homeDir: root });
+    const st2FailedBuild = await h2.engine.run({
+      ...plan2a,
+      workingDirectory: dir,
+      skipOptionalStages: ["fechar-circulo"],
+      permissions: { mode: "approve-all" },
+      approvalHandler: () => ({ action: "approve" }),
+    });
+
+    // Retomada 2 (in-place a partir de construir): preserva runId, artifactsDir e stageDecisions.pedido -> provar aceita TEST_CMD do pedido aprovado!
+    const saved2Build = await h2.sessionStore.get(st2FailedBuild.runId);
+    const plan2b = await buildResumePlan(saved2Build, { workingDirectory: dir, homeDir: root });
+    const h2Finish = createHarness({
+      workingDirectory: dir,
+      homeDir: root,
+      workflowStore: store,
+      runtime: new MockAgentRuntime({
+        scripts: {
+          construir: () => {
+            writeLocal(
+              "src/math.mjs",
+              "export const sum = (nums) => nums.reduce((a, b) => a + b, 0);\nexport const multiply = (nums) => nums.reduce((a, b) => a * b, 1);\n",
+            );
+            writeLocal(
+              "tests/mul.test.mjs",
+              'import test from "node:test";\nimport assert from "node:assert/strict";\nimport * as m from "../src/math.mjs";\ntest("mul", () => assert.equal(m.multiply?.([2, 3, 4]), 24));\n',
+            );
+            return { output: implOutput("tests/mul.test.mjs") };
+          },
+          revisar: () => ({ output: reviewOutput(5) }),
+        },
+      }),
+      scriptExecutor: new LocalScriptExecutor(),
+    });
+    const st2Done = await h2Finish.engine.run({
+      ...plan2b,
+      workingDirectory: dir,
+      skipOptionalStages: ["fechar-circulo"],
+      permissions: { mode: "approve-all" },
+      approvalHandler: () => ({ action: "approve" }),
+    });
+
+    const specDirs = readdirSync(join(dir, ".devx", "specs"));
+    const mulSpecDirs = specDirs.filter((d) => d.startsWith("adicionar-multiplicacao"));
+    const sessions = await h2Finish.sessionStore.list({ workingDirectory: dir });
+    const ok =
+      st1.status === "completed" &&
+      excludeHasDevx &&
+      st2Blocked.status === "blocked" &&
+      devxNotCommitted &&
+      plan2a.continueInPlace === true &&
+      st2FailedBuild.runId === st2Blocked.runId &&
+      st2FailedBuild.artifactsDir === st2Blocked.artifactsDir &&
+      st2FailedBuild.status === "failed" &&
+      plan2b.continueInPlace === true &&
+      Boolean(plan2b.initialStageDecisions?.pedido?.gateAction === "approve" && plan2b.initialStageDecisions.pedido.autoApproved === false) &&
+      st2Done.status === "completed" &&
+      st2Done.runId === st2Blocked.runId &&
+      st2Done.artifactsDir === st2Blocked.artifactsDir &&
+      st2Done.resumeCount === 2 &&
+      Boolean(st2Done.artifacts.baseline?.includes(`BASE_HEAD: ${brownfieldHead}`)) &&
+      Boolean(st2Done.artifacts.baseline?.includes("BASE_EMPTY: false")) &&
+      Boolean(st2Done.artifacts.proof_report?.includes("Origem: pedido aprovado (order.md)")) &&
+      mulSpecDirs.length === 1 &&
+      sessions.length === 2; // apenas Rodada 1 + Rodada 2 (sem runs duplicadas das 2 retomadas!)
+    console.log(
+      name,
+      ok ? "OK" : "FALHOU",
+      `r1=${st1.status} exclude=${excludeHasDevx} cleanCommit=${devxNotCommitted} r2=${st2Done.status} sameRun=${st2Done.runId === st2Blocked.runId} specDirs=${mulSpecDirs.length} sessions=${sessions.length}`,
+    );
+    if (!ok) {
+      console.error("Detalhes:", {
+        excludeHasDevx,
+        devxNotCommitted,
+        trackedFiles,
+        st2Blocked: { id: st2Blocked.runId, status: st2Blocked.status, dir: st2Blocked.artifactsDir },
+        st2FailedBuild: { id: st2FailedBuild.runId, status: st2FailedBuild.status, dir: st2FailedBuild.artifactsDir, decisions: st2FailedBuild.stageDecisions },
+        st2Done: { id: st2Done.runId, status: st2Done.status, dir: st2Done.artifactsDir, resumeCount: st2Done.resumeCount, blocker: st2Done.blocker },
+        mulSpecDirs,
+        sessionsCount: sessions.length,
+      });
+    }
     return { name, ok };
   }
 

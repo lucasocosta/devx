@@ -108,6 +108,7 @@ export function formatSessionListCli(
       tags.push(`wt:${sanitizeTerminalDiffText(s.worktree.branch)} (${wtStatusMap[s.worktree.status] ?? s.worktree.status})`);
     }
     if (s.resumableFromStage) tags.push(`retomável:${s.resumableFromStage}`);
+    if (s.resumeCount) tags.push(`retomada:${s.resumeCount}x`);
     if (s.resumedFromRunId) tags.push(`de:${s.resumedFromRunId}`);
     const tagStr = tags.length > 0 ? ` [${tags.join(" · ")}]` : "";
     const projectStr = options.showProject ? ` · ${path.basename(s.workingDirectory)}` : "";
@@ -153,6 +154,7 @@ export function formatSessionDetailCli(session: SessionRecord): string {
       lines.push(`  Diff final: ${d.filesChanged} arquivo(s), +${d.insertions} -${d.deletions}`);
     }
   }
+  if (session.resumeCount) lines.push(`  Retomadas:  ${session.resumeCount} na mesma execução`);
   if (session.resumedFromRunId) {
     lines.push(`  Retomada:   a partir de ${session.resumedFromRunId}`);
   }
@@ -208,7 +210,26 @@ export function formatSessionDetailCli(session: SessionRecord): string {
   if (session.stageRuns.length === 0) {
     lines.push("  (nenhum passo executado)");
   } else {
+    const resumesBeforeStage = new Map<string, string[]>();
+    const trailingResumes: string[] = [];
+    for (const item of session.timeline ?? []) {
+      if (item.kind === "event" && item.label === "retomada") {
+        trailingResumes.push(item.detail);
+      } else if (item.kind === "stage" && trailingResumes.length > 0) {
+        const list = resumesBeforeStage.get(item.stageKey) ?? [];
+        list.push(...trailingResumes);
+        resumesBeforeStage.set(item.stageKey, list);
+        trailingResumes.length = 0;
+      }
+    }
     for (const st of session.stageRuns) {
+      const resumes = resumesBeforeStage.get(st.key);
+      if (resumes) {
+        for (const detail of resumes) {
+          lines.push(`  ── ${truncateSingleLine(detail, 140)} ──`);
+        }
+        resumesBeforeStage.delete(st.key);
+      }
       const stIcon = sessionStatusIcon(st.status);
       const stStatus = statusLabels[st.status] ?? st.status;
       const dur = formatSessionDuration(st.durationMs);
@@ -289,6 +310,9 @@ export function formatSessionDetailCli(session: SessionRecord): string {
       } else if (st.outputSummary) {
         lines.push(`${indent}    Saída: ${st.outputSummary}`);
       }
+    }
+    for (const detail of trailingResumes) {
+      lines.push(`  ── ${truncateSingleLine(detail, 140)} ──`);
     }
   }
 
