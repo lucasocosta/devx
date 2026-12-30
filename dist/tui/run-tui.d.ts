@@ -11,6 +11,7 @@ export declare function runHarnessTui(options: {
     engine: WorkflowEngine;
     sessionStore?: SessionStore;
     mcpRegistry?: McpRegistry;
+    cliName?: string;
     appVersion?: string;
     runOptions: Omit<WorkflowRunOptions, "approvalHandler" | "task"> & {
         task?: string;
@@ -25,5 +26,6 @@ export declare function runHarnessTui(options: {
     loadModels?: () => Promise<RuntimeModelInfo[]>;
     onSaveDefaultModel?: HarnessAppProps["onSaveDefaultModel"];
     interactiveLoop?: boolean;
+    onUnmount?: () => () => void;
     fullScreen?: boolean;
 }): Promise<WorkflowRunState | undefined>;

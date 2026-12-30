@@ -8,6 +8,8 @@ import { WorkflowRegistry } from "./core/workflow-registry.js";
 import { WorkflowStore } from "./core/workflow-store.js";
 import { SessionStore } from "./core/session-store.js";
 import { WorkflowEngine } from "./core/workflow-engine.js";
+import { getGovernanceRedactPatterns, type GovernancePolicy } from "./core/governance.js";
+import type { RunObserver } from "./core/observer.js";
 import type { AgentRuntime } from "./runtime/agent-runtime.js";
 import {
   createDefaultRuntimeRegistry,
@@ -22,6 +24,8 @@ import type { IntegrationProvider } from "./integrations/provider.js";
 export * from "./core/types.js";
 export * from "./core/version.js";
 export * from "./core/redact.js";
+export * from "./core/governance.js";
+export * from "./core/observer.js";
 export * from "./core/attachments.js";
 export * from "./core/elicitation.js";
 export * from "./core/permissions.js";
@@ -55,6 +59,7 @@ export * from "./sandbox/local-sandbox.js";
 export * from "./sandbox/git-worktree-sandbox.js";
 export * from "./sandbox/kubernetes-sandbox.js";
 export * from "./integrations/provider.js";
+export { runCli, parseCliArgs, type DevxCliExtensions, type ParsedCliArgs } from "./cli.js";
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -81,6 +86,18 @@ export interface CreateHarnessOptions {
   skillDirs?: string[];
   toolDirs?: string[];
   mcpDirs?: string[];
+  /** Diretórios extras de workflows somados aos padrões (precedência: privado do workflow > extras > built-in). */
+  extraWorkflowDirs?: string[];
+  /** Diretórios extras de agentes somados aos padrões (precedência: privado do workflow > extras > built-in). */
+  extraAgentDirs?: string[];
+  /** Diretórios extras de skills somados aos padrões (precedência: privado do workflow > extras > built-in). */
+  extraSkillDirs?: string[];
+  /** Diretórios extras de tools somados aos padrões (precedência: privado do workflow > extras > built-in). */
+  extraToolDirs?: string[];
+  /** Observers de telemetria/observabilidade para o ciclo de vida das execuções. */
+  observers?: readonly RunObserver[];
+  /** Política de governança plugável (modelos, origens de workflow, permissões, orçamento, redação). */
+  governance?: GovernancePolicy;
   homeDir?: string;
   workflowStore?: WorkflowStore;
   sessionStore?: SessionStore | null;
@@ -107,24 +124,47 @@ export function createHarness(options: CreateHarnessOptions): {
   engine: WorkflowEngine;
 } {
   const defaults = resolveDefaultDirectories(options.workingDirectory);
-  const workflowStore = options.workflowStore ?? new WorkflowStore({ homeDir: options.homeDir });
+  const workflowStore =
+    options.workflowStore?.withGovernance(options.governance) ??
+    new WorkflowStore({ homeDir: options.homeDir, governance: options.governance });
   const sessionStore =
     options.sessionStore === null
       ? undefined
-      : (options.sessionStore ?? new SessionStore({ homeDir: options.homeDir }));
-  const workflowRegistry = new WorkflowRegistry(
-    options.workflowDirs ?? defaults.workflowDirs,
-    {
-      builtinDirs: defaults.workflowDirs,
-      workflowStore: options.workflowDirs ? undefined : workflowStore,
-    },
-  );
-  const agentRegistry = new AgentRegistry(options.agentDirs ?? defaults.agentDirs);
-  const skillRegistry = new SkillRegistry(options.skillDirs ?? defaults.skillDirs);
-  const toolRegistry = new ToolRegistry(
-    options.toolDirs ?? defaults.toolDirs,
-    { [path.join(PACKAGE_ROOT, "tools")]: PACKAGE_ROOT },
-  );
+      : (options.sessionStore ??
+          new SessionStore({
+            homeDir: options.homeDir,
+            extraRedactPatterns: getGovernanceRedactPatterns(options.governance),
+          }));
+  const resolvedWorkflowDirs = [
+    ...(options.workflowDirs ?? defaults.workflowDirs),
+    ...(options.extraWorkflowDirs ?? []),
+  ];
+  const resolvedAgentDirs = [
+    ...(options.agentDirs ?? defaults.agentDirs),
+    ...(options.extraAgentDirs ?? []),
+  ];
+  const resolvedSkillDirs = [
+    ...(options.skillDirs ?? defaults.skillDirs),
+    ...(options.extraSkillDirs ?? []),
+  ];
+  const resolvedToolDirs = [
+    ...(options.toolDirs ?? defaults.toolDirs),
+    ...(options.extraToolDirs ?? []),
+  ];
+  const toolRootsByDir: Record<string, string> = {
+    [path.join(PACKAGE_ROOT, "tools")]: PACKAGE_ROOT,
+  };
+  for (const extraDir of options.extraToolDirs ?? []) {
+    const absExtra = path.resolve(extraDir);
+    toolRootsByDir[absExtra] = path.dirname(absExtra);
+  }
+  const workflowRegistry = new WorkflowRegistry(resolvedWorkflowDirs, {
+    builtinDirs: defaults.workflowDirs,
+    workflowStore: options.workflowDirs ? undefined : workflowStore,
+  });
+  const agentRegistry = new AgentRegistry(resolvedAgentDirs);
+  const skillRegistry = new SkillRegistry(resolvedSkillDirs);
+  const toolRegistry = new ToolRegistry(resolvedToolDirs, toolRootsByDir);
   const mcpRegistry = new McpRegistry({
     workingDirectory: options.workingDirectory,
     directories: options.mcpDirs ?? defaults.mcpDirs,
@@ -150,6 +190,8 @@ export function createHarness(options: CreateHarnessOptions): {
     sandbox,
     integrations: options.integrations,
     sessionStore,
+    observers: options.observers,
+    governance: options.governance,
   });
 
   return {

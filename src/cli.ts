@@ -5,12 +5,19 @@ import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { stdin as inputStream, stdout as outputStream } from "node:process";
 import {
+  assertModelAllowedByGovernance,
+  assertPermissionModeAllowedByGovernance,
   budgetUsage,
   createHarness,
   formatBudgetLimit,
   formatUsageDetails,
   getArrayEnumOptions,
+  getDevxVersion,
+  getGovernanceRedactPatterns,
+  SecretFilter,
   getFieldEnumOptions,
+  isModelAllowedByGovernance,
+  isPermissionModeBlockedByGovernance,
   redactSecrets,
   resolveRunAttachments,
   validateElicitationResponse,
@@ -56,13 +63,16 @@ import {
   type ElicitationRequest,
   type ElicitationResponse,
   type GateDecision,
+  type GovernancePolicy,
   type HumanApprovalRequest,
   type InitialArtifactInput,
+  type IntegrationProvider,
   type PermissionPolicyConfig,
   type PermissionPolicyMode,
   type PermissionPromptRequest,
   type PermissionPromptResponse,
   type RunAttachment,
+  type RunObserver,
   type RuntimeModelInfo,
   type SandboxMode,
   type SessionWorktreeState,
@@ -77,7 +87,6 @@ import {
   type WorktreeFinalizeRequest,
 } from "./index.js";
 import { statusLabels, complexityLabels, triggerLabel } from "./core/labels.js";
-import { runHarnessTui } from "./tui/run-tui.js";
 import { isHangupIgnored } from "./core/hangup.js";
 
 export interface ParsedCliArgs {
@@ -507,49 +516,66 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
 }
 
 // Uma falha no encerramento não invalida o que o comando já fez.
-async function stopRuntime(runtime: AgentRuntime): Promise<void> {
+async function stopRuntime(runtime: AgentRuntime, reportError = printError): Promise<void> {
   try {
     await runtime.stop?.();
   } catch (error) {
-    printError(`Aviso: falha ao encerrar o runtime: ${redactSecrets(error instanceof Error ? error.message : String(error))}`);
+    reportError(`Aviso: falha ao encerrar o runtime: ${redactSecrets(error instanceof Error ? error.message : String(error))}`);
   }
 }
 
-function printHelp(): void {
-  console.log(`devx - Orquestrador CLI/TUI para desenvolvimento assistido por IA (Copilot SDK 2.0 + TOML)
+/**
+ * Opções de extensibilidade para distribuições downstream que empacotam o `devx` como biblioteca
+ * sem precisar forkar `src/`. Todos os campos são opcionais e retrocompatíveis.
+ */
+export interface DevxCliExtensions {
+  cliName?: string;
+  version?: string;
+  extraWorkflowDirs?: string[];
+  extraAgentDirs?: string[];
+  extraSkillDirs?: string[];
+  extraToolDirs?: string[];
+  observers?: readonly RunObserver[];
+  governance?: GovernancePolicy;
+  integrations?: IntegrationProvider[];
+}
+
+function printHelp(cliName = "devx", version?: string): void {
+  const header = version ? `${cliName} v${version}` : cliName;
+  console.log(`${header} - Orquestrador CLI/TUI para desenvolvimento assistido por IA (Copilot SDK 2.0 + TOML)
 
 Uso:
-  devx [tui] [opções]                  Abre a TUI interativa (Ink + React)
-  devx run "<tarefa>" [opções]         Executa uma tarefa na TUI (ou --headless)
-  devx "<tarefa>" [opções]             Atalho para \`devx run "<tarefa>"\`
-  devx mcp list                        Lista servidores MCP configurados
-  devx mcp login <id>                  Autentica um MCP HTTP pelo navegador
-  devx mcp logout <id>                 Remove a credencial MCP local
-  devx models [--mock]                 Lista modelos disponíveis na conta Copilot e config atual
-  devx models set <modelo>             Salva o modelo padrão global em ~/.devx/config.toml
-  devx models set <agente>=<modelo>    Define modelo global por agente (ex: planner=claude-opus-4.5)
-  devx models effort [agente=]<nível>  Salva o nível de raciocínio global ou remove com auto
-  devx models effort reset [agente]    Remove o nível de raciocínio global
-  devx models reset [agente]           Remove o modelo global configurado
-  devx workflow add <origem> [--force] Instala workflow globalmente em ~/.devx/ (Git ou pasta local)
-  devx workflow list                   Lista workflows instalados e dependências com versão e origem
-  devx workflow update [id]            Atualiza um workflow instalado (ou todos) e suas dependências
-  devx workflow remove <id>            Remove um workflow instalado e limpa órfãos do store
-  devx sessions                        Alias de history. Na TUI interativa, use Ctrl+L
-  devx history [list] [opções]         Lista histórico de sessões (projeto atual ou --all)
-  devx history show <runId> [--json]   Mostra passos, ferramentas, artefatos e gastos da sessão
-  devx history stats [opções]          Exibe métricas consolidadas de gastos, modelos e sucesso
-  devx history delete <runId>          Remove uma sessão específica do histórico
-  devx history prune [opções]          Sem --keep ou --older-than, apaga todo o escopo
-  devx history migrate [cassette.json...] [--dry-run] [--json]  Converte sessões (ou cassettes) de JSON para JSON Lines
-  devx resume <runId> [opções]         Retoma a etapa pendente ou reexecuta com --from-stage
-  devx worktree list [--all] [--json]  Lista worktrees isoladas gerenciadas pelo devx
-  devx worktree diff <runId> [--json]  Exibe o diff acumulado da worktree de uma sessão
-  devx worktree apply <runId> [--include-nested]  Aplica alterações da worktree no repositório original
-  devx worktree discard <runId> [--yes] Descarta worktree e branch isolada de uma sessão
-  devx list [--cwd <dir>]              Lista workflows, agentes, skills, ferramentas e servidores MCP
-  devx validate [--cwd <dir>]          Valida workflows TOML e referências cruzadas
-  devx doctor [-w <id>] [--worktree] [--mock] [--json] [--check-network]  Diagnóstico de ambiente, contexto, MCP e scripts
+  ${cliName} [tui] [opções]                  Abre a TUI interativa (Ink + React)
+  ${cliName} run "<tarefa>" [opções]         Executa uma tarefa na TUI (ou --headless)
+  ${cliName} "<tarefa>" [opções]             Atalho para \`${cliName} run "<tarefa>"\`
+  ${cliName} mcp list                        Lista servidores MCP configurados
+  ${cliName} mcp login <id>                  Autentica um MCP HTTP pelo navegador
+  ${cliName} mcp logout <id>                 Remove a credencial MCP local
+  ${cliName} models [--mock]                 Lista modelos disponíveis na conta Copilot e config atual
+  ${cliName} models set <modelo>             Salva o modelo padrão global em ~/.devx/config.toml
+  ${cliName} models set <agente>=<modelo>    Define modelo global por agente (ex: planner=claude-opus-4.5)
+  ${cliName} models effort [agente=]<nível>  Salva o nível de raciocínio global ou remove com auto
+  ${cliName} models effort reset [agente]    Remove o nível de raciocínio global
+  ${cliName} models reset [agente]           Remove o modelo global configurado
+  ${cliName} workflow add <origem> [--force] Instala workflow globalmente em ~/.devx/ (Git ou pasta local)
+  ${cliName} workflow list                   Lista workflows instalados e dependências com versão e origem
+  ${cliName} workflow update [id]            Atualiza um workflow instalado (ou todos) e suas dependências
+  ${cliName} workflow remove <id>            Remove um workflow instalado e limpa órfãos do store
+  ${cliName} sessions                        Alias de history. Na TUI interativa, use Ctrl+L
+  ${cliName} history [list] [opções]         Lista histórico de sessões (projeto atual ou --all)
+  ${cliName} history show <runId> [--json]   Mostra passos, ferramentas, artefatos e gastos da sessão
+  ${cliName} history stats [opções]          Exibe métricas consolidadas de gastos, modelos e sucesso
+  ${cliName} history delete <runId>          Remove uma sessão específica do histórico
+  ${cliName} history prune [opções]          Sem --keep ou --older-than, apaga todo o escopo
+  ${cliName} history migrate [cassette.json...] [--dry-run] [--json]  Converte sessões (ou cassettes) de JSON para JSON Lines
+  ${cliName} resume <runId> [opções]         Retoma a etapa pendente ou reexecuta com --from-stage
+  ${cliName} worktree list [--all] [--json]  Lista worktrees isoladas gerenciadas pelo ${cliName}
+  ${cliName} worktree diff <runId> [--json]  Exibe o diff acumulado da worktree de uma sessão
+  ${cliName} worktree apply <runId> [--include-nested]  Aplica alterações da worktree no repositório original
+  ${cliName} worktree discard <runId> [--yes] Descarta worktree e branch isolada de uma sessão
+  ${cliName} list [--cwd <dir>]              Lista workflows, agentes, skills, ferramentas e servidores MCP
+  ${cliName} validate [--cwd <dir>]          Valida workflows TOML e referências cruzadas
+  ${cliName} doctor [-w <id>] [--worktree] [--mock] [--json] [--check-network]  Diagnóstico de ambiente, contexto, MCP e scripts
 
 Opções:
   -w, --workflow <id>                  Workflow TOML explícito (padrão: roteamento adaptativo)
@@ -567,7 +593,7 @@ Opções:
       --attach <especificação>         Anexa arquivo, diretório, imagem ou trecho (caminho[:inicio-fim]; repetível)
       --from-stage <etapa>             Inicia o workflow diretamente a partir desta etapa
       --new-run                        Retoma em uma nova execução, preservando a sessão original
-      --feedback <texto>               Em \`devx resume\`, entrega resposta/decisão de desbloqueio à etapa retomada
+      --feedback <texto>               Em \`${cliName} resume\`, entrega resposta/decisão de desbloqueio à etapa retomada
       --run-optional <etapa>           Executa etapa opcional da raiz sem pré-gate (repetível)
       --skip-optional <etapa>          Pula etapa opcional da raiz (repetível)
                                        Em run, tui e resume. -y usa optional_default (padrão: skip).
@@ -578,21 +604,21 @@ Opções:
       --sandbox <modo>                 Sandbox nativo experimental do SDK: off | auto | required (padrão: off)
       --worktree                       Isola em worktree Git com checkpoints (execute na raiz limpa do repositório)
       --worktree-finalize <ação>       Ação final em --headless/-y: keep | apply | discard (padrão: keep)
-      --include-nested                 Em \`devx worktree apply\`, inclui os arquivos de repositórios Git internos
+      --include-nested                 Em \`${cliName} worktree apply\`, inclui os arquivos de repositórios Git internos
                                        e guarda o .git de cada um fora do projeto
       --track-changes                  Rastreia alterações via API experimental do SDK (fora de --worktree)
       --no-project-context             Desativa o contexto automático em run, tui e resume
-      --check-network                  No \`devx doctor\`, testa conectividade HTTP dos MCPs remotos
+      --check-network                  No \`${cliName} doctor\`, testa conectividade HTTP dos MCPs remotos
       --all                            No histórico/métricas, inclui todos os projetos
   -n, --limit <n>                      Limita a quantidade de sessões listadas (padrão: 20)
       --days <n>                       Filtra sessões dos últimos N dias
       --status <status>                Filtra por status (completed, blocked, failed, aborted, running, awaiting_approval)
       --real-only                      Oculta execuções simuladas (--mock / --replay) na listagem
       --include-simulated              Inclui execuções simuladas nas métricas de gastos
-      --keep <n> / --older-than <dias> Critérios de limpeza em \`devx history prune\`
-      --include-blocked                Em \`devx history prune\`, também remove sessões bloqueadas
+      --keep <n> / --older-than <dias> Critérios de limpeza em \`${cliName} history prune\`
+      --include-blocked                Em \`${cliName} history prune\`, também remove sessões bloqueadas
       --json                           Saída estruturada em JSON (histórico e doctor)
-      --dry-run                        Em \`devx history migrate\`, verifica a conversão sem gravar
+      --dry-run                        Em \`${cliName} history migrate\`, verifica a conversão sem gravar
       --record <cassette.jsonl>        Grava eventos do Copilot SDK em JSON Lines para replay offline
       --replay <cassette.jsonl>        Reproduz uma gravação local (também aceita o formato .json antigo)
   -h, --help                           Exibe esta ajuda
@@ -606,9 +632,7 @@ Códigos de saída: 0 (concluído), 2 (bloqueado aguardando decisão/retomada), 
 }
 
 // Texto de agentes, ferramentas, arquivos e workflows só chega ao terminal sem controles.
-const print = (text: string) => console.log(sanitizeTerminalDiffText(text));
 const printError = (text: string) => console.error(sanitizeTerminalDiffText(text));
-const printWarning = (text: string) => console.warn(sanitizeTerminalDiffText(text));
 
 /** Interrupções mais próximas que isto são o mesmo Ctrl+C, repassado por npm ou npx. */
 const SAME_INTERRUPT_MS = 250;
@@ -669,15 +693,26 @@ function watchInterruptions() {
 
 /** Fechada a TUI, scripts e sessões ainda encerram. Um novo sinal sai na hora, pelos tratadores de "exit". */
 function exitOnNextSignal() {
-  process.on("SIGINT", () => process.exit(130));
-  process.on("SIGTERM", () => process.exit(143));
-  process.on("SIGHUP", () => {
+  const interrupt = () => process.exit(130);
+  const terminate = () => process.exit(143);
+  const hangup = () => {
     if (process.exitCode !== 129) process.exit(129);
-  });
+  };
+  process.on("SIGINT", interrupt);
+  process.on("SIGTERM", terminate);
+  process.on("SIGHUP", hangup);
+  return () => {
+    if (isDirectExecution) return;
+    process.off("SIGINT", interrupt);
+    process.off("SIGTERM", terminate);
+    process.off("SIGHUP", hangup);
+  };
 }
 
 /** `onInterrupt` recebe o Ctrl+C digitado em um pedido, quando o terminal não gera SIGINT. */
-export function createApprovalPrompt(onInterrupt?: () => void) {
+export function createApprovalPrompt(onInterrupt?: () => void, redact = (text: string) => text) {
+  const print = (text: string) => console.log(sanitizeTerminalDiffText(redact(text)));
+  const printError = (text: string) => console.error(sanitizeTerminalDiffText(redact(text)));
   let rl: ReturnType<typeof createInterface> | undefined;
   let lines: AsyncIterator<string> | undefined;
   async function read(prompt: string) {
@@ -689,7 +724,7 @@ export function createApprovalPrompt(onInterrupt?: () => void) {
       });
       lines = rl[Symbol.asyncIterator]();
     }
-    outputStream.write(sanitizeTerminalDiffText(prompt));
+    outputStream.write(sanitizeTerminalDiffText(redact(prompt)));
     const line = await lines!.next();
     return line.done ? undefined : line.value.trim();
   }
@@ -1053,7 +1088,7 @@ export function createApprovalPrompt(onInterrupt?: () => void) {
       }
       print(`\n=== Autenticação de shell (${request.program}) ===`);
       print(`Comando: ${request.command}`);
-      outputStream.write(`${sanitizeTerminalDiffText(request.prompt)} ${request.inputKind === "confirm" ? "[s/n]" : "(entrada oculta)"}: `);
+      outputStream.write(`${sanitizeTerminalDiffText(redact(request.prompt))} ${request.inputKind === "confirm" ? "[s/n]" : "(entrada oculta)"}: `);
       return new Promise<ShellAuthResponse>((resolve) => {
         let buffer = "";
         let settled = false;
@@ -1161,11 +1196,40 @@ export function createApprovalPrompt(onInterrupt?: () => void) {
   }
 }
 
-export async function runCli(argv: string[]): Promise<number> {
+export async function runCli(argv: string[], extensions?: DevxCliExtensions): Promise<number> {
+  const cliName = extensions?.cliName?.trim() || "devx";
+  const secrets = new SecretFilter([], getGovernanceRedactPatterns(extensions?.governance));
+  try {
+    return await executeCli(argv, cliName, secrets, extensions);
+  } catch (err) {
+    const safe = secrets.sanitizeError(err);
+    if (safe instanceof Error && cliName !== "devx" && /\bdevx /.test(safe.message)) {
+      safe.message = safe.message.replace(/(?<![.\w-])devx /g, () => cliName + " ");
+    }
+    throw safe;
+  }
+}
+
+async function executeCli(argv: string[], cliName: string, secrets: SecretFilter, extensions?: DevxCliExtensions): Promise<number> {
+  const print = (text: string) => console.log(sanitizeTerminalDiffText(secrets.redact(text)));
+  const printWarning = (text: string) => console.warn(sanitizeTerminalDiffText(secrets.redact(text)));
+  const printError = (text: string) => console.error(sanitizeTerminalDiffText(secrets.redact(text)));
+  const printJson = (data: unknown) => console.log(JSON.stringify(secrets.payload(data), null, 2));
+  const cliVersion = extensions?.version?.trim() || getDevxVersion();
+  const governance = extensions?.governance;
+  const harnessExtensionOptions = {
+    ...(extensions?.extraWorkflowDirs ? { extraWorkflowDirs: extensions.extraWorkflowDirs } : {}),
+    ...(extensions?.extraAgentDirs ? { extraAgentDirs: extensions.extraAgentDirs } : {}),
+    ...(extensions?.extraSkillDirs ? { extraSkillDirs: extensions.extraSkillDirs } : {}),
+    ...(extensions?.extraToolDirs ? { extraToolDirs: extensions.extraToolDirs } : {}),
+    ...(extensions?.observers ? { observers: extensions.observers } : {}),
+    ...(governance ? { governance } : {}),
+    ...(extensions?.integrations ? { integrations: extensions.integrations } : {}),
+  };
   const parsed = parseCliArgs(argv);
 
   if (parsed.command === "help") {
-    printHelp();
+    printHelp(cliName, extensions?.version?.trim());
     return 0;
   }
 
@@ -1174,11 +1238,11 @@ export async function runCli(argv: string[]): Promise<number> {
   if (parsed.command === "workflow") {
     const sub = parsed.subArgs ?? [];
     const action = sub[0];
-    const store = new WorkflowStore();
+    const store = new WorkflowStore({ governance });
 
     if (action === "add") {
       if (sub.length !== 2 || !sub[1]?.trim()) {
-        printError("Uso: devx workflow add <origem> [--force]");
+        printError(`Uso: ${cliName} workflow add <origem> [--force]`);
         return 1;
       }
       const installed = await store.add(sub[1], {
@@ -1206,7 +1270,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
     if (action === "list") {
       if (sub.length !== 1) {
-        printError("Uso: devx workflow list");
+        printError(`Uso: ${cliName} workflow list`);
         return 1;
       }
       const entries = await store.list();
@@ -1216,7 +1280,7 @@ export async function runCli(argv: string[]): Promise<number> {
         (e.builtinConflict ? ` [IGNORADO: "${e.builtinConflict}" é um workflow embutido]` : "");
       print(`Workflows instalados em ${store.devxHomeDir}:`);
       if (roots.length === 0) {
-        print("  (nenhum workflow instalado — use `devx workflow add <origem>`)");
+        print(`  (nenhum workflow instalado — use \`${cliName} workflow add <origem>\`)`);
       } else {
         for (const item of roots) {
           const rev = item.commit ? item.commit.slice(0, 12) : item.sourceKind;
@@ -1242,7 +1306,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
     if (action === "update") {
       if (sub.length > 2) {
-        printError("Uso: devx workflow update [id]");
+        printError(`Uso: ${cliName} workflow update [id]`);
         return 1;
       }
       const targetId = sub[1]?.trim();
@@ -1253,7 +1317,7 @@ export async function runCli(argv: string[]): Promise<number> {
       const updated = await store.update(targetId);
       const skipped = targetId ? [] : (await store.list()).filter((item) => item.isRoot && item.builtinConflict);
       for (const item of skipped) {
-        print(`! ${item.id} não foi atualizado: "${item.builtinConflict}" agora é um workflow embutido. Remova com \`devx workflow remove ${item.id}\`.`);
+        print(`! ${item.id} não foi atualizado: "${item.builtinConflict}" agora é um workflow embutido. Remova com \`${cliName} workflow remove ${item.id}\`.`);
       }
       if (updated.length === 0) {
         if (skipped.length) return 0;
@@ -1269,7 +1333,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
     if (action === "remove") {
       if (sub.length !== 2 || !sub[1]?.trim() || !WorkflowIdSchema.safeParse(sub[1].trim()).success) {
-        printError("Uso: devx workflow remove <id>");
+        printError(`Uso: ${cliName} workflow remove <id>`);
         return 1;
       }
       const res = await store.remove(sub[1].trim());
@@ -1284,7 +1348,7 @@ export async function runCli(argv: string[]): Promise<number> {
       return 0;
     }
 
-    printError("Uso: devx workflow <add <origem> | list | update [id] | remove <id>>");
+    printError(`Uso: ${cliName} workflow <add <origem> | list | update [id] | remove <id>>`);
     return 1;
   }
 
@@ -1293,12 +1357,12 @@ export async function runCli(argv: string[]): Promise<number> {
   if (parsed.command === "history") {
     const sub = parsed.subArgs ?? [];
     const action = sub[0] ?? "list";
-    const sessionStore = new SessionStore();
+    const sessionStore = new SessionStore({ extraRedactPatterns: governance?.extraRedactPatterns });
     const scopeLabel = parsed.all ? "todos os projetos" : parsed.cwd;
 
     if (action === "list") {
       if (sub.length > 1) {
-        printError("Uso: devx history [list] [--all] [--limit <n>] [--status <status>] [--workflow <id>] [--days <n>] [--real-only] [--json]");
+        printError(`Uso: ${cliName} history [list] [--all] [--limit <n>] [--status <status>] [--workflow <id>] [--days <n>] [--real-only] [--json]`);
         return 1;
       }
       const sessions = await sessionStore.list({
@@ -1311,7 +1375,7 @@ export async function runCli(argv: string[]): Promise<number> {
         limit: parsed.limit ?? 20,
       });
       if (parsed.json) {
-        console.log(JSON.stringify(sessions, null, 2));
+        printJson(sessions);
       } else {
         print(formatSessionListCli(sessions, { scopeLabel, showProject: parsed.all }));
       }
@@ -1320,7 +1384,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
     if (action === "show") {
       if (sub.length !== 2 || !sub[1]?.trim()) {
-        printError("Uso: devx history show <runId> [--json]");
+        printError(`Uso: ${cliName} history show <runId> [--json]`);
         return 1;
       }
       const session = await sessionStore.get(sub[1].trim());
@@ -1329,7 +1393,7 @@ export async function runCli(argv: string[]): Promise<number> {
         return 1;
       }
       if (parsed.json) {
-        console.log(JSON.stringify(session, null, 2));
+        printJson(session);
       } else {
         print(formatSessionDetailCli(session));
       }
@@ -1338,7 +1402,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
     if (action === "stats") {
       if (sub.length > 1) {
-        printError("Uso: devx history stats [--all] [--days <n>] [--workflow <id>] [--include-simulated] [--json]");
+        printError(`Uso: ${cliName} history stats [--all] [--days <n>] [--workflow <id>] [--include-simulated] [--json]`);
         return 1;
       }
       const stats = await sessionStore.stats({
@@ -1349,7 +1413,7 @@ export async function runCli(argv: string[]): Promise<number> {
         includeSimulated: parsed.includeSimulated,
       });
       if (parsed.json) {
-        console.log(JSON.stringify(stats, null, 2));
+        printJson(stats);
       } else {
         print(formatSessionStatsCli(stats, scopeLabel));
       }
@@ -1358,12 +1422,12 @@ export async function runCli(argv: string[]): Promise<number> {
 
     if (action === "delete" || action === "remove" || action === "rm") {
       if (sub.length !== 2 || !sub[1]?.trim()) {
-        printError("Uso: devx history delete <runId>");
+        printError(`Uso: ${cliName} history delete <runId>`);
         return 1;
       }
       const removed = await sessionStore.delete(sub[1].trim());
       if (parsed.json) {
-        console.log(JSON.stringify({ deleted: removed }, null, 2));
+        printJson({ deleted: removed });
       } else {
         print(`✓ Sessão "${removed.runId}" removida do histórico.`);
       }
@@ -1372,7 +1436,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
     if (action === "prune" || action === "clear") {
       if (sub.length > 1) {
-        printError("Uso: devx history prune [--keep <n>] [--older-than <dias>] [--include-blocked] [--all]");
+        printError(`Uso: ${cliName} history prune [--keep <n>] [--older-than <dias>] [--include-blocked] [--all]`);
         return 1;
       }
       const res = await sessionStore.prune({
@@ -1383,24 +1447,24 @@ export async function runCli(argv: string[]): Promise<number> {
         includeBlocked: parsed.includeBlocked,
       });
       if (parsed.json) {
-        console.log(JSON.stringify({
+        printJson({
           removed: res.removed.map((r) => r.runId),
           keptWorktrees: res.keptWorktrees.map((r) => r.runId),
           keptBlocked: res.keptBlocked.map((r) => r.runId),
           remaining: res.remaining,
-        }, null, 2));
+        });
       } else {
         print(
           `✓ ${res.removed.length} ${res.removed.length === 1 ? "sessão removida" : "sessões removidas"} (${scopeLabel}). Restam ${res.remaining} no histórico.`,
         );
         if (res.keptWorktrees.length) {
           print(
-            `${res.keptWorktrees.length} ${res.keptWorktrees.length === 1 ? "sessão mantida" : "sessões mantidas"} por ainda ter worktree ou alterações na branch: ${res.keptWorktrees.map((r) => r.runId).join(", ")}. Execute \`devx worktree apply <runId>\` ou \`devx worktree discard <runId>\`.`,
+            `${res.keptWorktrees.length} ${res.keptWorktrees.length === 1 ? "sessão mantida" : "sessões mantidas"} por ainda ter worktree ou alterações na branch: ${res.keptWorktrees.map((r) => r.runId).join(", ")}. Execute \`${cliName} worktree apply <runId>\` ou \`${cliName} worktree discard <runId>\`.`,
           );
         }
         if (res.keptBlocked.length) {
           print(
-            `${res.keptBlocked.length} ${res.keptBlocked.length === 1 ? "sessão bloqueada mantida" : "sessões bloqueadas mantidas"} aguardando desbloqueio: ${res.keptBlocked.map((r) => r.runId).join(", ")}. Use \`--include-blocked\` ou \`devx history delete <runId>\` para remover.`,
+            `${res.keptBlocked.length} ${res.keptBlocked.length === 1 ? "sessão bloqueada mantida" : "sessões bloqueadas mantidas"} aguardando desbloqueio: ${res.keptBlocked.map((r) => r.runId).join(", ")}. Use \`--include-blocked\` ou \`${cliName} history delete <runId>\` para remover.`,
           );
         }
       }
@@ -1420,7 +1484,7 @@ export async function runCli(argv: string[]): Promise<number> {
         }
       }
       if (parsed.json) {
-        console.log(JSON.stringify({ dryRun: Boolean(parsed.dryRun), migrated, failed, ...(report?.conflicts ? { conflicts: report.conflicts } : {}) }, null, 2));
+        printJson({ dryRun: Boolean(parsed.dryRun), migrated, failed, ...(report?.conflicts ? { conflicts: report.conflicts } : {}) });
       } else {
         const noun = files.length ? "cassette(s)" : "sessão(ões)";
         if (!files.length && !migrated.length && !failed.length) print("Nenhuma sessão em JSON para converter.");
@@ -1438,14 +1502,14 @@ export async function runCli(argv: string[]): Promise<number> {
       return failed.length ? 1 : 0;
     }
 
-    printError("Uso: devx history <list | show <runId> | stats | delete <runId> | prune | migrate | resume <runId>>");
+    printError(`Uso: ${cliName} history <list | show <runId> | stats | delete <runId> | prune | migrate | resume <runId>>`);
     return 1;
   }
 
   if (parsed.command === "worktree") {
     const sub = parsed.subArgs ?? [];
     const action = sub[0] ?? "list";
-    const sessionStore = new SessionStore();
+    const sessionStore = new SessionStore({ extraRedactPatterns: governance?.extraRedactPatterns });
 
     if (action === "list") {
       const sessions = await sessionStore.list({
@@ -1454,7 +1518,7 @@ export async function runCli(argv: string[]): Promise<number> {
       });
       const withWorktree = sessions.filter((s) => Boolean(s.worktree));
       if (parsed.json) {
-        console.log(JSON.stringify(withWorktree, null, 2));
+        printJson(withWorktree);
         return 0;
       }
       const statusMap: Record<string, string> = {
@@ -1463,7 +1527,7 @@ export async function runCli(argv: string[]): Promise<number> {
         kept: "mantida",
         discarded: "descartada",
       };
-      print(`Worktrees gerenciadas pelo devx (${parsed.all ? "todos os projetos" : parsed.cwd}):`);
+      print(`Worktrees gerenciadas pelo ${cliName} (${parsed.all ? "todos os projetos" : parsed.cwd}):`);
       if (withWorktree.length === 0) {
         print("  (nenhuma worktree registrada)");
         return 0;
@@ -1479,7 +1543,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
     const targetId = sub[1]?.trim();
     if (sub.length !== 2 || !SessionIdSchema.safeParse(targetId).success || !targetId || !["diff", "apply", "discard"].includes(action)) {
-      printError("Uso: devx worktree <list [--all] [--json] | diff <runId> | apply <runId> [--include-nested] | discard <runId> [-y]>");
+      printError(`Uso: ${cliName} worktree <list [--all] [--json] | diff <runId> | apply <runId> [--include-nested] | discard <runId> [-y]>`);
       return 1;
     }
 
@@ -1526,7 +1590,7 @@ export async function runCli(argv: string[]): Promise<number> {
           const newer = others.find(item => ["active", "kept"].includes(item.worktree!.status) &&
             Date.parse(item.startedAt) > Date.parse(latest.startedAt));
           if (newer) {
-            printError(`A sessão "${newer.runId}" retomou esta worktree e tem as alterações mais recentes. Execute \`devx worktree ${action} ${newer.runId}\`.`);
+            printError(`A sessão "${newer.runId}" retomou esta worktree e tem as alterações mais recentes. Execute \`${cliName} worktree ${action} ${newer.runId}\`.`);
             return 1;
           }
         }
@@ -1541,7 +1605,7 @@ export async function runCli(argv: string[]): Promise<number> {
         }
         const diff = await wtSandbox.getCumulativeDiff(wtCtx);
         if (parsed.json) {
-          console.log(JSON.stringify(diff, null, 2));
+          printJson(diff);
           return 0;
         }
         print(`Worktree ${latest.worktree.branch} (${latest.runId}):`);
@@ -1634,7 +1698,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
   if (parsed.command === "mcp") {
     const { mcpCommand } = await import("./runtime/mcp-oauth.js");
-    const { mcpRegistry } = createHarness({ workingDirectory: parsed.cwd, mock: true });
+    const { mcpRegistry } = createHarness({ workingDirectory: parsed.cwd, mock: true, ...harnessExtensionOptions });
     await mcpCommand(mcpRegistry, parsed.subArgs ?? []);
     return 0;
   }
@@ -1647,8 +1711,11 @@ export async function runCli(argv: string[]): Promise<number> {
     const doctorHarness = createHarness({
       workingDirectory: parsed.cwd,
       runtime: doctorRuntime,
+      ...harnessExtensionOptions,
     });
     const report = await runDoctor({
+      cliName,
+      version: extensions?.version?.trim() || undefined,
       workingDirectory: parsed.cwd,
       workflowId: parsed.workflowId,
       workflowRegistry: doctorHarness.workflowRegistry,
@@ -1664,7 +1731,7 @@ export async function runCli(argv: string[]): Promise<number> {
       checkNetwork: parsed.checkNetwork,
     });
     if (parsed.json) {
-      console.log(JSON.stringify(report, null, 2));
+      printJson(report);
     } else {
       print(formatDoctorReportCli(report));
     }
@@ -1689,10 +1756,10 @@ export async function runCli(argv: string[]): Promise<number> {
   if (parsed.command === "resume") {
     const targetId = parsed.resumeTarget?.trim();
     if (!targetId || (parsed.subArgs && parsed.subArgs.length > 1)) {
-      printError("Uso: devx resume <runId> [--from-stage <etapa>] [opções]");
+      printError(`Uso: ${cliName} resume <runId> [--from-stage <etapa>] [opções]`);
       return 1;
     }
-    const sessionStore = new SessionStore();
+    const sessionStore = new SessionStore({ extraRedactPatterns: governance?.extraRedactPatterns });
     const session = await sessionStore.get(targetId);
     if (!session) {
       printError(`Sessão "${targetId}" não encontrada no histórico.`);
@@ -1759,6 +1826,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
   const loadedConfig = await loadDevxConfig(effectiveCwd);
   const devxConfig = loadedConfig.config;
+  for (const name of devxConfig.permissions?.secret_env ?? []) secrets.add(process.env[name]);
 
   const runtimeRegistry = createDefaultRuntimeRegistry();
   const effectiveRuntimeId = parsed.mock
@@ -1769,12 +1837,17 @@ export async function runCli(argv: string[]): Promise<number> {
     parsed.permissionsMode ??
     (parsed.allowAll ? "approve-all" : undefined) ??
     devxConfig.permissions?.mode;
+  assertPermissionModeAllowedByGovernance(governance, explicitPermissionMode, "CLI/config");
   const isSimulatedCliRun = effectiveRuntimeId === "mock" || Boolean(parsed.replayPath);
+  const simulatedDefaultMode: PermissionPolicyMode =
+    isSimulatedCliRun && !isPermissionModeBlockedByGovernance(governance, "approve-all")
+      ? "approve-all"
+      : "ask";
   const effectivePermissions: PermissionPolicyConfig | undefined =
     explicitPermissionMode || devxConfig.permissions || !isSimulatedCliRun
       ? {
           ...(devxConfig.permissions ?? {}),
-          mode: explicitPermissionMode ?? (isSimulatedCliRun ? "approve-all" : "ask"),
+          mode: explicitPermissionMode ?? simulatedDefaultMode,
         }
       : undefined;
   const effectiveSandboxConfig = resolveSandboxConfig(devxConfig.permissions, parsed.sandboxMode);
@@ -1829,7 +1902,7 @@ export async function runCli(argv: string[]): Promise<number> {
       if ((reset ? sub.length > 3 : sub.length !== 2 || parts.length > 2) ||
           (agent !== undefined && !AgentIdSchema.safeParse(agent).success) ||
           (level !== "auto" && !parsedLevel.success)) {
-        printError("Uso: devx models effort [agente=]<auto|low|medium|high|xhigh> ou reset [agente]");
+        printError(`Uso: ${cliName} models effort [agente=]<auto|low|medium|high|xhigh> ou reset [agente]`);
         return 1;
       }
       const effort = parsedLevel.data ?? null;
@@ -1844,15 +1917,18 @@ export async function runCli(argv: string[]): Promise<number> {
       const arg = sub[1]?.trim();
       if (!arg || sub.length !== 2) {
         printError(
-          "Uso: devx models set <modelo> ou devx models set <agente>=<modelo>",
+          `Uso: ${cliName} models set <modelo> ou ${cliName} models set <agente>=<modelo>`,
         );
         return 1;
       }
       if (arg.includes("=")) {
         const [agentId, modelId, extra] = arg.split("=");
         if (extra !== undefined || !agentId || !modelId || !AgentIdSchema.safeParse(agentId.trim()).success || !ModelIdSchema.safeParse(modelId).success) {
-          printError("Formato inválido. Exemplo: devx models set planner=claude-opus-4.5");
+          printError(`Formato inválido. Exemplo: ${cliName} models set planner=claude-opus-4.5`);
           return 1;
+        }
+        if (modelId.trim() !== "auto") {
+          assertModelAllowedByGovernance(governance, modelId.trim(), `models set ${agentId.trim()}`);
         }
         const saved = await saveUserDevxConfig({
           agent_models: { [agentId.trim()]: modelId.trim() === "auto" ? null : modelId.trim() },
@@ -1865,6 +1941,9 @@ export async function runCli(argv: string[]): Promise<number> {
       if (!ModelIdSchema.safeParse(arg).success) {
         printError("ID de modelo inválido.");
         return 1;
+      }
+      if (arg !== "auto") {
+        assertModelAllowedByGovernance(governance, arg.trim(), "models set");
       }
       const saved = await saveUserDevxConfig({
         default_model: arg === "auto" ? null : arg.trim(),
@@ -1880,7 +1959,7 @@ export async function runCli(argv: string[]): Promise<number> {
     if (action === "reset") {
       const targetAgent = sub[1]?.trim();
       if (sub.length > 2 || (sub.length === 2 && !AgentIdSchema.safeParse(targetAgent).success)) {
-        printError("Uso: devx models reset [agente]");
+        printError(`Uso: ${cliName} models reset [agente]`);
         return 1;
       }
       if (targetAgent) {
@@ -1896,7 +1975,7 @@ export async function runCli(argv: string[]): Promise<number> {
     }
 
     if (action !== undefined) {
-      printError("Uso: devx models [set <modelo> | effort [agente=]<nível> | reset [agente]]");
+      printError(`Uso: ${cliName} models [set <modelo> | effort [agente=]<nível> | reset [agente]]`);
       return 1;
     }
     let models: RuntimeModelInfo[] = [];
@@ -1910,11 +1989,14 @@ export async function runCli(argv: string[]): Promise<number> {
       printError(`Aviso: não foi possível consultar listModels() no runtime ${runtime.name} (${reason}).`);
       printError("Exibindo lista de referência local:\n");
     } finally {
-      await stopRuntime(runtime);
+      await stopRuntime(runtime, printError);
     }
 
+    if (governance?.allowedModels) {
+      models = models.filter((m) => isModelAllowedByGovernance(governance, m.id));
+    }
     print(
-      `Modelos disponíveis (${fromFallback ? "referência local" : runtime.name}):`,
+      `Modelos disponíveis (${fromFallback ? "referência local" : runtime.name}${governance?.allowedModels ? " · filtrado por governança" : ""}):`,
     );
     for (const m of models) {
       const isDefault = devxConfig.default_model === m.id;
@@ -1942,7 +2024,7 @@ export async function runCli(argv: string[]): Promise<number> {
       }
     }
     print(
-      '\nDicas: use `devx models set <id>`, `devx models set planner=<id>`, `devx --model <id>` ou `[Ctrl+P]` na TUI.',
+      `\nDicas: use \`${cliName} models set <id>\`, \`${cliName} models set planner=<id>\`, \`${cliName} --model <id>\` ou \`[Ctrl+P]\` na TUI.`,
     );
     return 0;
   }
@@ -1971,6 +2053,7 @@ export async function runCli(argv: string[]): Promise<number> {
     workingDirectory: effectiveCwd,
     runtime,
     ...(selectedSandbox ? { sandbox: selectedSandbox } : {}),
+    ...harnessExtensionOptions,
   });
 
   if (parsed.command === "list") {
@@ -2060,14 +2143,20 @@ export async function runCli(argv: string[]): Promise<number> {
     ]);
 
     if (parsed.headless || inCI || !process.stdout.isTTY || !process.stdin.isTTY) {
-      printHelp();
+      printHelp(cliName, extensions?.version?.trim());
       return 0;
     }
 
-    const state = await runHarnessTui({
+    const filterAllowedModels = (list?: RuntimeModelInfo[]) =>
+      list && governance?.allowedModels ? list.filter((m) => isModelAllowedByGovernance(governance, m.id)) : list;
+
+    const state = await (await import("./tui/run-tui.js")).runHarnessTui({
       engine: harness.engine,
       sessionStore: harness.sessionStore,
       mcpRegistry: harness.mcpRegistry,
+      cliName,
+      appVersion: cliVersion,
+      onUnmount: exitOnNextSignal,
       runOptions: {
         workingDirectory: effectiveCwd,
         workflowId: effectiveWorkflowId,
@@ -2104,31 +2193,29 @@ export async function runCli(argv: string[]): Promise<number> {
       availableAgentsCount: harness.agentRegistry.listAvailableIds().length,
       availableSkillsCount: harness.skillRegistry.listAvailableIds().length,
       availableMcpCount: harness.mcpRegistry.listAvailableIds().length,
-      availableModels: effectiveRuntimeId === "mock" ? await runtime.listModels?.() : undefined,
+      availableModels: effectiveRuntimeId === "mock" ? filterAllowedModels(await runtime.listModels?.()) : undefined,
       loadModels: effectiveRuntimeId === "mock"
         ? undefined
         : async () => {
             try {
               const live = await runtime.listModels?.();
-              return live && live.length > 0 ? live : resolveFallbackModels(runtime);
+              return filterAllowedModels(live && live.length > 0 ? live : resolveFallbackModels(runtime)) ?? [];
             } catch {
-              return resolveFallbackModels(runtime);
+              return filterAllowedModels(resolveFallbackModels(runtime)) ?? [];
             }
           },
       onSaveDefaultModel: async (modelId, effort) => {
+        if (modelId) assertModelAllowedByGovernance(governance, modelId, "TUI Ctrl+P");
         const { config } = await saveUserDevxConfig({ default_model: modelId, default_reasoning_effort: effort ?? null });
         return { defaultModel: config.default_model, defaultReasoningEffort: config.default_reasoning_effort };
       },
       interactiveLoop: true,
-    }).finally(() => {
-      exitOnNextSignal();
-      return stopRuntime(runtime);
-    });
+    }).finally(() => stopRuntime(runtime, printError));
     return exitCodeForWorkflowStatus(state?.status, { emptyOk: true });
   }
 
   if (!effectiveTask) {
-    printError("Informe a tarefa. Consulte `devx --help`.");
+    printError(`Informe a tarefa. Consulte \`${cliName} --help\`.`);
     return 1;
   }
 
@@ -2236,11 +2323,11 @@ export async function runCli(argv: string[]): Promise<number> {
               print(`[diagnóstico] ${event.state.blocker.diagnosticPaths.join(", ")}`);
             }
             if (!interruption.signal.aborted) {
-              print(`[retomada] devx resume ${event.state.runId} --feedback "<decisão>"`);
+              print(`[retomada] ${cliName} resume ${event.state.runId} --feedback "<decisão>"`);
             }
           } else if (event.state.stopReason) {
             printError(`[parada] ${event.state.stopReason}`);
-            if (!interruption.signal.aborted) print(`[retomada] devx resume ${event.state.runId} · novas tentativas`);
+            if (!interruption.signal.aborted) print(`[retomada] ${cliName} resume ${event.state.runId} · novas tentativas`);
           }
           if (event.state.usage && event.state.usage.calls > 0) {
             print(`[uso] ${formatUsageDetails(event.state.usage)}`);
@@ -2252,7 +2339,7 @@ export async function runCli(argv: string[]): Promise<number> {
       }
     });
 
-    const approval = createApprovalPrompt(interruption.interrupt);
+    const approval = createApprovalPrompt(interruption.interrupt, secrets.redact);
     interruption.signal.addEventListener("abort", approval.close, { once: true });
     const state = await harness.engine.run({
       signal: interruption.signal,
@@ -2305,18 +2392,21 @@ export async function runCli(argv: string[]): Promise<number> {
         // Interrompida na finalização, a sessão não tem etapa a retomar: só falta decidir a worktree.
         const onlyWorktree = session?.worktree?.status === "active" && !computeResumePoint(session);
         printError(onlyWorktree
-          ? `[worktree] etapas concluídas · devx worktree apply ${startedRunId} · devx worktree discard ${startedRunId}`
-          : `[retomada] devx resume ${startedRunId} · novas tentativas`);
+          ? `[worktree] etapas concluídas · ${cliName} worktree apply ${startedRunId} · ${cliName} worktree discard ${startedRunId}`
+          : `[retomada] ${cliName} resume ${startedRunId} · novas tentativas`);
       }
       return interrupted;
     }
     return exitCodeForWorkflowStatus(state?.status);
   }
 
-  const state = await runHarnessTui({
+  const state = await (await import("./tui/run-tui.js")).runHarnessTui({
     engine: harness.engine,
     sessionStore: harness.sessionStore,
     mcpRegistry: harness.mcpRegistry,
+    cliName,
+    appVersion: cliVersion,
+    onUnmount: exitOnNextSignal,
     runOptions: {
       task: effectiveTask,
       workingDirectory: effectiveCwd,
@@ -2340,7 +2430,7 @@ export async function runCli(argv: string[]): Promise<number> {
     },
     runtimeName: harness.runtime.name,
     sandboxKind: harness.sandbox.kind,
-  }).finally(exitOnNextSignal);
+  });
 
   return exitCodeForWorkflowStatus(state?.status);
 }

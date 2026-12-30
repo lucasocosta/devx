@@ -91,6 +91,7 @@ import {
   type TuiWorkflowSummary,
 } from "./components/ComposeView.js";
 import { HeldDraft, InteractiveComposer, type SentNoteInfo } from "./components/InteractiveComposer.js";
+import { isModelAllowedByGovernance, isPermissionModeBlockedByGovernance } from "../core/governance.js";
 import { ModelPicker } from "./components/ModelPicker.js";
 import { McpManagerModal, type McpManagerOperations } from "./components/McpManagerModal.js";
 import { SessionHistoryModal } from "./components/SessionHistoryModal.js";
@@ -115,6 +116,7 @@ export interface HarnessAppProps {
   sessionStore?: SessionStore;
   mcpRegistry?: McpRegistry;
   mcpManagerOps?: Partial<McpManagerOperations>;
+  cliName?: string;
   appVersion?: string;
   runOptions: Omit<WorkflowRunOptions, "approvalHandler" | "userInputHandler" | "permissionHandler" | "shellAuthHandler" | "task"> & {
     task?: string;
@@ -137,6 +139,7 @@ export interface HarnessAppProps {
    * When true, the TUI stretches to occupy the entire terminal viewport (width x height).
    */
   fullScreen?: boolean;
+  onRun?: (pending: Promise<void>) => void;
   onComplete?: (state: WorkflowRunState) => void;
   onError?: (error: Error) => void;
   /** Ctrl+C durante uma execução, antes de fechar a TUI ou de abortar pelo pedido de permissão. */
@@ -165,6 +168,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   sessionStore,
   mcpRegistry,
   mcpManagerOps,
+  cliName,
   appVersion,
   runOptions,
   runtimeName,
@@ -178,6 +182,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   onSaveDefaultModel,
   interactiveLoop = false,
   fullScreen = false,
+  onRun,
   onComplete,
   onError,
   onInterrupt,
@@ -308,8 +313,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   /** Logins ainda sem conclusão. Sem `confirm`, o navegador já foi aberto. */
   const [logins, setLogins] = useState<Array<{server:string; origin:string; confirm?:()=>void}>>([]);
   const [pendingShellAuth, setPendingShellAuth] = useState<ShellAuthRequest | null>(null);
+  const autopilotBlockedByGovernance = isPermissionModeBlockedByGovernance(engine.governance, "approve-all");
   const [autopilotEnabled, setAutopilotEnabled] = useState<boolean>(
-    () => runOptions.permissions?.mode === "approve-all",
+    () => !autopilotBlockedByGovernance && runOptions.permissions?.mode === "approve-all",
   );
   const [autopilotNote, setAutopilotNote] = useState<string | null>(null);
   const fallbackPolicyMode = useMemo(() => {
@@ -644,6 +650,13 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
 
   const setAutopilotState = useCallback(
     (next: boolean) => {
+      const targetMode = next ? "approve-all" : fallbackPolicyMode;
+      if (isPermissionModeBlockedByGovernance(engine.governance, targetMode)) {
+        const blockedMsg = `Política de governança (blockedPermissionModes): o modo "${targetMode}" está bloqueado.`;
+        if (modeRef.current === "compose") setModelStatusNote(`bloqueado: ${targetMode} (blockedPermissionModes)`);
+        else pushTimelineEvent("error", "governança", blockedMsg);
+        return;
+      }
       const changed = autopilotEnabledRef.current !== next;
       autopilotEnabledRef.current = next;
       setAutopilotEnabled(next);
@@ -658,7 +671,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         drainPendingPermissionsForAutopilot();
       }
     },
-    [drainPendingPermissionsForAutopilot, fallbackPolicyMode, pushTimelineEvent],
+    [engine.governance, drainPendingPermissionsForAutopilot, fallbackPolicyMode, pushTimelineEvent],
   );
   const setAutopilotStateRef = useRef(setAutopilotState);
   setAutopilotStateRef.current = setAutopilotState;
@@ -1030,7 +1043,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         setNowMs(startedNow);
       }
 
-      engine
+      const pending = engine
         .run({
           ...runOptions,
           sandboxOverride: extra?.sandboxOverride ?? (firstRun ? runOptions.sandboxOverride :
@@ -1314,10 +1327,12 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           setMode("finished");
           onError?.(error);
         });
+      onRun?.(pending);
     },
     [
       engine,
       sandboxKind,
+      onRun,
       onComplete,
       onError,
       runOptions,
@@ -1491,7 +1506,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const resumeHistoricalSession = useCallback(
     async (session: SessionRecord, fromStage?: string, guidance?: string) => {
       if (normalizeWorkingDirectory(session.workingDirectory) !== normalizeWorkingDirectory(runOptions.workingDirectory)) {
-        throw new Error(`Outro projeto. Use devx resume ${session.runId} no terminal.`);
+        throw new Error(`Outro projeto. Use ${cliName ?? "devx"} resume ${session.runId} no terminal.`);
       }
       const sourceRunId = currentRunIdRef.current;
       const sourceHistory = viewingHistorySessionRef.current;
@@ -2916,6 +2931,14 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   };
 
   const handleSelectModel = (modelId: string | undefined, persist: boolean, effort?: ReasoningEffort) => {
+    if (modelId && !isModelAllowedByGovernance(engine.governance, modelId)) {
+      modelPickerOpenRef.current = false;
+      setModelPickerOpen(false);
+      const msg = `Política de governança (allowedModels): o modelo "${modelId}" não é permitido.`;
+      if (modeRef.current === "compose") setModelStatusNote(msg);
+      else pushTimelineEvent("error", "governança", msg);
+      return;
+    }
     setEffortOverride(persist ? undefined : effort ?? "auto");
     const version = ++saveVersion.current;
     setOverride(persist ? undefined : modelId ?? null);
@@ -3077,7 +3100,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             modalInput={modalInput}
             request={pendingPermission}
             onResolve={handleResolvePermission}
-            onEnableAutopilot={() => {
+            onEnableAutopilot={autopilotBlockedByGovernance ? undefined : () => {
               if (activePermissionEntryRef.current?.request === pendingPermission) {
                 setAutopilotStateRef.current(true);
               }
@@ -3240,6 +3263,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   return (
     <Box flexDirection="column" {...rootBoxProps}>
       <Header
+        cliName={cliName}
         appVersion={appVersion}
         workflowName={workflowName}
         workflowId={mode === "compose" ? selectedWorkflowChoice : workflowId}
@@ -3310,7 +3334,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         >
           {modelPickerOpen ? (
             <ModelPicker
-              models={modelsCatalog}
+              models={modelsCatalog.filter(model => isModelAllowedByGovernance(engine.governance, model.id))}
               modalInput={modalInput}
               currentEffort={selectedEffort}
               currentModel={selectedModel}

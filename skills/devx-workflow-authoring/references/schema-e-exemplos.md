@@ -25,7 +25,7 @@ Esta referência resume o contrato validado por `src/core/schemas.ts`, `src/core
 - **Comuns**:
   - `id` (`kebab-case`, único no workflow; não pode usar alvos reservados `next`, `gate`, `block`, `fail`, `complete`), `title`, `description?`, `kind` (`"agent"` padrão | `"script"` | `"workflow"` | `"parallel"`).
   - `gate` (`"none"` padrão | `"approval"`), `gate_message?`, `gate_allow_skip` (`true` padrão; `false` exige `gate = "approval"` ou algum destino `"gate"` em `[stages.on]`, bloqueia `skip`, `-y` e `gates = "skip"` quando o gate abre).
-  - `on` (tabela `[stages.on]` mapeando `<veredito> = "next" | "gate" | "block" | "fail" | "complete" | "<stage-id>"`, suportado em `agent` e `script`), `verdict_field` (padrão `"VERDICT"`, requer `on`). `"block"` encerra imediatamente em status `blocked` antes de validar outputs obrigatórios, hooks `after`, gate e publicação, preservando diagnósticos fora dos artefatos aprovados.
+  - `on` (tabela `[stages.on]` mapeando `<veredito> = "next" | "gate" | "block" | "fail" | "complete" | "<stage-id>"`, suportado em `agent`, `script` e `workflow` sem `for_each`), `verdict_field` (padrão `"VERDICT"`, requer `on`), `verdict_from` (apenas em `kind = "workflow"` sem `for_each`, requer `on` e deve corresponder a uma chave obrigatória de `[[stages.outputs]]`). `"block"` encerra imediatamente em status `blocked` antes de validar outputs obrigatórios, hooks `after`, gate e publicação, preservando diagnósticos fora dos artefatos aprovados.
   - `optional` (`false` padrão), `optional_default` (`"run" | "skip"`, padrão `"skip"`, só com `optional = true`), `optional_message` (string não vazia, só com `optional = true`).
   - `max_attempts` (inteiro 1–10, padrão `2`), `on_fail?` (ID de etapa existente), `on_reject?` (ID de etapa existente), `when_complexity?` (`("simple" | "standard" | "complex")[]`).
   - `artifact_key?` (legado para `agent`/`script`, proibido em `workflow`/`parallel`).
@@ -37,7 +37,7 @@ Esta referência resume o contrato validado por `src/core/schemas.ts`, `src/core
 - **Exclusivos de `kind = "script"`**:
   - `command` (`string[]`) **ou** `script` (caminho relativo à pasta do workflow), `args = []`, `timeout_ms?` (máx. `3600000`), `env = []`.
 - **Exclusivos de `kind = "workflow"`**:
-  - `workflow` (obrigatório), `gates` (`"inherit"` padrão | `"skip"`), `for_each?` (chave de artefato JSON estrito `[{ id, title?, depends_on?, ... }]` ou array de strings; proibido aninhar `for_each`), `max_items?` (1–50, padrão `20`), `max_item_steps?` (1–20, padrão `10`).
+  - `workflow` (obrigatório), `gates` (`"inherit"` padrão | `"skip"`), `verdict_from?` (chave obrigatória de `[[stages.outputs]]` que carrega o veredito quando `[stages.on]` está definido e não há `for_each`), `for_each?` (chave de artefato JSON estrito `[{ id, title?, depends_on?, ... }]` ou array de strings; proibido aninhar `for_each` ou combinar com `[stages.on]`), `max_items?` (1–50, padrão `20`), `max_item_steps?` (1–20, padrão `10`).
 - **Exclusivos de `kind = "parallel"`**:
   - `branches` (`[[stages.branches]]`, mín. 2; cada branch aceita apenas `id`, `title`, `description?`, `agent`, `skills`, `optional_skills`, `prompt_template`, `inputs`, `outputs` com 1 saída `mode = "capture"`, `model?`, `reasoning_effort?`, `max_tool_turns?`, `isolated?`), `concurrency?` (1–4, padrão `2`), `isolated?` (booleano no contêiner herdado pelas branches; precedência `branch.isolated ?? stage.isolated ?? false`). O agente de cada branch deve ter `tools` explícita contendo apenas ferramentas embutidas de leitura (`view`, `grep`, `glob`, `read_file`, `list_dir`) sem `custom_tools` nem `mcp_servers`.
 
@@ -68,6 +68,10 @@ Esta referência resume o contrato validado por `src/core/schemas.ts`, `src/core
 - `{{feedback}}` — feedback de rejeição no gate, veredito de retorno, falha de verificação/hook ou orientação do pré-gate opcional
 - `{{interventions}}` — orientações enviadas ao vivo durante a execução
 - `{{user_inputs}}` — histórico formatado das perguntas e respostas coletadas via `ask_user = true`
+
+### Veredito de um sub-workflow
+
+Em uma chamada sem `for_each`, configure o filho para emitir o marcador na resposta final ou no artefato escolhido. Com `key = "review_final"` e `from = "parecer"`, use `verdict_from = "review_final"` no pai e produza o marcador em `parecer` no filho. O pai só avalia o veredito após o sucesso do filho. Um `complete` interno devolve o controle ao pai.
 
 ### Entradas automáticas em sub-workflows chamados por `for_each`
 - `item` (JSON/texto do item), `item_id`, `item_title`, `item_index` (`"1"`..`"N"`), `item_total`, `completed_items` (resumo dos itens anteriores concluídos). Saídas da etapa pai com caminho `.json` são agregadas como array JSON `[{ id, title?, value }]`; demais saídas como Markdown estruturado.

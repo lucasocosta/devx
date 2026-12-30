@@ -348,6 +348,7 @@ export const WorkflowStageSchema = z
     gate_message: z.string().optional(),
     gate_allow_skip: z.boolean({ error: "gate_allow_skip deve ser true ou false." }).default(true),
     verdict_field: VerdictFieldSchema.optional(),
+    verdict_from: ArtifactKeySchema.optional(),
     on: safeStringRecordSchema(VerdictKeySchema, "on").optional(),
     ask_user: z.boolean({ error: "ask_user deve ser true ou false." }).default(false),
     isolated: z.boolean({ error: "isolated deve ser true ou false." }).optional(),
@@ -414,6 +415,20 @@ export const WorkflowStageSchema = z
         code: z.ZodIssueCode.custom,
         path: ["verdict_field"],
         message: `O campo "verdict_field" só é aceito quando a tabela "on" está definida (etapa "${stage.id}").`,
+      });
+    }
+    if (stage.verdict_from !== undefined && stage.kind !== "workflow") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["verdict_from"],
+        message: `O campo "verdict_from" só é aceito em etapas kind="workflow" (etapa "${stage.id}").`,
+      });
+    }
+    if (stage.verdict_from !== undefined && stage.on === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["verdict_from"],
+        message: `O campo "verdict_from" só é aceito quando a tabela "on" está definida (etapa "${stage.id}").`,
       });
     }
     const canOpenApprovalGate =
@@ -549,12 +564,31 @@ export const WorkflowStageSchema = z
         });
       });
     } else if (stage.kind === "workflow") {
-      if (stage.on !== undefined || stage.verdict_field !== undefined) {
+      if (
+        stage.for_each !== undefined &&
+        (stage.on !== undefined || stage.verdict_field !== undefined || stage.verdict_from !== undefined)
+      ) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
-          path: [stage.on !== undefined ? "on" : "verdict_field"],
-          message: `Etapa de sub-workflow "${stage.id}" ainda não suporta roteamento por veredito ("on" / "verdict_field").`,
+          path: [stage.on !== undefined ? "on" : stage.verdict_field !== undefined ? "verdict_field" : "verdict_from"],
+          message: `Etapa de sub-workflow "${stage.id}" com "for_each" não suporta roteamento por veredito ("on" / "verdict_field" / "verdict_from").`,
         });
+      }
+      if (stage.verdict_from !== undefined) {
+        const verdictOut = stage.outputs.find((out) => out.key === stage.verdict_from);
+        if (!verdictOut) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["verdict_from"],
+            message: `Etapa de sub-workflow "${stage.id}": "verdict_from" ("${stage.verdict_from}") deve corresponder a uma chave declarada em [[stages.outputs]].`,
+          });
+        } else if (verdictOut.required === false) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["verdict_from"],
+            message: `Etapa de sub-workflow "${stage.id}": o artefato "${stage.verdict_from}" usado em "verdict_from" não pode ter required = false.`,
+          });
+        }
       }
       if (!stage.workflow) {
         ctx.addIssue({

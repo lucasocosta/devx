@@ -74,6 +74,7 @@ export async function runHarnessTui(options: {
   engine: WorkflowEngine;
   sessionStore?: SessionStore;
   mcpRegistry?: McpRegistry;
+  cliName?: string;
   appVersion?: string;
   runOptions: Omit<WorkflowRunOptions, "approvalHandler" | "task"> & { task?: string };
   runtimeName: string;
@@ -86,6 +87,7 @@ export async function runHarnessTui(options: {
   loadModels?: () => Promise<RuntimeModelInfo[]>;
   onSaveDefaultModel?: HarnessAppProps["onSaveDefaultModel"];
   interactiveLoop?: boolean;
+  onUnmount?: () => () => void;
   fullScreen?: boolean;
 }): Promise<WorkflowRunState | undefined> {
   const useFullScreen = options.fullScreen ?? Boolean(process.stdout.isTTY);
@@ -93,11 +95,13 @@ export async function runHarnessTui(options: {
   let resolvedState: WorkflowRunState | undefined;
   let failure: Error | undefined;
   let interrupted = false;
+  let pendingRun: Promise<void> | undefined;
   await renderTui(
     (finish) => <HarnessApp
       engine={options.engine}
       sessionStore={options.sessionStore}
       mcpRegistry={options.mcpRegistry}
+      cliName={options.cliName}
       appVersion={options.appVersion}
       runOptions={options.runOptions}
       runtimeName={options.runtimeName}
@@ -111,6 +115,7 @@ export async function runHarnessTui(options: {
       onSaveDefaultModel={options.onSaveDefaultModel}
       interactiveLoop={stayOpen}
       fullScreen={useFullScreen}
+      onRun={(pending) => { pendingRun = pending; }}
       onComplete={(state) => {
         failure = undefined;
         resolvedState = state;
@@ -132,6 +137,13 @@ export async function runHarnessTui(options: {
     useFullScreen,
     false, // HarnessApp handles Ctrl+C so a credential prompt can cancel independently.
   );
+  // Desmontar o Ink aborta o motor. Aguarde a persistência e o flush antes de devolver o controle.
+  const dispose = options.onUnmount?.();
+  try {
+    await pendingRun;
+  } finally {
+    dispose?.();
+  }
   if (interrupted && resolvedState?.status !== "completed") process.exitCode ??= 130;
   if (failure) throw failure;
   return resolvedState;

@@ -147,12 +147,14 @@ export declare class SecretFilter {
     private readonly values;
     /** Valores curtos sem nome de segredo: só como palavra inteira. */
     private readonly words;
+    private readonly extraPatterns;
     /** `secretEnv` são as variáveis que a configuração global declara como segredo, com qualquer valor. */
-    constructor(secretEnv?: string[]);
+    constructor(secretEnv?: string[], extraRedactPatterns?: readonly RegExp[]);
     add(value?: string): void;
     collect(servers: unknown, env?: string[]): void;
     get active(): boolean;
     redact: (text: string) => string;
+    sanitizeError(error: unknown): unknown;
     payload<T>(data: T): T;
 }
 export declare function permissionCategoryLabel(category: PermissionCategory): string;

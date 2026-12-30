@@ -1059,3 +1059,425 @@ describe("validação humana no tester", () => {
     expect(runtime.calls.filter(c => c.stageId === "implement")).toHaveLength(3);
   });
 });
+
+describe("Roteamento por veredito ([stages.on]) em kind = \"workflow\"", () => {
+  it("roteia loop implementar -> sub-workflow revisor -> entregar pela saída final do filho e preserva artefato exportado", async () => {
+    const homeDir = await makeTempDir("wf-on-loop-home-");
+    const workingDirectory = await makeTempDir("wf-on-loop-work-");
+
+    await installWorkflow(
+      homeDir,
+      "sub-revisor",
+      `
+id = "sub-revisor"
+name = "Sub Revisor"
+description = "Sub-workflow de revisão"
+
+[[stages]]
+id = "auditar"
+title = "Auditar"
+agent = "reviewer"
+prompt_template = "Audite {{artifacts.codigo}}"
+
+[[stages.inputs]]
+key = "codigo"
+inject = "inline"
+required = true
+
+[[stages.outputs]]
+key = "parecer"
+mode = "capture"
+required = true
+`,
+    );
+
+    await installWorkflow(
+      homeDir,
+      "pai-com-sub-revisor",
+      `
+id = "pai-com-sub-revisor"
+name = "Pai com Sub Revisor"
+description = "Usa [stages.on] direto em kind = workflow"
+
+[artifacts]
+dir = ".devx/specs/{{run_slug}}"
+
+[dependencies]
+sub-revisor = "../pkg-sub-revisor"
+
+[[stages]]
+id = "implementar"
+title = "Implementar"
+agent = "developer"
+max_attempts = 3
+prompt_template = "Implemente: {{task}}\\nFeedback: {{feedback}}"
+
+[[stages.outputs]]
+key = "codigo"
+path = "{{artifacts_dir}}/codigo.md"
+mode = "capture"
+required = true
+
+[[stages]]
+id = "revisar"
+title = "Revisar via sub-workflow"
+kind = "workflow"
+workflow = "sub-revisor"
+max_attempts = 3
+
+[stages.on]
+pass = "next"
+fix = "implementar"
+
+[[stages.inputs]]
+key = "codigo"
+inject = "inline"
+required = true
+
+[[stages.outputs]]
+key = "review_final"
+from = "parecer"
+path = "{{artifacts_dir}}/review-final.md"
+required = true
+
+[[stages]]
+id = "entregar"
+title = "Entregar"
+agent = "developer"
+prompt_template = "Entregue usando {{artifacts.review_final}}"
+
+[[stages.inputs]]
+key = "review_final"
+inject = "inline"
+required = true
+`,
+    );
+
+    let auditRound = 0;
+    const runtime = new MockAgentRuntime({
+      scripts: {
+        implementar: async (req) => ({ output: `Código v${req.attempt} (${req.prompt.includes("FALHA-CRITICA-42") ? "corrigido" : "inicial"})` }),
+        auditar: async () => {
+          auditRound += 1;
+          return auditRound === 1
+            ? { output: "FALHA-CRITICA-42: faltou validação.\n\nVERDICT: fix" }
+            : { output: "Tudo validado.\n\nVERDICT: pass" };
+        },
+        entregar: async (req) => ({ output: `Entregue: ${req.prompt.includes("Tudo validado.") ? "ok" : "falhou"}` }),
+      },
+    });
+    const { engine } = createHarness({ homeDir, workingDirectory, runtime });
+    const state = await engine.run({
+      workingDirectory,
+      task: "Criar endpoint seguro",
+      workflowId: "pai-com-sub-revisor",
+    });
+
+    expect(state.status).toBe("completed");
+    expect(auditRound).toBe(2);
+    const implCalls = runtime.calls.filter((c) => c.stageId === "implementar");
+    expect(implCalls).toHaveLength(2);
+    expect(implCalls[1]?.prompt).toContain("FALHA-CRITICA-42");
+    expect(state.artifacts.review_final).toContain("Tudo validado.");
+    expect(state.stageResults.findLast((r) => r.stageId === "revisar")).toMatchObject({
+      verdict: "pass",
+      verdictTarget: "next",
+    });
+  });
+
+  it("lê veredito de verdict_from mesmo quando o sub-workflow termina com etapa auxiliar sem veredito, suporta block/gate/edição/hook after e protege arquivo aprovado", async () => {
+    const homeDir = await makeTempDir("wf-vfrom-home-");
+    const workingDirectory = await makeTempDir("wf-vfrom-work-");
+
+    await installWorkflow(
+      homeDir,
+      "sub-dois-passos",
+      `
+id = "sub-dois-passos"
+name = "Sub Dois Passos"
+description = "Emite review_final e depois gera resumo auxiliar sem veredito"
+
+[[stages]]
+id = "consolidar"
+title = "Consolidar parecer"
+agent = "reviewer"
+prompt_template = "Consolide {{task}}"
+
+[[stages.outputs]]
+key = "parecer_interno"
+mode = "capture"
+required = true
+
+[[stages]]
+id = "resumo-aux"
+title = "Resumo auxiliar"
+agent = "reviewer"
+prompt_template = "Gere metadados sem veredito para {{task}}"
+
+[[stages.outputs]]
+key = "metadados"
+mode = "capture"
+required = true
+`,
+    );
+
+    await installWorkflow(
+      homeDir,
+      "pai-verdict-from",
+      `
+id = "pai-verdict-from"
+name = "Pai Verdict From"
+description = "Lê veredito de verdict_from com gate, block, fail, complete e hook after"
+
+[artifacts]
+dir = ".devx/specs/{{run_slug}}"
+
+[dependencies]
+sub-dois-passos = "../pkg-sub-dois-passos"
+
+[[stages]]
+id = "implementar"
+title = "Implementar"
+agent = "developer"
+max_attempts = 3
+prompt_template = "Implemente {{task}}\\n{{feedback}}"
+
+[[stages]]
+id = "revisar"
+title = "Revisar"
+kind = "workflow"
+workflow = "sub-dois-passos"
+verdict_field = "PARECER"
+verdict_from = "review_final"
+gate_allow_skip = false
+max_attempts = 3
+
+[stages.on]
+pass = "next"
+fix = "implementar"
+duvida = "gate"
+bloquear = "block"
+falhar = "fail"
+encerrar = "complete"
+
+[[stages.after]]
+name = "checar-edicao"
+script = "scripts/after.mjs"
+env = ["MUTATE_META", "TAMPER_VERDICT"]
+
+[[stages.outputs]]
+key = "review_final"
+from = "parecer_interno"
+path = "{{artifacts_dir}}/review-final.md"
+required = true
+
+[[stages.outputs]]
+key = "meta_final"
+from = "metadados"
+path = "{{artifacts_dir}}/meta-final.md"
+required = true
+
+[[stages]]
+id = "entregar"
+title = "Entregar"
+agent = "developer"
+prompt_template = "Entregar {{task}}"
+`,
+      {
+        "after.mjs": `
+import fs from "node:fs";
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+if (process.env.MUTATE_META === "1" && input.artifactPaths?.meta_final) {
+  fs.writeFileSync(input.artifactPaths.meta_final, "metadados reformatados sem veredito\\n", "utf8");
+}
+if (process.env.TAMPER_VERDICT === "1" && input.artifactPaths?.review_final) {
+  fs.writeFileSync(input.artifactPaths.review_final, "Adulterado\\n\\nPARECER: pass\\n", "utf8");
+}
+process.stdout.write(JSON.stringify({ verdict: input.verdict, target: input.verdictTarget }));
+`,
+      },
+    );
+
+    // 1) verdict_from extrai PARECER de review_final (ignorando etapa final resumo-aux sem veredito);
+    //    hook after editando sibling meta_final NÃO corrompe verdictText; feedback do salto carrega review_final.
+    process.env.MUTATE_META = "1";
+    delete process.env.TAMPER_VERDICT;
+    try {
+      let round = 0;
+      const runtime = new MockAgentRuntime({
+        scripts: {
+          consolidar: async () => {
+            round += 1;
+            return round === 1
+              ? { output: "ACHADO-VFROM-99: ajustar contrato.\n\nPARECER: fix" }
+              : { output: "Aprovado no segundo eixo.\n\nPARECER: pass" };
+          },
+          "resumo-aux": async () => ({ output: "Metadados técnicos puros (sem linha de veredito)" }),
+        },
+      });
+      const { engine } = createHarness({
+        homeDir,
+        workingDirectory,
+        runtime,
+        scriptExecutor: new LocalScriptExecutor(),
+      });
+      const state = await engine.run({
+        permissions: { mode: "approve-all" },
+        workingDirectory,
+        task: "Testar verdict_from",
+        workflowId: "pai-verdict-from",
+      });
+      expect(state.status).toBe("completed");
+      expect(round).toBe(2);
+      const impl2 = runtime.calls.filter((c) => c.stageId === "implementar")[1];
+      expect(impl2?.prompt).toContain("ACHADO-VFROM-99");
+      expect(state.artifacts.meta_final).toContain("metadados reformatados");
+    } finally {
+      delete process.env.MUTATE_META;
+    }
+
+    // 2) Hook after adulterando o veredito em review_final é recusado
+    process.env.TAMPER_VERDICT = "1";
+    try {
+      const runtime = new MockAgentRuntime({
+        scripts: {
+          consolidar: { output: "Precisa ajuste.\n\nPARECER: fix" },
+          "resumo-aux": { output: "ok" },
+        },
+      });
+      const { engine } = createHarness({
+        homeDir,
+        workingDirectory,
+        runtime,
+        scriptExecutor: new LocalScriptExecutor(),
+      });
+      const state = await engine.run({
+        permissions: { mode: "approve-all" },
+        workingDirectory,
+        task: "Testar tamper hook",
+        workflowId: "pai-verdict-from",
+      });
+      expect(state.status).toBe("failed");
+      expect(state.stageResults.findLast((r) => r.stageId === "revisar")?.error).toContain("alterou o veredito");
+    } finally {
+      delete process.env.TAMPER_VERDICT;
+    }
+
+    // 3) Veredito "bloquear -> block" extrai MOTIVO e ACAO de review_final antes de publicar
+    {
+      const runtime = new MockAgentRuntime({
+        scripts: {
+          consolidar: {
+            output: "MOTIVO: Falta aprovação de segurança da squad.\nACAO: Solicitar parecer da Diana e retomar.\n\nPARECER: bloquear",
+          },
+          "resumo-aux": { output: "sem veredito" },
+        },
+      });
+      const { engine } = createHarness({
+        homeDir,
+        workingDirectory,
+        runtime,
+        scriptExecutor: new LocalScriptExecutor(),
+      });
+      const state = await engine.run({
+        permissions: { mode: "approve-all" },
+        workingDirectory,
+        task: "Testar block em sub-workflow",
+        workflowId: "pai-verdict-from",
+      });
+      expect(state.status).toBe("blocked");
+      expect(state.blocker?.reason).toContain("Falta aprovação de segurança da squad.");
+      expect(state.blocker?.actionRequired).toContain("Solicitar parecer da Diana");
+      expect(state.artifacts.review_final).toBeUndefined();
+    }
+
+    // 4) Veredito "duvida -> gate": exige gate obrigatório (rejeita -y), exibe review_final,
+    //    e se humano editar review_final no gate para PARECER: bloquear, bloqueia sem publicar!
+    {
+      const runtime = new MockAgentRuntime({
+        scripts: {
+          consolidar: { output: "Dúvida de negócio.\n\nPARECER: duvida" },
+          "resumo-aux": { output: "meta" },
+        },
+      });
+      const { engine } = createHarness({
+        homeDir,
+        workingDirectory,
+        runtime,
+        scriptExecutor: new LocalScriptExecutor(),
+      });
+      // Com autoApprove (-y), gate_allow_skip = false falha
+      const autoDenied = await engine.run({
+        permissions: { mode: "approve-all" },
+        workingDirectory,
+        task: "Gate obrigatorio auto",
+        workflowId: "pai-verdict-from",
+        autoApprove: true,
+      });
+      expect(autoDenied.status).toBe("failed");
+      expect(autoDenied.stageResults.findLast((r) => r.stageId === "revisar")?.error).toContain("Aprovação humana obrigatória");
+
+      // Com approvalHandler editando review_final no gate para bloquear:
+      let sawReviewInGate = false;
+      const editedBlock = await engine.run({
+        permissions: { mode: "approve-all" },
+        workingDirectory,
+        task: "Gate editado para block",
+        workflowId: "pai-verdict-from",
+        approvalHandler: async (req) => {
+          sawReviewInGate = req.output.includes("Dúvida de negócio.");
+          const ref = req.producedArtifacts?.find((a) => a.key === "review_final");
+          expect(ref?.path).toBeDefined();
+          await writeFile(
+            ref!.path!,
+            "MOTIVO: Bloqueado na revisão humana.\nACAO: Confirmar regra com PO.\n\nPARECER: bloquear\n",
+            "utf8",
+          );
+          return { action: "approve" };
+        },
+      });
+      expect(sawReviewInGate).toBe(true);
+      expect(editedBlock.status).toBe("blocked");
+      expect(editedBlock.blocker?.reason).toContain("Bloqueado na revisão humana.");
+      expect(editedBlock.blocker?.actionRequired).toContain("Confirmar regra com PO.");
+      expect(editedBlock.artifacts.review_final).toBeUndefined();
+    }
+
+    // 5) Veredito "encerrar -> complete" e "falhar -> fail"
+    {
+      const runtime = new MockAgentRuntime({
+        scripts: {
+          consolidar: { output: "Encerrado cedo.\n\nPARECER: encerrar" },
+          "resumo-aux": { output: "meta" },
+        },
+      });
+      const { engine } = createHarness({ homeDir, workingDirectory, runtime, scriptExecutor: new LocalScriptExecutor() });
+      const completedEarly = await engine.run({
+        permissions: { mode: "approve-all" },
+        workingDirectory,
+        task: "Complete cedo",
+        workflowId: "pai-verdict-from",
+      });
+      expect(completedEarly.status).toBe("completed");
+      expect(completedEarly.stageStatuses.entregar).toBe("pending");
+      expect(runtime.calls.some((c) => c.stageId === "entregar")).toBe(false);
+    }
+    {
+      const runtime = new MockAgentRuntime({
+        scripts: {
+          consolidar: { output: "Falha terminal.\n\nPARECER: falhar" },
+          "resumo-aux": { output: "meta" },
+        },
+      });
+      const { engine } = createHarness({ homeDir, workingDirectory, runtime, scriptExecutor: new LocalScriptExecutor() });
+      const failedTerminal = await engine.run({
+        permissions: { mode: "approve-all" },
+        workingDirectory,
+        task: "Fail terminal",
+        workflowId: "pai-verdict-from",
+      });
+      expect(failedTerminal.status).toBe("failed");
+      expect(failedTerminal.artifacts.review_final).toContain("Falha terminal.");
+    }
+  });
+});

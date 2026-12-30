@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { type ReasoningEffort, type ElicitationRequest, type ElicitationResponse, type GateDecision, type HumanApprovalRequest, type PermissionPolicyMode, type PermissionPromptRequest, type PermissionPromptResponse, type SandboxMode, type ShellAuthRequest, type ShellAuthResponse, type TaskComplexity, type UserInputRequest, type UserInputResponse, type WorkflowRunState, type WorktreeFinalizeAction, type WorktreeFinalizeDecision, type WorktreeFinalizeRequest } from "./index.js";
+import { type ReasoningEffort, type ElicitationRequest, type ElicitationResponse, type GateDecision, type GovernancePolicy, type HumanApprovalRequest, type IntegrationProvider, type PermissionPolicyMode, type PermissionPromptRequest, type PermissionPromptResponse, type RunObserver, type SandboxMode, type ShellAuthRequest, type ShellAuthResponse, type TaskComplexity, type UserInputRequest, type UserInputResponse, type WorkflowRunState, type WorktreeFinalizeAction, type WorktreeFinalizeDecision, type WorktreeFinalizeRequest } from "./index.js";
 export interface ParsedCliArgs {
     command: "tui" | "run" | "list" | "validate" | "doctor" | "mcp" | "models" | "workflow" | "history" | "resume" | "worktree" | "help";
     subArgs?: string[];
@@ -58,8 +58,23 @@ export declare function exitCodeForWorkflowStatus(status?: WorkflowRunState["sta
     emptyOk?: boolean;
 }): number;
 export declare function parseCliArgs(argv: string[], defaultCwd?: string): ParsedCliArgs;
+/**
+ * Opções de extensibilidade para distribuições downstream que empacotam o `devx` como biblioteca
+ * sem precisar forkar `src/`. Todos os campos são opcionais e retrocompatíveis.
+ */
+export interface DevxCliExtensions {
+    cliName?: string;
+    version?: string;
+    extraWorkflowDirs?: string[];
+    extraAgentDirs?: string[];
+    extraSkillDirs?: string[];
+    extraToolDirs?: string[];
+    observers?: readonly RunObserver[];
+    governance?: GovernancePolicy;
+    integrations?: IntegrationProvider[];
+}
 /** `onInterrupt` recebe o Ctrl+C digitado em um pedido, quando o terminal não gera SIGINT. */
-export declare function createApprovalPrompt(onInterrupt?: () => void): {
+export declare function createApprovalPrompt(onInterrupt?: () => void, redact?: (text: string) => string): {
     close: () => void | undefined;
     ask(request: HumanApprovalRequest): Promise<GateDecision>;
     askWorktreeFinalize(request: WorktreeFinalizeRequest): Promise<WorktreeFinalizeDecision>;
@@ -68,4 +83,4 @@ export declare function createApprovalPrompt(onInterrupt?: () => void): {
     askPermission(request: PermissionPromptRequest, signal?: AbortSignal): Promise<PermissionPromptResponse>;
     askShellAuth(request: ShellAuthRequest, signal?: AbortSignal): Promise<ShellAuthResponse>;
 };
-export declare function runCli(argv: string[]): Promise<number>;
+export declare function runCli(argv: string[], extensions?: DevxCliExtensions): Promise<number>;

@@ -246,6 +246,244 @@ prompt_template = "{{task}}"
       ),
     ).toThrow(/aprovação obrigatória/);
   });
+
+  it("valida no workflow cada combinação de for_each e o salto que perde uma entrada obrigatória", () => {
+    const call = { id: "revisar", title: "Revisar", kind: "workflow", workflow: "filho", outputs: [{ key: "review" }] };
+    const parse = (stages: unknown[]) => WorkflowDefinitionSchema.parse({ id: "pai", name: "Pai", description: "Teste", stages });
+    for (const fields of [{ on: { ok: "next" } }, { verdict_from: "review" }, { verdict_field: "RESULTADO" },
+      { on: { ok: "next" }, verdict_from: "review", verdict_field: "RESULTADO" }]) {
+      expect(() => parse([{ ...call, for_each: "itens", ...fields }])).toThrow(/for_each.*não suporta/);
+    }
+    for (const kind of ["agent", "script", "parallel"]) {
+      expect(() => parse([{ ...call, kind, verdict_from: "review", on: { ok: "next" } }])).toThrow(/verdict_from.*só é aceito em etapas/);
+    }
+    const producer = { id: "meio", title: "Meio", agent: "developer", prompt_template: "x", outputs: [{ key: "dados" }] };
+    const consumer = { id: "fim", title: "Fim", agent: "developer", prompt_template: "x", inputs: [{ key: "dados" }] };
+    const jump = { ...call, on: { ok: "fim", revisar: "next" } };
+    expect(() => parse([jump, producer, consumer])).toThrow(/pula a produção da entrada obrigatória/);
+    expect(() => parse([jump, producer, { ...consumer, inputs: [{ key: "review" }] }])).not.toThrow();
+  });
+
+  it("aceita [stages.on], verdict_field e verdict_from em kind=\"workflow\" sem for_each e rejeita combinações inválidas", () => {
+    const valid = parseTomlString(
+      `
+id = "wf-verdict-ok"
+name = "Workflow Verdict OK"
+description = "Sub-workflow com roteamento por veredito"
+
+[dependencies]
+revisor = "builtin:verify-and-test"
+
+[[stages]]
+id = "implementar"
+title = "Implementar"
+agent = "developer"
+max_attempts = 3
+prompt_template = "{{task}}"
+
+[[stages]]
+id = "revisar"
+title = "Revisar"
+kind = "workflow"
+workflow = "revisor"
+verdict_field = "PARECER"
+verdict_from = "review_final"
+gate_allow_skip = false
+max_attempts = 3
+
+[stages.on]
+pass = "next"
+fix = "implementar"
+duvida = "gate"
+bloquear = "block"
+falhar = "fail"
+encerrar = "complete"
+
+[[stages.outputs]]
+key = "review_final"
+from = "test_report"
+required = true
+
+[[stages]]
+id = "entregar"
+title = "Entregar"
+agent = "developer"
+prompt_template = "{{task}}"
+`,
+      WorkflowDefinitionSchema,
+      "wf-verdict-ok.toml",
+    );
+    expect(valid.stages[1]?.on).toEqual({
+      pass: "next",
+      fix: "implementar",
+      duvida: "gate",
+      bloquear: "block",
+      falhar: "fail",
+      encerrar: "complete",
+    });
+    expect(valid.stages[1]?.verdict_field).toBe("PARECER");
+    expect(valid.stages[1]?.verdict_from).toBe("review_final");
+
+    // 1. Rejeita on/verdict_field/verdict_from em workflow com for_each
+    expect(() =>
+      parseTomlString(
+        `
+id = "wf-foreach-on"
+name = "Bad"
+description = "Bad"
+[dependencies]
+sub = "builtin:verify-and-test"
+[[stages]]
+id = "lote"
+title = "Lote"
+kind = "workflow"
+workflow = "sub"
+for_each = "itens"
+[stages.on]
+ok = "next"
+`,
+        WorkflowDefinitionSchema,
+        "wf-foreach-on.toml",
+      ),
+    ).toThrow(/for_each.*não suporta roteamento por veredito/);
+
+    // 2. Rejeita verdict_from em agent ou script
+    expect(() =>
+      parseTomlString(
+        `
+id = "agent-verdict-from"
+name = "Bad"
+description = "Bad"
+[[stages]]
+id = "s1"
+title = "S1"
+agent = "reviewer"
+verdict_from = "review"
+prompt_template = "{{task}}"
+[stages.on]
+ok = "next"
+[[stages.outputs]]
+key = "review"
+required = true
+`,
+        WorkflowDefinitionSchema,
+        "agent-verdict-from.toml",
+      ),
+    ).toThrow(/verdict_from.*kind="workflow"/);
+
+    // 3. Rejeita verdict_from sem on
+    expect(() =>
+      parseTomlString(
+        `
+id = "wf-verdict-from-no-on"
+name = "Bad"
+description = "Bad"
+[dependencies]
+sub = "builtin:verify-and-test"
+[[stages]]
+id = "s1"
+title = "S1"
+kind = "workflow"
+workflow = "sub"
+verdict_from = "review"
+[[stages.outputs]]
+key = "review"
+from = "test_report"
+required = true
+`,
+        WorkflowDefinitionSchema,
+        "wf-verdict-from-no-on.toml",
+      ),
+    ).toThrow(/verdict_from.*tabela "on"/);
+
+    // 4. Rejeita verdict_from apontando para chave não declarada em outputs
+    expect(() =>
+      parseTomlString(
+        `
+id = "wf-verdict-from-missing"
+name = "Bad"
+description = "Bad"
+[dependencies]
+sub = "builtin:verify-and-test"
+[[stages]]
+id = "s1"
+title = "S1"
+kind = "workflow"
+workflow = "sub"
+verdict_from = "inexistente"
+[stages.on]
+ok = "next"
+[[stages.outputs]]
+key = "review"
+from = "test_report"
+required = true
+`,
+        WorkflowDefinitionSchema,
+        "wf-verdict-from-missing.toml",
+      ),
+    ).toThrow(/verdict_from.*stages\.outputs/);
+
+    // 5. Rejeita verdict_from apontando para output opcional (required = false)
+    expect(() =>
+      parseTomlString(
+        `
+id = "wf-verdict-from-optional"
+name = "Bad"
+description = "Bad"
+[dependencies]
+sub = "builtin:verify-and-test"
+[[stages]]
+id = "s1"
+title = "S1"
+kind = "workflow"
+workflow = "sub"
+verdict_from = "review"
+[stages.on]
+ok = "next"
+[[stages.outputs]]
+key = "review"
+from = "test_report"
+required = false
+`,
+        WorkflowDefinitionSchema,
+        "wf-verdict-from-optional.toml",
+      ),
+    ).toThrow(/required = false/);
+
+    // 6. Rejeita salto para frente de sub-workflow pulando gate obrigatório
+    expect(() =>
+      parseTomlString(
+        `
+id = "wf-skip-mandatory"
+name = "Bad"
+description = "Bad"
+[dependencies]
+sub = "builtin:verify-and-test"
+[[stages]]
+id = "s1"
+title = "S1"
+kind = "workflow"
+workflow = "sub"
+[stages.on]
+atalho = "s3"
+[[stages]]
+id = "s2"
+title = "S2"
+agent = "architect"
+gate = "approval"
+gate_allow_skip = false
+prompt_template = "{{task}}"
+[[stages]]
+id = "s3"
+title = "S3"
+agent = "developer"
+prompt_template = "{{task}}"
+`,
+        WorkflowDefinitionSchema,
+        "wf-skip-mandatory.toml",
+      ),
+    ).toThrow(/aprovação obrigatória/);
+  });
 });
 
 describe("P0.2: Exposição controlada de ask_user em buildCopilotSessionOptions", () => {

@@ -3,6 +3,20 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [2.6.0] - 2026-12-30
+
+### Adicionado
+
+- **Roteamento condicional por veredito em sub-workflows (`kind = "workflow"` sem `for_each`):** suporte completo a `[stages.on]`, `verdict_field` e `verdict_from` (lendo o veredito da saída final do filho ou de um artefato obrigatório declarado em `[[stages.outputs]]`), com proteção de rascunhos em disco e worktree, propagação de `stdout` truncado, edição no gate, hooks `after`, identidade de aprovação (`approvalIdentity`), mocks padrão e documentação/skill `devx-workflow-authoring` atualizadas.
+- **Entrypoint extensível da CLI (`runCli(argv, extensions?)` e `DevxCliExtensions` em `src/index.ts`):** permite que wrappers npm downstream empacotem o `devx` como biblioteca sem forkar `src/`, configurando `cliName`, `version`, `extraWorkflowDirs`, `extraAgentDirs`, `extraSkillDirs`, `extraToolDirs` (com precedência `privado do workflow > extras > built-in`), `observers`, `governance` e `integrations`, com carga sob demanda da TUI sem efeitos colaterais ao importar a biblioteca.
+- **Hook de telemetria e observabilidade (`RunObserver` em `src/core/observer.ts`):** emite eventos estruturados e já redigidos (`run.start`, `stage.start`, `stage.complete`, `stage.verdict`, `gate.decision`, `usage.recorded`, `run.blocked`, `run.complete`, `run.failed`), isola falhas e mutações entre observers e garante `flush()` com timeout protetor no encerramento (sucesso, bloqueio, falha ou aborto).
+- **Política de governança plugável (`GovernancePolicy` em `src/core/governance.ts`):**
+  - `allowedModels` (lista ou predicado) validado na CLI (`--model`, `models set`, `models`), config, workflow, etapas, branches paralelos, subagentes e TUI (`Ctrl+P`), recusando chamadas sem modelo efetivo sob restrição;
+  - `allowedWorkflowSources` validado no `WorkflowStore` em `workflow add`, `workflow update`, dependências transitivas locais/Git e proteção contra redirecionamentos HTTP sob restrição;
+  - `blockedPermissionModes` (ex.: `["approve-all"]`) aplicado no motor, na CLI (`--allow-all`, `--permissions`) e na TUI (bloqueando o Piloto Automático `Ctrl+Y` / `/piloto on`);
+  - `defaultBudget` + `enforceMaxBudget` como teto corporativo padrão ou intransponível (considerando orçamento do workflow e consumo acumulado em retomadas);
+  - `extraRedactPatterns` isolado por execução (sem estado global) para histórico JSONL, índice, logs/avisos, streams, `SecretFilter`, eventos de `RunObserver` e cassettes (`--record`).
+
 ## [2.5.1] - 2026-12-29
 
 ### Adicionado

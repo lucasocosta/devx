@@ -138,20 +138,106 @@ on_fail = "implement"
   required = true
 ```
 
+### Roteamento pelo resultado do filho
+
+Uma etapa `kind = "workflow"` sem `for_each` pode usar `[stages.on]`. Depois que o filho conclui, o pai lê o marcador na resposta da última etapa executada. Se o filho falhar, bloquear ou for abortado, o pai não avalia o veredito. Um `complete` no filho encerra apenas aquela chamada.
+
+Se o filho produz o parecer antes de gerar um resumo, use `verdict_from` com a chave obrigatória **do pai**. Neste exemplo, o filho produz `parecer` com uma linha como `RESULTADO: ajustar`. O pai exporta o texto como `review_final` e o envia como feedback para a etapa anterior `implementar`.
+
+```toml
+[[stages]]
+id = "revisar"
+title = "Revisar implementação"
+kind = "workflow"
+workflow = "revisor"
+verdict_field = "RESULTADO"
+verdict_from = "review_final"
+
+[stages.on]
+ok = "next"
+ajustar = "implementar"
+duvida = "gate"
+aguardar = "block"
+
+[[stages.outputs]]
+key = "review_final"
+from = "parecer"
+path = "{{artifacts_dir}}/review-final.md"
+required = true
+```
+
+No gate, edite o rascunho indicado pelo motor. Ao aprovar, o motor relê o parecer e repete os hooks `after` se houve edição. Um hook que muda o veredito reprova a tentativa. Editar outro arquivo não muda o veredito. No hook, `output` continua sendo a resposta final do filho e `artifacts.review_final` contém o parecer.
+
 ### Regras importantes da composição
 - **Roteamento manual (sem `[routing]`)**: workflows utilitários como `verify-and-test` podem omitir `[routing]`. Eles aparecem na CLI (`[manual]`) e no `Tab` da TUI, podem rodar sozinhos com `-w verify-and-test` ou como sub-workflows, mas não são sorteados no roteamento automático (`auto`).
 - **Múltiplas saídas exportadas**: etapas `kind = "workflow"` podem declarar vários blocos `[[stages.outputs]]` mapeando diferentes artefatos produzidos pelo filho (`from` → `key`). Uma entrada passada ao filho nunca satisfaz uma saída obrigatória se o filho não a produziu.
 - **Proteção estática e em execução**: `devx validate` percorre todo o grafo, detecta ciclos (`A -> B -> A`), valida profundidade máxima (5 níveis) e verifica se todos os artefatos exportados (`from`) existem no workflow filho.
-- **Gates e rascunhos seguros**: quando o contêiner pai tem `gate = "approval"` e exporta para `path`, o rascunho editável fica isolado em `.calls/` até a aprovação — só então o arquivo final é gravado e publicado.
+- **Gates e rascunhos seguros**: quando a etapa pai usa `gate = "approval"` ou `[stages.on]`, o motor mantém as exportações em disco como rascunhos em `.calls/`. Só grava o arquivo final após validar o veredito, os hooks e a aprovação aplicáveis.
 - **Exemplo real incluso no `devx`**: o workflow built-in `verify-and-test` é reutilizado como etapa `kind = "workflow"` dentro de `feature` e `sdd`, e também pode ser rodado diretamente com `devx run "Rodar testes" -w verify-and-test`.
 
 ## 5. Confiança de workflows externos
 
 `devx workflow add` instala e fixa conteúdo no store global, sem executar scripts nem conceder confiança. A conferência de integridade do lockfile verifica que o pacote instalado não mudou; a autorização para executá-lo é uma decisão separada. Revise prompts, scripts, hooks, tools, MCP e dependências antes de concedê-la.
 
+---
+
+## 6. Extensibilidade para distribuições downstream
+
+Distribuições corporativas (wrappers npm que dependem do `devx` como biblioteca sem forkar `src/`) podem importar `runCli`, `createHarness`, `RunObserver` e `GovernancePolicy` diretamente de `devx`:
+
+```ts
+import { runCli, type DevxCliExtensions } from "devx";
+
+const extensions: DevxCliExtensions = {
+  cliName: "acme-devx",
+  version: "1.0.0",
+  extraWorkflowDirs: ["./workflows"],
+  extraAgentDirs: ["./agents"],
+  extraSkillDirs: ["./skills"],
+  extraToolDirs: ["./tools"],
+  integrations: [
+    { name: "relatorio", async publishWorkflowSummary({ workflowId, status }) {
+      console.log(workflowId, status);
+    } },
+  ],
+  observers: [
+    {
+      name: "telemetry",
+      async onEvent(event) {
+        // Eventos já redigidos: run.start, stage.start, stage.complete,
+        // stage.verdict, gate.decision, usage.recorded, run.blocked, run.complete, run.failed
+      },
+      async flush() {},
+    },
+  ],
+  governance: {
+    allowedModels: ["claude-sonnet-4.5", "gpt-6-luna"],
+    allowedWorkflowSources: ["github:acme-org/"],
+    blockedPermissionModes: ["approve-all"],
+    defaultBudget: { maxAiCredits: 10, maxCalls: 40 },
+    enforceMaxBudget: true,
+    extraRedactPatterns: [/ACME-TOK-[A-Z0-9]{12}/],
+  },
+};
+
+process.exitCode = await runCli(process.argv.slice(2), extensions);
+```
+
+Os recursos privados de cada workflow prevalecem sobre os diretórios extras e estes prevalecem sobre os embutidos. Em caso de colisão entre diretórios extras, vence o último. Uma dependência explícita `builtin:` continua apontando para o pacote original. Em `extraToolDirs`, os caminhos de scripts partem da pasta pai de cada diretório de ferramentas. Os caminhos relativos fornecidos pelo wrapper partem do diretório atual do processo.
+
+Cada observer recebe os eventos na ordem em que o motor os produz. Por exemplo, a contabilização de uso e a decisão de um gate podem preceder `stage.complete`. Uma falha anterior à seleção do workflow gera somente `run.failed`, com o ID solicitado ou `auto`. Cancelamentos usam `run.failed` com status `aborted`. A fila e o `flush()` de cada observer compartilham um prazo de cinco segundos. Exceções geram avisos. Callbacks devem liberar o event loop para que o prazo possa ser aplicado.
+
+Com `allowedModels`, cada chamada de agente exige um modelo efetivo permitido. Configure um padrão global, por agente ou no workflow, ou passe `--model`. O modo automático só funciona se a resolução chegar a um modelo concreto antes da chamada. Um subagente sem modelo próprio herda o modelo efetivo da etapa quando não há padrão global. O catálogo de reserva da TUI também é filtrado. A configuração TOML não aceita a chave `fallback_models`.
+
+`allowedWorkflowSources` vale para instalação, atualização e dependências transitivas. Use caminhos locais absolutos, já resolvidos, incluindo as pastas de dependências irmãs. Regras de texto seguem limites de segmentos. Por exemplo, `github:org` inclui `github:org/repo` e sua URL HTTPS equivalente, mas exclui `github:org-evil/repo`. Uma regra com `#ref` exige essa referência exata. Um asterisco final habilita a correspondência por prefixo literal. Redirecionamentos HTTP e URLs Git ambíguas são recusados sob essa política.
+
+O limite de cada recurso vem, em ordem, das opções de execução, da configuração, do workflow, da sessão retomada e de `defaultBudget`. Com `enforceMaxBudget`, um limite efetivo maior que o teto corporativo impede a execução. O uso anterior conta na retomada. Os créditos são medidos ao terminar cada chamada e o motor verifica o saldo antes da próxima.
+
+`blockedPermissionModes` também controla o Piloto automático na TUI. Os padrões de `extraRedactPatterns` mascaram texto em logs, eventos, histórico, checkpoints e gravações de `--record`. Identificadores estruturais necessários à retomada e ao replay são preservados. Evite segredos em identificadores e caminhos. A política de redação não substitui a revisão de arquivos produzidos diretamente por scripts ou ferramentas.
+
 A política global `~/.devx/config.toml` aceita `allow_scripts` e `trusted_workflows` em `[permissions]`. Em `rules`, uma autorização ao ID da raiz não se estende implicitamente aos IDs dos sub-workflows; cada filho é avaliado. As flags `--permissions ask|rules|approve-all` prevalecem sobre a configuração global. Um pacote ou repositório não pode se autorizar através de `[permissions]` local, que é ignorada. Instalar ou atualizar um pacote não muda essas regras.
 
-## 6. Autoria e pacotes de exemplo
+## 7. Autoria e pacotes de exemplo
 
 O workflow embutido manual `workflow-author` cria, converte e ajusta pacotes TOML, com recursos privados, contratos de artefatos e verificação. Ele usa a skill portátil [`devx-workflow-authoring`](../skills/devx-workflow-authoring/SKILL.md), que também pode ser instalada em assistentes externos. O fluxo de autoria inclui validar schema e referências e exercitar o pacote com mock.
 

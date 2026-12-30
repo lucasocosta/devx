@@ -27,6 +27,7 @@ import { MAX_ATTACHMENTS_PER_RUN, checkAttachmentLimits, resolveRunAttachment, t
 import { resolveFallbackPermissionMode, resolvePermissionPolicy, } from "../core/permissions.js";
 import { ComposeView, computeComposeStageViewport, resolveComposeMatchedWorkflow, } from "./components/ComposeView.js";
 import { HeldDraft, InteractiveComposer } from "./components/InteractiveComposer.js";
+import { isModelAllowedByGovernance, isPermissionModeBlockedByGovernance } from "../core/governance.js";
 import { ModelPicker } from "./components/ModelPicker.js";
 import { McpManagerModal } from "./components/McpManagerModal.js";
 import { SessionHistoryModal } from "./components/SessionHistoryModal.js";
@@ -53,7 +54,7 @@ function summarizeMessageText(content) {
         return undefined;
     return cleaned.length > 130 ? `${cleaned.slice(0, 127)}...` : cleaned;
 }
-export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, appVersion, runOptions, runtimeName, sandboxKind, availableWorkflows = [], availableAgentsCount = 0, availableSkillsCount = 0, availableMcpCount = 0, availableModels, loadModels, onSaveDefaultModel, interactiveLoop = false, fullScreen = false, onComplete, onError, onInterrupt, }) => {
+export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, cliName, appVersion, runOptions, runtimeName, sandboxKind, availableWorkflows = [], availableAgentsCount = 0, availableSkillsCount = 0, availableMcpCount = 0, availableModels, loadModels, onSaveDefaultModel, interactiveLoop = false, fullScreen = false, onRun, onComplete, onError, onInterrupt, }) => {
     const { exit } = useApp();
     const { stdout } = useStdout();
     const hasInitialTask = Boolean(runOptions.task?.trim());
@@ -162,7 +163,8 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
     /** Logins ainda sem conclusão. Sem `confirm`, o navegador já foi aberto. */
     const [logins, setLogins] = useState([]);
     const [pendingShellAuth, setPendingShellAuth] = useState(null);
-    const [autopilotEnabled, setAutopilotEnabled] = useState(() => runOptions.permissions?.mode === "approve-all");
+    const autopilotBlockedByGovernance = isPermissionModeBlockedByGovernance(engine.governance, "approve-all");
+    const [autopilotEnabled, setAutopilotEnabled] = useState(() => !autopilotBlockedByGovernance && runOptions.permissions?.mode === "approve-all");
     const [autopilotNote, setAutopilotNote] = useState(null);
     const fallbackPolicyMode = useMemo(() => {
         const resolved = resolvePermissionPolicy(runOptions.permissions, runOptions.workingDirectory);
@@ -416,6 +418,15 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
         }
     }, []);
     const setAutopilotState = useCallback((next) => {
+        const targetMode = next ? "approve-all" : fallbackPolicyMode;
+        if (isPermissionModeBlockedByGovernance(engine.governance, targetMode)) {
+            const blockedMsg = `Política de governança (blockedPermissionModes): o modo "${targetMode}" está bloqueado.`;
+            if (modeRef.current === "compose")
+                setModelStatusNote(`bloqueado: ${targetMode} (blockedPermissionModes)`);
+            else
+                pushTimelineEvent("error", "governança", blockedMsg);
+            return;
+        }
         const changed = autopilotEnabledRef.current !== next;
         autopilotEnabledRef.current = next;
         setAutopilotEnabled(next);
@@ -430,7 +441,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
         if (next) {
             drainPendingPermissionsForAutopilot();
         }
-    }, [drainPendingPermissionsForAutopilot, fallbackPolicyMode, pushTimelineEvent]);
+    }, [engine.governance, drainPendingPermissionsForAutopilot, fallbackPolicyMode, pushTimelineEvent]);
     const setAutopilotStateRef = useRef(setAutopilotState);
     setAutopilotStateRef.current = setAutopilotState;
     const toggleStageExpanded = useCallback((stageKey, expanded) => {
@@ -750,7 +761,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
             setArtifacts([]);
             setNowMs(startedNow);
         }
-        engine
+        const pending = engine
             .run({
             ...runOptions,
             sandboxOverride: extra?.sandboxOverride ?? (firstRun ? runOptions.sandboxOverride :
@@ -1033,9 +1044,11 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
             setMode("finished");
             onError?.(error);
         });
+        onRun?.(pending);
     }, [
         engine,
         sandboxKind,
+        onRun,
         onComplete,
         onError,
         runOptions,
@@ -1194,7 +1207,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
     }, []);
     const resumeHistoricalSession = useCallback(async (session, fromStage, guidance) => {
         if (normalizeWorkingDirectory(session.workingDirectory) !== normalizeWorkingDirectory(runOptions.workingDirectory)) {
-            throw new Error(`Outro projeto. Use devx resume ${session.runId} no terminal.`);
+            throw new Error(`Outro projeto. Use ${cliName ?? "devx"} resume ${session.runId} no terminal.`);
         }
         const sourceRunId = currentRunIdRef.current;
         const sourceHistory = viewingHistorySessionRef.current;
@@ -2556,6 +2569,16 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
         active?.resolve(response);
     };
     const handleSelectModel = (modelId, persist, effort) => {
+        if (modelId && !isModelAllowedByGovernance(engine.governance, modelId)) {
+            modelPickerOpenRef.current = false;
+            setModelPickerOpen(false);
+            const msg = `Política de governança (allowedModels): o modelo "${modelId}" não é permitido.`;
+            if (modeRef.current === "compose")
+                setModelStatusNote(msg);
+            else
+                pushTimelineEvent("error", "governança", msg);
+            return;
+        }
         setEffortOverride(persist ? undefined : effort ?? "auto");
         const version = ++saveVersion.current;
         setOverride(persist ? undefined : modelId ?? null);
@@ -2642,7 +2665,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
         return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), promptNotice("Autenticação de shell solicitada pelo comando (resposta enviada apenas ao processo)"), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ShellAuthPrompt, { paused: draftHold, modalInput: modalInput, request: pendingShellAuth, onResolve: handleResolveShellAuth }, pendingShellAuth.id) })] }));
     }
     if (pendingPermission) {
-        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), promptNotice(pendingPermission.managedApprovalRequired ? "Confirmação humana obrigatória" : "Confirmação de permissão"), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(PermissionPrompt, { modalInput: modalInput, request: pendingPermission, onResolve: handleResolvePermission, onEnableAutopilot: () => {
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), promptNotice(pendingPermission.managedApprovalRequired ? "Confirmação humana obrigatória" : "Confirmação de permissão"), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(PermissionPrompt, { modalInput: modalInput, request: pendingPermission, onResolve: handleResolvePermission, onEnableAutopilot: autopilotBlockedByGovernance ? undefined : () => {
                             if (activePermissionEntryRef.current?.request === pendingPermission) {
                                 setAutopilotStateRef.current(true);
                             }
@@ -2674,13 +2697,13 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, a
         : undefined;
     const displayedRuntimeName = viewingHistorySession ? viewingHistorySession.runtimeName : runtimeName;
     const displayedSandboxKind = viewingHistorySession ? viewingHistorySession.sandboxKind : worktreeBranch ? "git-worktree" : sandboxKind;
-    return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsx(Header, { appVersion: appVersion, workflowName: workflowName, workflowId: mode === "compose" ? selectedWorkflowChoice : workflowId, complexity: mode === "compose" ? adaptivePreview?.complexity : complexity, runtimeName: displayedRuntimeName, modelName: displayedModel, reasoningEffort: mode === "compose" ? selectedEffort : activeEffort, sandboxKind: displayedSandboxKind, status: status, task: activeTask || taskDraft || "(aguardando tarefa do desenvolvedor)", elapsedSeconds: mode === "compose" ? undefined : elapsedSeconds, usage: displayedUsage, budget: sessionBudget, attachmentsCount: viewingHistorySession ? (viewingHistorySession.attachments?.length ?? 0) : attachments.length, worktreeBranch: viewingHistorySession ? viewingHistorySession.worktree?.branch : worktreeBranch, autopilotEnabled: autopilotEnabled }), mcpManagerOpen && hasMcpManager ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(McpManagerModal, { mcpRegistry: mcpRegistry, workingDirectory: runOptions.workingDirectory, homeDir: sessionStore?.homeDir, modalInput: modalInput, maxContentLines: termRows ? frameHeight(termRows) - (isFullScreen ? 2 : 4) : 18, ops: mcpManagerOps, onCountChange: setMcpCount, onClose: () => {
+    return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsx(Header, { cliName: cliName, appVersion: appVersion, workflowName: workflowName, workflowId: mode === "compose" ? selectedWorkflowChoice : workflowId, complexity: mode === "compose" ? adaptivePreview?.complexity : complexity, runtimeName: displayedRuntimeName, modelName: displayedModel, reasoningEffort: mode === "compose" ? selectedEffort : activeEffort, sandboxKind: displayedSandboxKind, status: status, task: activeTask || taskDraft || "(aguardando tarefa do desenvolvedor)", elapsedSeconds: mode === "compose" ? undefined : elapsedSeconds, usage: displayedUsage, budget: sessionBudget, attachmentsCount: viewingHistorySession ? (viewingHistorySession.attachments?.length ?? 0) : attachments.length, worktreeBranch: viewingHistorySession ? viewingHistorySession.worktree?.branch : worktreeBranch, autopilotEnabled: autopilotEnabled }), mcpManagerOpen && hasMcpManager ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(McpManagerModal, { mcpRegistry: mcpRegistry, workingDirectory: runOptions.workingDirectory, homeDir: sessionStore?.homeDir, modalInput: modalInput, maxContentLines: termRows ? frameHeight(termRows) - (isFullScreen ? 2 : 4) : 18, ops: mcpManagerOps, onCountChange: setMcpCount, onClose: () => {
                         mcpManagerOpenRef.current = false;
                         setMcpManagerOpen(false);
                     } }) })) : historyOpen && sessionStore ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(SessionHistoryModal, { sessionStore: sessionStore, workingDirectory: runOptions.workingDirectory, modalInput: modalInput, modalMouse: modalMouse, firstListRow: isFullScreen ? 7 : 8, maxContentLines: termRows ? frameHeight(termRows) - (isFullScreen ? 2 : 4) : 18, onOpenSession: openHistoricalSession, onResumeSession: resumeHistoricalSession, onClose: () => {
                         historyOpenRef.current = false;
                         setHistoryOpen(false);
-                    } }) })) : mode === "compose" ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: modelPickerOpen ? (_jsx(ModelPicker, { models: modelsCatalog, modalInput: modalInput, currentEffort: selectedEffort, currentModel: selectedModel, loading: loadingModels, onSelect: handleSelectModel, onCancel: () => {
+                    } }) })) : mode === "compose" ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: modelPickerOpen ? (_jsx(ModelPicker, { models: modelsCatalog.filter(model => isModelAllowedByGovernance(engine.governance, model.id)), modalInput: modalInput, currentEffort: selectedEffort, currentModel: selectedModel, loading: loadingModels, onSelect: handleSelectModel, onCancel: () => {
                         modelPickerOpenRef.current = false;
                         setModelPickerOpen(false);
                     } })) : (_jsx(ComposeView, { taskDraft: taskDraft, workflowChoices: workflowChoices, columns: termColumns, rows: termRows, isFullScreen: isFullScreen, stageScrollOffset: composeStageViewport.scrollOffset, selectedWorkflowChoice: selectedWorkflowChoice, selectedModel: selectedModel, reasoningEffort: selectedEffort, modelStatusNote: modelStatusNote, agentModelOverrides: runOptions.agentModelOverrides, availableWorkflows: availableWorkflows, detectedComplexity: adaptivePreview?.complexity, loadedCount: loadedAgents.length + loadedSkills.length, availableAgentsCount: availableAgentsCount, availableSkillsCount: availableSkillsCount, availableMcpCount: mcpCount, hasMcpManager: hasMcpManager, initialArtifacts: runController.current ? undefined : runOptions.initialArtifacts, attachments: attachments.map(toAttachmentMetadata), attachmentNote: attachmentNote, fromStage: runController.current ? undefined : runOptions.fromStage, workingDirectory: runOptions.workingDirectory, hasHistory: Boolean(sessionStore), autopilotEnabled: autopilotEnabled, autopilotNote: autopilotNote })) })) : errorModalOpen && errorDetail ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ErrorDetailModal, { detail: errorDetail, maxContentLines: agentModalRows, modalInput: modalInput, modalMouse: modalMouse, onClose: () => {

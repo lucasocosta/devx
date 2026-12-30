@@ -10,6 +10,7 @@ import { Text } from "./Text.js";
 import type { RunBudget, TaskComplexity, UsageMetrics } from "../../core/types.js";
 
 export interface HeaderProps {
+  cliName?: string;
   appVersion?: string;
   workflowName: string;
   workflowId: string;
@@ -55,6 +56,7 @@ function statusDisplay(status: string): { icon: string; label: string; color: st
 }
 
 export const Header: React.FC<HeaderProps> = ({
+  cliName = "devx",
   appVersion = getDevxVersion(),
   workflowName,
   workflowId,
@@ -89,7 +91,7 @@ export const Header: React.FC<HeaderProps> = ({
         <Box flexShrink={100} minWidth={8}>
           <Text wrap="truncate-end">
             <Text bold color="cyan">
-              ◆ devx
+              ◆ {cliName}
             </Text>
             {versionOnTopLine ? <Text dimColor> {versionTag}</Text> : null}
             <Text dimColor> · </Text>

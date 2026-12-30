@@ -1,4 +1,4 @@
-import { redactSecrets, redactSecretsInPayload } from "../core/redact.js";
+import { redactSecretsWithPatterns, redactSecretsInPayload } from "../core/redact.js";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -38,11 +38,12 @@ const SCOPE = { workflowId: true, stageId: true, callPath: true, agentId: true, 
 const REQUEST = { ...SCOPE, id: true };
 // Duas opções distintas não podem virar a mesma máscara. Para texto livre com
 // restrições de tamanho/formato, o replay aceita apenas o valor já mascarado.
-function redactInteraction(item) {
+function redactInteraction(item, patterns) {
+    const redactSecrets = (text) => redactSecretsWithPatterns(text, patterns);
     const safe = redactSecretsInPayload(item, {
-        ...SCOPE, key: true, requiredSkills: { "*": true }, response: { userInputs: { "*": REQUEST } },
-        events: { "*": { ...SCOPE, skillName: true, request: REQUEST, record: REQUEST } },
-    });
+        ...SCOPE, key: true, requiredSkills: { "*": true }, response: { status: true, userInputs: { "*": REQUEST } },
+        events: { "*": { ...SCOPE, type: true, timestamp: true, skillName: true, request: REQUEST, record: REQUEST } },
+    }, patterns);
     const records = [
         ...safe.events.flatMap(e => e.type === "user_input.resolved" ? [e.record] : []),
         ...(safe.response.userInputs ?? []),
@@ -158,6 +159,7 @@ export async function migrateCassette(file, options = {}) {
 export class RecordReplayRuntime {
     name;
     scriptMode;
+    extraRedactPatterns;
     mode;
     cassettePath;
     innerRuntime;
@@ -170,6 +172,7 @@ export class RecordReplayRuntime {
     replayVersion;
     constructor(options) {
         this.mode = options.mode;
+        this.extraRedactPatterns = options.extraRedactPatterns;
         this.scriptMode = options.mode === "replay" ? "blocked" : options.innerRuntime?.scriptMode;
         this.cassettePath = path.resolve(options.cassettePath);
         this.innerRuntime = options.innerRuntime;
@@ -187,6 +190,7 @@ export class RecordReplayRuntime {
         this.loaded = false;
         if (this.mode === "record") {
             this.recordedInteractions = [];
+            this.obtainedSecrets.clear();
             this.inFlightRecordKeys.clear();
             await this.innerRuntime?.start?.();
             this.loaded = true;
@@ -327,7 +331,7 @@ export class RecordReplayRuntime {
                 const recordedResponse = capturedUserInputs.length && !response.userInputs?.length
                     ? { ...response, userInputs: capturedUserInputs }
                     : response;
-                this.recordedInteractions.push(sanitizeInteraction({
+                this.recordedInteractions.push(redactInteraction(sanitizeInteraction({
                     key,
                     ...(request.callPath ? { callPath: request.callPath } : {}),
                     workflowId: request.workflowId,
@@ -338,7 +342,7 @@ export class RecordReplayRuntime {
                     ...(request.attachments?.length ? { attachments: request.attachments.map(toAttachmentMetadata) } : {}),
                     events: secrets.payload(capturedEvents),
                     response: secrets.payload(recordedResponse),
-                }, request.resumeSessionId));
+                }, request.resumeSessionId), [...(this.extraRedactPatterns ?? []), ...(request.extraRedactPatterns ?? [])]));
                 return response;
             }
             finally {
@@ -427,7 +431,7 @@ export class RecordReplayRuntime {
             const cassette = {
                 version: hasV3Features ? 3 : hasScoped ? 2 : 1,
                 recordedAt: new Date().toISOString(),
-                interactions: this.recordedInteractions.map(redactInteraction),
+                interactions: this.recordedInteractions,
             };
             const temporary = `${this.cassettePath}.${randomUUID()}.tmp`;
             try {

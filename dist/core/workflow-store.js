@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { assertLockHeld, isLiveProcess, withFileLock } from "./file-lock.js";
+import { GovernanceViolationError, assertWorkflowSourceAllowedByGovernance } from "./governance.js";
 import { WorkflowDefinitionSchema, WorkflowIdSchema, } from "./schemas.js";
 import { parseTomlFile, parseTomlString } from "./toml.js";
 import { MAX_WORKFLOW_DEPTH } from "./workflow-registry.js";
@@ -529,6 +530,14 @@ async function materializeGitWorkflowToStaging(source, stagingDir, options) {
         if (initRes.exitCode !== 0) {
             throw new Error(`Falha ao inicializar repositório temporário Git: ${initRes.stderr}`);
         }
+        if (options.restrictSources) {
+            // O Git segue redirecionamentos HTTP por padrão. Restrinja apenas este repositório temporário.
+            const config = await runGit(["config", "--local", "http.followRedirects", "false"], {
+                cwd: bareRepo, emptyHooksDir: emptyHooks,
+            });
+            if (config.exitCode !== 0)
+                throw new GovernanceViolationError("allowedWorkflowSources", "Política de governança (allowedWorkflowSources): não foi possível bloquear redirecionamentos Git.");
+        }
         let ref = source.ref ?? "HEAD";
         if (ref !== "HEAD" && !FULL_COMMIT_SHA_RE.test(ref) && !ref.startsWith("refs/")) {
             const names = [`refs/heads/${ref}`, `refs/tags/${ref}`];
@@ -660,6 +669,7 @@ export class WorkflowStore {
     lockMutexPath;
     reservedBuiltinIds;
     allowFileGitUrl;
+    sourcePolicies = [];
     constructor(options = {}) {
         const homeDir = path.resolve(options.homeDir ?? os.homedir());
         this.devxHomeDir = path.join(homeDir, ".devx");
@@ -668,6 +678,21 @@ export class WorkflowStore {
         this.lockMutexPath = path.join(this.devxHomeDir, ".workflows.lock");
         this.reservedBuiltinIds = options.reservedBuiltinIds ?? RESERVED_BUILTIN_WORKFLOW_IDS;
         this.allowFileGitUrl = options.allowFileGitUrl ?? false;
+        if (options.governance?.allowedWorkflowSources)
+            this.sourcePolicies.push(options.governance);
+    }
+    /** Aplica a política do harness sem relaxar nem alterar a política de um store compartilhado. */
+    withGovernance(policy) {
+        if (!policy?.allowedWorkflowSources || this.sourcePolicies.includes(policy))
+            return this;
+        const scoped = new WorkflowStore({
+            homeDir: path.dirname(this.devxHomeDir),
+            reservedBuiltinIds: this.reservedBuiltinIds,
+            allowFileGitUrl: this.allowFileGitUrl,
+            governance: policy,
+        });
+        scoped.sourcePolicies.push(...this.sourcePolicies);
+        return scoped;
     }
     /**
      * Reads `~/.devx/workflows.lock.toml`. Returns empty lock when the file does not yet exist;
@@ -836,6 +861,7 @@ export class WorkflowStore {
             else {
                 const gitRes = await materializeGitWorkflowToStaging(parsed, stagingDir, {
                     allowFileProtocol: this.allowFileGitUrl,
+                    restrictSources: this.sourcePolicies.length > 0,
                 });
                 commit = gitRes.commit;
             }
@@ -878,6 +904,27 @@ export class WorkflowStore {
         }
         if (parsed.kind === "builtin") {
             throw new Error(`Workflow built-in "${parsed.id}" já faz parte do devx e não precisa ser instalado.`);
+        }
+        if (this.sourcePolicies.length) {
+            if (parsed.kind === "local") {
+                const resolved = await realpath(parsed.localPath);
+                if (resolved.includes("#") || resolved !== resolved.trim()) {
+                    throw new GovernanceViolationError("allowedWorkflowSources", "Política de governança (allowedWorkflowSources): caminho local ambíguo.");
+                }
+                for (const policy of this.sourcePolicies)
+                    assertWorkflowSourceAllowedByGovernance(policy, rawSource, resolved);
+                // Materialize o caminho verificado, inclusive ao atualizar uma raiz instalada.
+                parsed.localPath = parsed.canonicalSource = resolved;
+            }
+            else {
+                // Git e servidores HTTP podem interpretar escapes e segmentos relativos de modos distintos.
+                if (/(?:^|[/:])\.{1,2}(?:\/|$)|[%\\]/.test(parsed.url)) {
+                    throw new GovernanceViolationError("allowedWorkflowSources", "Política de governança (allowedWorkflowSources): URL Git ambígua ou com segmentos relativos.");
+                }
+                const source = parsed.canonicalSource + (parsed.ref ? `#${parsed.ref}` : "");
+                for (const policy of this.sourcePolicies)
+                    assertWorkflowSourceAllowedByGovernance(policy, rawSource, source);
+            }
         }
         const txKey = parsed.kind === "git"
             ? `git:${parsed.canonicalSource}#${parsed.ref ?? ""}`

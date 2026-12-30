@@ -6,6 +6,8 @@ import { WorkflowRegistry } from "./core/workflow-registry.js";
 import { WorkflowStore } from "./core/workflow-store.js";
 import { SessionStore } from "./core/session-store.js";
 import { WorkflowEngine } from "./core/workflow-engine.js";
+import { type GovernancePolicy } from "./core/governance.js";
+import type { RunObserver } from "./core/observer.js";
 import type { AgentRuntime } from "./runtime/agent-runtime.js";
 import { type RuntimeRegistry } from "./runtime/runtime-registry.js";
 import { type ScriptExecutor } from "./core/script-executor.js";
@@ -14,6 +16,8 @@ import type { IntegrationProvider } from "./integrations/provider.js";
 export * from "./core/types.js";
 export * from "./core/version.js";
 export * from "./core/redact.js";
+export * from "./core/governance.js";
+export * from "./core/observer.js";
 export * from "./core/attachments.js";
 export * from "./core/elicitation.js";
 export * from "./core/permissions.js";
@@ -47,6 +51,7 @@ export * from "./sandbox/local-sandbox.js";
 export * from "./sandbox/git-worktree-sandbox.js";
 export * from "./sandbox/kubernetes-sandbox.js";
 export * from "./integrations/provider.js";
+export { runCli, parseCliArgs, type DevxCliExtensions, type ParsedCliArgs } from "./cli.js";
 export declare function resolveDefaultDirectories(_workingDirectory?: string): {
     workflowDirs: string[];
     agentDirs: string[];
@@ -61,6 +66,18 @@ export interface CreateHarnessOptions {
     skillDirs?: string[];
     toolDirs?: string[];
     mcpDirs?: string[];
+    /** Diretórios extras de workflows somados aos padrões (precedência: privado do workflow > extras > built-in). */
+    extraWorkflowDirs?: string[];
+    /** Diretórios extras de agentes somados aos padrões (precedência: privado do workflow > extras > built-in). */
+    extraAgentDirs?: string[];
+    /** Diretórios extras de skills somados aos padrões (precedência: privado do workflow > extras > built-in). */
+    extraSkillDirs?: string[];
+    /** Diretórios extras de tools somados aos padrões (precedência: privado do workflow > extras > built-in). */
+    extraToolDirs?: string[];
+    /** Observers de telemetria/observabilidade para o ciclo de vida das execuções. */
+    observers?: readonly RunObserver[];
+    /** Política de governança plugável (modelos, origens de workflow, permissões, orçamento, redação). */
+    governance?: GovernancePolicy;
     homeDir?: string;
     workflowStore?: WorkflowStore;
     sessionStore?: SessionStore | null;

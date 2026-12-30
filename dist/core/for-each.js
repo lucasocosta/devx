@@ -5,7 +5,9 @@ export function sha256Hex(value) {
     return createHash("sha256").update(value, "utf8").digest("hex");
 }
 /** Forma em que o histórico guarda o texto, estável mesmo quando a ocultação de segredos é reaplicada. */
-export function persistedText(text) {
+export function persistedText(text, redact) {
+    if (redact)
+        text = redact(text);
     for (let pass = 0; pass < 10; pass++) {
         const masked = redactSecrets(text);
         if (masked === text)
@@ -15,8 +17,8 @@ export function persistedText(text) {
     return text;
 }
 /** Hash dos exports de um item na forma persistida, para conferir igual em memória e após a leitura do histórico. */
-export function hashItemExports(exports) {
-    return sha256Hex(JSON.stringify(Object.fromEntries(Object.entries(exports).map(([key, value]) => [key, persistedText(value)]))));
+export function hashItemExports(exports, redact) {
+    return sha256Hex(JSON.stringify(Object.fromEntries(Object.entries(exports).map(([key, value]) => [key, persistedText(value, redact)]))));
 }
 /**
  * Chave do checkpoint de um lote, sem as tentativas das etapas chamadoras, que
