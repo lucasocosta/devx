@@ -59,7 +59,10 @@ async function setup(initial: Record<string, string>) {
   };
   const resume = async (runId: string, fromStage?: string, handler = approve()) => {
     asked.length = 0;
-    const plan = await buildResumePlan((await harness.sessionStore!.get(runId))!, fromStage ? { fromStage } : {});
+    const plan = await buildResumePlan((await harness.sessionStore!.get(runId))!, {
+      ...(fromStage ? { fromStage } : {}),
+      newRun: true,
+    });
     return harness.engine.run({ ...plan, approvalHandler: handler });
   };
   const change = async (runId: string, apply: (record: SessionRecord) => void) => {

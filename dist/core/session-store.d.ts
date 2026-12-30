@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { type JsonlLayout } from "./jsonl.js";
-import type { ArtifactRecord, ContextWindowUsage, ForEachStageCheckpoint, GateAction, GateKind, GateMode, OptionalStageDefault, PendingReview, HarnessEvent, InterventionDelivery, ProducedArtifactRef, ProjectContextSourceRef, ReusableSessionEntry, RunAttachmentMetadata, RunBudget, SessionReuseMode, SessionWorktreeState, StageExecutionKind, StageExecutionResult, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, PermissionDecisionRecord, RecordedApproval, UserInputRecord, WorkflowBlocker, WorkflowRunState, WorktreeStatus } from "./types.js";
+import type { ArtifactRecord, ContextWindowUsage, ForEachStageCheckpoint, GateAction, GateKind, GateMode, OptionalStageDefault, PendingReview, HarnessEvent, InterventionDelivery, ProducedArtifactRef, ProjectContextSourceRef, ReusableSessionEntry, RunAttachmentMetadata, RunBudget, SessionReuseMode, SessionWorktreeState, StageDecisionSnapshot, StageExecutionKind, StageExecutionResult, StageStatus, TaskComplexity, ToolFileEdit, UsageMetrics, PermissionDecisionRecord, RecordedApproval, UserInputRecord, WorkflowBlocker, WorkflowRunState, WorktreeStatus } from "./types.js";
 export declare const SESSION_RECORD_VERSION = 1;
 export declare const SessionIdSchema: z.ZodString;
 export interface SessionStageSummary {
@@ -125,6 +125,7 @@ export interface SessionRecord {
     version: typeof SESSION_RECORD_VERSION;
     runId: string;
     resumedFromRunId?: string;
+    resumeCount?: number;
     workingDirectory: string;
     task: string;
     workflowId: string;
@@ -142,6 +143,7 @@ export interface SessionRecord {
     modelsUsed: string[];
     usageByModel: Record<string, UsageMetrics>;
     stages: SessionStageSummary[];
+    stageDecisions?: Record<string, StageDecisionSnapshot>;
     stageRuns: SessionStageRunRecord[];
     pendingJump?: {
         target: string;
@@ -153,6 +155,8 @@ export interface SessionRecord {
     timeline: SessionTimelineItem[];
     artifacts: Record<string, string>;
     artifactRecords: Record<string, ArtifactRecord>;
+    /** Destinos aprovados a proteger no disco mesmo após invalidar as saídas de uma etapa. */
+    publishedArtifactPaths?: string[];
     artifactsDir?: string;
     /** Arquivos já aprovados que uma etapa em andamento está regravando, com a cópia do conteúdo aprovado. */
     draftArtifacts?: Array<{
@@ -198,6 +202,7 @@ export interface SessionSummary {
     version: typeof SESSION_RECORD_VERSION;
     runId: string;
     resumedFromRunId?: string;
+    resumeCount?: number;
     workingDirectory: string;
     task: string;
     workflowId: string;
@@ -299,6 +304,12 @@ export interface PruneSessionsOptions {
 }
 export interface ResumePlan {
     sourceRunId: string;
+    /** Quando true, continua na mesma run (runId/artifactsDir/histórico). Quando false, cria uma nova run (fork). */
+    continueInPlace: boolean;
+    continueRunId?: string;
+    continueArtifactsDir?: string;
+    initialStageStatuses?: Record<string, StageStatus>;
+    initialStageDecisions?: Record<string, StageDecisionSnapshot>;
     initialUserInputs?: SessionRecord["userInputs"];
     initialForEachCheckpoints?: Record<string, ForEachStageCheckpoint>;
     initialUsageKeys?: string[];
@@ -321,7 +332,7 @@ export interface ResumePlan {
         path?: string;
         content?: string;
     }>;
-    resumedFromRunId: string;
+    resumedFromRunId?: string;
     loadedArtifacts: Array<{
         key: string;
         source: "disk" | "snapshot";
@@ -346,12 +357,21 @@ export declare function buildResumePlan(session: SessionRecord, options?: {
     feedback?: string;
     homeDir?: string;
     worktreesRoot?: string;
+    /** Quando true, força criar uma nova run (fork) ligada via resumedFromRunId em vez de continuar in-place. */
+    newRun?: boolean;
 }): Promise<ResumePlan>;
+export declare function uniqueStageKey(base: string, keys: {
+    has(key: string): boolean;
+}, resumeCount?: number): string;
 export declare class SessionRecorder {
     private readonly store;
+    private readonly rawWorkingDirectory;
     private readonly defaultWorkingDirectory;
     private readonly defaultRuntimeName;
     private readonly defaultSandboxKind;
+    private readonly continueSession?;
+    private accumulatedDurationMs;
+    private segmentStartedAtMs;
     private record;
     private stageRunByKey;
     private latestStageKeyById;
@@ -370,6 +390,7 @@ export declare class SessionRecorder {
         workingDirectory: string;
         runtimeName: string;
         sandboxKind: string;
+        continueSession?: SessionRecord;
     });
     get currentRecord(): SessionRecord | null;
     /** A última gravação que chegou ao disco pode ser retomada. A worktree precisa estar no commit registrado nela. */
@@ -380,6 +401,7 @@ export declare class SessionRecorder {
     private pushTimelineEvent;
     private trackModel;
     onEvent(event: HarnessEvent): void;
+    setStageDecisions(decisions: Record<string, StageDecisionSnapshot>): void;
     setDraftArtifacts(drafts: NonNullable<SessionRecord["draftArtifacts"]>): void;
     finalizeOnError(error: unknown, aborted?: boolean): Promise<void>;
     persistForm(event: Extract<HarnessEvent, {
@@ -456,6 +478,7 @@ export declare class SessionStore {
         workingDirectory: string;
         runtimeName: string;
         sandboxKind: string;
+        continueSession?: SessionRecord;
     }): SessionRecorder;
     save(record: SessionRecord): Promise<void>;
     list(options?: ListSessionsOptions): Promise<SessionSummary[]>;

@@ -38,8 +38,8 @@ function extractBlockerDetails(output, defaultReason, verdictField = "VERDICT", 
         .findLast((line) => /^(?:A[CÇ][AÃ]O|DESBLOQUEIO):\s*\S/i.test(line))
         ?.replace(/^(?:A[CÇ][AÃ]O|DESBLOQUEIO):\s*/i, "")
         .trim();
-    const reason = redact(rawReason).slice(0, 500) || defaultReason;
-    const actionRequired = rawAction ? redact(rawAction).slice(0, 500) : undefined;
+    const reason = redact(rawReason) || defaultReason;
+    const actionRequired = rawAction ? redact(rawAction) : undefined;
     return { reason, ...(actionRequired ? { actionRequired } : {}) };
 }
 // Check freshness without deleting pre-existing workspace files or rejected drafts.
@@ -300,18 +300,28 @@ export class WorkflowEngine {
             throw new Error("Já existe uma execução em andamento.");
         this.running = true;
         const sandbox = options.sandboxOverride ?? this.sandbox;
-        const recorder = this.sessionStore && options.recordHistory !== false
-            ? this.sessionStore.createRecorder({
-                workingDirectory: options.workingDirectory,
-                runtimeName: this.runtime.name,
-                sandboxKind: sandbox.kind,
-            })
-            : undefined;
-        this.activeRecorder = recorder;
+        let recorder;
+        const execute = async () => {
+            const sourceId = options.continueRunId ?? options.resumedFromRunId;
+            const previous = sourceId ? await this.sessionStore?.get(sourceId) : undefined;
+            if (options.continueRunId && (!previous || previous.runId !== options.continueRunId)) {
+                throw new Error("Sessão indisponível para retomada na mesma execução.");
+            }
+            if (this.sessionStore && options.recordHistory !== false) {
+                recorder = this.sessionStore.createRecorder({
+                    workingDirectory: options.workingDirectory,
+                    runtimeName: this.runtime.name,
+                    sandboxKind: sandbox.kind,
+                    continueSession: options.continueRunId ? previous : undefined,
+                });
+            }
+            this.activeRecorder = recorder;
+            return this.runWorkflow(options, previous);
+        };
         try {
             return sandbox instanceof GitWorktreeSandbox
-                ? await sandbox.withRunLock(() => this.runWorkflow(options), path.resolve(options.workingDirectory))
-                : await this.runWorkflow(options);
+                ? await sandbox.withRunLock(execute, path.resolve(options.workingDirectory))
+                : await execute();
         }
         catch (error) {
             await recorder?.finalizeOnError(error, options.signal?.aborted);
@@ -345,7 +355,7 @@ export class WorkflowEngine {
                 return undefined;
             if (loaded && (loaded.relativePath ? record.relativePath !== loaded.relativePath : record.content !== loaded.content))
                 return undefined;
-            if (record.source !== "preloaded")
+            if (record.stageId || record.source !== "preloaded")
                 return record.stageId;
             loaded = record;
         }
@@ -384,8 +394,7 @@ export class WorkflowEngine {
         }
         return usage;
     }
-    async runWorkflow(options) {
-        const runId = `run-${randomUUID().slice(0, 8)}`;
+    async runWorkflow(options, previous) {
         const startedAt = new Date().toISOString();
         let enrichedTask = options.task;
         if (options.issueId && this.integrations.length > 0) {
@@ -402,10 +411,14 @@ export class WorkflowEngine {
             complexityOverride: options.complexityOverride,
         });
         const workflow = selection.workflow;
+        if (options.continueRunId && previous && (previous.status === "completed" || workflow.id !== previous.workflowId)) {
+            options = { ...options, continueRunId: undefined, resumedFromRunId: previous.runId };
+        }
+        const runId = options.continueRunId ?? `run-${randomUUID().slice(0, 8)}`;
         const workflowEntry = selection.entry ?? this.workflowRegistry.getEntry(workflow.id);
         const release = await this.workflowRegistry.retainForRun(workflowEntry);
         try {
-            return await this.executeSelection(options, selection, workflowEntry, enrichedTask, runId, startedAt);
+            return await this.executeSelection(options, selection, workflowEntry, enrichedTask, runId, startedAt, previous);
         }
         finally {
             await release?.().catch(() => { }); // Cleanup must not mask execution errors.
@@ -465,7 +478,7 @@ export class WorkflowEngine {
         return (batch ? decided.size >= batch.total : decided.has(approval.callPath)) &&
             [...decided.values()].every(action => action === "approve");
     }
-    async executeSelection(options, selection, workflowEntry, enrichedTask, runId, startedAt) {
+    async executeSelection(options, selection, workflowEntry, enrichedTask, runId, startedAt, previous) {
         const workflow = selection.workflow;
         // Validate references lazily (uses discovered IDs only, without reading full files).
         const refCheck = await this.workflowRegistry.validateReferences(workflow, this.agentRegistry, this.skillRegistry, this.toolRegistry, {
@@ -547,8 +560,8 @@ export class WorkflowEngine {
         const describedReviews = describeReviews(initialReviews.filter(({ path: [step] }) => step.stage === options.fromStage));
         const initialFeedback = describedReviews
             ? options.initialFeedback?.replace(describedReviews, () => "").trim() : options.initialFeedback;
-        const previous = options.resumedFromRunId ? await this.sessionStore?.get(options.resumedFromRunId) : undefined;
-        const initialUsageKeys = options.initialUsageKeys ?? previous?.usageKeys;
+        const resumedInPlace = Boolean(options.continueRunId);
+        const initialUsageKeys = [...new Set([...(previous?.usageKeys ?? []), ...(options.initialUsageKeys ?? [])])];
         let startCursor = 0;
         if (options.fromStage !== undefined) {
             const targetIdx = stageIndexById.get(options.fromStage);
@@ -566,6 +579,17 @@ export class WorkflowEngine {
                 }
             }
             startCursor = targetIdx;
+        }
+        if (resumedInPlace && previous) {
+            state.resumeCount = (previous.resumeCount ?? 0) + 1;
+            state.usage = structuredClone(previous.usage);
+            if (previous.resumedFromRunId)
+                state.resumedFromRunId = previous.resumedFromRunId;
+            for (let i = 0; i < startCursor; i++) {
+                const st = workflow.stages[i];
+                stageStatuses[st.id] = previous.stages.find(p => p.id === st.id)?.status === "completed"
+                    ? "completed" : "skipped";
+            }
         }
         const workflowTreeNeedsArtifactsDir = (entry, wf, visited = new Set()) => {
             const idKey = entry?.nodeKey ?? entry?.filePath ?? wf.id;
@@ -618,9 +642,22 @@ export class WorkflowEngine {
             (!Number.isSafeInteger(resolvedMaxCalls) || resolvedMaxCalls <= 0)) {
             throw new Error("maxCalls deve ser um número inteiro positivo.");
         }
+        let priorBudgetUsage;
+        if (previous && (resolvedMaxAiCredits !== undefined || resolvedMaxCalls !== undefined)) {
+            if (!resumedInPlace)
+                priorBudgetUsage = await this.accumulatedUsage(previous);
+            else {
+                priorBudgetUsage = previous.budget?.previousUsage;
+                if (!priorBudgetUsage && previous.resumedFromRunId && previous.resumedFromRunId !== previous.runId) {
+                    const parent = await this.sessionStore?.get(previous.resumedFromRunId);
+                    if (parent)
+                        priorBudgetUsage = await this.accumulatedUsage(parent);
+                }
+            }
+        }
         const resolvedBudget = resolvedMaxAiCredits !== undefined || resolvedMaxCalls !== undefined
             ? {
-                ...(previous ? { previousUsage: await this.accumulatedUsage(previous) } : {}),
+                ...(priorBudgetUsage ? { previousUsage: structuredClone(priorBudgetUsage) } : {}),
                 ...(resolvedMaxAiCredits !== undefined ? { maxAiCredits: resolvedMaxAiCredits } : {}),
                 ...(resolvedMaxCalls !== undefined ? { maxCalls: resolvedMaxCalls } : {}),
             }
@@ -732,6 +769,47 @@ export class WorkflowEngine {
             }
         };
         try {
+            if (resumedInPlace && previous?.worktree?.enabled &&
+                previous.worktree.worktreePath !== sandboxCtx.worktree?.worktreePath) {
+                throw new Error("A retomada requer a worktree da sessão original.");
+            }
+            const candidate = resumedInPlace ? (options.continueArtifactsDir ?? previous?.artifactsDir) : undefined;
+            if (candidate !== undefined && previous) {
+                const original = previous.worktree?.worktreePath ?? previous.workingDirectory;
+                const sameRoot = normalizeWorkingDirectory(sandboxCtx.workingDirectory) === normalizeWorkingDirectory(original);
+                const toRel = (value) => {
+                    if (!value || value.split(/[\\/]/).includes("..") || value.includes("{{"))
+                        return undefined;
+                    if (!path.isAbsolute(value))
+                        return value;
+                    for (const root of sameRoot ? [original, sandboxCtx.workingDirectory] : [original]) {
+                        const rel = path.relative(root, value);
+                        if (rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
+                            return rel;
+                    }
+                    return undefined;
+                };
+                const invalid = () => new Error("Caminho de artefato inválido na retomada (artifacts.dir).");
+                const relative = toRel(candidate);
+                if (!relative)
+                    throw invalid();
+                if (previous.artifactsDir) {
+                    const prevRelative = toRel(previous.artifactsDir);
+                    if (!prevRelative ||
+                        path.resolve(sandboxCtx.workingDirectory, relative) !== path.resolve(sandboxCtx.workingDirectory, prevRelative)) {
+                        throw invalid();
+                    }
+                }
+                const dir = await resolveWorkspaceArtifactPath(relative, {
+                    runId, runSlug: shared.runSlug, workflowId: workflow.id, workingDirectory: sandboxCtx.workingDirectory,
+                }, "artifacts.dir");
+                if (path.isAbsolute(dir.relativePath) ||
+                    path.resolve(sandboxCtx.workingDirectory, relative) !== dir.absolutePath)
+                    throw invalid();
+                await mkdir(dir.absolutePath, { recursive: true });
+                shared.artifactsDir = dir.absolutePath;
+                shared.relativeArtifactsDir = dir.relativePath;
+            }
             const preloadedEvents = [];
             const resolvePrevious = (file) => path.resolve(sandboxCtx.workingDirectory, file);
             const restored = new Map();
@@ -797,6 +875,10 @@ export class WorkflowEngine {
                             throw new Error(`Artefato pré-carregado "${key}" não contém as seções obrigatórias: ${missing.join(", ")}.`);
                         }
                     }
+                    const prevArt = previous?.workflowId === workflow.id ? previous.artifactRecords[key] : undefined;
+                    const sameAsPrevious = Boolean(prevArt &&
+                        ((relativePath && prevArt.relativePath === relativePath) ||
+                            (!normalized.path && prevArt.content === content)));
                     state.artifacts[key] = content;
                     state.artifactRecords[key] = {
                         key,
@@ -804,11 +886,12 @@ export class WorkflowEngine {
                         path: resolvedPath,
                         relativePath,
                         source: "preloaded",
+                        ...(sameAsPrevious && prevArt?.stageId ? { stageId: prevArt.stageId } : {}),
                     };
                     preloadedEvents.push({ key, path: resolvedPath, relativePath });
                 }
             }
-            if (workflowTreeNeedsArtifactsDir(workflowEntry, workflow)) {
+            if (!shared.artifactsDir && workflowTreeNeedsArtifactsDir(workflowEntry, workflow)) {
                 const dirTemplate = workflow.artifacts?.dir ?? ".devx/specs/{{run_slug}}";
                 const resolveDir = () => resolveWorkspaceArtifactPath(dirTemplate, {
                     runId, runSlug: shared.runSlug, workflowId: workflow.id, workingDirectory: sandboxCtx.workingDirectory,
@@ -830,8 +913,32 @@ export class WorkflowEngine {
                 }
                 shared.artifactsDir = resolvedDir.absolutePath;
                 shared.relativeArtifactsDir = resolvedDir.relativePath;
+            }
+            if (shared.artifactsDir) {
                 state.artifactsDir = shared.artifactsDir;
             }
+            // O plano pode ter sido alterado, ou o arquivo editado entre o plano e a leitura.
+            // A autoridade vem do registro persistido e da versão efetivamente carregada.
+            const initialDecisions = {};
+            if (resumedInPlace && previous && previous.complexity === selection.complexity &&
+                normalizeWorkingDirectory(originalWorkingDirectory) === normalizeWorkingDirectory(previous.workingDirectory)) {
+                let cutoff = startCursor;
+                for (const key of new Set([...Object.keys(previous.artifactRecords), ...Object.keys(state.artifactRecords)])) {
+                    const old = previous.artifactRecords[key];
+                    const current = state.artifactRecords[key];
+                    if (old && old.content === current?.content && typeof options.initialArtifacts?.[key] !== "string")
+                        continue;
+                    cutoff = Math.min(cutoff, old?.stageId ? stageIndexById.get(old.stageId) ?? 0 : 0);
+                }
+                for (const { id } of workflow.stages.slice(0, cutoff)) {
+                    const decision = previous.stageDecisions?.[id];
+                    if (options.initialStageDecisions?.[id] && stageStatuses[id] === "completed" &&
+                        decision?.status === "passed" && decision.autoApproved === false &&
+                        (!decision.gateAction || decision.gateAction === "approve"))
+                        initialDecisions[id] = { ...decision };
+                }
+            }
+            state.stageDecisions = initialDecisions;
             if (!options.disableProjectContext && workflowTreeHasAgents(workflowEntry, workflow)) {
                 const loadedContext = await discoverProjectContext(sandboxCtx.workingDirectory, options.projectContext ?? (await loadDevxConfig(options.workingDirectory, this.homeDir)).config.project_context);
                 if (loadedContext.sources.length > 0) {
@@ -849,6 +956,12 @@ export class WorkflowEngine {
                 type: "workflow.started",
                 timestamp: startedAt,
                 runId,
+                ...(state.artifactsDir ? { artifactsDir: state.artifactsDir } : {}),
+                ...(resumedInPlace ? {
+                    resumedInPlace: true, resumeCount: state.resumeCount,
+                    initialStageStatuses: { ...stageStatuses }, initialStageDecisions: structuredClone(initialDecisions),
+                } : {}),
+                ...(resumedInPlace && initialFeedback ? { resumeFeedback: initialFeedback } : {}),
                 ...(options.resumedFromRunId ? { resumedFromRunId: options.resumedFromRunId } : {}),
                 ...(options.fromStage ? { fromStage: options.fromStage } : {}),
                 usageKeys: initialUsageKeys,
@@ -896,6 +1009,7 @@ export class WorkflowEngine {
                     type: "artifact.saved",
                     timestamp: new Date().toISOString(),
                     key: item.key,
+                    stageId: state.artifactRecords[item.key]?.stageId,
                     path: item.path,
                     relativePath: item.relativePath,
                     source: "preloaded",
@@ -946,7 +1060,8 @@ export class WorkflowEngine {
                     for (const draft of session.draftArtifacts ?? [])
                         if (!draft.backupPath)
                             checked.add(draft.relativePath);
-                    for (const { relativePath } of Object.values(session.artifactRecords)) {
+                    const paths = Object.values(session.artifactRecords).map(record => record.relativePath);
+                    for (const relativePath of [...paths, ...(session.publishedArtifactPaths ?? [])]) {
                         if (!relativePath || checked.has(relativePath))
                             continue;
                         checked.add(relativePath);
@@ -1202,7 +1317,7 @@ export class WorkflowEngine {
         });
         const stageIndexById = new Map();
         workflow.stages.forEach((s, idx) => stageIndexById.set(s.id, idx));
-        const stageDecisions = {};
+        const stageDecisions = isRoot ? { ...rootState.stageDecisions } : {};
         const agentModel = (id) => options.agentModelOverrides && Object.hasOwn(options.agentModelOverrides, id)
             ? options.agentModelOverrides[id]
             : undefined;
@@ -1319,8 +1434,10 @@ export class WorkflowEngine {
             const target = workflow.stages[targetIdx].id;
             requireReview(target, feedback);
             if (!blocked)
-                for (const candidate of workflow.stages.slice(targetIdx))
+                for (const candidate of workflow.stages.slice(targetIdx)) {
                     stageStatuses[candidate.id] = "pending";
+                    delete stageDecisions[candidate.id];
+                }
             return { transition: { statuses: { ...stageStatuses }, invalidated: [], feedback, target } };
         };
         options.signal?.throwIfAborted();
@@ -1376,6 +1493,10 @@ export class WorkflowEngine {
             try {
                 if (isRoot && cursor < startCursor) {
                     autoSkippedStages.add(stage.id);
+                    if (stageStatuses[stage.id] === "completed" || stageStatuses[stage.id] === "skipped") {
+                        cursor += 1;
+                        continue;
+                    }
                     stageStatuses[stage.id] = "skipped";
                     const skippedResult = {
                         stageId: stage.id,
@@ -1702,7 +1823,11 @@ export class WorkflowEngine {
                 }
                 stageAttempts.set(stage.id, attempt);
                 stageStatuses[stage.id] = "running";
-                delete stageDecisions[stage.id];
+                if (stageDecisions[stage.id]) {
+                    delete stageDecisions[stage.id];
+                    if (isRoot)
+                        this.activeRecorder?.setStageDecisions(stageDecisions);
+                }
                 const stageCallPath = isRoot ? undefined : `${frame.callPathPrefix}/${stage.id}#${attempt}`;
                 const stageScope = isRoot
                     ? {}
@@ -2386,7 +2511,7 @@ export class WorkflowEngine {
                                                 callPath: `${parentKey}/item[${item.id}]/${childEntry.workflow.id}`,
                                                 itemId: item.id,
                                                 source: "verdict",
-                                                reason: redactSecrets(itemResult.error ?? `Sub-workflow "${childId}" bloqueado no item "${item.id}".`).slice(0, 500),
+                                                reason: redactSecrets(itemResult.error ?? `Sub-workflow "${childId}" bloqueado no item "${item.id}".`),
                                                 createdAt: new Date().toISOString(),
                                             };
                                         failedItemError = childBlocker.reason;
@@ -2560,7 +2685,7 @@ export class WorkflowEngine {
                                 stageId: stage.id,
                                 callPath: `${parentKey}/${childEntry.workflow.id}`,
                                 source: "verdict",
-                                reason: redactSecrets(childFrameResult.error ?? `Sub-workflow "${childId}" bloqueado.`).slice(0, 500),
+                                reason: redactSecrets(childFrameResult.error ?? `Sub-workflow "${childId}" bloqueado.`),
                                 createdAt: new Date().toISOString(),
                             };
                             runtimeResponse = {
@@ -2985,7 +3110,7 @@ export class WorkflowEngine {
                                         emit: (event) => {
                                             if (event.type === "usage.recorded") {
                                                 if (event.usageId) {
-                                                    const key = JSON.stringify([event.sourceSessionId, event.usageId]);
+                                                    const key = JSON.stringify([event.sourceSessionId || null, event.usageId]);
                                                     if (seenUsageIds.has(key))
                                                         return;
                                                     seenUsageIds.add(key);
@@ -3153,7 +3278,7 @@ export class WorkflowEngine {
                                 stageId: stage.id,
                                 callPath: `${parentKey}/${blockedBranch.id}#1`,
                                 source: "user_input",
-                                reason: redactSecrets(blockedBranch.error ?? `Branch "${blockedBranch.id}" bloqueado aguardando entrada.`).slice(0, 500),
+                                reason: redactSecrets(blockedBranch.error ?? `Branch "${blockedBranch.id}" bloqueado aguardando entrada.`),
                                 createdAt: new Date().toISOString(),
                             };
                             runtimeResponse = {
@@ -3841,7 +3966,7 @@ export class WorkflowEngine {
                                     emit: (event) => {
                                         if (event.type === "usage.recorded") {
                                             if (event.usageId) {
-                                                const key = JSON.stringify([event.sourceSessionId, event.usageId]);
+                                                const key = JSON.stringify([event.sourceSessionId || null, event.usageId]);
                                                 if (seenUsageIds.has(key))
                                                     return;
                                                 seenUsageIds.add(key);
@@ -3938,9 +4063,9 @@ export class WorkflowEngine {
                     const redactBlockerText = (text) => redactSecrets(shared.secrets.redact(text));
                     const blocker = {
                         ...blockerInput,
-                        reason: redactBlockerText(blockerInput.reason).slice(0, 500),
+                        reason: redactBlockerText(blockerInput.reason),
                         ...(blockerInput.actionRequired
-                            ? { actionRequired: redactBlockerText(blockerInput.actionRequired).slice(0, 500) }
+                            ? { actionRequired: redactBlockerText(blockerInput.actionRequired) }
                             : {}),
                         ...(diagnosticPaths.size > 0 ? { diagnosticPaths: Array.from(diagnosticPaths) } : {}),
                         createdAt: blockerInput.createdAt ?? new Date().toISOString(),
@@ -3993,9 +4118,9 @@ export class WorkflowEngine {
                         stageId: stage.id,
                         callPath: stageScope.callPath ?? stage.id,
                         source: "user_input",
-                        reason: redactSecrets(fallbackReason).slice(0, 500),
+                        reason: redactSecrets(fallbackReason),
                         ...(deferredUserInput?.actionRequired
-                            ? { actionRequired: redactSecrets(deferredUserInput.actionRequired).slice(0, 500) }
+                            ? { actionRequired: redactSecrets(deferredUserInput.actionRequired) }
                             : {}),
                         createdAt: new Date().toISOString(),
                     };
@@ -4040,7 +4165,7 @@ export class WorkflowEngine {
                     const reason = lines.findLast(line => /^MOTIVO:\s*\S/i.test(line))?.replace(/^MOTIVO:\s*/i, "")
                         ?? lines.find(line => !/^(?:#|[*_]*STATUS\b)/i.test(line));
                     if (reason)
-                        runtimeResponse.error = reason.slice(0, 500);
+                        runtimeResponse.error = reason;
                 }
                 // Validate outputs (and write capture candidates to disk so HITL gate can inspect/edit them).
                 // State publication + artifact.saved happens only after approval (or immediately when gate="none").
@@ -5069,6 +5194,10 @@ export class WorkflowEngine {
                 cursor += 1;
             }
             finally {
+                if (isRoot) {
+                    shared.rootState.stageDecisions = { ...stageDecisions };
+                    this.activeRecorder?.setStageDecisions(stageDecisions);
+                }
                 this.activeStageId = previousActiveStageId;
             }
         }

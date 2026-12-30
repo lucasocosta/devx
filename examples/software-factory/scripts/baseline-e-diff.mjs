@@ -1,5 +1,5 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
-import { join, relative, resolve, sep } from "node:path";
+import { appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import {
   canonicalPath,
   escapeMarkdownInline,
@@ -338,6 +338,34 @@ function checkEmptyHeadWithExistingFiles(head, prefix, branch) {
   );
 }
 
+// info/exclude pertence ao diretório comum, inclusive em worktrees e com --separate-git-dir.
+function excludeDevx() {
+  const common = resolve(git("rev-parse", "--git-common-dir").replace(/\r?\n$/, ""));
+  const info = join(common, "info");
+  const file = join(info, "exclude");
+  const invalid = () => new Error("Caminho inseguro para info/exclude.");
+  if (!lstatSync(common).isDirectory() || lstatSync(".git").isSymbolicLink()) throw invalid();
+  if (!lstatSync(info, { throwIfNoEntry: false })) mkdirSync(info);
+  if (!lstatSync(info).isDirectory()) throw invalid();
+  const before = lstatSync(file, { throwIfNoEntry: false });
+  if (before && (!before.isFile() || before.nlink !== 1)) throw invalid();
+  const fd = openSync(file, constants.O_RDWR | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0) |
+    (before ? 0 : constants.O_CREAT | constants.O_EXCL), 0o644);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || (before && (before.dev !== stat.dev || before.ino !== stat.ino))) throw invalid();
+    const current = readFileSync(fd, "utf8");
+    if (!current.split(/\r?\n/).some(line => /^\/?\.devx\/? *$/.test(line))) {
+      const eol = current.includes("\r\n") ? "\r\n" : "\n";
+      const prefix = current && !current.endsWith("\n") ? eol : "";
+      appendFileSync(fd, `${prefix}.devx/${eol}`, "utf8");
+    }
+  } finally {
+    closeSync(fd);
+  }
+  if (git("ls-files", "--others", "--exclude-standard", "--", ".devx/")) throw invalid();
+}
+
 function initGitBaseline(payload) {
   const gitState = inspectGitWorkTree();
   // M3: se o usuário já inicializou o Git manualmente com um commit válido antes de retomar, recaptura sem mutar!
@@ -389,6 +417,15 @@ function initGitBaseline(payload) {
 
   if (gitState.kind === "no-repo") {
     git("init", "-q", "-b", "main");
+  }
+
+  try {
+    excludeDevx();
+  } catch {
+    return blockReport(
+      "Não foi possível excluir .devx/ com segurança em info/exclude do Git.",
+      "Confira os links, as permissões e as regras de exclusão do repositório e retome em capturar-baseline.",
+    );
   }
 
   // A1: constrói o commit exclusivamente com árvore vazia via plumbing + update-ref condicional (oldvalue = ""), sem tocar no índice!

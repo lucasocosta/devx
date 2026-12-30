@@ -3,6 +3,18 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [2.5.1] - 2026-12-29
+
+### Adicionado
+
+- **Retomada in-place na mesma execução (`WorkflowEngine`, `SessionStore`, `CLI` e `TUI`):** ao retomar uma sessão `blocked`, `failed` ou `aborted` (`devx resume` ou `[Ctrl+R]` na TUI), o motor continua na mesma `runId` e no mesmo `artifactsDir` — preservando histórico, etapas anteriores concluídas (`✓`), uso/duração acumulados e decisões humanas válidas das etapas anteriores (com contador `resumeCount`, chaves únicas `@rN` e marcadores de retomada na linha do tempo da TUI e de `devx history show`). Retomar sessões já `completed`, trocar de workflow ou passar `--new-run` continua criando um fork isolado (`resumedFromRunId`) sem herdar aprovações.
+- **Modal completo de erro/bloqueio clicável na TUI (`ErrorDetailModal`):** clicar no banner `Bloqueado:`/`Erro:` (via área medida pelo Ink) ou pressionar **`[Ctrl+E]`** abre um modal rolável com o motivo completo (sem truncamento em 500 caracteres), a `Ação recomendada` e os `Diagnósticos / artefatos`.
+
+### Corrigido
+
+- **Exclusão automática de `.devx/` no greenfield da `software-factory` (`v1.2.1`, `baseline-e-diff.mjs`):** ao criar o repositório Git no modo greenfield, `.devx/` é adicionado com segurança ao `info/exclude` (via diretório comum do Git, preservando CRLF e validando contra symlinks/hardlinks), evitando que `git add -A && git commit` antes de uma rodada brownfield inclua artefatos do `devx` no commit base.
+- **Validações e orçamento na retomada:** verificação estrita de caminhos/symlinks antes de criar diretórios, invalidação de aprovações afetadas por `--artifact`/edições/autoApprove, restauração segura de rascunhos recusados, contagem de orçamento incluindo ancestrais em forks e separação entre IDs de uso locais e do provedor.
+
 ## [2.5.0] - 2026-12-28
 
 ### Adicionado

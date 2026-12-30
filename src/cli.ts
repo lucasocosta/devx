@@ -111,6 +111,7 @@ export interface ParsedCliArgs {
   attachSpecs?: string[];
   fromStage?: string;
   feedback?: string;
+  newRun?: boolean;
   includeOptionalStages?: string[];
   skipOptionalStages?: string[];
   maxAiCredits?: number;
@@ -299,6 +300,8 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
       if (!/^[a-z0-9-]+$/.test(result.fromStage)) throw new Error("ID inválido para --from-stage.");
     } else if (token === "--feedback") {
       result.feedback = valueFor();
+    } else if (token === "--new-run") {
+      result.newRun = true;
     } else if (token === "--run-optional") {
       const stageId = valueFor();
       if (!/^[a-z0-9-]+$/.test(stageId)) throw new Error("ID inválido para --run-optional.");
@@ -435,6 +438,7 @@ export function parseCliArgs(argv: string[], defaultCwd = process.cwd()): Parsed
       "--no-project-context", "--record", "--replay"]) allowed.add(flag);
     if (command === "resume" || (history && action === "resume")) {
       allowed.add("--feedback");
+      allowed.add("--new-run");
     }
   }
   for (const flag of flags) {
@@ -562,6 +566,7 @@ Opções:
   -a, --artifact <chave>=<caminho>     Pré-carrega artefato existente (repetível; ex: -a spec=spec.md)
       --attach <especificação>         Anexa arquivo, diretório, imagem ou trecho (caminho[:inicio-fim]; repetível)
       --from-stage <etapa>             Inicia o workflow diretamente a partir desta etapa
+      --new-run                        Retoma em uma nova execução, preservando a sessão original
       --feedback <texto>               Em \`devx resume\`, entrega resposta/decisão de desbloqueio à etapa retomada
       --run-optional <etapa>           Executa etapa opcional da raiz sem pré-gate (repetível)
       --skip-optional <etapa>          Pula etapa opcional da raiz (repetível)
@@ -1674,7 +1679,7 @@ export async function runCli(argv: string[]): Promise<number> {
   let automaticResume = false;
   let resumeContext: Pick<
     Awaited<ReturnType<typeof buildResumePlan>>,
-    "initialUserInputs" | "initialFeedback" | "initialPendingReviews" | "initialForEachCheckpoints" | "initialUsageKeys" | "initialReusableSessions" | "resumeBlockedStageId" | "resumeBlockedCallPath" | "resumeBlockedItemId"
+    "continueRunId" | "continueArtifactsDir" | "initialStageStatuses" | "initialStageDecisions" | "initialUserInputs" | "initialFeedback" | "initialPendingReviews" | "initialForEachCheckpoints" | "initialUsageKeys" | "initialReusableSessions" | "resumeBlockedStageId" | "resumeBlockedCallPath" | "resumeBlockedItemId"
   > = {};
   let effectiveInitialArtifacts: Record<string, InitialArtifactInput> | undefined = parsed.initialArtifacts;
   let resumedFromRunId: string | undefined;
@@ -1698,6 +1703,7 @@ export async function runCli(argv: string[]): Promise<number> {
       workingDirectory: parsed.explicitCwd ? parsed.cwd : undefined,
       overrideKeys: Object.keys(parsed.initialArtifacts ?? {}),
       feedback: parsed.feedback,
+      newRun: parsed.newRun || (parsed.workflowId !== undefined && parsed.workflowId !== session.workflowId),
     });
     if (!statSync(plan.workingDirectory, { throwIfNoEntry: false })?.isDirectory()) {
       printError(
@@ -1716,6 +1722,10 @@ export async function runCli(argv: string[]): Promise<number> {
     automaticResume = plan.automaticResume;
     if (effectiveWorkflowId === plan.workflowId) {
       resumeContext = {
+        continueRunId: plan.continueRunId,
+        continueArtifactsDir: plan.continueArtifactsDir,
+        initialStageStatuses: plan.initialStageStatuses,
+        initialStageDecisions: plan.initialStageDecisions,
         initialUserInputs: plan.initialUserInputs,
         initialFeedback: plan.initialFeedback,
         initialPendingReviews: plan.initialPendingReviews,
@@ -1726,14 +1736,15 @@ export async function runCli(argv: string[]): Promise<number> {
         resumeBlockedCallPath: plan.resumeBlockedCallPath,
         resumeBlockedItemId: plan.resumeBlockedItemId,
       };
-    } else if (plan.initialFeedback) {
-      resumeContext = { initialFeedback: plan.initialFeedback };
+      resumedFromRunId = plan.resumedFromRunId;
+    } else {
+      resumeContext = plan.initialFeedback ? { initialFeedback: plan.initialFeedback } : {};
+      resumedFromRunId = plan.sourceRunId;
     }
     effectiveInitialArtifacts = {
       ...plan.initialArtifacts,
       ...(parsed.initialArtifacts ?? {}),
     };
-    resumedFromRunId = plan.resumedFromRunId;
     resumedWorktree = plan.worktree;
     describeResume = async (engine) => {
       const artifacts = await engine.usableResumeArtifacts(session, plan, effectiveWorkflowId);

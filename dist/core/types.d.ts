@@ -527,9 +527,16 @@ export interface ProjectContextSourceRef {
     truncated: boolean;
     origin: "auto" | "configured";
 }
+export interface StageDecisionSnapshot {
+    status: StageExecutionResult["status"];
+    attempt: number;
+    gateAction?: GateDecision["action"];
+    autoApproved: boolean;
+}
 export interface WorkflowRunState {
     runId: string;
     resumedFromRunId?: string;
+    resumeCount?: number;
     task: string;
     workflowId: string;
     workflowName: string;
@@ -537,6 +544,7 @@ export interface WorkflowRunState {
     status: "idle" | "running" | "awaiting_approval" | "completed" | "blocked" | "failed" | "aborted";
     currentStageId?: string;
     stageStatuses: Record<string, StageStatus>;
+    stageDecisions?: Record<string, StageDecisionSnapshot>;
     stageResults: StageExecutionResult[];
     stopReason?: string;
     blocker?: WorkflowBlocker;
@@ -568,6 +576,13 @@ export type HarnessEvent = {
     type: "workflow.started";
     /** Etapa inicial de uma retomada. As anteriores não rodam. */
     fromStage?: string;
+    /** Quando true, continua a mesma execução (runId) in-place preservando etapas anteriores. */
+    resumedInPlace?: boolean;
+    resumeCount?: number;
+    resumeFeedback?: string;
+    initialStageStatuses?: Record<string, StageStatus>;
+    initialStageDecisions?: Record<string, StageDecisionSnapshot>;
+    artifactsDir?: string;
     pendingJump?: {
         target: string;
         feedback: string;

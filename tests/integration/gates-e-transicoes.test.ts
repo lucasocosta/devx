@@ -136,7 +136,7 @@ it("retoma sessões anteriores à marcação do sub-workflow somente com a decis
   scripts.deploy = () => ({ status: "failed", output: "", error: "rede" });
   const base = { workingDirectory, task: "t", workflowId: "p", initialArtifacts: itens };
   const first = await engine.run({ ...base, approvalHandler: answers() });
-  const second = await engine.run({ ...await buildResumePlan((await sessionStore!.get(first.runId))!), autoApprove: true });
+  const second = await engine.run({ ...await buildResumePlan((await sessionStore!.get(first.runId))!, { newRun: true }), autoApprove: true });
   // A v1.1.0 gravava gateAllowSkip = true na etapa que contém o sub-workflow e não listava as aprovações.
   const legacy = async (runId: string, change: (record: SessionRecord) => void = () => {}) => {
     const record = (await sessionStore!.get(runId))!;
@@ -149,7 +149,7 @@ it("retoma sessões anteriores à marcação do sub-workflow somente com a decis
   await legacy(second.runId);
   delete scripts.deploy;
   const resume = async (runId: string) =>
-    engine.run({ ...await buildResumePlan((await sessionStore!.get(runId))!), autoApprove: true });
+    engine.run({ ...await buildResumePlan((await sessionStore!.get(runId))!, { newRun: true }), autoApprove: true });
   expect((await resume(first.runId)).status).toBe("completed");
   expect((await resume(second.runId)).status).toBe("completed");
 
@@ -1199,8 +1199,81 @@ it("o parecer interno chega à retomada mesmo se o workflow mudou desde a sessã
       approvalHandler: answers({ action: "revise", feedback: "PARECER" }) });
     expect(first.status).toBe("failed");
     const plan = await buildResumePlan((await before.sessionStore!.get(first.runId))!);
-    const after = await setup(workflows, () => ({ workingDirectory }));
+    const after = await setup(workflows, () => ({ workingDirectory, sessionStore: before.sessionStore }));
     expect((await after.engine.run({ ...plan, approvalHandler: answers() })).status, change).toBe("completed");
     expect(withParecer(after.runtime.calls), change).toEqual(expected);
   }
+});
+
+it("retomar antes da falha invalida decisões e saídas sem perder a proteção da versão publicada", async () => {
+  const { engine, base, file, read, sessionStore } = await specSetup("capture");
+  const first = await engine.run({ ...base, approvalHandler: answers({ action: "approve" }, { action: "abort" }) });
+  const saved = async () => (await sessionStore!.get(first.runId))!;
+  const next = async (fromStage?: string) => buildResumePlan(await saved(), { fromStage });
+  for (let i = 1; i <= 2; i++) {
+    const state = await engine.run({ ...await next(), approvalHandler: answers({ action: "abort" }) });
+    expect(state).toMatchObject({ runId: first.runId, resumeCount: i, stageDecisions: { spec: { gateAction: "approve" } } });
+    expect((await saved()).artifactRecords.spec?.stageId).toBe("spec");
+  }
+  const earlier = await next("spec");
+  expect(earlier.initialStageDecisions).toBeUndefined();
+  expect(earlier.initialArtifacts).not.toHaveProperty("spec");
+  for (let i = 0; i < 2; i++) {
+    const resumed = await engine.run({ ...await next("spec"), approvalHandler: answers({ action: "abort" }) });
+    expect(resumed.stageStatuses).toMatchObject({ spec: "failed", plan: "pending" });
+    const record = await saved();
+    expect(record).toMatchObject({ stageDecisions: {}, artifacts: {}, artifactRecords: {} });
+    expect(Object.keys(record.artifacts)).toEqual([]);
+    expect(Object.keys(record.stageDecisions!)).toEqual([]);
+    expect(record.draftArtifacts).toBeUndefined();
+    expect(record.publishedArtifactPaths).toContain(path.relative(base.workingDirectory, file).split(path.sep).join("/"));
+    expect(await read()).toBe("v1");
+  }
+});
+
+it("não autoriza uma versão editada depois da montagem do plano, nem restaura a decisão no checkpoint seguinte", async () => {
+  const { engine, base, file, sessionStore } = await specSetup("capture");
+  const first = await engine.run({ ...base, approvalHandler: answers({ action: "approve" }, { action: "abort" }) });
+  const plan = await buildResumePlan((await sessionStore!.get(first.runId))!);
+  expect(plan.initialStageDecisions?.spec?.gateAction).toBe("approve");
+  await writeFile(file, "outra versão");
+  const state = await engine.run({ ...plan, approvalHandler: answers({ action: "abort" }) });
+  expect(state.stageDecisions?.spec).toBeUndefined();
+  const saved = (await sessionStore!.get(first.runId))!;
+  expect(saved.artifacts.spec).toBe("outra versão");
+  expect(saved.stageDecisions?.spec).toBeUndefined();
+  expect((await buildResumePlan(saved)).initialStageDecisions?.spec).toBeUndefined();
+});
+
+it("não importa decisões injetadas em forks, planos desatualizados ou etapas aprovadas por -y", async () => {
+  const { engine, base, sessionStore } = await specSetup("capture");
+  const first = await engine.run({ ...base, approvalHandler: answers({ action: "approve" }, { action: "abort" }) });
+  const original = (await sessionStore!.get(first.runId))!;
+  const plan = await buildResumePlan(original);
+  const fork = await buildResumePlan(original, { newRun: true });
+  const clone = await engine.run({ ...fork, initialStageDecisions: plan.initialStageDecisions, approvalHandler: answers() });
+  expect(clone.resumedFromRunId).toBe(first.runId);
+  expect(clone.stageDecisions?.spec).toBeUndefined();
+  original.stageDecisions!.spec!.autoApproved = true;
+  await sessionStore!.save(original);
+  const resumed = await engine.run({ ...plan, approvalHandler: answers() });
+  expect(resumed.status).toBe("completed");
+  expect(resumed.stageDecisions?.spec).toBeUndefined();
+  const duplicate = await engine.run({ ...plan, approvalHandler: answers() });
+  expect(duplicate.runId).not.toBe(first.runId);
+  expect(duplicate.resumedFromRunId).toBe(first.runId);
+  expect(duplicate.stageDecisions?.spec).toBeUndefined();
+  expect((await sessionStore!.get(first.runId))?.resumeCount).toBe(1);
+});
+
+it("mantém até o fim o motivo e a ação de um veredito longo, inclusive ao reabrir o histórico", async () => {
+  const { engine, scripts, sessionStore, workingDirectory } = await setup({
+    p: stage("check", '[stages.on]\npendente = "block"\nok = "next"'),
+  });
+  const reason = "teste de escopo ".repeat(200) + "fim do motivo";
+  const actionRequired = "verifique o contexto ".repeat(200) + "fim da ação";
+  scripts.check = { output: `MOTIVO: ${reason}\nACAO: ${actionRequired}\nVERDICT: pendente` };
+  const state = await engine.run({ workingDirectory, task: "t", workflowId: "p" });
+  expect(state.blocker).toMatchObject({ reason, actionRequired });
+  expect((await sessionStore!.get(state.runId))?.blocker).toMatchObject({ reason, actionRequired });
 });

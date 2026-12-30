@@ -532,6 +532,6 @@ it("aborta com pipe incompleto ou inválido e reabre o pré-gate na retomada aut
     expect(cli(args, input, 1)).toContain("workflow abortado");
   }
   const id = cli(args, "q\n", 1).match(/run-[a-f0-9]+/)![0];
-  expect(cli(["resume", id], "s\n", 0)).toContain("Etapa opcional: Auditar");
+  expect(cli(["resume", id, "--new-run"], "s\n", 0)).toContain("Etapa opcional: Auditar");
   expect(cli(["resume", id, "--skip-optional", "audit"], "", 0)).not.toContain("Etapa opcional: Auditar");
 }, 45000);

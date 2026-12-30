@@ -381,7 +381,9 @@ async function evaluate(name) {
       wasFreeform: false,
     }),
   });
-  const plan = await buildResumePlan(await seed.sessionStore.get(prior.runId));
+  const priorRecord = await seed.sessionStore.get(prior.runId);
+  const priorStageRunCount = priorRecord.stageRuns.length;
+  const plan = await buildResumePlan(priorRecord);
   if (plan.fromStage !== (flow === "spec-kit" ? "verify" : "verificar")) throw Error(prior.stopReason);
   if (historical) writeFileSync(join(prior.artifactsDir, "test_report.md"), "STATUS: PASS\n" + previousText);
   const ask = {
@@ -521,8 +523,12 @@ async function evaluate(name) {
         if (error !== controller.signal.reason) throw error;
       });
     const record = await sessionStore.get(runId);
+    if (record.runId !== prior.runId) {
+      throw Error(`Esperava retomada in-place em ${prior.runId}, recebeu ${record.runId}`);
+    }
     next ??= record.status;
-    const stages = record.stageRuns.map(
+    const resumedStageRuns = record.stageRuns.slice(priorStageRunCount);
+    const stages = resumedStageRuns.map(
       ({ stageId, attempt, status, verdict, verdictTarget, gateAction, error, output }) => ({
         stageId,
         attempt,
@@ -569,7 +575,7 @@ async function evaluate(name) {
       next,
       models: live ? record.modelsUsed : [],
       credits: live ? record.usage.aiCredits : 0,
-      previousTextInReviewTools: record.stageRuns.some(
+      previousTextInReviewTools: resumedStageRuns.some(
         (s) => s.stageId === reviewId && s.tools.some((t) => t.detailedOutput?.includes(previousText)),
       ),
       simulatedAnswers: answers,

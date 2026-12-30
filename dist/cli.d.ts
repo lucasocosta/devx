@@ -31,6 +31,7 @@ export interface ParsedCliArgs {
     attachSpecs?: string[];
     fromStage?: string;
     feedback?: string;
+    newRun?: boolean;
     includeOptionalStages?: string[];
     skipOptionalStages?: string[];
     maxAiCredits?: number;

@@ -316,15 +316,17 @@ describe("SessionStore, metrics aggregation, and resume plans", () => {
     expect(failedSession!.status).toBe("failed");
     expect(failedSession!.resumePoint?.fromStage).toBe("test");
 
-    // 2. Build resume plan
+    // 2. Build resume plan (continua in-place na mesma run por padrão)
     const plan = await buildResumePlan(failedSession!);
     expect(plan.fromStage).toBe("test");
     expect(plan.workflowId).toBe("feature");
-    expect(plan.resumedFromRunId).toBe(failedState.runId);
+    expect(plan.continueInPlace).toBe(true);
+    expect(plan.continueRunId).toBe(failedState.runId);
+    expect(plan.resumedFromRunId).toBeUndefined();
     expect(Object.keys(plan.initialArtifacts)).toContain("plan");
     expect(Object.keys(plan.initialArtifacts)).toContain("implementation");
 
-    // 3. Resume on a new runtime and verify earlier stages are skipped
+    // 3. Resume on a new runtime and verify earlier stages remain completed in-place
     const executedStages: string[] = [];
     const resumeRuntime = new MockAgentRuntime({
       defaultDelayMs: 0,
@@ -344,26 +346,30 @@ describe("SessionStore, metrics aggregation, and resume plans", () => {
     });
 
     const resumedState = await harness2.engine.run({
-      task: plan.task,
-      workingDirectory: plan.workingDirectory,
-      workflowId: plan.workflowId,
-      complexityOverride: plan.complexityOverride,
-      fromStage: plan.fromStage,
-      initialArtifacts: plan.initialArtifacts,
-      resumedFromRunId: plan.resumedFromRunId,
+      ...plan,
       autoApprove: true,
     });
 
     expect(resumedState.status).toBe("completed");
-    expect(resumedState.resumedFromRunId).toBe(failedState.runId);
+    expect(resumedState.runId).toBe(failedState.runId);
+    expect(resumedState.resumeCount).toBe(1);
+    expect(resumedState.stageStatuses.plan).toBe("completed");
+    expect(resumedState.stageStatuses.implement).toBe("completed");
     expect(executedStages).toEqual(["test", "review"]);
 
+    const allSessions = await store.list({ workingDirectory: projectA });
+    expect(allSessions).toHaveLength(1);
     const savedResumed = await store.get(resumedState.runId);
-    expect(savedResumed?.resumedFromRunId).toBe(failedState.runId);
+    expect(savedResumed?.runId).toBe(failedState.runId);
+    expect(savedResumed?.resumeCount).toBe(1);
     expect(savedResumed?.status).toBe("completed");
 
-    // Attempting to resume a completed session without --from-stage gives a clear error
+    // Attempting to resume a completed session without --from-stage gives a clear error; with --from-stage forks a new run
     await expect(buildResumePlan(savedResumed!)).rejects.toThrow(/já foi concluída/i);
+    const forkPlan = await buildResumePlan(savedResumed!, { fromStage: "review" });
+    expect(forkPlan.continueInPlace).toBe(false);
+    expect(forkPlan.continueRunId).toBeUndefined();
+    expect(forkPlan.resumedFromRunId).toBe(failedState.runId);
   });
 
   it("prefers updated workspace artifact files on disk when building a resume plan", async () => {
@@ -777,4 +783,153 @@ it("não esconde um registro que outra versão do devx recusou", async () => {
   await writeFile(path.join(store.sessionsDir, "index.jsonl"), encodeJsonl({ version: 1, sessions: [],
     unreadable: [{ runId: "run-a1", signature: `0.0.1/${info.ino}:${info.size}:${info.ctimeMs}/-` }] }, INDEX_LAYOUT));
   expect((await store.list({ all: true })).map((s) => s.runId)).toEqual(["run-a1"]);
+});
+
+it("recarrega snapshots, filtra decisões automáticas, alterações no disco e sobreposições acumuladas", async () => {
+  const store = new SessionStore({ homeDir: tmpHome });
+  const approved = { status: "passed", gateAction: "approve", attempt: 1, autoApproved: false } as const;
+  const record = makeSyntheticSession({
+    status: "blocked", resumeCount: 3, artifactsDir: path.join(projectA, "docs"),
+    stageDecisions: { plan: approved, implement: approved },
+    artifactRecords: {
+      plan: { key: "plan", content: "original", stageId: "plan", source: "preloaded", relativePath: "plan.md" },
+      code: { key: "code", content: "texto", stageId: "implement", source: "stage-capture" },
+    },
+    blocker: { stageId: "test", source: "verdict", createdAt: new Date().toISOString(),
+      reason: "falha", actionRequired: "corrigir", diagnosticPaths: ["erro.txt"] },
+  });
+  record.stages.push({ ...record.stages[1]!, id: "test", status: "blocked" });
+  await writeFile(path.join(projectA, "plan.md"), "original");
+  await store.save(record);
+  const saved = (await store.get(record.runId))!;
+  expect(saved).toMatchObject(record);
+  expect((await buildResumePlan(saved)).initialStageDecisions).toEqual(record.stageDecisions);
+  expect((await buildResumePlan(saved, { newRun: true })).initialStageDecisions).toBeUndefined();
+  expect((await buildResumePlan({ ...saved, status: "completed" }, { fromStage: "test" })).initialStageDecisions).toBeUndefined();
+  expect((await buildResumePlan(saved, { overrideKeys: ["code"] })).initialStageDecisions).toEqual({ plan: approved });
+  for (const key of ["extra", "plan"]) {
+    expect((await buildResumePlan(saved, { overrideKeys: [key] })).initialStageDecisions).toBeUndefined();
+  }
+  saved.stageDecisions!.implement!.autoApproved = true;
+  expect((await buildResumePlan(saved)).initialStageDecisions).toEqual({ plan: approved });
+  await writeFile(path.join(projectA, "plan.md"), "alterado");
+  expect((await buildResumePlan(saved)).initialStageDecisions).toBeUndefined();
+  saved.stages[0]!.status = "failed";
+  expect(computeResumePoint(saved)?.availableArtifacts).toEqual([]);
+});
+
+it("recusa caminhos inseguros antes de criar pastas ou substituir a sessão", async () => {
+  const store = new SessionStore({ homeDir: tmpHome });
+  const saved = makeSyntheticSession({ status: "failed" });
+  saved.stages[1]!.status = "failed";
+  await store.save(saved);
+  const plan = await buildResumePlan(saved);
+  const { engine } = createHarness({ homeDir: tmpHome, workingDirectory: projectA, sessionStore: store, runtime: new MockAgentRuntime() });
+  await symlink(projectB, path.join(projectA, "link"), "junction");
+  for (const continueArtifactsDir of ["", projectA, path.join(projectB, "new"), "link/new", "x/../docs", "..\\bad", "C:\\bad"]) {
+    await expect(engine.run({ ...plan, continueArtifactsDir, autoApprove: true })).rejects.toThrow(/artefato inválido/);
+  }
+  expect(await readdir(projectB)).toEqual([]);
+  expect(await readdir(projectA)).toEqual(["link"]);
+  expect((await store.get(saved.runId))?.resumeCount).toBeUndefined();
+  await expect(engine.run({ ...plan, continueRunId: "run-12345678" })).rejects.toThrow(/indisponível/);
+});
+
+it("deduplica uso por sessão de origem e contabiliza ids locais repetidos em cada retomada", async () => {
+  const store = new SessionStore({ homeDir: tmpHome });
+  const meta = { workingDirectory: projectA, runtimeName: "mock", sandboxKind: "local" };
+  let record = makeSyntheticSession({ status: "failed" });
+  const timestamp = "2026-12-20T10:00:00.000Z";
+  const stage = { type: "stage.started" as const, stageId: "plan", agentId: "planner", stageTitle: "Plano",
+    requiredSkills: [], optionalSkills: [], timestamp, attempt: 1 };
+  for (let i = 1; i <= 3; i++) {
+    const recorder = store.createRecorder({ ...meta, continueSession: record });
+    recorder.onEvent({ ...record, type: "workflow.started", resumedInPlace: true, resumeCount: i, fromStage: "plan", timestamp });
+    recorder.onEvent(stage);
+    const scope = { parentStageKey: "plan#1", rootStageId: "plan", callPath: "plan#1/plan#1" };
+    recorder.onEvent({ ...stage, ...scope });
+    recorder.onEvent({ ...scope, type: "tool.started", toolName: "read", toolCallId: "t", stageId: "plan", agentId: "planner", timestamp });
+    for (const sourceSessionId of ["r2", "r2", undefined, undefined]) {
+      recorder.onEvent({ ...scope, type: "usage.recorded", timestamp, stageId: "plan", agentId: "planner",
+        usageId: "id", sourceSessionId, aiCreditsStatus: "complete", aiCredits: 1, model: "modelo",
+        inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, reasoningTokens: 0 });
+    }
+    recorder.onEvent({ type: "workflow.completed", timestamp: "2026-12-20T10:00:01.000Z",
+      state: { ...record, stageStatuses: { plan: "failed" }, stageResults: [], loadHistory: [], finishedAt: undefined } });
+    await recorder.flush();
+    record = (await store.get(record.runId))!;
+    expect(record.durationMs).toBe(90000 + i * 1000);
+    expect(record.usage.calls).toBe(2 + i + 1);
+    expect(record.usageByModel.modelo?.calls).toBe(i + 1);
+    expect(record.usageKeys).toEqual([JSON.stringify(["r2", "id"])]);
+    const child = record.stageRuns.at(-1)!;
+    expect(child.parentStageKey).toBe(record.stageRuns.at(-2)?.key);
+    expect(child.tools[0]?.stageKey).toBe(child.key);
+  }
+  expect(record.stageRuns.map(r => r.key)).toEqual(["plan#1", "plan#1/plan#1", "plan#1@r2", "plan#1/plan#1@r2", "plan#1@r3", "plan#1/plan#1@r3"]);
+  expect(record.timeline.filter(t => t.kind === "stage").map(t => t.stageKey)).toEqual(record.stageRuns.map(r => r.key));
+});
+
+it("mantém o detalhe longo do bloqueio e a ação no registro, com resumo curto no índice", async () => {
+  const store = new SessionStore({ homeDir: tmpHome });
+  const recorder = store.createRecorder({ workingDirectory: projectA, runtimeName: "mock", sandboxKind: "local" });
+  const record = makeSyntheticSession({ status: "blocked" });
+  const timestamp = new Date().toISOString();
+  const blocker = { stageId: "plan", source: "verdict" as const, createdAt: timestamp,
+    reason: "falha ".repeat(500) + "fim", actionRequired: "ação ".repeat(500) + "fim", diagnosticPaths: ["log.txt"] };
+  recorder.onEvent({ ...record, type: "workflow.started", timestamp });
+  recorder.onEvent({ type: "workflow.completed", timestamp,
+    state: { ...record, stageStatuses: { plan: "blocked" }, stageResults: [], loadHistory: [], blocker } });
+  await recorder.flush();
+  expect((await store.get(record.runId))?.blocker).toEqual(blocker);
+  expect((await store.list())[0]?.blocker?.reason.length).toBeLessThan(320);
+});
+
+it("mantém artifactsDir sob a raiz informada quando o projeto é aberto por link e retoma in-place por qualquer caminho", async () => {
+  const store = new SessionStore({ homeDir: tmpHome });
+  const linkDir = path.join(path.dirname(projectA), `${path.basename(projectA)}-link`);
+  await symlink(projectA, linkDir, "junction");
+  try {
+    const runtime = new MockAgentRuntime({
+      scripts: {
+        spec: { output: "## Objetivo\nOk\n\n## Requisitos\n- R1\n\n## Critérios de Aceite\n- C1" },
+        plan: { output: "## Arquitetura\nOk" },
+      },
+    });
+    const { engine } = createHarness({ homeDir: tmpHome, workingDirectory: linkDir, sessionStore: store, runtime });
+    const first = await engine.run({
+      task: "Criar spec em raiz por link",
+      workflowId: "sdd",
+      workingDirectory: linkDir,
+      approvalHandler: async (req) => ({ action: req.stageId === "spec" ? "approve" : "abort" }),
+    });
+    expect(first.status).toBe("aborted");
+    expect(first.artifactsDir).toBe(path.join(linkDir, ".devx", "specs", "criar-spec-em-raiz-por-link"));
+    // Passar um artefato sob state.artifactsDir de volta para o motor sob linkDir funciona sem falso escape
+    const saved = (await store.get(first.runId))!;
+    const planViaLink = await buildResumePlan(saved);
+    const resumedViaLink = await engine.run({
+      ...planViaLink,
+      workingDirectory: linkDir,
+      initialArtifacts: { spec: path.join(first.artifactsDir!, "spec.md") },
+      approvalHandler: async () => ({ action: "abort" }),
+    });
+    expect(resumedViaLink.runId).toBe(first.runId);
+    expect(resumedViaLink.artifactsDir).toBe(first.artifactsDir);
+
+    // Retomar a mesma sessão abrindo pela raiz real também funciona in-place
+    const saved2 = (await store.get(first.runId))!;
+    const planViaReal = await buildResumePlan(saved2);
+    const { engine: realEngine } = createHarness({ homeDir: tmpHome, workingDirectory: projectA, sessionStore: store, runtime });
+    const resumedViaReal = await realEngine.run({
+      ...planViaReal,
+      workingDirectory: projectA,
+      autoApprove: true,
+    });
+    expect(resumedViaReal.runId).toBe(first.runId);
+    expect(resumedViaReal.status).toBe("completed");
+    expect(resumedViaReal.artifactsDir).toBe(path.join(projectA, ".devx", "specs", "criar-spec-em-raiz-por-link"));
+  } finally {
+    await rm(linkDir, { recursive: true, force: true });
+  }
 });
