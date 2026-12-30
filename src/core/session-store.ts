@@ -1,4 +1,4 @@
-import { redactSecrets, redactSecretsInPayload, type KeepFields } from "./redact.js";
+import { compileExtraRedactPatterns, redactSecretsWithPatterns, redactSecrets, redactSecretsInPayload, type KeepFields } from "./redact.js";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -332,11 +332,13 @@ const REQUEST = { ...SCOPE, id: true, workflowId: true } as const;
 const WORKTREE_REF = { originalRoot: true, worktreePath: true, branch: true } as const;
 const SUMMARY_STRUCTURE: KeepFields = {
   runId: true, resumedFromRunId: true, workingDirectory: true, workflowId: true,
-  resumableFromStage: true, worktree: WORKTREE_REF,
+  status: true, startedAt: true, finishedAt: true, runtimeName: true, sandboxKind: true, complexity: true,
+  usage: { aiCreditsStatus: true }, usageByModel: { "*": { aiCreditsStatus: true } }, budget: { previousUsage: { aiCreditsStatus: true } },
+  resumableFromStage: true, worktree: { ...WORKTREE_REF, status: true },
   blocker: { stageId: true, callPath: true, source: true },
 };
 const WORKTREE_STRUCTURE: KeepFields = {
-  ...WORKTREE_REF, baseCommit: true, headCommit: true, pendingTree: true,
+  ...WORKTREE_REF, status: true, baseCommit: true, headCommit: true, pendingTree: true,
   checkpoints: { "*": { ...SCOPE, beforeCommit: true, afterCommit: true, nestedGitDirs: LIST } },
   finalDiffSummary: { files: { "*": { path: true, oldPath: true } } },
 };
@@ -344,10 +346,10 @@ const RECORD_STRUCTURE: KeepFields = {
   ...SUMMARY_STRUCTURE,
   artifactsDir: true, publishedArtifactPaths: LIST,
   worktree: WORKTREE_STRUCTURE,
-  stages: { "*": { id: true, agent: true, mandatoryApprovals: { "*": { id: true, bypasses: LIST } } } },
+  stages: { "*": { id: true, agent: true, status: true, kind: true, gate: true, optionalDefault: true, mandatoryApprovals: { "*": { id: true, bypasses: LIST } } } },
   stageDecisions: { "*": { status: true, gateAction: true } },
   stageRuns: { "*": {
-    ...SCOPE, key: true, agentId: true, childWorkflowId: true, verdictTarget: true, lastCompletedToolId: true,
+    ...SCOPE, usage: { aiCreditsStatus: true }, status: true, stageKind: true, sessionMode: true, gateAction: true, key: true, agentId: true, childWorkflowId: true, verdictTarget: true, lastCompletedToolId: true,
     requiredSkills: LIST, optionalSkills: LIST, invokedSkills: LIST, loadedSkills: { "*": { id: true } },
     customTools: LIST, mcpServers: LIST, deliveredInputs: LIST,
     subagents: { "*": { toolCallId: true, name: true } },
@@ -357,19 +359,19 @@ const RECORD_STRUCTURE: KeepFields = {
     parallelBranches: { "*": { id: true, agentId: true, deliveredInputs: LIST } },
   } },
   blocker: { stageId: true, callPath: true, itemId: true, source: true, verdict: true, diagnosticPaths: LIST },
-  timeline: { "*": { stageKey: true } },
+  timeline: { "*": { stageKey: true, kind: true, entryKind: true, timestamp: true, id: true } },
   pendingJump: { target: true, source: true },
   pendingReviews: { "*": { path: { "*": { stage: true } } } },
-  artifactRecords: { "*": { key: true, path: true, relativePath: true, stageId: true } },
+  artifactRecords: { "*": { key: true, source: true, path: true, relativePath: true, stageId: true } },
   draftArtifacts: { "*": { key: true, relativePath: true, backupPath: true } },
-  attachments: { "*": { relativePath: true } },
-  projectContextSources: { "*": { relativePath: true } },
+  attachments: { "*": { relativePath: true, kind: true, sha256: true, mimeType: true } },
+  projectContextSources: { "*": { relativePath: true, origin: true } },
   loadedAgents: LIST,
   loadedSkills: LIST,
-  interventions: { "*": { stageId: true } },
-  userInputs: { "*": REQUEST },
-  permissionDecisions: { "*": REQUEST },
-  decisions: { "*": SCOPE },
+  interventions: { "*": { stageId: true, delivery: true } },
+  userInputs: { "*": { ...REQUEST, timestamp: true, mode: true, action: true } },
+  permissionDecisions: { "*": { ...REQUEST, timestamp: true, category: true, source: true, decision: true } },
+  decisions: { "*": { ...SCOPE, timestamp: true, kind: true, action: true } },
   forEachCheckpoints: { "*": { stageId: true, fingerprint: true, secretSources: LIST, completedItems: { "*": { id: true, exportsHash: true } } } },
   usageKeys: LIST,
   reusableSessions: { "*": { stageKey: true, sessionId: true, fingerprint: true } },
@@ -710,6 +712,7 @@ export interface ResumePlan {
 export interface SessionStoreOptions {
   homeDir?: string;
   sessionsDir?: string;
+  extraRedactPatterns?: readonly RegExp[];
 }
 
 function truncateText(value: string | undefined, maxChars: number): string | undefined {
@@ -1187,6 +1190,7 @@ export class SessionRecorder {
   private readonly defaultRuntimeName: string;
   private readonly defaultSandboxKind: string;
   private readonly continueSession?: SessionRecord;
+  private readonly redactText: (text: string) => string;
   private accumulatedDurationMs = 0;
   private segmentStartedAtMs = 0;
   private record: SessionRecord | null = null;
@@ -1206,7 +1210,7 @@ export class SessionRecorder {
 
   constructor(
     store: SessionStore,
-    meta: { workingDirectory: string; runtimeName: string; sandboxKind: string; continueSession?: SessionRecord },
+    meta: { workingDirectory: string; runtimeName: string; sandboxKind: string; continueSession?: SessionRecord; redactText?: (text: string) => string },
   ) {
     this.store = store;
     this.rawWorkingDirectory = path.resolve(meta.workingDirectory);
@@ -1214,6 +1218,7 @@ export class SessionRecorder {
     this.defaultRuntimeName = meta.runtimeName;
     this.defaultSandboxKind = meta.sandboxKind;
     this.continueSession = meta.continueSession;
+    this.redactText = (text) => store.redactText(meta.redactText?.(text) ?? text);
   }
 
   get currentRecord(): SessionRecord | null {
@@ -1241,7 +1246,7 @@ export class SessionRecorder {
       try {
         const snapshot = this.buildSnapshot();
         const headCommit = snapshot.worktree?.headCommit;
-        await this.store.save(snapshot);
+        await this.store.save(snapshot, this.redactText);
         this.checkpointFailed = false;
         this.saved = { headCommit };
         retried = false;
@@ -1253,7 +1258,7 @@ export class SessionRecorder {
           continue;
         }
         this.checkpointFailed = true;
-        if (!this.warned) console.warn("Não foi possível salvar o histórico da sessão.", error);
+        if (!this.warned) console.warn("Não foi possível salvar o histórico da sessão.", this.redactText(error instanceof Error ? error.message : String(error)));
         this.warned = true;
       }
     }
@@ -1273,6 +1278,10 @@ export class SessionRecorder {
     return rec;
   }
 
+  private truncateText(value: string | undefined, maxChars: number) {
+    return truncateText(value === undefined ? undefined : this.redactText(value), maxChars);
+  }
+
   private pushTimelineEvent(
     entryKind: "info" | "decision" | "intervention" | "error",
     label: string,
@@ -1287,7 +1296,7 @@ export class SessionRecorder {
       ...(timestamp ? { timestamp } : {}),
       entryKind,
       label,
-      detail: truncateText(detail, MAX_TOOL_SUMMARY_CHARS)!,
+      detail: this.truncateText(detail, MAX_TOOL_SUMMARY_CHARS)!,
       ...(meta ? { meta } : {}),
     });
   }
@@ -1586,7 +1595,7 @@ export class SessionRecorder {
       case "agent.message": {
         const stageKey = event.callPath ?? this.latestStageKeyById.get(event.stageId);
         const current = stageKey ? this.stageRunByKey.get(stageKey) : undefined;
-        const summary = summarizeOutput(event.content);
+        const summary = summarizeOutput(this.redactText(event.content));
         if (current && summary) {
           current.outputSummary = summary;
           current.lastCompletedToolId = null;
@@ -1608,8 +1617,8 @@ export class SessionRecorder {
           agentId: event.agentId,
           toolName: event.toolName,
           ...(event.toolTitle ? { toolTitle: event.toolTitle } : {}),
-          ...(event.argsSummary ? { argsSummary: truncateText(event.argsSummary, MAX_TOOL_ARGS_CHARS) } : {}),
-          ...(event.displayCommand ? { displayCommand: truncateText(event.displayCommand, MAX_TOOL_ARGS_CHARS) } : {}),
+          ...(event.argsSummary ? { argsSummary: this.truncateText(event.argsSummary, MAX_TOOL_ARGS_CHARS) } : {}),
+          ...(event.displayCommand ? { displayCommand: this.truncateText(event.displayCommand, MAX_TOOL_ARGS_CHARS) } : {}),
           ...(event.readOnly !== undefined ? { readOnly: event.readOnly } : {}),
           ...(event.mcpServer ? { mcpServer: event.mcpServer } : {}),
           status: "running",
@@ -1629,13 +1638,13 @@ export class SessionRecorder {
           existing.status = event.success ? "ok" : "error";
           existing.durationMs = event.durationMs ?? Math.max(0, now - existing.startedAtMs);
           if (event.resultSummary) {
-            existing.resultSummary = truncateText(event.resultSummary, MAX_TOOL_SUMMARY_CHARS);
+            existing.resultSummary = this.truncateText(event.resultSummary, MAX_TOOL_SUMMARY_CHARS);
           }
           if (event.detailedOutput) {
-            existing.detailedOutput = truncateText(event.detailedOutput, MAX_TOOL_DETAILED_OUTPUT_CHARS);
+            existing.detailedOutput = this.truncateText(event.detailedOutput, MAX_TOOL_DETAILED_OUTPUT_CHARS);
           }
           if (event.fileEdits) existing.fileEdits = event.fileEdits.slice(0, MAX_STAGE_TOOLS);
-          if (event.error) existing.error = truncateText(event.error, MAX_TOOL_SUMMARY_CHARS);
+          if (event.error) existing.error = this.truncateText(event.error, MAX_TOOL_SUMMARY_CHARS);
         } else {
           current.toolCounts.total += 1;
           appendBoundedTool(current, {
@@ -1647,10 +1656,10 @@ export class SessionRecorder {
             status: event.success ? "ok" : "error",
             startedAtMs: now,
             durationMs: event.durationMs,
-            ...(event.resultSummary ? { resultSummary: truncateText(event.resultSummary, MAX_TOOL_SUMMARY_CHARS) } : {}),
-            ...(event.detailedOutput ? { detailedOutput: truncateText(event.detailedOutput, MAX_TOOL_DETAILED_OUTPUT_CHARS) } : {}),
+            ...(event.resultSummary ? { resultSummary: this.truncateText(event.resultSummary, MAX_TOOL_SUMMARY_CHARS) } : {}),
+            ...(event.detailedOutput ? { detailedOutput: this.truncateText(event.detailedOutput, MAX_TOOL_DETAILED_OUTPUT_CHARS) } : {}),
             ...(event.fileEdits ? { fileEdits: event.fileEdits.slice(0, MAX_STAGE_TOOLS) } : {}),
-            ...(event.error ? { error: truncateText(event.error, MAX_TOOL_SUMMARY_CHARS) } : {}),
+            ...(event.error ? { error: this.truncateText(event.error, MAX_TOOL_SUMMARY_CHARS) } : {}),
           });
         }
         current.lastCompletedToolId = event.toolCallId;
@@ -1769,7 +1778,7 @@ export class SessionRecorder {
           ...(event.kind ? { kind: event.kind } : {}),
           ...(event.callPath ? { callPath: event.callPath } : {}),
           action: event.decision.action,
-          ...(event.decision.feedback ? { feedback: truncateText(event.decision.feedback, MAX_TOOL_SUMMARY_CHARS) } : {}),
+          ...(event.decision.feedback ? { feedback: this.truncateText(event.decision.feedback, MAX_TOOL_SUMMARY_CHARS) } : {}),
         });
         const stageTitle =
           (event.callPath ? undefined : this.stageTitles.get(event.stageId)) ?? event.stageId;
@@ -1807,7 +1816,7 @@ export class SessionRecorder {
         this.pushTimelineEvent(
           "decision",
           label,
-          `${stageTitle}: ${truncateText(event.record.question, 80)} -> ${truncateText(event.record.answer, 80)}`,
+          `${stageTitle}: ${this.truncateText(event.record.question, 80)} -> ${this.truncateText(event.record.answer, 80)}`,
           event.timestamp,
         );
         this.scheduleCheckpoint();
@@ -1818,13 +1827,13 @@ export class SessionRecorder {
         rec.permissionDecisions ??= [];
         rec.permissionDecisions.push({
           ...event.record,
-          target: truncateText(event.record.target, MAX_TOOL_SUMMARY_CHARS) ?? event.record.target,
-          ...(event.record.reason ? { reason: truncateText(event.record.reason, MAX_TOOL_SUMMARY_CHARS) } : {}),
+          target: this.truncateText(event.record.target, MAX_TOOL_SUMMARY_CHARS) ?? event.record.target,
+          ...(event.record.reason ? { reason: this.truncateText(event.record.reason, MAX_TOOL_SUMMARY_CHARS) } : {}),
         });
         this.pushTimelineEvent(
           "decision",
           "permissão",
-          `[${event.record.category}] ${truncateText(event.record.target, 80)} -> ${event.record.decision}`,
+          `[${event.record.category}] ${this.truncateText(event.record.target, 80)} -> ${event.record.decision}`,
           event.timestamp,
         );
         this.scheduleCheckpoint();
@@ -1835,7 +1844,7 @@ export class SessionRecorder {
         this.pushTimelineEvent(
           "info",
           "aviso",
-          truncateText(event.message, MAX_TOOL_SUMMARY_CHARS) ?? event.message,
+          this.truncateText(event.message, MAX_TOOL_SUMMARY_CHARS) ?? event.message,
           event.timestamp,
           event.code,
         );
@@ -1847,7 +1856,7 @@ export class SessionRecorder {
           timestamp: event.timestamp,
           ...(event.stageId ? { stageId: event.stageId } : {}),
           ...(event.delivery ? { delivery: event.delivery } : {}),
-          message: truncateText(event.message, MAX_TOOL_SUMMARY_CHARS)!,
+          message: this.truncateText(event.message, MAX_TOOL_SUMMARY_CHARS)!,
         });
         const badge = event.delivery === "immediate" ? "ao vivo" : "enfileirado";
         this.pushTimelineEvent("intervention", "você", event.message, event.timestamp, badge);
@@ -1864,7 +1873,7 @@ export class SessionRecorder {
         rec.usage = accumulateUsage(rec.usage, event);
         const stageKey = event.callPath ?? this.latestStageKeyById.get(event.stageId);
         const current = stageKey ? this.stageRunByKey.get(stageKey) : undefined;
-        const resolvedModel = event.model ?? current?.model ?? "desconhecido";
+        const resolvedModel = this.redactText(event.model ?? current?.model ?? "desconhecido");
         if (event.model) this.trackModel(event.model);
         rec.usageByModel[resolvedModel] = accumulateUsage(
           rec.usageByModel[resolvedModel] ?? createEmptyUsageMetrics(),
@@ -1882,7 +1891,7 @@ export class SessionRecorder {
       }
 
       case "artifact.saved": {
-        const content = truncateText(event.content, MAX_ARTIFACT_CONTENT_CHARS) ?? "";
+        const content = this.truncateText(event.content, MAX_ARTIFACT_CONTENT_CHARS) ?? "";
         if (content) {
           rec.artifacts[event.key] = content;
         }
@@ -1921,7 +1930,7 @@ export class SessionRecorder {
 
       case "reviews.updated": {
         rec.pendingReviews = event.reviews.map(review => ({
-          path: structuredClone(review.path), feedback: truncateText(review.feedback, MAX_STAGE_OUTPUT_CHARS)!,
+          path: structuredClone(review.path), feedback: this.truncateText(review.feedback, MAX_STAGE_OUTPUT_CHARS)!,
         }));
         if (!rec.pendingReviews.length) delete rec.pendingReviews;
         this.scheduleCheckpoint();
@@ -1965,9 +1974,9 @@ export class SessionRecorder {
           if (event.result.blocker) {
             rec.blocker = {
               ...event.result.blocker,
-              reason: truncateText(event.result.blocker.reason, MAX_STAGE_OUTPUT_CHARS) ?? event.result.blocker.reason,
+              reason: this.truncateText(event.result.blocker.reason, MAX_STAGE_OUTPUT_CHARS) ?? event.result.blocker.reason,
               ...(event.result.blocker.actionRequired
-                ? { actionRequired: truncateText(event.result.blocker.actionRequired, MAX_STAGE_OUTPUT_CHARS) }
+                ? { actionRequired: this.truncateText(event.result.blocker.actionRequired, MAX_STAGE_OUTPUT_CHARS) }
                 : {}),
               ...(event.result.blocker.diagnosticPaths
                 ? { diagnosticPaths: [...event.result.blocker.diagnosticPaths] }
@@ -1985,7 +1994,7 @@ export class SessionRecorder {
           }
           // Se o destino devolve o trabalho a si mesmo antes de atender um veredito, os achados do veredito continuam valendo.
           const findings = target === event.result.stageId && rec.pendingJump?.target === target ? jumpFindingsStage(rec) : undefined;
-          rec.pendingJump = { target, source: findings ?? event.result.stageId, feedback: truncateText(feedback, MAX_STAGE_OUTPUT_CHARS)! };
+          rec.pendingJump = { target, source: findings ?? event.result.stageId, feedback: this.truncateText(feedback, MAX_STAGE_OUTPUT_CHARS)! };
         } else if (!isChild && rec.pendingJump?.target === event.result.stageId && (nextStatus === "completed" || nextStatus === "skipped")) {
           delete rec.pendingJump;
         }
@@ -2013,8 +2022,8 @@ export class SessionRecorder {
           current.invokedSkills = Array.from(
             new Set([...current.invokedSkills, ...event.result.invokedSkills]),
           );
-          current.output = truncateText(event.result.output, MAX_STAGE_OUTPUT_CHARS);
-          current.outputSummary = summarizeOutput(event.result.output) || current.outputSummary;
+          current.output = this.truncateText(event.result.output, MAX_STAGE_OUTPUT_CHARS);
+          current.outputSummary = summarizeOutput(this.redactText(event.result.output)) || current.outputSummary;
           if (event.result.producedArtifacts) {
             current.producedArtifacts = event.result.producedArtifacts;
           }
@@ -2024,14 +2033,14 @@ export class SessionRecorder {
           if (event.result.deliveredInputs) current.deliveredInputs = [...event.result.deliveredInputs];
           if (event.result.sessionMode) current.sessionMode = event.result.sessionMode;
           if (event.result.sessionFallbackReason) {
-            current.sessionFallbackReason = truncateText(event.result.sessionFallbackReason, MAX_TOOL_SUMMARY_CHARS);
+            current.sessionFallbackReason = this.truncateText(event.result.sessionFallbackReason, MAX_TOOL_SUMMARY_CHARS);
           }
           if (event.result.forEachProgress) current.forEachProgress = { ...event.result.forEachProgress };
           if (event.result.parallelBranches) {
             current.parallelBranches = event.result.parallelBranches.map((b) => ({ ...b }));
           }
           if (event.result.error) {
-            current.error = truncateText(event.result.error, MAX_TOOL_SUMMARY_CHARS);
+            current.error = this.truncateText(event.result.error, MAX_TOOL_SUMMARY_CHARS);
           }
         }
         if (!isChild && nextStatus === "completed" && rec.forEachCheckpoints?.[event.result.stageId]) {
@@ -2043,7 +2052,7 @@ export class SessionRecorder {
 
         if (!isChild && event.result.artifactContents) {
           for (const [key, content] of Object.entries(event.result.artifactContents)) {
-            const safeContent = truncateText(content, MAX_ARTIFACT_CONTENT_CHARS) ?? "";
+            const safeContent = this.truncateText(content, MAX_ARTIFACT_CONTENT_CHARS) ?? "";
             if (safeContent) rec.artifacts[key] = safeContent;
             if (!rec.artifactRecords[key] || rec.artifactRecords[key].content !== safeContent) {
               const ref = event.result.producedArtifacts?.find((a) => a.key === key);
@@ -2065,6 +2074,7 @@ export class SessionRecorder {
 
       case "worktree.checkpoint": {
         if (rec.worktree) {
+          delete rec.worktree.pendingTree;
           rec.worktree.headCommit = event.headCommit;
           rec.worktree.checkpoints.push(structuredClone(event.checkpoint));
         }
@@ -2082,6 +2092,7 @@ export class SessionRecorder {
       case "worktree.reverted": {
         if (rec.worktree) {
           // Os artefatos só são registrados depois da aprovação, e a reversão descarta apenas trabalho não aprovado.
+          delete rec.worktree.pendingTree;
           rec.worktree.headCommit = event.targetCommit;
         }
         this.pushTimelineEvent(
@@ -2138,21 +2149,21 @@ export class SessionRecorder {
         }
         for (const [key, content] of Object.entries(event.state.artifacts ?? {})) {
           if (content && !rec.artifacts[key]) {
-            rec.artifacts[key] = truncateText(content, MAX_ARTIFACT_CONTENT_CHARS) ?? "";
+            rec.artifacts[key] = this.truncateText(content, MAX_ARTIFACT_CONTENT_CHARS) ?? "";
           }
         }
         for (const [key, artifact] of Object.entries(event.state.artifactRecords ?? {})) {
           rec.artifactRecords[key] = {
             ...artifact,
-            content: truncateText(artifact.content, MAX_ARTIFACT_CONTENT_CHARS) ?? "",
+            content: this.truncateText(artifact.content, MAX_ARTIFACT_CONTENT_CHARS) ?? "",
           };
         }
         if (event.state.blocker) {
           rec.blocker = {
             ...event.state.blocker,
-            reason: truncateText(event.state.blocker.reason, MAX_STAGE_OUTPUT_CHARS) ?? event.state.blocker.reason,
+            reason: this.truncateText(event.state.blocker.reason, MAX_STAGE_OUTPUT_CHARS) ?? event.state.blocker.reason,
             ...(event.state.blocker.actionRequired
-              ? { actionRequired: truncateText(event.state.blocker.actionRequired, MAX_STAGE_OUTPUT_CHARS) }
+              ? { actionRequired: this.truncateText(event.state.blocker.actionRequired, MAX_STAGE_OUTPUT_CHARS) }
               : {}),
             ...(event.state.blocker.diagnosticPaths
               ? { diagnosticPaths: [...event.state.blocker.diagnosticPaths] }
@@ -2161,12 +2172,12 @@ export class SessionRecorder {
         }
         if (event.state.status === "blocked") {
           rec.error =
-            truncateText(event.state.blocker?.reason || event.state.stopReason, MAX_STAGE_OUTPUT_CHARS) ||
+            this.truncateText(event.state.blocker?.reason || event.state.stopReason, MAX_STAGE_OUTPUT_CHARS) ||
             "Workflow bloqueado aguardando desbloqueio.";
         } else if (event.state.status === "failed" || event.state.status === "aborted") {
           const last = event.state.stageResults.at(-1);
           rec.error =
-            truncateText(event.state.stopReason || last?.error, MAX_STAGE_OUTPUT_CHARS) ||
+            this.truncateText(event.state.stopReason || last?.error, MAX_STAGE_OUTPUT_CHARS) ||
             (last?.status === "failed" ? summarizeOutput(last.output) : undefined) ||
             (event.state.status === "aborted"
               ? "Execução abortada."
@@ -2204,7 +2215,7 @@ export class SessionRecorder {
       const message = error instanceof Error ? error.message : String(error);
       this.record.status = isAbort ? "aborted" : "failed";
       this.record.finishedAt = new Date().toISOString();
-      this.record.error = truncateText(
+      this.record.error = this.truncateText(
         isAbort ? "Execução cancelada pelo usuário." : message,
         MAX_STAGE_OUTPUT_CHARS,
       );
@@ -2255,6 +2266,7 @@ export class SessionStore {
   readonly homeDir?: string;
   private readonly indexPath: string;
   private readonly lockPath: string;
+  private readonly extraRedactPatterns: RegExp[];
   private writeQueue: Promise<unknown> = Promise.resolve();
 
   constructor(options: SessionStoreOptions = {}) {
@@ -2264,6 +2276,7 @@ export class SessionStore {
     );
     this.indexPath = path.join(this.sessionsDir, "index.jsonl");
     this.lockPath = path.join(this.sessionsDir, ".sessions.lock");
+    this.extraRedactPatterns = compileExtraRedactPatterns(options.extraRedactPatterns);
   }
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
@@ -2303,7 +2316,9 @@ export class SessionStore {
   private async writeIndex({ sessions, unreadable }: SessionIndex): Promise<void> {
     const index: SessionIndexFile = redactSecretsInPayload(
       { version: SESSION_RECORD_VERSION, sessions, ...(unreadable.length ? { unreadable } : {}) },
-      { sessions: { "*": SUMMARY_STRUCTURE }, unreadable: { "*": { runId: true } } });
+      { sessions: { "*": SUMMARY_STRUCTURE }, unreadable: { "*": { runId: true } } },
+      this.extraRedactPatterns,
+    );
     await this.atomicWrite(this.indexPath, encodeJsonl(index, INDEX_JSONL));
     await this.removeProtected(path.join(this.sessionsDir, ".index-dirty"));
     await this.removeProtected(path.join(this.sessionsDir, "index.json"));
@@ -2494,6 +2509,9 @@ export class SessionStore {
       try {
         const source = await this.readRecord(id);
         if (!source) throw new Error("Registro fora do contrato de sessão.");
+        if (source.legacy && this.extraRedactPatterns.length) {
+          source.record = redactSecretsInPayload(source.record, RECORD_STRUCTURE, this.extraRedactPatterns);
+        }
         const content = encodeJsonl(source.record, SESSION_JSONL);
         if (!sameJsonDocument(decodeJsonl(content, SESSION_JSONL), source.record)) throw new Error("Conversão divergente.");
         const conflict = source.conflict && `${id}.${source.conflict}`;
@@ -2629,13 +2647,18 @@ export class SessionStore {
     runtimeName: string;
     sandboxKind: string;
     continueSession?: SessionRecord;
+    redactText?: (text: string) => string;
   }): SessionRecorder {
     return new SessionRecorder(this, meta);
   }
 
-  async save(record: SessionRecord): Promise<void> {
+  redactText(text: string): string {
+    return redactSecretsWithPatterns(text, this.extraRedactPatterns);
+  }
+
+  async save(record: SessionRecord, redactText?: (text: string) => string): Promise<void> {
     SessionIdSchema.parse(record.runId);
-    record = redactSecretsInPayload(record, RECORD_STRUCTURE);
+    record = redactSecretsInPayload(record, RECORD_STRUCTURE, this.extraRedactPatterns, redactText);
     const summary = summarizeSessionRecord(record);
     await this.enqueue(async () => {
       const { sessions, unreadable } = await this.readIndexUnsafe();

@@ -68,7 +68,8 @@ export async function runHarnessTui(options) {
     let resolvedState;
     let failure;
     let interrupted = false;
-    await renderTui((finish) => _jsx(HarnessApp, { engine: options.engine, sessionStore: options.sessionStore, mcpRegistry: options.mcpRegistry, appVersion: options.appVersion, runOptions: options.runOptions, runtimeName: options.runtimeName, sandboxKind: options.sandboxKind, availableWorkflows: options.availableWorkflows, availableAgentsCount: options.availableAgentsCount, availableSkillsCount: options.availableSkillsCount, availableMcpCount: options.availableMcpCount, availableModels: options.availableModels, loadModels: options.loadModels, onSaveDefaultModel: options.onSaveDefaultModel, interactiveLoop: stayOpen, fullScreen: useFullScreen, onComplete: (state) => {
+    let pendingRun;
+    await renderTui((finish) => _jsx(HarnessApp, { engine: options.engine, sessionStore: options.sessionStore, mcpRegistry: options.mcpRegistry, cliName: options.cliName, appVersion: options.appVersion, runOptions: options.runOptions, runtimeName: options.runtimeName, sandboxKind: options.sandboxKind, availableWorkflows: options.availableWorkflows, availableAgentsCount: options.availableAgentsCount, availableSkillsCount: options.availableSkillsCount, availableMcpCount: options.availableMcpCount, availableModels: options.availableModels, loadModels: options.loadModels, onSaveDefaultModel: options.onSaveDefaultModel, interactiveLoop: stayOpen, fullScreen: useFullScreen, onRun: (pending) => { pendingRun = pending; }, onComplete: (state) => {
             failure = undefined;
             resolvedState = state;
             if (stayOpen)
@@ -87,6 +88,14 @@ export async function runHarnessTui(options) {
             resolvedState = undefined;
             interrupted = true;
         } }), useFullScreen, false);
+    // Desmontar o Ink aborta o motor. Aguarde a persistência e o flush antes de devolver o controle.
+    const dispose = options.onUnmount?.();
+    try {
+        await pendingRun;
+    }
+    finally {
+        dispose?.();
+    }
     if (interrupted && resolvedState?.status !== "completed")
         process.exitCode ??= 130;
     if (failure)

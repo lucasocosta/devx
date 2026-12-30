@@ -17,7 +17,7 @@ import {
 } from "../../src/index.js";
 import { HarnessApp } from "../../src/tui/App.js";
 import { ShellAuthPrompt } from "../../src/tui/components/ShellAuthPrompt.js";
-import { waitForFrame } from "./wait.js";
+import { waitForFrame, waitForKeyboard } from "./wait.js";
 
 function checkViewport(frame: string, columns: number, rows: number) {
   const lines = frame.split("\n");
@@ -772,4 +772,54 @@ it("mantém o cabeçalho em duas linhas com piloto, orçamento, anexos e aprova�
   } finally {
     app.unmount();
   }
+});
+
+describe("Governança na distribuição downstream", () => {
+  it("mostra nome e versão da distribuição e recusa Ctrl+Y e /piloto on", async () => {
+    const { engine } = createHarness({
+      workingDirectory: tmpDir, homeDir: tmpHome, mock: true,
+      governance: { blockedPermissionModes: ["approve-all"] },
+    });
+    const app = render(<HarnessApp engine={engine} cliName="acme" appVersion="7.2.3"
+      runOptions={{ workingDirectory: tmpDir }} runtimeName="mock" sandboxKind="local" interactiveLoop />);
+    try {
+      await waitForKeyboard(app);
+      const frame = await waitForFrame(app.lastFrame, f => f.includes("[Ctrl+Y]"));
+      expect(frame).toContain("◆ acme");
+      expect(frame).toContain("v7.2.3");
+      app.stdin.write("\x19");
+      expect(await waitForFrame(app.lastFrame, f => f.includes("blockedPermissionModes"))).toContain("Piloto:off");
+      app.stdin.write("/piloto on");
+      await waitForFrame(app.lastFrame, f => f.includes("/piloto on"));
+      app.stdin.write("\r");
+      expect(await waitForFrame(app.lastFrame, f => !f.includes("/piloto on") && f.includes("blockedPermissionModes")))
+        .toContain("Piloto:off");
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it.each(["inicial", "assíncrono", "reserva"])("filtra o catálogo %s de Ctrl+P", async origem => {
+    const { engine } = createHarness({
+      workingDirectory: tmpDir, homeDir: tmpHome, mock: true,
+      governance: { allowedModels: model => model === "aceito" },
+    });
+    const models = ["aceito", "negado"].map(id => ({ id, name: id }));
+    const app = render(<HarnessApp engine={engine} runOptions={{ workingDirectory: tmpDir }}
+      availableModels={origem === "inicial" ? models : []}
+      loadModels={origem === "assíncrono" ? async () => models : undefined}
+      runtimeName="mock" sandboxKind="local" interactiveLoop />);
+    try {
+      await waitForKeyboard(app);
+      await waitForFrame(app.lastFrame, f => f.includes("escolher modelo"));
+      app.stdin.write("\x10");
+      const frame = await waitForFrame(app.lastFrame, f => f.includes("modelos disponíveis"));
+      expect(frame).toContain(origem === "reserva" ? "0 modelos disponíveis" : "1 modelos disponíveis");
+      if (origem !== "reserva") expect(frame).toContain("aceito");
+      expect(frame).not.toContain("negado");
+      expect(frame).not.toContain("claude-sonnet");
+    } finally {
+      app.unmount();
+    }
+  });
 });

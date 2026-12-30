@@ -22,6 +22,8 @@ export interface ScriptExecutionRequest {
     extraEnv?: Record<string, string>;
     /** Seções de captura usadas pelo executor simulado para preservar o contrato em --mock. */
     captureSections?: readonly string[];
+    /** Marcadores do chamador apenas para respostas simuladas padrão. */
+    mockParentVerdicts?: readonly string[];
     /** Veredito simulado emitido pelo executor mock quando a etapa usa [stages.on]. */
     verdictSpec?: {
         field: string;

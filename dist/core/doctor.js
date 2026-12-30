@@ -803,19 +803,24 @@ export async function runDoctor(deps) {
         summary[item.status] += 1;
     }
     return {
+        ...(deps.cliName ? { cliName: deps.cliName } : {}),
+        ...(deps.version ? { version: deps.version } : {}),
         ok: summary.error === 0,
         workingDirectory: cwd,
         ...(deps.workflowId ? { workflowId: deps.workflowId } : {}),
         checkedAt: new Date().toISOString(),
         summary,
-        checks,
+        checks: deps.cliName ? checks.map(item => item.hint
+            ? { ...item, hint: item.hint.replaceAll("`devx ", () => "`" + deps.cliName + " ") }
+            : item) : checks,
     };
 }
 export function formatDoctorReportCli(report) {
     const scope = report.workflowId
         ? `${report.workingDirectory} (workflow: ${report.workflowId})`
         : report.workingDirectory;
-    const lines = [`Diagnóstico devx (${scope}):`];
+    const app = (report.cliName ?? "devx") + (report.version ? ` v${report.version}` : "");
+    const lines = [`Diagnóstico ${app} (${scope}):`];
     for (const check of report.checks) {
         const icon = check.status === "ok" ? "✓" : check.status === "warn" ? "!" : "✗";
         lines.push(`  ${icon} ${check.label}: ${check.message}`);

@@ -18,6 +18,8 @@ export interface DoctorCheckItem {
     details?: string[];
 }
 export interface DoctorReport {
+    cliName?: string;
+    version?: string;
     ok: boolean;
     workingDirectory: string;
     workflowId?: string;
@@ -30,6 +32,8 @@ export interface DoctorReport {
     checks: DoctorCheckItem[];
 }
 export interface RunDoctorDependencies {
+    cliName?: string;
+    version?: string;
     workingDirectory: string;
     workflowId?: string;
     homeDir?: string;

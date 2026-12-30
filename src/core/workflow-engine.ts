@@ -24,7 +24,7 @@ import {
 } from "./artifacts.js";
 import { PublishedFiles, restoreApprovedFile } from "./published-files.js";
 import { randomBytes, randomUUID } from "node:crypto";
-import { ArtifactKeySchema, READ_ONLY_BUILTIN_TOOLS } from "./schemas.js";
+import { artifactProducers, ArtifactKeySchema, READ_ONLY_BUILTIN_TOOLS } from "./schemas.js";
 import {
   RESERVED_TRANSITION_TARGETS,
   chooseDefaultMockVerdict,
@@ -65,6 +65,7 @@ import {
   evaluatePermissionRequest,
   PermissionSessionMemory,
   SecretFilter,
+  resolveFallbackPermissionMode,
   resolvePermissionPolicy,
   resolveSandboxConfig,
   sanitizePermissionText,
@@ -122,6 +123,16 @@ import { GitWorktreeSandbox, stripDiffForStorage } from "../sandbox/git-worktree
 import { LocalSandbox } from "../sandbox/local-sandbox.js";
 import type { IntegrationProvider } from "../integrations/provider.js";
 import { loadDevxConfig, type ProjectContextConfig } from "./config.js";
+import {
+  GovernanceViolationError,
+  assertModelAllowedByGovernance,
+  assertPermissionModeAllowedByGovernance,
+  getGovernanceRedactPatterns,
+  isPermissionModeBlockedByGovernance,
+  resolveGovernedBudget,
+  type GovernancePolicy,
+} from "./governance.js";
+import { ObserverDispatcher, type RunObserver } from "./observer.js";
 import { discoverProjectContext, type LoadedProjectContext } from "./project-context.js";
 import { describeReviews, normalizeWorkingDirectory, type ResumePlan, type SessionRecord, type SessionRecorder, type SessionStore } from "./session-store.js";
 
@@ -177,6 +188,8 @@ export interface WorkflowEngineDependencies {
   sandbox?: ExecutionSandbox;
   integrations?: IntegrationProvider[];
   sessionStore?: SessionStore;
+  observers?: readonly RunObserver[];
+  governance?: GovernancePolicy;
 }
 
 export type InitialArtifactInput = string | { path?: string; content?: string };
@@ -466,10 +479,15 @@ export class WorkflowEngine {
   private readonly sandbox: ExecutionSandbox;
   private readonly integrations: IntegrationProvider[];
   private readonly sessionStore?: SessionStore;
+  private readonly observers: RunObserver[];
+  readonly governance?: GovernancePolicy;
+  private readonly extraRedactPatterns: RegExp[];
   private readonly listeners = new Set<HarnessEventListener>();
   private readonly pendingInterventions: string[] = [];
   private activeStageId?: string;
   private activeRecorder?: SessionRecorder;
+  private activeObserver?: ObserverDispatcher;
+  private activeSecrets?: SecretFilter;
   private activeAgentRunCount = 0;
   private activeParallelCount = 0;
   private activeSteeringTarget?: {
@@ -493,6 +511,9 @@ export class WorkflowEngine {
     this.sandbox = deps.sandbox ?? new LocalSandbox();
     this.integrations = deps.integrations ?? [];
     this.sessionStore = deps.sessionStore;
+    this.observers = deps.observers ? [...deps.observers] : [];
+    this.governance = deps.governance;
+    this.extraRedactPatterns = getGovernanceRedactPatterns(deps.governance);
   }
 
   subscribe(listener: HarnessEventListener): () => void {
@@ -562,8 +583,11 @@ export class WorkflowEngine {
 
   private emit(event: HarnessEvent): void {
     this.activeRecorder?.onEvent(event);
+    this.activeObserver?.onHarnessEvent(event);
+    if (!this.listeners.size) return;
+    const visible = this.activeSecrets?.payload(event) ?? event;
     for (const listener of this.listeners) {
-      listener(event);
+      listener(visible);
     }
   }
 
@@ -576,7 +600,7 @@ export class WorkflowEngine {
   private async digestSecretSources(
     sources: Record<string, string>, resumed: WorkflowRunOptions["initialForEachCheckpoints"] = {},
   ): Promise<Record<string, string>> {
-    const secret = Object.entries(sources).filter(([, text]) => persistedText(text) !== text);
+    const secret = Object.entries(sources).filter(([, text]) => persistedText(text, this.activeSecrets?.redact) !== text);
     if (!secret.length) return {};
     const stored = this.activeRecorder || Object.values(resumed).some(checkpoint => checkpoint.secretSources);
     const key = stored ? await (this.storedKey ??= loadHistoryKey(this.homeDir)) : this.memoryKey;
@@ -588,6 +612,20 @@ export class WorkflowEngine {
     this.running = true;
     const sandbox = options.sandboxOverride ?? this.sandbox;
     let recorder: SessionRecorder | undefined;
+    const runSecrets = new SecretFilter(options.permissions?.secret_env, this.extraRedactPatterns);
+    this.activeSecrets = runSecrets;
+    const pendingRunId = `run-${randomUUID().slice(0, 8)}`;
+    const observerDispatcher =
+      this.observers.length > 0
+        ? new ObserverDispatcher({
+            observers: this.observers,
+            workingDirectory: path.resolve(options.workingDirectory),
+            extraRedactPatterns: this.extraRedactPatterns,
+            redactText: runSecrets.redact,
+          })
+        : undefined;
+    observerDispatcher?.prepare(options.continueRunId ?? pendingRunId, options.workflowId ?? "auto");
+    this.activeObserver = observerDispatcher;
     const execute = async () => {
       const sourceId = options.continueRunId ?? options.resumedFromRunId;
       const previous = sourceId ? await this.sessionStore?.get(sourceId) : undefined;
@@ -600,19 +638,26 @@ export class WorkflowEngine {
           runtimeName: this.runtime.name,
           sandboxKind: sandbox.kind,
           continueSession: options.continueRunId ? previous : undefined,
+          redactText: runSecrets.active ? runSecrets.redact : undefined,
         });
       }
       this.activeRecorder = recorder;
-      return this.runWorkflow(options, previous);
+      return this.runWorkflow(options, pendingRunId, previous);
     };
     try {
       return sandbox instanceof GitWorktreeSandbox
         ? await sandbox.withRunLock(execute, path.resolve(options.workingDirectory))
         : await execute();
     } catch (error) {
-      await recorder?.finalizeOnError(error, options.signal?.aborted);
-      throw error;
+      const aborted = options.signal?.aborted || (error instanceof Error && error.name === "AbortError");
+      const safe = runSecrets.sanitizeError(error);
+      observerDispatcher?.emitUncaughtFailure(safe, aborted);
+      await recorder?.finalizeOnError(safe, aborted);
+      throw safe;
     } finally {
+      await observerDispatcher?.flush();
+      this.activeObserver = undefined;
+      this.activeSecrets = undefined;
       this.activeRecorder = undefined;
       this.pendingInterventions.length = 0;
       this.activeAgentRunCount = 0;
@@ -683,7 +728,7 @@ export class WorkflowEngine {
     return usage!;
   }
 
-  private async runWorkflow(options: WorkflowRunOptions, previous?: SessionRecord): Promise<WorkflowRunState> {
+  private async runWorkflow(options: WorkflowRunOptions, pendingRunId: string, previous?: SessionRecord): Promise<WorkflowRunState> {
     const startedAt = new Date().toISOString();
 
     let enrichedTask = options.task;
@@ -704,7 +749,8 @@ export class WorkflowEngine {
     if (options.continueRunId && previous && (previous.status === "completed" || workflow.id !== previous.workflowId)) {
       options = { ...options, continueRunId: undefined, resumedFromRunId: previous.runId };
     }
-    const runId = options.continueRunId ?? `run-${randomUUID().slice(0, 8)}`;
+    const runId = options.continueRunId ?? pendingRunId;
+    this.activeObserver?.prepare(runId, workflow.id);
     const workflowEntry = selection.entry ?? this.workflowRegistry.getEntry(workflow.id);
 
     const release = await this.workflowRegistry.retainForRun(workflowEntry);
@@ -955,20 +1001,33 @@ export class WorkflowEngine {
       throw new Error("maxTotalSteps deve ser um número inteiro positivo.");
     }
 
-    const resolvedMaxAiCredits = options.maxAiCredits ?? workflow.budget?.max_ai_credits ?? previous?.budget?.maxAiCredits;
-    const resolvedMaxCalls = options.maxCalls ?? workflow.budget?.max_calls ?? previous?.budget?.maxCalls;
+    const rawMaxAiCredits = options.maxAiCredits ?? workflow.budget?.max_ai_credits ?? previous?.budget?.maxAiCredits;
+    const rawMaxCalls = options.maxCalls ?? workflow.budget?.max_calls ?? previous?.budget?.maxCalls;
     if (
-      resolvedMaxAiCredits !== undefined &&
-      (!Number.isFinite(resolvedMaxAiCredits) || resolvedMaxAiCredits <= 0)
+      rawMaxAiCredits !== undefined &&
+      (!Number.isFinite(rawMaxAiCredits) || rawMaxAiCredits <= 0)
     ) {
       throw new Error("maxAiCredits deve ser um número positivo.");
     }
     if (
-      resolvedMaxCalls !== undefined &&
-      (!Number.isSafeInteger(resolvedMaxCalls) || resolvedMaxCalls <= 0)
+      rawMaxCalls !== undefined &&
+      (!Number.isSafeInteger(rawMaxCalls) || rawMaxCalls <= 0)
     ) {
       throw new Error("maxCalls deve ser um número inteiro positivo.");
     }
+    const governedBudget = resolveGovernedBudget(this.governance, {
+      maxAiCredits: rawMaxAiCredits,
+      maxCalls: rawMaxCalls,
+    });
+    const resolvedMaxAiCredits = governedBudget.maxAiCredits;
+    const resolvedMaxCalls = governedBudget.maxCalls;
+
+    assertModelAllowedByGovernance(this.governance, options.modelOverride, "modelOverride");
+    assertModelAllowedByGovernance(this.governance, options.defaultModel, "defaultModel");
+    for (const [agent, model] of Object.entries(options.agentModelOverrides ?? {})) {
+      assertModelAllowedByGovernance(this.governance, model, `agent_models.${agent}`);
+    }
+    assertPermissionModeAllowedByGovernance(this.governance, options.permissions?.mode ?? "ask", "permissions.mode");
     let priorBudgetUsage: UsageMetrics | undefined;
     if (previous && (resolvedMaxAiCredits !== undefined || resolvedMaxCalls !== undefined)) {
       if (!resumedInPlace) priorBudgetUsage = await this.accumulatedUsage(previous);
@@ -1007,6 +1066,7 @@ export class WorkflowEngine {
     const isSimulatedRuntime = (this.runtime.scriptMode === "mock" && this.scriptExecutor instanceof MockScriptExecutor) ||
       this.runtime.scriptMode === "blocked";
     const permissionPolicy = resolvePermissionPolicy(options.permissions, sandboxCtx.workingDirectory);
+    const autopilotBlockedByGovernance = isPermissionModeBlockedByGovernance(this.governance, "approve-all");
     // All surfaces share one FIFO, including concurrent requests of different kinds.
     let tail = Promise.resolve();
     function enqueue<T>(signal: AbortSignal | undefined, action: () => Promise<T> | T): Promise<T> {
@@ -1034,10 +1094,26 @@ export class WorkflowEngine {
         result.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
       });
     }
-    const { permissionHandler, userInputHandler, shellAuthHandler, mcpLoginHandler } = options;
+    const { permissionHandler, userInputHandler, shellAuthHandler, mcpLoginHandler, isAutopilotEnabled } = options;
     options = {
       ...options,
-      permissionHandler: permissionHandler && ((req, signal) => enqueue(signal, () => permissionHandler(req, signal))),
+      ...(autopilotBlockedByGovernance
+        ? { isAutopilotEnabled: () => false }
+        : isAutopilotEnabled
+          ? { isAutopilotEnabled: () => {
+              const enabled = isAutopilotEnabled();
+              if (!enabled) assertPermissionModeAllowedByGovernance(this.governance,
+                resolveFallbackPermissionMode(permissionPolicy), "retorno do piloto automático");
+              return enabled;
+            } }
+          : {}),
+      permissionHandler: permissionHandler && ((req, signal) => enqueue(signal, async () => {
+        const response = await permissionHandler(req, signal);
+        if (response.action === "approve_autopilot") {
+          assertPermissionModeAllowedByGovernance(this.governance, "approve-all", "piloto automático");
+        }
+        return response;
+      })),
       userInputHandler: userInputHandler && ((req, signal) => enqueue(signal, () => userInputHandler(req, signal))),
       shellAuthHandler: shellAuthHandler && ((req, signal) => enqueue(signal, () => shellAuthHandler(req, signal))),
       // A fila só ordena os pedidos: a resposta é a do handler, e o cancelamento equivale a recusar o login.
@@ -1053,17 +1129,18 @@ export class WorkflowEngine {
     const interactivePermissions = Boolean(options.permissionHandler && !options.autoApprove);
     const enforceLocalTrust = !isSimulatedRuntime || Boolean(options.permissions?.mode);
     let preparing = true;
+    const runSecrets = this.activeSecrets!;
     const shared: SharedRunContext = {
       enqueue,
       runId,
-      runSlug: slugifyTask(options.task, runId),
+      runSlug: slugifyTask(runSecrets.redact(options.task), runId),
       enrichedTask,
       complexity: selection.complexity,
       options,
       sandboxCtx,
       permissionPolicy,
       permissionMemory: new PermissionSessionMemory(),
-      secrets: new SecretFilter(options.permissions?.secret_env),
+      secrets: runSecrets,
       sandboxConfig,
       interactivePermissions,
       enforceLocalTrust,
@@ -1586,8 +1663,9 @@ export class WorkflowEngine {
     };
     this.activeRecorder?.onEvent(completedEvent);
     await this.activeRecorder?.flush();
+    const visible = this.listeners.size ? runSecrets.payload(completedEvent) : completedEvent;
     for (const listener of this.listeners) {
-      listener(completedEvent);
+      listener(visible);
     }
 
     for (const provider of this.integrations) {
@@ -1604,6 +1682,7 @@ export class WorkflowEngine {
       });
     }
 
+    this.activeObserver?.onHarnessEvent(completedEvent);
     return state;
   }
 
@@ -1653,6 +1732,15 @@ export class WorkflowEngine {
 
     if (frame.itemBudget && workflow.stages.some(s => s.for_each)) {
       throw new Error(`for_each aninhado não é permitido no workflow "${workflow.id}".`);
+    }
+    assertModelAllowedByGovernance(this.governance, workflow.default_model, `workflow "${workflow.id}"`);
+    if (this.governance?.allowedModels) {
+      for (const stage of workflow.stages) {
+        assertModelAllowedByGovernance(this.governance, stage.model, `etapa "${stage.id}"`);
+        for (const branch of stage.branches ?? []) {
+          assertModelAllowedByGovernance(this.governance, branch.model, `branch "${branch.id}" da etapa "${stage.id}"`);
+        }
+      }
     }
     const workflowScriptRoot = workflowEntry?.scriptRoot;
     const {
@@ -1715,6 +1803,9 @@ export class WorkflowEngine {
     let frameStatus: "running" | "completed" | "blocked" | "failed" | "aborted" = "running";
     let frameBlocker: WorkflowBlocker | undefined;
     let lastStageOutput = "";
+    let lastOutputKey: string | undefined;
+    let lastOutputTruncated = false;
+    const truncatedKeys = new Set<string>();
     let lastStageError: string | undefined;
 
     const frameArtifactsDir =
@@ -2303,6 +2394,9 @@ export class WorkflowEngine {
           stage.kind === "parallel"
             ? stage.branches.flatMap((branch) => branch.outputs)
             : stage.outputs;
+        // Um veredito inválido ou um hook pode reprovar a exportação mesmo sem gate.
+        const separateDrafts = (stage.kind === "workflow" && (stage.on || stage.gate === "approval")) ||
+          (stage.kind === "parallel" && stage.gate === "approval");
         for (const out of stageOutputsToResolve) {
           const pathTemplate = out.path ?? (frameArtifactsDir ? `{{artifacts_dir}}/${out.key}.md` : undefined);
           if (pathTemplate) {
@@ -2312,10 +2406,9 @@ export class WorkflowEngine {
               `${stage.id}.outputs.${out.key}`,
             );
             claimOutput(resolved.absolutePath, stage.id, out.key);
-            // For workflow exports or parallel branches with an approval gate, stage editable drafts separately so previously approved files are not overwritten prior to approval.
             let draftAbsolutePath: string | undefined;
             let draftRelativePath: string | undefined;
-            if ((stage.kind === "workflow" || stage.kind === "parallel") && stage.gate === "approval" && shared.artifactsDir) {
+            if (separateDrafts && shared.artifactsDir) {
               const draftRel = path.posix.join(
                 ".calls", shared.runId,
                 `${stage.id}-${attempt}-export`,
@@ -2669,6 +2762,8 @@ export class WorkflowEngine {
         let reusableSessionKey: string | undefined;
         let reusableSessionFingerprint: string | undefined;
         const stageUserInputs: UserInputRecord[] = [];
+        const childKey = (key: string) => stage.outputs.find(out => out.key === key)?.from ?? key;
+        const verdictSource = stage.verdict_from && childKey(stage.verdict_from);
         const stageVerdictField = stage.verdict_field ?? "VERDICT";
         const stageVerdictKeys = stage.on ? Object.keys(stage.on) : [];
         const stageVerdictSpec = stage.on
@@ -2678,6 +2773,19 @@ export class WorkflowEngine {
               defaultValue: chooseDefaultMockVerdict(stage.on),
             }
           : undefined;
+        // O contrato do pai só complementa as respostas padrão dos mocks. Não afeta o
+        // tratamento de STATUS: FAIL, prompts, scripts reais ou respostas programadas.
+        const parentVerdicts = frame.mockVerdicts?.filter(({ key }) => {
+          if (key) return artifactProducers([stage], key).length > 0;
+          if (Object.values(stage.on ?? {}).some(target => target.trim() === "complete")) return true;
+          return !workflow.stages.slice(cursor + 1).some(next => !next.optional &&
+            (!next.when_complexity?.length || next.when_complexity.includes(shared.complexity)));
+        });
+        const mockParentVerdicts = (capture?: string) => parentVerdicts
+          ?.filter(({ key, field }) => (!key || key === capture) && field.toLowerCase() !== stageVerdictSpec?.field.toLowerCase())
+          .map(({ field, defaultValue }) => `${field}: ${defaultValue}`);
+        const capture = stage.outputs.find(out => out.mode === "capture");
+        const captureKey = stage.outputs.length ? capture?.key : stage.artifact_key ?? (stage.kind === "agent" ? stage.id : undefined);
         let runtimeResponse: {
           status: "passed" | "failed";
           output: string;
@@ -2789,7 +2897,7 @@ export class WorkflowEngine {
               ]));
               // Na retomada, tarefa, lista e entradas podem vir do histórico, já com os segredos ocultos.
               const rawList = artifacts[stage.for_each]!;
-              const list = persistedText(rawList);
+              const list = persistedText(rawList, secrets.redact);
               let listItems = orderedItems;
               if (list !== rawList) {
                 try {
@@ -2800,7 +2908,7 @@ export class WorkflowEngine {
               }
               const childWorkflowSignature = sha256Hex(JSON.stringify({
                 workflow: signature(childEntry, MAX_WORKFLOW_DEPTH - depth),
-                stage, complexity: shared.complexity, task: persistedText(shared.enrichedTask),
+                stage, complexity: shared.complexity, task: persistedText(shared.enrichedTask, secrets.redact),
                 // O histórico guarda o caminho real do projeto, que pode diferir do informado (link, nome curto do Windows).
                 list, cwd: normalizeWorkingDirectory(sandboxCtx.workingDirectory),
               }));
@@ -2810,7 +2918,7 @@ export class WorkflowEngine {
                 childWorkflowSignature,
                 items: listItems,
                 parentInputs: Object.fromEntries(
-                  Object.entries(baseChildArtifacts).map(([key, content]) => [key, persistedText(content)]),
+                  Object.entries(baseChildArtifacts).map(([key, content]) => [key, persistedText(content, secrets.redact)]),
                 ),
               });
               const secretSources = await this.digestSecretSources({
@@ -2832,7 +2940,7 @@ export class WorkflowEngine {
                 const item = orderedItems[completedById.size];
                 // Sem saídas declaradas, a resposta do item pode ser vazia (ex.: script silencioso).
                 if (!item || persistedText(entry.id) !== persistedText(item.id) ||
-                    entry.exportsHash !== hashItemExports(entry.exports) ||
+                    entry.exportsHash !== hashItemExports(entry.exports, secrets.redact) ||
                     Object.values(entry.exports).some(value =>
                       (stage.outputs.length > 0 && !value.trim()) || value.endsWith(" caracteres truncados no histórico]")) ||
                     requiredExports.some(key => !Object.hasOwn(entry.exports, key))) break;
@@ -3024,7 +3132,7 @@ export class WorkflowEngine {
                     id: item.id,
                     ...(item.title ? { title: item.title } : {}),
                     exports: itemExports,
-                    exportsHash: hashItemExports(itemExports),
+                    exportsHash: hashItemExports(itemExports, secrets.redact),
                     completedAt: new Date().toISOString(),
                   });
 
@@ -3137,6 +3245,10 @@ export class WorkflowEngine {
                 artifactRecords: childArtifactRecords,
                 preloadedCount: 0,
                 feedback: ownFeedback,
+                mockVerdicts: this.runtime.scriptMode === "mock" || this.scriptExecutor instanceof MockScriptExecutor ? [
+                  ...(parentVerdicts ?? []).map(v => ({ ...v, key: v.key && childKey(v.key) })),
+                  ...(stageVerdictSpec ? [{ ...stageVerdictSpec, key: verdictSource }] : []),
+                ] : undefined,
                 ...childReviews(),
                 skipInternalGates: skipInternalGates || stage.gates === "skip",
                 callPathPrefix: `${parentKey}/${childEntry.workflow.id}`,
@@ -3300,7 +3412,8 @@ export class WorkflowEngine {
                 DEVX_ATTEMPT: String(attempt),
                 ...(frameRelativeArtifactsDir ? { DEVX_ARTIFACTS_DIR: frameRelativeArtifactsDir } : {}),
               },
-              captureSections: stage.outputs.find((out) => out.mode === "capture")?.required_sections,
+              captureSections: capture?.required_sections,
+              mockParentVerdicts: mockParentVerdicts(captureKey),
               verdictSpec: stageVerdictSpec
                 ? { field: stageVerdictSpec.field, defaultValue: stageVerdictSpec.defaultValue }
                 : undefined,
@@ -3515,6 +3628,7 @@ export class WorkflowEngine {
                   agentModel(branchAgent.id) ??
                   branchAgent.model ??
                   options.defaultModel;
+                assertModelAllowedByGovernance(this.governance, branchModel, `branch "${branch.id}" da etapa "${stage.id}"`, true);
                 const branchEffort = await effortForParallel(branchAgent, branch.reasoning_effort, branchModel);
 
                 const branchRequiredSkillIds = Array.from(
@@ -3593,13 +3707,15 @@ export class WorkflowEngine {
                     rootWorkflowId: rootState.workflowId,
                     prompt: branchPrompt,
                     captureSections: branchOut.required_sections,
+                    mockParentVerdicts: mockParentVerdicts(branchOut.key),
                     readOnlyStrict: true,
                     isAutopilotEnabled: options.isAutopilotEnabled,
                     permissionPolicy: options.permissions,
+                    extraRedactPatterns: this.extraRedactPatterns,
                     sandboxConfig: shared.sandboxConfig,
                     ...(branchMaxToolTurns !== undefined ? { maxToolTurns: branchMaxToolTurns } : {}),
                     ...(options.infiniteSessions ? { infiniteSessions: options.infiniteSessions } : {}),
-                    agent: { ...branchAgent, reasoning_effort: branchEffort },
+                    agent: { ...branchAgent, ...(this.governance?.allowedModels ? { model: branchModel } : {}), reasoning_effort: branchEffort },
                     subagents: [],
                     requiredSkills: announcedSkills(branchRequiredSkills, branchNames),
                     optionalSkillIds: announcedNames(branch.optional_skills, branchNames),
@@ -3618,13 +3734,14 @@ export class WorkflowEngine {
                         }
                         rootState.usage = accumulateUsage(rootState.usage ?? createEmptyUsageMetrics(), event);
                       }
-                      this.emit({ ...event, ...branchScope } as HarnessEvent);
+                      this.emit(secrets.payload({ ...event, ...branchScope } as HarnessEvent));
                     },
                   });
                 } finally {
                   this.activeAgentRunCount = Math.max(0, this.activeAgentRunCount - 1);
                 }
 
+                branchRes = secrets.payload(branchRes);
                 let bStatus: "passed" | "blocked" | "failed" | "aborted" =
                   branchRes.userInputFailure === "deferred"
                     ? "blocked"
@@ -3680,7 +3797,8 @@ export class WorkflowEngine {
                   groupController.abort(new Error(bError ?? `Branch "${branch.id}" falhou.`));
                 }
               } catch (err) {
-                const errMsg = err instanceof Error ? err.message : String(err);
+                if (err instanceof GovernanceViolationError) throw err;
+                const errMsg = secrets.redact(err instanceof Error ? err.message : String(err));
                 const bStatus = groupController.signal.aborted ? "aborted" : "failed";
                 branchOutcomes[idx] = {
                   id: branch.id,
@@ -3888,6 +4006,7 @@ export class WorkflowEngine {
             agentModel(primaryAgent.id) ??
             primaryAgent.model ??
             options.defaultModel;
+          assertModelAllowedByGovernance(this.governance, effectiveModel, `etapa "${stage.id}"`, true);
 
           const effortFor = async (agent: AgentDefinition, model?: string) => {
             const perAgent = options.agentEffortOverrides;
@@ -3914,7 +4033,9 @@ export class WorkflowEngine {
               trigger: "stage-required",
               onLoaded: recordLoaded,
             });
-            const model = options.modelOverride ?? agentModel(sub.id) ?? sub.model ?? options.defaultModel;
+            const model = options.modelOverride ?? agentModel(sub.id) ?? sub.model ?? options.defaultModel ??
+              (this.governance?.allowedModels ? effectiveModel : undefined);
+            assertModelAllowedByGovernance(this.governance, model, `subagente "${sub.id}" na etapa "${stage.id}"`, true);
             loadedSubagents.push({ ...sub, model, reasoning_effort: await effortFor(sub, model ?? effectiveModel) });
           }
 
@@ -4484,7 +4605,8 @@ export class WorkflowEngine {
                   : stage.read_only ? `${requiredSkillPrompt}\n${prompt}` : prompt,
                 readOnlyStrict: stage.read_only || undefined,
                 readOnlyAllowAskUser: stage.read_only ? stage.ask_user : undefined,
-                captureSections: stage.outputs.find((out) => out.mode === "capture")?.required_sections,
+                captureSections: capture?.required_sections,
+                mockParentVerdicts: mockParentVerdicts(captureKey),
                 verdictSpec: stageVerdictSpec,
                 askUser: stage.ask_user || undefined,
                 askUserMode,
@@ -4496,6 +4618,7 @@ export class WorkflowEngine {
                 onShellAuthenticationRequest,
                 permissionHandler: sdkPermissionHandler,
                 permissionPolicy: options.permissions,
+                extraRedactPatterns: this.extraRedactPatterns,
                 sandboxConfig: shared.sandboxConfig,
                 interactiveHumanWait:
                   shared.interactivePermissions ||
@@ -4507,6 +4630,7 @@ export class WorkflowEngine {
                 ...(options.trackFileChanges && !sandboxCtx.worktree ? { trackFileChanges: true } : {}),
                 resumeSessionId,
                 agent: { ...primaryAgent, reasoning_effort: reasoningEffort,
+                  ...(this.governance?.allowedModels ? { model: effectiveModel } : {}),
                   ...(stage.read_only ? { tools: (primaryAgent.tools ?? ["view", "grep", "glob"]).filter(tool => ["view", "grep", "glob"].includes(tool)) } : {}),
                 },
                 subagents: runtimeSubagents,
@@ -4539,7 +4663,7 @@ export class WorkflowEngine {
               if (runtimeResponse.status === "failed" && !runtimeResponse.sdkSessionId) interventionsSent = false;
             } catch (error) {
               if (!permissionAborted) {
-                if (secrets.active) throw new Error(secrets.redact(error instanceof Error ? error.message : String(error)));
+                if (secrets.active) throw secrets.sanitizeError(error);
                 throw error;
               }
               runtimeResponse = { status: "failed", output: "", invokedSkills: [], error: "Execução abortada pelo usuário." };
@@ -4726,14 +4850,25 @@ export class WorkflowEngine {
         // State publication + artifact.saved happens only after approval (or immediately when gate="none").
         let effectiveStatus = runtimeResponse.status;
         let effectiveError = runtimeResponse.error;
+        // Identifique a captura pela origem, pois dois exports podem ter o mesmo texto.
+        // O artefato de veredito e a resposta devolvida ao chamador podem ser distintos.
+        const workflowOutputKey = childFrameResult?.outputKey === undefined ? undefined
+          : stage.outputs.find(out => (out.from ?? out.key) === childFrameResult.outputKey)?.key;
+        const workflowVerdictKey = stage.verdict_from ?? workflowOutputKey;
+        const outputTruncated = scriptTruncated || Boolean(childFrameResult?.outputTruncated);
+        const verdictTruncated = verdictSource
+          ? childFrameResult?.truncatedKeys?.has(verdictSource)
+          : outputTruncated;
+        let verdictText = !verdictSource ? runtimeResponse.output
+          : childFrameResult?.producedKeys.has(verdictSource) ? childFrameResult.artifacts[verdictSource]! : "";
 
         // Veredito que aponta para "block" encerra ANTES de validar outputs obrigatórios, hooks `after`, gate e publicação.
-        if (effectiveStatus === "passed" && stage.on && !(stage.kind === "script" && scriptTruncated)) {
-          const preVerdict = extractStageVerdict(runtimeResponse.output, stageVerdictField, stageVerdictKeys);
+        if (effectiveStatus === "passed" && stage.on && !verdictTruncated) {
+          const preVerdict = extractStageVerdict(verdictText, stageVerdictField, stageVerdictKeys);
           if (preVerdict?.matched && stage.on[preVerdict.matched]!.trim() === "block") {
             const defaultReason = `A etapa "${stage.id}" bloqueou com veredito "${preVerdict.matched}" (${stageVerdictField}: ${preVerdict.matched} -> block).`;
             const details = extractBlockerDetails(
-              runtimeResponse.output,
+              verdictText,
               defaultReason,
               stageVerdictField,
               (text) => redactSecrets(shared.secrets.redact(text)),
@@ -4940,8 +5075,6 @@ export class WorkflowEngine {
             }
           }
         }
-        // O marcador do veredito fica na resposta. Editar um arquivo só o substitui se mudar o marcador nele.
-        let verdictText = runtimeResponse.output;
         const verdictMarker = (text: string) => extractStageVerdict(text, stageVerdictField, stageVerdictKeys)?.raw.toLowerCase();
         const refreshCandidates = async (origin: string) => {
           const errors: string[] = [];
@@ -4961,7 +5094,10 @@ export class WorkflowEngine {
             const updated = await readArtifactFileIfExists(inspectPath, sandboxCtx.workingDirectory);
             const output = stageOutputsToResolve.find(out => out.key === item.key);
             const missing = findMissingRequiredSections(updated ?? "", output?.required_sections ?? []);
-            const canCarryVerdict = item.source === "stage-capture" || (stage.kind === "agent" && producedArtifacts.length === 1);
+            const canCarryVerdict =
+              stage.kind === "workflow"
+                ? item.key === workflowVerdictKey
+                : item.source === "stage-capture" || (stage.kind === "agent" && producedArtifacts.length === 1);
             const blockVerdictInEdit =
               origin === "aprovação" &&
               Boolean(stage.on) &&
@@ -4975,7 +5111,7 @@ export class WorkflowEngine {
               editedToBlock = true;
             }
             if (!updated?.trim() || (missing.length && !blockVerdictInEdit)) {
-              if (updated?.trim() || output?.required !== false) {
+              if (updated?.trim() || output?.required !== false || (stage.kind === "workflow" && stage.on && canCarryVerdict)) {
                 const reason = updated?.trim() ? `faltam as seções ${missing.join(", ")}` : "arquivo ausente ou vazio";
                 errors.push(`Artefato "${item.key}" após ${origin}: ${reason} (${inspectRel}).`);
               } else {
@@ -4994,10 +5130,10 @@ export class WorkflowEngine {
             const markerEdited = marker !== undefined ? marker !== verdictMarker(item.content)
               : [...possibleVerdicts(updated, stageVerdictField)].some(value => !known.has(value));
             item.content = updated;
-            if (canCarryVerdict) {
+            if (stage.kind === "workflow" ? item.key === workflowOutputKey : canCarryVerdict) {
               runtimeResponse.output = updated;
-              if (item.source === "stage-capture" || markerEdited) verdictText = updated;
             }
+            if (canCarryVerdict && (item.source === "stage-capture" || markerEdited)) verdictText = updated;
           }
           if (stage.kind === "parallel") {
             runtimeResponse.output = stage.branches.map(branch => {
@@ -5017,23 +5153,25 @@ export class WorkflowEngine {
             resolvedVerdictTarget = undefined;
             return { ok: true };
           }
-          if (stage.kind === "script" && scriptTruncated) {
+          if (verdictTruncated) {
             return {
               ok: false,
               error: `Stdout truncado na etapa "${stage.id}"; não é possível validar o veredito "${stageVerdictField}" com segurança.`,
             };
           }
+          const source = verdictSource ? ` (artefato "${verdictSource}" do sub-workflow "${stage.workflow}")`
+            : stage.kind === "workflow" ? ` (saída final do sub-workflow "${stage.workflow}")` : "";
           const extracted = extractStageVerdict(text, stageVerdictField, stageVerdictKeys);
           if (!extracted) {
             return {
               ok: false,
-              error: `Veredito ausente na etapa "${stage.id}". Inclua uma linha isolada "${stageVerdictField}: <valor>", depois de uma linha em branco, usando: ${stageVerdictKeys.join(", ")}.`,
+              error: `Veredito ausente na etapa "${stage.id}"${source}. Inclua uma linha isolada "${stageVerdictField}: <valor>", depois de uma linha em branco, usando: ${stageVerdictKeys.join(", ")}.`,
             };
           }
           if (!extracted.matched) {
             return {
               ok: false,
-              error: `Veredito inválido "${extracted.raw}" na etapa "${stage.id}". Valores permitidos para "${stageVerdictField}": ${stageVerdictKeys.join(", ")}.`,
+              error: `Veredito inválido "${extracted.raw}" na etapa "${stage.id}"${source}. Valores permitidos para "${stageVerdictField}": ${stageVerdictKeys.join(", ")}.`,
             };
           }
           resolvedVerdict = extracted.matched;
@@ -5043,7 +5181,7 @@ export class WorkflowEngine {
 
         // Extrai e valida o veredito de domínio ANTES dos hooks `after` e do gate HITL.
         if (effectiveStatus === "passed" && stage.on) {
-          const verdictRes = evaluateVerdict(runtimeResponse.output);
+          const verdictRes = evaluateVerdict(verdictText);
           if (!verdictRes.ok) {
             effectiveStatus = "failed";
             effectiveError = verdictRes.error;
@@ -5220,9 +5358,11 @@ export class WorkflowEngine {
                 stage.gate_message ??
                 `Revise a saída da etapa "${displayTitle}" antes de continuar.`,
               output:
-                producedArtifacts.length === 1 && pendingPublish[0]
-                  ? pendingPublish[0].content
-                  : runtimeResponse.output,
+                stage.kind === "workflow" && stage.on
+                  ? verdictText
+                  : producedArtifacts.length === 1 && pendingPublish[0]
+                    ? pendingPublish[0].content
+                    : runtimeResponse.output,
               loadedSkills: stageLoadedSkills,
               ...(producedArtifacts.length > 0 ? { producedArtifacts: [...producedArtifacts] } : {}),
               ...(stageDiffSummary ? { diffSummary: stageDiffSummary } : {}),
@@ -5233,12 +5373,22 @@ export class WorkflowEngine {
                 : {}),
             };
 
+            // O rascunho em .calls também altera a árvore Git. Registre o estado exato
+            // exibido no gate para que uma queda permita retomar sem aceitar mudanças externas.
+            const record = this.activeRecorder?.currentRecord;
+            if (stage.kind === "workflow" && record && sandboxCtx.worktree &&
+                isCheckpointableSandbox(sandbox) && sandbox.recordPendingChanges) {
+              const worktree = structuredClone(sandboxCtx.worktree);
+              await sandbox.recordPendingChanges({ ...sandboxCtx, worktree });
+              record.worktree = worktree;
+            }
             this.emit({
               type: "gate.requested",
               timestamp: new Date().toISOString(),
               ...stageScope,
               request: approvalRequest,
             });
+            if (stage.kind === "workflow") await this.activeRecorder?.flush();
 
             const decision = await waitForApproval(approvalHandler, approvalRequest, options.signal);
 
@@ -5426,7 +5576,7 @@ export class WorkflowEngine {
         if (blockedAfterGateEdit && resolvedVerdict) {
           const defaultReason = `A etapa "${stage.id}" bloqueou com veredito "${resolvedVerdict}" (${stageVerdictField}: ${resolvedVerdict} -> block).`;
           const details = extractBlockerDetails(
-            runtimeResponse.output,
+            verdictText,
             defaultReason,
             stageVerdictField,
             (text) => redactSecrets(shared.secrets.redact(text)),
@@ -5554,7 +5704,7 @@ export class WorkflowEngine {
             feedbackByStage.set(stage.id, [
               `Corrija somente o formato da resposta anterior. ${effectiveError}`,
               "Preserve resultados, evidências e confirmações já registradas. Não repita ações ou perguntas. Não presuma aprovação.",
-              stage.kind === "workflow" ? "Termine com STATUS: PASS ou STATUS: FAIL em linha isolada. Na dúvida, use STATUS: FAIL." : "",
+              stage.kind === "workflow" && !stage.on ? "Termine com STATUS: PASS ou STATUS: FAIL em linha isolada. Na dúvida, use STATUS: FAIL." : "",
               "Resposta anterior:", runtimeResponse.output,
             ].join("\n"));
             continue;
@@ -5605,6 +5755,11 @@ export class WorkflowEngine {
             source: item.source,
           };
           producedKeys.add(item.key);
+          const truncated = stage.kind === "workflow"
+            ? childFrameResult?.truncatedKeys?.has(childKey(item.key))
+            : scriptTruncated && item.source === "stage-capture";
+          if (truncated) truncatedKeys.add(item.key);
+          else truncatedKeys.delete(item.key);
           if (item.absolutePath) publishedFiles.publish(item.absolutePath, item.content);
           if (item.absolutePath || item.relativePath || resolvedOutputs.length > 0) {
             finalProducedRefs.push({
@@ -5637,6 +5792,9 @@ export class WorkflowEngine {
         if (stage.kind === "workflow") clearStageCheckpoints(stage.id);
 
         lastStageOutput = runtimeResponse.output;
+        lastOutputTruncated = outputTruncated;
+        lastOutputKey = stage.kind === "workflow" ? workflowOutputKey
+          : pendingPublish.find(item => item.key === captureKey && item.source === "stage-capture")?.key;
 
         // Roteamento condicional por veredito ([stages.on]) — achados já foram publicados acima.
         if (resolvedVerdict && resolvedVerdictTarget) {
@@ -5684,7 +5842,7 @@ export class WorkflowEngine {
             const targetIdx = stageIndexById.get(resolvedVerdictTarget);
             const budgetExhausted = shared.totalStepsExecuted >= shared.maxTotalSteps;
             const target = targetIdx === undefined ? undefined : workflow.stages[targetIdx];
-            const feedback = `A etapa "${stage.id}" retornou o veredito "${resolvedVerdict}" (${stageVerdictField}: ${resolvedVerdict}) na tentativa ${attempt}:\n${runtimeResponse.output}`;
+            const feedback = `A etapa "${stage.id}" retornou o veredito "${resolvedVerdict}" (${stageVerdictField}: ${resolvedVerdict}) na tentativa ${attempt}:\n${verdictText || runtimeResponse.output}`;
             const limit = checkBudgetExceeded(shared);
             if (limit) terminalFailure = true;
             const attempts = stageAttempts.get(resolvedVerdictTarget) ?? 0;
@@ -5802,6 +5960,9 @@ export class WorkflowEngine {
       status: frameStatus,
       terminalFailure,
       output: lastStageOutput,
+      outputKey: lastOutputKey,
+      outputTruncated: lastOutputTruncated,
+      truncatedKeys,
       error: lastStageError,
       ...(frameBlocker ? { blocker: frameBlocker } : {}),
       producedKeys,
@@ -5876,6 +6037,8 @@ interface WorkflowFrameContext {
   rootStageId?: string;
   parentStageKey?: string;
   frameArtifactsSubdir?: string;
+  /** Vereditos esperados pelo chamador na captura indicada ou na resposta final. */
+  mockVerdicts?: { key?: string; field: string; defaultValue: string }[];
   feedback?: string;
   /** Parecer que a retomada entrega à etapa inicial. */
   initialFeedback?: string;
@@ -5890,6 +6053,10 @@ interface WorkflowFrameResult {
   terminalFailure: boolean;
   status: "completed" | "blocked" | "failed" | "aborted";
   output: string;
+  /** Captura que acompanha a resposta final, se ela foi exportada. */
+  outputKey?: string;
+  outputTruncated?: boolean;
+  truncatedKeys?: Set<string>;
   error?: string;
   blocker?: WorkflowBlocker;
   producedKeys: Set<string>;
@@ -5902,10 +6069,10 @@ interface WorkflowFrameResult {
  * Títulos, modelos e limites ficam de fora, para que ajustá-los não peça a aprovação outra vez.
  */
 function approvalIdentity({ callPath, workflowId, stage }: MandatoryApproval): string {
-  const { kind, agent, workflow, for_each, prompt_template, inputs, outputs, artifact_key, gate, gate_message, on } = stage;
+  const { kind, agent, workflow, for_each, prompt_template, inputs, outputs, artifact_key, gate, gate_message, on, verdict_field, verdict_from } = stage;
   const run = ({ command, script, args }: Pick<typeof stage, "command" | "script" | "args">) => ({ command, script, args });
   return sha256Hex(JSON.stringify([callPath, kind, workflowId || kind === "workflow" ? redactSecretsInPayload({
-    ...run(stage), agent, workflow, for_each, prompt_template, inputs, outputs, artifact_key, gate, gate_message, on,
+    ...run(stage), agent, workflow, for_each, prompt_template, inputs, outputs, artifact_key, gate, gate_message, on, verdict_field, verdict_from,
     before: stage.before.map(run), after: stage.after.map(run),
     branches: stage.branches.map(item => [item.id, item.agent, item.prompt_template, item.inputs, item.outputs]),
   }) : null]));

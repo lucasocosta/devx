@@ -342,6 +342,7 @@ export interface ResumePlan {
 export interface SessionStoreOptions {
     homeDir?: string;
     sessionsDir?: string;
+    extraRedactPatterns?: readonly RegExp[];
 }
 export declare function isSimulatedRuntime(runtimeName: string): boolean;
 export declare function normalizeWorkingDirectory(dir: string): string;
@@ -370,6 +371,7 @@ export declare class SessionRecorder {
     private readonly defaultRuntimeName;
     private readonly defaultSandboxKind;
     private readonly continueSession?;
+    private readonly redactText;
     private accumulatedDurationMs;
     private segmentStartedAtMs;
     private record;
@@ -391,6 +393,7 @@ export declare class SessionRecorder {
         runtimeName: string;
         sandboxKind: string;
         continueSession?: SessionRecord;
+        redactText?: (text: string) => string;
     });
     get currentRecord(): SessionRecord | null;
     /** A última gravação que chegou ao disco pode ser retomada. A worktree precisa estar no commit registrado nela. */
@@ -398,6 +401,7 @@ export declare class SessionRecorder {
     private scheduleCheckpoint;
     private writeCheckpoints;
     private buildSnapshot;
+    private truncateText;
     private pushTimelineEvent;
     private trackModel;
     onEvent(event: HarnessEvent): void;
@@ -414,6 +418,7 @@ export declare class SessionStore {
     readonly homeDir?: string;
     private readonly indexPath;
     private readonly lockPath;
+    private readonly extraRedactPatterns;
     private writeQueue;
     constructor(options?: SessionStoreOptions);
     private enqueue;
@@ -479,8 +484,10 @@ export declare class SessionStore {
         runtimeName: string;
         sandboxKind: string;
         continueSession?: SessionRecord;
+        redactText?: (text: string) => string;
     }): SessionRecorder;
-    save(record: SessionRecord): Promise<void>;
+    redactText(text: string): string;
+    save(record: SessionRecord, redactText?: (text: string) => string): Promise<void>;
     list(options?: ListSessionsOptions): Promise<SessionSummary[]>;
     resolveRunId(runIdOrPrefix: string): Promise<string | undefined>;
     get(runIdOrPrefix: string): Promise<SessionRecord | undefined>;

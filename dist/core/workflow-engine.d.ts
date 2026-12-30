@@ -10,6 +10,8 @@ import { type ScriptExecutor } from "./script-executor.js";
 import { type ExecutionSandbox } from "../sandbox/sandbox.js";
 import type { IntegrationProvider } from "../integrations/provider.js";
 import { type ProjectContextConfig } from "./config.js";
+import { type GovernancePolicy } from "./governance.js";
+import { type RunObserver } from "./observer.js";
 import { type ResumePlan, type SessionRecord, type SessionStore } from "./session-store.js";
 export interface WorkflowEngineDependencies {
     homeDir?: string;
@@ -23,6 +25,8 @@ export interface WorkflowEngineDependencies {
     sandbox?: ExecutionSandbox;
     integrations?: IntegrationProvider[];
     sessionStore?: SessionStore;
+    observers?: readonly RunObserver[];
+    governance?: GovernancePolicy;
 }
 export type InitialArtifactInput = string | {
     path?: string;
@@ -172,10 +176,15 @@ export declare class WorkflowEngine {
     private readonly sandbox;
     private readonly integrations;
     private readonly sessionStore?;
+    private readonly observers;
+    readonly governance?: GovernancePolicy;
+    private readonly extraRedactPatterns;
     private readonly listeners;
     private readonly pendingInterventions;
     private activeStageId?;
     private activeRecorder?;
+    private activeObserver?;
+    private activeSecrets?;
     private activeAgentRunCount;
     private activeParallelCount;
     private activeSteeringTarget?;

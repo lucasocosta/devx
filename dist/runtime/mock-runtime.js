@@ -335,6 +335,7 @@ function buildDefaultMockBehavior(request) {
                 ? ["## Objetivo\nSimular a tarefa.\n## Requisitos\nValidar o fluxo.\n## Casos Extremos\nEntrada vazia.\n## Critérios de Aceite\nEtapas concluídas.\n"]
                 : (request.captureSections ?? []).map((titulo) => `${titulo}\nConteúdo simulado.\n`)),
             `Concluído com sucesso para o workflow "${request.workflowId}".`,
+            ...(request.mockParentVerdicts ?? []).map(line => `\n${line}`),
             ...(request.verdictSpec ? [`\n${request.verdictSpec.field}: ${request.verdictSpec.defaultValue}`] : []),
         ],
         status: "passed",

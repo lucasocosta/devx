@@ -34,6 +34,7 @@ export interface RecordReplayRuntimeOptions {
     mode: "record" | "replay";
     cassettePath: string;
     innerRuntime?: AgentRuntime;
+    extraRedactPatterns?: readonly RegExp[];
 }
 /**
  * Record & Replay cassette runtime:
@@ -44,6 +45,7 @@ export interface RecordReplayRuntimeOptions {
 export declare class RecordReplayRuntime implements AgentRuntime {
     readonly name: string;
     readonly scriptMode?: AgentRuntime["scriptMode"];
+    private readonly extraRedactPatterns?;
     private readonly mode;
     private readonly cassettePath;
     private readonly innerRuntime?;

@@ -31,6 +31,32 @@ const PROSE = "(?:" + [
 const BEARER_HEADER = /(\bAuthorization[\\"'`]*[ \t]*[:=][ \t]*[\\"'`]*Bearer[ \t]+)[A-Za-z0-9._~+/-]+=*/gi;
 const BEARER = new RegExp(`(\\bBearer[ \\t]+)(?!${PROSE})([A-Za-z0-9._~+/-]+=*)`, "giu");
 
+/**
+ * Compila padrões extras de redação de forma segura:
+ * - clona cada RegExp sem compartilhar estado `lastIndex` e sem flag sticky (`y`);
+ * - garante flag `g` e proteção contra match de comprimento zero (evita loop infinito).
+ */
+export function compileExtraRedactPatterns(patterns?: readonly RegExp[]): RegExp[] {
+  if (!patterns?.length) return [];
+  const compiled: RegExp[] = [];
+  for (const pattern of patterns) {
+    if (!(pattern instanceof RegExp)) {
+      throw new Error("Política de governança (extraRedactPatterns): cada padrão deve ser uma instância de RegExp.");
+    }
+    compiled.push(new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, "") + "g"));
+  }
+  return compiled;
+}
+
+function applyExtraRedactPatterns(text: string, patterns: readonly RegExp[]): string {
+  let out = text;
+  for (const pattern of patterns) {
+    const re = new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, "") + "g");
+    out = out.replace(re, (match) => (match.length > 0 ? MASK : match));
+  }
+  return out;
+}
+
 /** Mascara formatos reconhecíveis de credenciais antes de gravar histórico ou cassettes. */
 export function redactSecrets(text: string): string {
   return redactPrivateKeys(text)
@@ -49,6 +75,12 @@ export function redactSecrets(text: string): string {
     .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, MASK);
 }
 
+/** Mascara credenciais padrão e padrões extras (ex.: `GovernancePolicy.extraRedactPatterns`). */
+export function redactSecretsWithPatterns(text: string, extraPatterns?: readonly RegExp[]): string {
+  const base = redactSecrets(text);
+  return extraPatterns?.length ? applyExtraRedactPatterns(base, extraPatterns) : base;
+}
+
 /** Campos mantidos como estão: `true` preserva a string e "*" vale para itens de listas e mapas. */
 export interface KeepFields {
   [field: string]: true | KeepFields;
@@ -58,14 +90,21 @@ export interface KeepFields {
  * Produz uma cópia JSON com todas as strings ocultadas, inclusive dentro de listas de respostas.
  * `keep` indica, pela posição no documento, campos estruturais que não podem mudar.
  */
-export function redactSecretsInPayload<T>(data: T, keep: KeepFields = {}): T {
+export function redactSecretsInPayload<T>(
+  data: T,
+  keep: KeepFields = {},
+  extraPatterns?: readonly RegExp[],
+  redactText?: (text: string) => string,
+): T {
+  const compiled = extraPatterns?.length ? compileExtraRedactPatterns(extraPatterns) : undefined;
   const visit = (value: unknown, fields: true | KeepFields | undefined): unknown => {
-    if (typeof value === "string") return fields === true ? value : redactSecrets(value);
+    if (typeof value === "string") return fields === true ? value : redactSecretsWithPatterns(redactText?.(value) ?? value, compiled);
     if (typeof value !== "object" || value === null) return value;
     const inner = typeof fields === "object" ? fields : {};
     if (Array.isArray(value)) return value.map((item) => visit(item, inner["*"]));
     return Object.fromEntries(Object.entries(value).map(([key, item]) =>
       [key, visit(item, Object.hasOwn(inner, key) ? inner[key] : inner["*"])]));
   };
-  return visit(JSON.parse(JSON.stringify(data)), keep) as T;
+  const json = JSON.stringify(data);
+  return json === undefined ? undefined as T : visit(JSON.parse(json), keep) as T;
 }

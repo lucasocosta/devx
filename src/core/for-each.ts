@@ -24,7 +24,8 @@ export function sha256Hex(value: string): string {
 }
 
 /** Forma em que o histórico guarda o texto, estável mesmo quando a ocultação de segredos é reaplicada. */
-export function persistedText(text: string): string {
+export function persistedText(text: string, redact?: (text: string) => string): string {
+  if (redact) text = redact(text);
   for (let pass = 0; pass < 10; pass++) {
     const masked = redactSecrets(text);
     if (masked === text) break;
@@ -34,9 +35,9 @@ export function persistedText(text: string): string {
 }
 
 /** Hash dos exports de um item na forma persistida, para conferir igual em memória e após a leitura do histórico. */
-export function hashItemExports(exports: Record<string, string>): string {
+export function hashItemExports(exports: Record<string, string>, redact?: (text: string) => string): string {
   return sha256Hex(JSON.stringify(
-    Object.fromEntries(Object.entries(exports).map(([key, value]) => [key, persistedText(value)])),
+    Object.fromEntries(Object.entries(exports).map(([key, value]) => [key, persistedText(value, redact)])),
   ));
 }
 

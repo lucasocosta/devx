@@ -53,6 +53,8 @@ export interface StageRunRequest {
     prompt: string;
     /** Seções de captura usadas para simular a estrutura da resposta sem executar um agente. */
     captureSections?: readonly string[];
+    /** Marcadores do chamador apenas para respostas simuladas padrão. */
+    mockParentVerdicts?: readonly string[];
     /** Quando definido, o roteamento é decidido pelo veredito no engine (sem falhar por STATUS: FAIL no runtime). */
     verdictSpec?: StageVerdictSpec;
     /** Habilita a tool nativa `ask_user` do Copilot SDK para esta etapa. */
@@ -71,6 +73,7 @@ export interface StageRunRequest {
     permissionHandler?: RuntimePermissionHandler;
     /** Política de permissões efetiva da execução (fallback quando permissionHandler não for fornecido). */
     permissionPolicy?: PermissionPolicyConfig;
+    extraRedactPatterns?: readonly RegExp[];
     isAutopilotEnabled?: () => boolean;
     /** Configuração opcional de sandbox nativo do SDK (`off`, `auto`, `required`). */
     sandboxConfig?: RuntimeSandboxConfig;

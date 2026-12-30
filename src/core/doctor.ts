@@ -41,6 +41,8 @@ export interface DoctorCheckItem {
 }
 
 export interface DoctorReport {
+  cliName?: string;
+  version?: string;
   ok: boolean;
   workingDirectory: string;
   workflowId?: string;
@@ -50,6 +52,8 @@ export interface DoctorReport {
 }
 
 export interface RunDoctorDependencies {
+  cliName?: string;
+  version?: string;
   workingDirectory: string;
   workflowId?: string;
   homeDir?: string;
@@ -922,12 +926,16 @@ export async function runDoctor(deps: RunDoctorDependencies): Promise<DoctorRepo
   }
 
   return {
+    ...(deps.cliName ? { cliName: deps.cliName } : {}),
+    ...(deps.version ? { version: deps.version } : {}),
     ok: summary.error === 0,
     workingDirectory: cwd,
     ...(deps.workflowId ? { workflowId: deps.workflowId } : {}),
     checkedAt: new Date().toISOString(),
     summary,
-    checks,
+    checks: deps.cliName ? checks.map(item => item.hint
+      ? { ...item, hint: item.hint.replaceAll("`devx ", () => "`" + deps.cliName + " ") }
+      : item) : checks,
   };
 }
 
@@ -935,7 +943,8 @@ export function formatDoctorReportCli(report: DoctorReport): string {
   const scope = report.workflowId
     ? `${report.workingDirectory} (workflow: ${report.workflowId})`
     : report.workingDirectory;
-  const lines: string[] = [`Diagnóstico devx (${scope}):`];
+  const app = (report.cliName ?? "devx") + (report.version ? ` v${report.version}` : "");
+  const lines: string[] = [`Diagnóstico ${app} (${scope}):`];
 
   for (const check of report.checks) {
     const icon = check.status === "ok" ? "✓" : check.status === "warn" ? "!" : "✗";

@@ -61,6 +61,7 @@ export interface CopilotScriptToolContext {
     exposure: ToolExposure;
     scriptExecutor: ScriptExecutor;
     secretEnv?: string[];
+    extraRedactPatterns?: readonly RegExp[];
     authorize?: (invocation: ToolInvocation, args: unknown) => Promise<boolean>;
     signal?: AbortSignal;
 }

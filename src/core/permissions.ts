@@ -1,3 +1,4 @@
+import { GovernanceViolationError } from "./governance.js";
 import { lstatSync, realpathSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
@@ -14,6 +15,7 @@ import type {
   SandboxMode,
 } from "./types.js";
 import { HOST_PATH, KNOWN_TOKEN, looksLikeCredential, maskParts, sanitizePermissionText } from "./permission-text.js";
+import { compileExtraRedactPatterns, redactSecretsWithPatterns } from "./redact.js";
 
 export interface RuntimeSandboxPathGrant {
   path: string;
@@ -235,20 +237,22 @@ const STRUCTURAL_KEYS = new Set([
   "id", "parentId", "timestamp", "runId", "callPath", "rootStageId", "parentStageKey", "stageId",
   "workflowId", "rootWorkflowId", "childWorkflowId", "agentId", "parentAgentId", "toolCallId",
   "parentToolCallId", "toolName", "requestId", "usageId", "apiCallId", "sourceSessionId",
-  "sessionId", "sdkSessionId", "aiCreditsStatus",
+  "sessionId", "sdkSessionId", "aiCreditsStatus", "type", "status", "kind", "sessionMode", "stageKind",
 ]);
 /** Fora destes objetos, uma chave "id" pode ser dado do usuário ou argumento de ferramenta. */
-const STRUCTURAL_CONTAINERS = new Set(["data", "accounting", "request", "record", "userInputs"]);
+const STRUCTURAL_CONTAINERS = new Set(["data", "accounting", "request", "record", "userInputs", "result", "state", "stages", "usage"]);
 
 /** Per-run values stay in memory only. Filter before truncating or normalizing. */
 export class SecretFilter {
   private readonly values = new Set<string>();
   /** Valores curtos sem nome de segredo: só como palavra inteira. */
   private readonly words = new Map<string, RegExp>();
+  private readonly extraPatterns: RegExp[];
 
   /** `secretEnv` são as variáveis que a configuração global declara como segredo, com qualquer valor. */
-  constructor(secretEnv: string[] = []) {
+  constructor(secretEnv: string[] = [], extraRedactPatterns?: readonly RegExp[]) {
     for (const name of secretEnv) this.add(process.env[name]);
+    this.extraPatterns = compileExtraRedactPatterns(extraRedactPatterns);
   }
 
   add(value?: string) {
@@ -272,26 +276,40 @@ export class SecretFilter {
     }
   }
 
-  get active() { return this.values.size + this.words.size > 0; }
+  get active() { return this.values.size + this.words.size + this.extraPatterns.length > 0; }
 
   redact = (text: string) => {
     for (const secret of [...this.values].sort((a, b) => b.length - a.length)) {
       text = text.replaceAll(secret, "[oculto]");
     }
     for (const word of this.words.values()) text = text.replace(word, "[oculto]");
+    if (this.extraPatterns.length > 0) {
+      text = redactSecretsWithPatterns(text, this.extraPatterns);
+    }
     return text;
   };
 
+  sanitizeError(error: unknown): unknown {
+    if (!this.active) return error;
+    const message = error instanceof Error ? error.message : String(error);
+    const safe = this.redact(message);
+    if (safe === message) return error;
+    if (!(error instanceof Error)) return safe;
+    const result = new Error(safe);
+    result.name = error.name;
+    if (error instanceof GovernanceViolationError) return new GovernanceViolationError(error.rule, safe);
+    return result;
+  }
+
   payload<T>(data: T): T {
-    if (!this.active) return data;
+    if (!this.active || data === undefined) return data;
     const filter = (value: unknown, structural: boolean): unknown => {
       if (typeof value === "string") return this.redact(value);
       if (Array.isArray(value)) return value.map(item => filter(item, structural));
       if (!value || typeof value !== "object") return value;
       return Object.fromEntries(Object.entries(value).map(([key, item]) => [key,
         // Keep protocol discriminants intact, even for short credentials.
-        typeof item === "string" && (["type", "status", "kind", "sessionMode"].includes(key) ||
-          (structural && STRUCTURAL_KEYS.has(key)))
+        typeof item === "string" && structural && STRUCTURAL_KEYS.has(key)
           ? item : filter(item, structural && STRUCTURAL_CONTAINERS.has(key))]));
     };
     return filter(JSON.parse(JSON.stringify(data)), true) as T;

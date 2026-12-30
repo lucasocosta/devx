@@ -374,6 +374,7 @@ export interface CopilotScriptToolContext {
   exposure: ToolExposure;
   scriptExecutor: ScriptExecutor;
   secretEnv?: string[];
+  extraRedactPatterns?: readonly RegExp[];
   authorize?: (invocation: ToolInvocation, args: unknown) => Promise<boolean>;
   signal?: AbortSignal;
 }
@@ -439,7 +440,7 @@ export function createCopilotScriptTool(
       });
 
       reportProgress(`Executando tool "${tool.id}"...`);
-      const secrets = new SecretFilter(ctx.secretEnv);
+      const secrets = new SecretFilter(ctx.secretEnv, ctx.extraRedactPatterns);
       secrets.collect({}, tool.env);
       try {
         const res = secrets.payload(await ctx.scriptExecutor.execute({
@@ -581,6 +582,7 @@ export function buildCopilotSessionOptions(
         exposure,
         scriptExecutor: executor,
         secretEnv: request.permissionPolicy?.secret_env,
+        extraRedactPatterns: request.extraRedactPatterns,
         authorize: async (invocation, args) => {
           const id = invocation?.toolCallId;
           if (id && approvedToolCalls.get(id) === tool.id) {
@@ -1135,7 +1137,7 @@ export class CopilotSdkRuntime implements AgentRuntime {
     };
 
     // O SDK pode repetir URLs, argumentos ou cabeçalhos em diagnósticos.
-    const secrets = new SecretFilter(request.permissionPolicy?.secret_env);
+    const secrets = new SecretFilter(request.permissionPolicy?.secret_env, request.extraRedactPatterns);
     secrets.collect(request.mcpServers, request.customTools?.flatMap(tool => tool.env));
     for (const item of request.attachments ?? []) if (item.kind === "blob") secrets.add(item.data);
     const { redact } = secrets;

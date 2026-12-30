@@ -13,6 +13,7 @@ export interface HarnessAppProps {
     sessionStore?: SessionStore;
     mcpRegistry?: McpRegistry;
     mcpManagerOps?: Partial<McpManagerOperations>;
+    cliName?: string;
     appVersion?: string;
     runOptions: Omit<WorkflowRunOptions, "approvalHandler" | "userInputHandler" | "permissionHandler" | "shellAuthHandler" | "task"> & {
         task?: string;
@@ -37,6 +38,7 @@ export interface HarnessAppProps {
      * When true, the TUI stretches to occupy the entire terminal viewport (width x height).
      */
     fullScreen?: boolean;
+    onRun?: (pending: Promise<void>) => void;
     onComplete?: (state: WorkflowRunState) => void;
     onError?: (error: Error) => void;
     /** Ctrl+C durante uma execução, antes de fechar a TUI ou de abortar pelo pedido de permissão. */

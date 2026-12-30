@@ -1277,3 +1277,260 @@ it("mantém até o fim o motivo e a ação de um veredito longo, inclusive ao re
   expect(state.blocker).toMatchObject({ reason, actionRequired });
   expect((await sessionStore!.get(state.runId))?.blocker).toMatchObject({ reason, actionRequired });
 });
+
+const exportReview = '[[stages.outputs]]\nkey = "review_final"\nfrom = "parecer"\npath = "docs/review.md"\n';
+const exportMeta = '[[stages.outputs]]\nkey = "extra"\nfrom = "meta"\npath = "docs/meta.md"\n';
+const fromReview = 'verdict_from = "review_final"\nverdict_field = "RESULTADO"\n';
+const hookReview = '[[stages.after]]\nname = "conferir"\ncommand = ["conferir"]\n';
+
+it.each(["final", "irmão", "hook"])("identifica a captura final do filho pela origem ao editar %s", async edit => {
+  const executor = new MockScriptExecutor({ conferir: async req => {
+    if (edit === "hook") {
+      const input = JSON.parse(req.stdin!);
+      await writeFile(path.join(req.workingDirectory, input.artifactPaths.review_final), "VERDICT: fim");
+    }
+    return { exitCode: 0 };
+  } });
+  const { engine, scripts, workingDirectory } = await setup({
+    filho: stage("meta") + stage("parecer"),
+    p: wrapper('max_attempts = 1\n[stages.on]\nver = "gate"\nfim = "complete"\n' +
+      hookReview + exportMeta + (edit === "irmão" ? "" : exportReview)) + stage("publicar"),
+  }, () => ({ scriptExecutor: executor }));
+  // Textos iguais em artefatos distintos não tornam ambos portadores do veredito.
+  scripts.meta = scripts.parecer = { output: "VERDICT: ver" };
+  const state = await engine.run({ workingDirectory, task: "t", workflowId: "p", approvalHandler: async req => {
+    const key = edit === "irmão" ? "extra" : "review_final";
+    await writeFile(req.producedArtifacts!.find(a => a.key === key)!.path!, "VERDICT: fim");
+    return { action: "approve" };
+  } });
+  if (edit === "hook") {
+    expect(state.status).toBe("failed");
+    expect(state.stopReason).toContain("alterou o veredito");
+    expect(state.artifacts.review_final).toBeUndefined();
+  } else {
+    expect(state.status).toBe("completed");
+    const verdict = edit === "final" ? "fim" : "ver";
+    expect(executor.calls.map(c => JSON.parse(c.stdin!).verdict)).toEqual(["ver", verdict]);
+    expect(state.stageStatuses.publicar).toBe(edit === "final" ? "pending" : "completed");
+  }
+});
+
+it("complete aninhado preserva a saída final separada do único export usado por verdict_from", async () => {
+  const { engine, scripts, runtime, workingDirectory } = await setup({
+    neto: stage("parecer") + stage("final"),
+    filho: wrapper(fromReview + '[stages.on]\nok = "complete"\n' + hookReview + exportReview)
+      .replaceAll("filho", "neto").replace("docs/review.md", "{{artifacts_dir}}/review.md") + stage("ignorada"),
+    p: wrapper('[stages.on]\ncontinuar = "next"') + stage("publicar"),
+  });
+  scripts.parecer = { output: "RESULTADO: ok" };
+  scripts.final = { output: "VERDICT: continuar" };
+  const state = await engine.run({ workingDirectory, task: "t", workflowId: "p" });
+  expect(state.status).toBe("completed");
+  expect(runtime.calls.map(c => c.stageId)).toEqual(["parecer", "final", "publicar"]);
+  expect(state.stageResults[0]).toMatchObject({ verdict: "continuar", output: "VERDICT: continuar" });
+});
+
+const scriptReview = '[[stages]]\nid = "auditar"\ntitle = "Auditar"\nkind = "script"\ncommand = ["node", "-v"]\n' +
+  '[[stages.outputs]]\nkey = "parecer"\nmode = "capture"\n';
+it.each(["agent", "script"])("mock padrão em %s fornece o marcador pedido pelo pai", async kind => {
+  const { engine, workingDirectory } = await setup({
+    filho: kind === "agent" ? stage("parecer") : scriptReview + stage("meta"),
+    p: wrapper((kind === "agent" ? "" : fromReview) + '[stages.on]\nerro = "fail"\nok = "next"\n' + exportReview),
+  });
+  const state = await engine.run({ workingDirectory, task: "t", workflowId: "p" });
+  expect(state.status).toBe("completed");
+  expect(state.stageResults[0]?.verdict).toBe("ok");
+  expect(state.artifacts.review_final).toContain(kind === "agent" ? "VERDICT: ok" : "RESULTADO: ok");
+});
+
+it.each([false, true])("recusa stdout truncado do filho antes de interpretar block (export = %s)", async from => {
+  const { engine, workingDirectory } = await setup({
+    filho: scriptReview + (from ? stage("meta") : ""),
+    p: wrapper('max_attempts = 1\n' + (from ? fromReview : "") + '[stages.on]\nparar = "block"\n' + exportReview),
+  }, () => ({ scriptExecutor: new MockScriptExecutor({
+    "auditar#1": { stdout: "VERDICT: parar\nRESULTADO: parar\n", truncated: true },
+  }) }));
+  const state = await engine.run({ workingDirectory, task: "t", workflowId: "p" });
+  expect(state.status).toBe("failed");
+  expect(state.stopReason).toMatch(/truncado/);
+  expect(state.artifacts.review_final).toBeUndefined();
+});
+
+it.each(["failed", "blocked", "aborted"] as const)("filho %s não aciona o roteamento do pai", async status => {
+  const { engine, scripts, workingDirectory } = await setup({
+    filho: stage("parecer", 'max_attempts = 1\n' + (status === "blocked" ? '[stages.on]\nok = "block"' :
+      status === "aborted" ? 'gate = "approval"' : "")),
+    p: wrapper('max_attempts = 1\n[stages.on]\nok = "complete"\n' + exportReview),
+  });
+  scripts.parecer = { output: "VERDICT: ok", ...(status === "failed" ? { status: "failed" as const } : {}) };
+  const state = await engine.run({ workingDirectory, task: "t", workflowId: "p", approvalHandler: answers({ action: "abort" }) });
+  expect(state.status).toBe(status);
+  expect(state.stageResults[0]?.verdict).toBeUndefined();
+  expect(state.artifacts.review_final).toBeUndefined();
+});
+
+it("block no export antecede o contrato de outro export ausente, hook e aprovação", async () => {
+  const executor = new MockScriptExecutor();
+  const { engine, scripts, workingDirectory } = await setup({
+    filho: stage("parecer", '[stages.on]\nparar = "complete"') + stage("meta"),
+    p: wrapper(fromReview + 'gate = "approval"\n[stages.on]\nesperar = "block"\n' + hookReview + exportMeta + exportReview),
+  }, () => ({ scriptExecutor: executor }));
+  scripts.parecer = { output: "VERDICT: parar\nMOTIVO: faltam dados\nACAO: solicitar dados\nRESULTADO: esperar" };
+  const state = await engine.run({ workingDirectory, task: "t", workflowId: "p", approvalHandler: answers({ action: "abort" }) });
+  expect(state.status).toBe("blocked");
+  expect(state.blocker).toMatchObject({ reason: "faltam dados", actionRequired: "solicitar dados" });
+  expect(executor.calls).toHaveLength(0);
+  expect(state.artifacts.review_final).toBeUndefined();
+});
+
+it("orienta a correção no artefato de origem quando falta o veredito ou o valor é inválido", async () => {
+  const { engine, scripts, runtime, workingDirectory } = await setup({
+    filho: stage("parecer") + stage("meta"),
+    p: wrapper(fromReview + 'max_attempts = 3\n[stages.on]\nok = "next"\n' + exportReview),
+  });
+  const outputs = ["sem marcador", "RESULTADO: talvez", "RESULTADO: ok"];
+  scripts.parecer = () => ({ output: outputs.shift()! });
+  scripts.meta = { output: "RESULTADO: ok" };
+  const state = await engine.run({ workingDirectory, task: "t", workflowId: "p" });
+  expect(state.status).toBe("completed");
+  const prompts = runtime.calls.filter(c => c.stageId === "parecer").map(c => c.prompt);
+  expect(prompts[1]).toContain("Veredito ausente");
+  expect(prompts[2]).toContain('Veredito inválido "talvez"');
+  for (const prompt of prompts.slice(1)) {
+    expect(prompt).toContain('"parecer"');
+    expect(prompt).toContain("RESULTADO");
+    expect(prompt).not.toContain("STATUS: PASS");
+  }
+});
+
+it("salto de workflow não contorna aprovação aninhada nem com gates = skip", async () => {
+  const { engine, runtime, workingDirectory } = await setup({
+    ...nested, triagem: stage("decisao"),
+    p: parentHead + 'triagem = "../triagem"\n' +
+      '[[stages]]\nid = "tri"\ntitle = "Triagem"\nkind = "workflow"\nworkflow = "triagem"\n[stages.on]\nok = "deploy"\n' +
+      approvalStage() + stage("deploy"),
+  });
+  await expect(engine.run({ workingDirectory, task: "t", workflowId: "p", initialArtifacts: itens }))
+    .rejects.toThrow('"aprovar › lote › decidir"');
+  expect(runtime.calls).toHaveLength(0);
+});
+
+it("mudanças em verdict_field ou verdict_from invalidam a aprovação de workflow na retomada", async () => {
+  const flows = {
+    filho: stage("parecer") + stage("meta"),
+    p: wrapper(fromReview + 'gate_allow_skip = false\n[stages.on]\nver = "gate"\n' + exportReview + exportMeta) +
+      stage("publicar", "max_attempts = 1"),
+  };
+  const { engine, workingDirectory, scripts, sessionStore } = await setup(flows);
+  scripts.publicar = { status: "failed", output: "", error: "rede" };
+  scripts.parecer = { output: "RESULTADO: ver" };
+  const first = await engine.run({ workingDirectory, task: "t", workflowId: "p", approvalHandler: answers() });
+  const plan = await buildResumePlan((await sessionStore!.get(first.runId))!);
+  expect(plan.fromStage).toBe("publicar");
+  for (const changed of [flows.p.replace("RESULTADO", "ANALISE"), flows.p.replace('"review_final"', '"extra"')]) {
+    const next = await setup({ ...flows, p: changed }, () => ({ workingDirectory, sessionStore }));
+    await expect(next.engine.run(plan)).rejects.toThrow(/aprovação obrigatória "spec"/);
+  }
+  delete scripts.publicar;
+  expect((await engine.run(plan)).status).toBe("completed");
+});
+
+it("retoma fix in-place com o parecer renomeado e refaz a aprovação intermediária", async () => {
+  const impl = stage("implementar", 'max_attempts = 1\n[[stages.inputs]]\nkey = "review_final"\nrequired = false\ninject = "inline"');
+  const { engine, workingDirectory, runtime, scripts, sessionStore } = await setup({
+    filho: stage("parecer") + stage("meta"),
+    p: wrapper(fromReview + '[stages.on]\nfix = "implementar"\nok = "next"\n' + exportReview)
+      .replace("[[stages]]", impl + stage("conferir", 'gate = "approval"\ngate_allow_skip = false') + "[[stages]]"),
+  });
+  scripts.parecer = { output: "ACHADO-88\nRESULTADO: fix" };
+  scripts.meta = { output: "resumo auxiliar" };
+  const first = await engine.run({ workingDirectory, task: "t", workflowId: "p", approvalHandler: answers() });
+  expect(first.stopReason).toContain('Limite de tentativas de "implementar"');
+  const saved = (await sessionStore!.get(first.runId))!;
+  expect(saved.pendingJump).toMatchObject({ target: "implementar", source: "spec", feedback: expect.stringContaining("ACHADO-88") });
+  const plan = await buildResumePlan(saved);
+  expect((await engine.usableResumeArtifacts(saved, plan)).map(a => a.key)).toEqual(["review_final"]);
+  expect(plan.initialFeedback).not.toContain("resumo auxiliar");
+  scripts.parecer = { output: "RESULTADO: ok" };
+  runtime.calls.length = 0;
+  const gates: string[] = [];
+  const resumed = await engine.run({ ...plan, approvalHandler: req => { gates.push(req.stageId); return { action: "approve" }; } });
+  expect(resumed).toMatchObject({ status: "completed", runId: first.runId, resumeCount: 1 });
+  expect(runtime.calls[0]?.prompt).toContain("ACHADO-88");
+  expect(gates).toEqual(["conferir"]);
+  expect((await sessionStore!.get(first.runId))?.pendingJump).toBeUndefined();
+});
+
+it.each([false, true])("gate por veredito mantém o arquivo aprovado após rejeição e queda (worktree = %s)", async worktree => {
+  const flows = {
+    filho: stage("parecer"),
+    p: wrapper('gate = "none"\nmax_attempts = 4\n[stages.on]\nver = "gate"\n' + exportReview) +
+      stage("voltar", 'gate = "approval"\non_reject = "spec"'),
+  };
+  const env = worktree ? await worktreeSetup(flows) : await setup(flows);
+  const { engine, workingDirectory, scripts, sessionStore, homeDir } = env;
+  const base = "base" in env ? env.base : { workingDirectory, task: "t", workflowId: "p" };
+  let version = 0;
+  scripts.parecer = () => ({ output: `v${++version}\nVERDICT: ver` });
+  const { capture, point } = crashPoint(sessionStore!);
+  const reply = answers({ action: "approve" }, again, { action: "revise", feedback: "ajustar" }, { action: "abort" });
+  const first = await engine.run({ ...base, approvalHandler: async req => {
+    if (req.stageId === "spec") {
+      expect(req.producedArtifacts![0]?.relativePath).toContain(".calls/");
+      if (version === 3) await capture();
+    }
+    return reply();
+  } });
+  const file = path.join(first.worktree?.worktreePath ?? workingDirectory, "docs/review.md");
+  expect(await readFile(file, "utf8")).toBe("v1\nVERDICT: ver");
+  expect(point.session?.status).toBe("awaiting_approval");
+  await sessionStore!.save(point.session!);
+  if (worktree) {
+    await writeFile(file, "alteração fora do gate");
+    await expect(buildResumePlan(point.session!, { homeDir })).rejects.toThrow(/inesperadas/);
+    await writeFile(file, "v1\nVERDICT: ver");
+  }
+  const plan = await buildResumePlan(point.session!, { homeDir });
+  expect(plan.fromStage).toBe("spec");
+  const resumed = await engine.run({ ...plan, approvalHandler: answers({ action: "abort" }),
+    ...(worktree ? { sandboxOverride: new GitWorktreeSandbox({ homeDir, existingWorktree: plan.worktree }) } : {}) });
+  expect(resumed.status).toBe("aborted");
+  expect(version).toBe(4);
+  expect(await readFile(file, "utf8")).toBe("v1\nVERDICT: ver");
+});
+
+it("sem gate, um veredito inválido não substitui o arquivo já aprovado", async () => {
+  const { engine, scripts, workingDirectory } = await setup({
+    filho: stage("parecer"),
+    p: wrapper('max_attempts = 1\n[stages.on]\nok = "next"\n' + exportReview),
+  });
+  const file = path.join(workingDirectory, "docs/review.md");
+  await mkdir(path.dirname(file));
+  await writeFile(file, "aprovado");
+  scripts.parecer = { output: "VERDICT: desconhecido" };
+  const state = await engine.run({ workingDirectory, task: "t", workflowId: "p" });
+  expect(state.status).toBe("failed");
+  expect(await readFile(file, "utf8")).toBe("aprovado");
+});
+
+it("edição do parecer explícito governa o salto mesmo com marcador conflitante no irmão", async () => {
+  const executor = new MockScriptExecutor();
+  const { engine, scripts, runtime, workingDirectory } = await setup({
+    filho: stage("parecer") + stage("meta"),
+    p: wrapper(fromReview + '[stages.on]\nver = "gate"\nfix = "implementar"\nok = "next"\nparar = "block"\n' +
+      hookReview + exportReview + exportMeta).replace("[[stages]]", stage("implementar") + "[[stages]]"),
+  }, () => ({ scriptExecutor: executor }));
+  let round = 0;
+  scripts.parecer = () => ({ output: ++round === 1 ? "RESULTADO: ver" : "RESULTADO: ok" });
+  scripts.meta = { output: "resumo" };
+  const state = await engine.run({ workingDirectory, task: "t", workflowId: "p", approvalHandler: async req => {
+    expect(req.output).toBe("RESULTADO: ver");
+    for (const ref of req.producedArtifacts!) {
+      await writeFile(ref.path!, ref.key === "review_final" ? "ACHADO EDITADO\nRESULTADO: fix" : "RESULTADO: parar");
+    }
+    return { action: "approve" };
+  } });
+  expect(state.status).toBe("completed");
+  expect(executor.calls.map(c => JSON.parse(c.stdin!).verdict)).toEqual(["ver", "fix", "ok"]);
+  expect(runtime.calls.filter(c => c.stageId === "implementar")[1]?.prompt).toContain("ACHADO EDITADO");
+});

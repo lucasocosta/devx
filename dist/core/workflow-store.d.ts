@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { type GovernancePolicy } from "./governance.js";
 export declare const RESERVED_BUILTIN_WORKFLOW_IDS: Set<string>;
 export type ParsedWorkflowSource = {
     kind: "builtin";
@@ -70,6 +71,8 @@ export interface WorkflowStoreOptions {
     reservedBuiltinIds?: ReadonlySet<string>;
     /** Internal test-only flag allowing `file://` git repositories in unit tests. */
     allowFileGitUrl?: boolean;
+    /** Política de governança opcional (ex.: `allowedWorkflowSources`). */
+    governance?: GovernancePolicy;
 }
 export interface InstalledWorkflowReport {
     id: string;
@@ -107,7 +110,10 @@ export declare class WorkflowStore {
     private readonly lockMutexPath;
     private readonly reservedBuiltinIds;
     private readonly allowFileGitUrl;
+    private readonly sourcePolicies;
     constructor(options?: WorkflowStoreOptions);
+    /** Aplica a política do harness sem relaxar nem alterar a política de um store compartilhado. */
+    withGovernance(policy?: GovernancePolicy): WorkflowStore;
     /**
      * Reads `~/.devx/workflows.lock.toml`. Returns empty lock when the file does not yet exist;
      * throws a clear PT-BR error if the lockfile exists but is corrupted or unreadable.
