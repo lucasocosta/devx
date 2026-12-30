@@ -358,6 +358,17 @@ export function normalizeWorkingDirectory(dir) {
         return resolved;
     }
 }
+function rebaseArtifactsDirToRoot(artifactsDir, fromRoot, toRoot) {
+    if (!artifactsDir)
+        return undefined;
+    const rawRoot = path.resolve(fromRoot);
+    const abs = path.resolve(rawRoot, artifactsDir);
+    const rel = path.relative(rawRoot, abs);
+    if (rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) {
+        return path.resolve(toRoot, rel);
+    }
+    return artifactsDir;
+}
 function parseTimestampMs(iso) {
     if (!iso)
         return 0;
@@ -725,6 +736,7 @@ export function uniqueStageKey(base, keys, resumeCount = 0) {
 }
 export class SessionRecorder {
     store;
+    rawWorkingDirectory;
     defaultWorkingDirectory;
     defaultRuntimeName;
     defaultSandboxKind;
@@ -747,6 +759,7 @@ export class SessionRecorder {
     warned = false;
     constructor(store, meta) {
         this.store = store;
+        this.rawWorkingDirectory = path.resolve(meta.workingDirectory);
         this.defaultWorkingDirectory = normalizeWorkingDirectory(meta.workingDirectory);
         this.defaultRuntimeName = meta.runtimeName;
         this.defaultSandboxKind = meta.sandboxKind;
@@ -867,7 +880,7 @@ export class SessionRecorder {
                 rec.workflowName = event.workflowName;
                 rec.complexity = event.complexity;
                 rec.task = event.task;
-                rec.artifactsDir = event.artifactsDir;
+                rec.artifactsDir = rebaseArtifactsDirToRoot(event.artifactsDir, this.rawWorkingDirectory, workingDirectory);
                 rec.projectContextSources = event.projectContextSources;
                 if (event.attachments?.length)
                     rec.attachments = [...(rec.attachments ?? []), ...event.attachments];
@@ -965,7 +978,7 @@ export class SessionRecorder {
                 simulated: isSimulatedRuntime(runtimeName),
                 sandboxKind,
                 status: "running",
-                ...(event.artifactsDir ? { artifactsDir: event.artifactsDir } : {}),
+                ...(event.artifactsDir ? { artifactsDir: rebaseArtifactsDirToRoot(event.artifactsDir, this.rawWorkingDirectory, workingDirectory) } : {}),
                 startedAt: event.timestamp,
                 durationMs: 0,
                 usage: createEmptyUsageMetrics(),
@@ -1604,8 +1617,9 @@ export class SessionRecorder {
                 if (event.state.worktree) {
                     rec.worktree = structuredClone(event.state.worktree);
                 }
-                if (event.state.artifactsDir)
-                    rec.artifactsDir = event.state.artifactsDir;
+                if (event.state.artifactsDir) {
+                    rec.artifactsDir = rebaseArtifactsDirToRoot(event.state.artifactsDir, this.rawWorkingDirectory, rec.workingDirectory);
+                }
                 if (event.state.stageDecisions) {
                     rec.stageDecisions = structuredClone(event.state.stageDecisions);
                 }

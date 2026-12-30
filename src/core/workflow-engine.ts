@@ -1107,10 +1107,26 @@ export class WorkflowEngine {
       const candidate = resumedInPlace ? (options.continueArtifactsDir ?? previous?.artifactsDir) : undefined;
       if (candidate !== undefined && previous) {
         const original = previous.worktree?.worktreePath ?? previous.workingDirectory;
-        const relative = path.isAbsolute(candidate) ? path.relative(original, candidate) : candidate;
+        const sameRoot = normalizeWorkingDirectory(sandboxCtx.workingDirectory) === normalizeWorkingDirectory(original);
+        const toRel = (value: string): string | undefined => {
+          if (!value || value.split(/[\\/]/).includes("..") || value.includes("{{")) return undefined;
+          if (!path.isAbsolute(value)) return value;
+          for (const root of sameRoot ? [original, sandboxCtx.workingDirectory] : [original]) {
+            const rel = path.relative(root, value);
+            if (rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) return rel;
+          }
+          return undefined;
+        };
         const invalid = () => new Error("Caminho de artefato inválido na retomada (artifacts.dir).");
-        if (previous.artifactsDir && path.resolve(original, candidate) !== path.resolve(original, previous.artifactsDir)) throw invalid();
-        if (!relative || candidate.split(/[\\/]/).includes("..") || relative.includes("{{")) throw invalid();
+        const relative = toRel(candidate);
+        if (!relative) throw invalid();
+        if (previous.artifactsDir) {
+          const prevRelative = toRel(previous.artifactsDir);
+          if (!prevRelative ||
+              path.resolve(sandboxCtx.workingDirectory, relative) !== path.resolve(sandboxCtx.workingDirectory, prevRelative)) {
+            throw invalid();
+          }
+        }
         const dir = await resolveWorkspaceArtifactPath(relative, {
           runId, runSlug: shared.runSlug, workflowId: workflow.id, workingDirectory: sandboxCtx.workingDirectory,
         }, "artifacts.dir");
@@ -1220,9 +1236,8 @@ export class WorkflowEngine {
         shared.artifactsDir = resolvedDir.absolutePath;
         shared.relativeArtifactsDir = resolvedDir.relativePath;
       }
-      if (shared.relativeArtifactsDir) {
-        // O histórico normaliza a raiz do projeto, inclusive quando foi aberto por um link.
-        state.artifactsDir = path.resolve(normalizeWorkingDirectory(sandboxCtx.workingDirectory), shared.relativeArtifactsDir);
+      if (shared.artifactsDir) {
+        state.artifactsDir = shared.artifactsDir;
       }
 
       // O plano pode ter sido alterado, ou o arquivo editado entre o plano e a leitura.

@@ -884,3 +884,52 @@ it("mantém o detalhe longo do bloqueio e a ação no registro, com resumo curto
   expect((await store.get(record.runId))?.blocker).toEqual(blocker);
   expect((await store.list())[0]?.blocker?.reason.length).toBeLessThan(320);
 });
+
+it("mantém artifactsDir sob a raiz informada quando o projeto é aberto por link e retoma in-place por qualquer caminho", async () => {
+  const store = new SessionStore({ homeDir: tmpHome });
+  const linkDir = path.join(path.dirname(projectA), `${path.basename(projectA)}-link`);
+  await symlink(projectA, linkDir, "junction");
+  try {
+    const runtime = new MockAgentRuntime({
+      scripts: {
+        spec: { output: "## Objetivo\nOk\n\n## Requisitos\n- R1\n\n## Critérios de Aceite\n- C1" },
+        plan: { output: "## Arquitetura\nOk" },
+      },
+    });
+    const { engine } = createHarness({ homeDir: tmpHome, workingDirectory: linkDir, sessionStore: store, runtime });
+    const first = await engine.run({
+      task: "Criar spec em raiz por link",
+      workflowId: "sdd",
+      workingDirectory: linkDir,
+      approvalHandler: async (req) => ({ action: req.stageId === "spec" ? "approve" : "abort" }),
+    });
+    expect(first.status).toBe("aborted");
+    expect(first.artifactsDir).toBe(path.join(linkDir, ".devx", "specs", "criar-spec-em-raiz-por-link"));
+    // Passar um artefato sob state.artifactsDir de volta para o motor sob linkDir funciona sem falso escape
+    const saved = (await store.get(first.runId))!;
+    const planViaLink = await buildResumePlan(saved);
+    const resumedViaLink = await engine.run({
+      ...planViaLink,
+      workingDirectory: linkDir,
+      initialArtifacts: { spec: path.join(first.artifactsDir!, "spec.md") },
+      approvalHandler: async () => ({ action: "abort" }),
+    });
+    expect(resumedViaLink.runId).toBe(first.runId);
+    expect(resumedViaLink.artifactsDir).toBe(first.artifactsDir);
+
+    // Retomar a mesma sessão abrindo pela raiz real também funciona in-place
+    const saved2 = (await store.get(first.runId))!;
+    const planViaReal = await buildResumePlan(saved2);
+    const { engine: realEngine } = createHarness({ homeDir: tmpHome, workingDirectory: projectA, sessionStore: store, runtime });
+    const resumedViaReal = await realEngine.run({
+      ...planViaReal,
+      workingDirectory: projectA,
+      autoApprove: true,
+    });
+    expect(resumedViaReal.runId).toBe(first.runId);
+    expect(resumedViaReal.status).toBe("completed");
+    expect(resumedViaReal.artifactsDir).toBe(path.join(projectA, ".devx", "specs", "criar-spec-em-raiz-por-link"));
+  } finally {
+    await rm(linkDir, { recursive: true, force: true });
+  }
+});

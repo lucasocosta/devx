@@ -365,6 +365,7 @@ export declare function uniqueStageKey(base: string, keys: {
 }, resumeCount?: number): string;
 export declare class SessionRecorder {
     private readonly store;
+    private readonly rawWorkingDirectory;
     private readonly defaultWorkingDirectory;
     private readonly defaultRuntimeName;
     private readonly defaultSandboxKind;
