@@ -1,3 +1,5 @@
+import { realpathSync } from "node:fs";
+import path from "node:path";
 import type { PermissionPolicyMode } from "./types.js";
 import { compileExtraRedactPatterns } from "./redact.js";
 
@@ -71,6 +73,28 @@ export function assertModelAllowedByGovernance(
   );
 }
 
+function isLocalPathString(value: string): boolean {
+  if (/^(?:github:|https?:\/\/|ssh:\/\/|file:\/\/)/i.test(value)) return false;
+  if (/^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:/.test(value)) return false;
+  return path.isAbsolute(value) || /^[A-Za-z]:[\\/]/.test(value);
+}
+
+function canonicalLocalPath(value: string): string {
+  const resolved = path.resolve(value);
+  try {
+    return realpathSync.native(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function matchesLocalPathRule(rule: string, candidate: string): boolean {
+  const normRule = canonicalLocalPath(rule);
+  const normCandidate = canonicalLocalPath(candidate);
+  const rel = path.relative(normRule, normCandidate);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
 function matchesSourceRule(rule: string | RegExp, candidate: string): boolean {
   if (rule instanceof RegExp) {
     const safe = new RegExp(rule.source, rule.flags);
@@ -80,6 +104,9 @@ function matchesSourceRule(rule: string | RegExp, candidate: string): boolean {
   if (!trimmed) return false;
   if (trimmed.endsWith("*")) {
     return candidate.startsWith(trimmed.slice(0, -1));
+  }
+  if (!trimmed.includes("#") && isLocalPathString(trimmed) && isLocalPathString(candidate)) {
+    return matchesLocalPathRule(trimmed, candidate);
   }
   if (trimmed.includes("#")) return candidate === trimmed;
   if (trimmed.endsWith(":") || trimmed === "/") return candidate.startsWith(trimmed);

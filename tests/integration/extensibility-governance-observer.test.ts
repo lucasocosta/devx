@@ -624,10 +624,15 @@ workflow = "quick-fix"
       await writeFile(path.join(dir, "workflow.toml"), manifest(path.basename(dir)));
     }
     await symlink(evil, path.join(allowed, "atalho"), "junction");
+    const allowedAlias = path.join(root, "org-alias");
+    await symlink(allowed, allowedAlias, "junction");
     const store = new WorkflowStore({ homeDir: root, governance: { allowedWorkflowSources: [allowed + "/"] } });
+    const storeViaAlias = new WorkflowStore({ homeDir: root, governance: { allowedWorkflowSources: [allowedAlias] } });
     await expect(store.add(allowed + "/../org-evil/externo")).rejects.toThrow(/allowedWorkflowSources/);
     await expect(store.add(allowed + "/atalho/externo")).rejects.toThrow(/allowedWorkflowSources/);
-    await store.add(parent);
+    await expect(storeViaAlias.add(path.join(evil, "externo"))).rejects.toThrow(/allowedWorkflowSources/);
+    await storeViaAlias.add(parent);
+    await store.add(parent, { force: true });
     const restricted = new WorkflowStore({ homeDir: root, governance: { allowedWorkflowSources: [parent] } });
     await writeFile(path.join(parent, "workflow.toml"), manifest("pai", '[dependencies]\nirma = "../irma"'));
     await expect(restricted.update("pai")).rejects.toThrow(/allowedWorkflowSources.*irma/);

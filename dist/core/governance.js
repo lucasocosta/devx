@@ -1,3 +1,5 @@
+import { realpathSync } from "node:fs";
+import path from "node:path";
 import { compileExtraRedactPatterns } from "./redact.js";
 export class GovernanceViolationError extends Error {
     rule;
@@ -29,6 +31,28 @@ export function assertModelAllowedByGovernance(policy, model, contextLabel, requ
         : "";
     throw new GovernanceViolationError("allowedModels", `Política de governança (allowedModels): o modelo "${trimmed}" não é permitido${contextLabel ? ` (${contextLabel})` : ""}.${allowedNote}`);
 }
+function isLocalPathString(value) {
+    if (/^(?:github:|https?:\/\/|ssh:\/\/|file:\/\/)/i.test(value))
+        return false;
+    if (/^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:/.test(value))
+        return false;
+    return path.isAbsolute(value) || /^[A-Za-z]:[\\/]/.test(value);
+}
+function canonicalLocalPath(value) {
+    const resolved = path.resolve(value);
+    try {
+        return realpathSync.native(resolved);
+    }
+    catch {
+        return resolved;
+    }
+}
+function matchesLocalPathRule(rule, candidate) {
+    const normRule = canonicalLocalPath(rule);
+    const normCandidate = canonicalLocalPath(candidate);
+    const rel = path.relative(normRule, normCandidate);
+    return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
 function matchesSourceRule(rule, candidate) {
     if (rule instanceof RegExp) {
         const safe = new RegExp(rule.source, rule.flags);
@@ -39,6 +63,9 @@ function matchesSourceRule(rule, candidate) {
         return false;
     if (trimmed.endsWith("*")) {
         return candidate.startsWith(trimmed.slice(0, -1));
+    }
+    if (!trimmed.includes("#") && isLocalPathString(trimmed) && isLocalPathString(candidate)) {
+        return matchesLocalPathRule(trimmed, candidate);
     }
     if (trimmed.includes("#"))
         return candidate === trimmed;
