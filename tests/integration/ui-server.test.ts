@@ -138,6 +138,7 @@ describe("devx ui HTTP server & integração live com WorkflowEngine", () => {
     expect(root.headers["x-frame-options"]).toBe("DENY");
     expect(root.headers["cache-control"]).toBe("no-store");
     expect(root.headers["content-security-policy"]).toContain("default-src 'none'");
+    expect(root.headers["content-security-policy"]).toContain("worker-src blob:");
     expect(root.body).toContain("devx · Torre de Controle");
     expect(root.body).toContain("URLSearchParams");
 
@@ -794,6 +795,7 @@ describe("devx ui HTTP server & integração live com WorkflowEngine", () => {
       initialStorage?: Record<string, string>;
       initialHidden?: boolean;
       enableNotifications?: boolean;
+      failWorkerAsync?: boolean;
       onBeforeFetch?: (ctx: {
         urlPath: string;
         callIndex: number;
@@ -889,18 +891,50 @@ describe("devx ui HTTP server & integração live com WorkflowEngine", () => {
         status: number;
       }> = [];
       const timers: ReturnType<typeof setInterval>[] = [];
-      const notifications: Array<{ title: string; body?: string; tag?: string }> = [];
+      const notifications: Array<{ title: string; body?: string; tag?: string; requireInteraction?: boolean }> = [];
+      let workerTerminatedCount = 0;
+      let revokedBlobUrls = 0;
+      class FailingAsyncWorker {
+        onmessage: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        constructor() {
+          setTimeout(() => {
+            this.onerror?.();
+          }, 15);
+        }
+        terminate() {
+          workerTerminatedCount += 1;
+        }
+      }
       let docTitle = "devx · Torre de Controle";
       const titleHistory: string[] = [docTitle];
       class FakeNotification {
         static permission = options.enableNotifications ? "granted" : "default";
         static async requestPermission() { return FakeNotification.permission; }
         onclick: (() => void) | null = null;
-        constructor(title: string, init?: { body?: string; tag?: string }) {
-          notifications.push({ title, body: init?.body, tag: init?.tag });
+        constructor(title: string, init?: { body?: string; tag?: string; requireInteraction?: boolean }) {
+          notifications.push({ title, body: init?.body, tag: init?.tag, requireInteraction: init?.requireInteraction });
         }
         close() {}
       }
+      const headChildren: any[] = [];
+      const fakeHead = {
+        children: headChildren,
+        appendChild(child: any) {
+          child.parentNode = fakeHead;
+          headChildren.push(child);
+          if (child.id) elements.set(child.id, child);
+          return child;
+        },
+        removeChild(child: any) {
+          const i = headChildren.indexOf(child);
+          if (i >= 0) headChildren.splice(i, 1);
+          child.parentNode = null;
+          return child;
+        },
+      };
+      const initialFav = elements.get("favicon");
+      if (initialFav) fakeHead.appendChild(initialFav);
 
       const sandbox: Record<string, unknown> = {
         URLSearchParams,
@@ -924,6 +958,16 @@ describe("devx ui HTTP server & integração live com WorkflowEngine", () => {
           return t;
         },
         clearInterval,
+        ...(options.failWorkerAsync
+          ? {
+              Worker: FailingAsyncWorker,
+              Blob: class FakeBlob { constructor(public parts: unknown[]) {} },
+              URL: class FakeURL {
+                static createObjectURL() { return "blob:http://127.0.0.1/fake-ticker"; }
+                static revokeObjectURL() { revokedBlobUrls += 1; }
+              },
+            }
+          : {}),
         ...(options.enableNotifications ? { Notification: FakeNotification } : {}),
         window: {
           focus: () => {},
@@ -942,6 +986,7 @@ describe("devx ui HTTP server & integração live com WorkflowEngine", () => {
           getSelection: () => null,
         },
         document: {
+          head: fakeHead,
           get title() { return docTitle; },
           set title(v: string) {
             docTitle = String(v);
@@ -1017,6 +1062,8 @@ describe("devx ui HTTP server & integração live com WorkflowEngine", () => {
         faviconHref: elements.get("favicon").getAttribute("href"),
         statusDotClass: elements.get("status-dot").className,
         kpiChildren: elements.get("kpis").children.length,
+        workerTerminatedCount,
+        revokedBlobUrls,
         notifications,
         authDisplay: elements.get("auth-container").style.display,
         layoutDisplay: elements.get("layout").style.display,
@@ -1130,6 +1177,7 @@ describe("devx ui HTTP server & integração live com WorkflowEngine", () => {
         initialStorage: { devx_ui_origin_proof: freshProof, devx_ui_notify: "1" },
         initialHidden: true,
         enableNotifications: true,
+        failWorkerAsync: true,
         waitTimeoutMs: 11_000,
         onBeforeFetch: async ({ callIndex, setHidden }) => {
           // 1ª resposta: baseline sem pendência; publica gate.requested com aba oculta (poll 3s)
@@ -1182,6 +1230,10 @@ describe("devx ui HTTP server & integração live com WorkflowEngine", () => {
       expect(alertBoot.notifications[0]?.title).toContain("Aguardando você");
       expect(alertBoot.notifications[0]?.body).toContain("plan");
       expect(alertBoot.notifications[0]?.body).not.toContain("SEGREDO_TEXTO_LIVRE_NAO_EXPOR");
+      expect(alertBoot.notifications[0]?.requireInteraction).toBe(true);
+      // Worker que falha assincronamente via onerror faz fallback automático para setInterval sem congelar polling/pisca
+      expect(alertBoot.workerTerminatedCount).toBeGreaterThanOrEqual(2);
+      expect(alertBoot.revokedBlobUrls).toBeGreaterThanOrEqual(2);
 
       // 7) 401 durante estado piscante interrompe o pisca, limpa KPIs fora do layout e exibe auth-gate
       const livePub401 = new LiveRunPublisher({

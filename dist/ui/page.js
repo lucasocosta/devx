@@ -768,25 +768,143 @@ export function renderUiPage() {
         return el("div", { class: "cmd-box" }, el("code", null, cmd), btn);
       }
 
-      function setFavicon(href) {
-        const link = document.getElementById("favicon");
-        if (link && link.getAttribute("href") !== href) {
-          link.setAttribute("href", href);
+      let currentFaviconHref = "";
+      let faviconCache = null;
+
+      function createTicker(intervalMs, onTick) {
+        let stopped = false;
+        let worker = null;
+        let fallbackId = null;
+        const startFallback = () => {
+          if (stopped || fallbackId !== null) return;
+          fallbackId = setInterval(() => {
+            if (!stopped) onTick();
+          }, intervalMs);
+        };
+        if (
+          typeof Worker === "function" &&
+          typeof Blob === "function" &&
+          typeof URL === "function" &&
+          typeof URL.createObjectURL === "function"
+        ) {
+          let blobUrl = "";
+          try {
+            const src = "setInterval(function(){postMessage(1);}," + Math.max(250, Math.floor(intervalMs)) + ");";
+            blobUrl = URL.createObjectURL(new Blob([src], { type: "application/javascript" }));
+            worker = new Worker(blobUrl);
+            try { URL.revokeObjectURL(blobUrl); } catch {}
+            worker.onmessage = () => {
+              if (!stopped) onTick();
+            };
+            worker.onerror = () => {
+              const w = worker;
+              worker = null;
+              if (w) {
+                try { w.terminate(); } catch {}
+              }
+              startFallback();
+            };
+          } catch {
+            if (blobUrl) {
+              try { URL.revokeObjectURL(blobUrl); } catch {}
+            }
+            worker = null;
+            startFallback();
+          }
+        } else {
+          startFallback();
+        }
+        return {
+          stop() {
+            if (stopped) return;
+            stopped = true;
+            if (worker) {
+              const w = worker;
+              worker = null;
+              try { w.terminate(); } catch {}
+            }
+            if (fallbackId !== null) {
+              clearInterval(fallbackId);
+              fallbackId = null;
+            }
+          },
+        };
+      }
+
+      function renderFaviconPng(bg, fg, label) {
+        try {
+          const canvas = document.createElement("canvas");
+          if (!canvas || typeof canvas.getContext !== "function") return null;
+          canvas.width = 32;
+          canvas.height = 32;
+          const ctx = canvas.getContext("2d");
+          if (!ctx) return null;
+          ctx.clearRect(0, 0, 32, 32);
+          ctx.fillStyle = bg;
+          ctx.beginPath();
+          ctx.arc(16, 16, 15, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = fg;
+          ctx.font = "bold 20px sans-serif";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(label, 16, 17);
+          return canvas.toDataURL("image/png");
+        } catch {
+          return null;
+        }
+      }
+
+      function resolveFaviconAsset(kind) {
+        if (!faviconCache) {
+          const pngIdle = renderFaviconPng("#58a6ff", "#0d1117", "D");
+          const pngOn = renderFaviconPng("#f85149", "#ffffff", "!");
+          const pngAlt = renderFaviconPng("#f0c05a", "#0d1117", "!");
+          faviconCache = {
+            idle: pngIdle ? { href: pngIdle, type: "image/png" } : { href: FAVICON_IDLE, type: "image/svg+xml" },
+            alert_on: pngOn ? { href: pngOn, type: "image/png" } : { href: FAVICON_ALERT_ON, type: "image/svg+xml" },
+            alert_alt: pngAlt ? { href: pngAlt, type: "image/png" } : { href: FAVICON_ALERT_ALT, type: "image/svg+xml" },
+          };
+        }
+        return faviconCache[kind] || faviconCache.idle;
+      }
+
+      function setFavicon(kind) {
+        const asset = resolveFaviconAsset(kind);
+        if (currentFaviconHref === asset.href) return;
+        currentFaviconHref = asset.href;
+        const oldLink = document.getElementById("favicon");
+        // No Chrome/Edge, recriar o <link rel="icon"> no <head> força o redesenho imediato na aba.
+        if (document.head && typeof document.head.appendChild === "function") {
+          const nextLink = document.createElement("link");
+          nextLink.setAttribute("id", "favicon");
+          nextLink.setAttribute("rel", "icon");
+          nextLink.setAttribute("type", asset.type);
+          nextLink.setAttribute("href", asset.href);
+          if (oldLink && oldLink.parentNode && typeof oldLink.parentNode.removeChild === "function") {
+            oldLink.parentNode.removeChild(oldLink);
+          }
+          document.head.appendChild(nextLink);
+          return;
+        }
+        if (oldLink) {
+          oldLink.setAttribute("type", asset.type);
+          oldLink.setAttribute("href", asset.href);
         }
       }
 
       function applyAttentionTitle() {
         if (currentAttentionCount <= 0) {
           document.title = BASE_TITLE;
-          setFavicon(FAVICON_IDLE);
+          setFavicon("idle");
           return;
         }
         if (titleBlinkPhase) {
           document.title = "🔴 (" + currentAttentionCount + ") Aguardando você — devx";
-          setFavicon(FAVICON_ALERT_ON);
+          setFavicon("alert_on");
         } else {
           document.title = "⏸ (" + currentAttentionCount + ") " + BASE_TITLE;
-          setFavicon(FAVICON_ALERT_ALT);
+          setFavicon("alert_alt");
         }
       }
 
@@ -794,7 +912,7 @@ export function renderUiPage() {
         currentAttentionCount = 0;
         titleBlinkPhase = false;
         if (titleBlinkTimer) {
-          clearInterval(titleBlinkTimer);
+          titleBlinkTimer.stop();
           titleBlinkTimer = null;
         }
         applyAttentionTitle();
@@ -809,10 +927,10 @@ export function renderUiPage() {
         if (!titleBlinkTimer) {
           titleBlinkPhase = true;
           applyAttentionTitle();
-          titleBlinkTimer = setInterval(() => {
+          titleBlinkTimer = createTicker(1000, () => {
             titleBlinkPhase = !titleBlinkPhase;
             applyAttentionTitle();
-          }, 1000);
+          });
         } else {
           applyAttentionTitle();
         }
@@ -865,6 +983,7 @@ export function renderUiPage() {
               const n = new Notification(entry.title, {
                 body: entry.body,
                 tag: entry.key,
+                requireInteraction: true,
               });
               n.onclick = () => {
                 try { window.focus(); } catch {}
@@ -1377,9 +1496,14 @@ export function renderUiPage() {
           })),
         ]);
 
+        const canPromptWindowsAlerts =
+          typeof Notification !== "undefined" &&
+          Notification.permission !== "denied" &&
+          !(notifyEnabled && Notification.permission === "granted");
         const sig = JSON.stringify({
           inbox: inboxItems.map((i) => [i.requestId, i.webReplyBlocked ? 1 : 0, inboxState.get(i.requestId) || null]),
           ro: readOnlyItems.map((r) => [r.runId, r.status, r.pendingHuman ? r.pendingHuman.requestId : ""]),
+          promptAlerts: canPromptWindowsAlerts ? 1 : 0,
         });
         if (sig === lastAttentionSignature) return;
         lastAttentionSignature = sig;
@@ -1417,7 +1541,15 @@ export function renderUiPage() {
 
         slot.replaceChildren(
           el("section", { class: "attention-box pulsing" },
-            el("h2", { class: "section-title", style: "color:#f0c05a;" }, "🔔 Aguardando você (" + total + ")"),
+            el("div", { style: "display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;" },
+              el("h2", { class: "section-title", style: "color:#f0c05a;margin:0;" }, "🔔 Aguardando você (" + total + ")"),
+              canPromptWindowsAlerts
+                ? el("button", {
+                    class: "small warn-btn",
+                    onClick: () => { void toggleDesktopNotifications(); },
+                  }, "🔔 Ativar alertas na bandeja do Windows")
+                : null,
+            ),
             el("div", { class: "attention-grid" }, ...cards),
           ),
         );
@@ -1910,8 +2042,8 @@ export function renderUiPage() {
       }
 
       function schedulePoll() {
-        if (pollTimer) clearInterval(pollTimer);
-        pollTimer = setInterval(() => {
+        if (pollTimer) pollTimer.stop();
+        pollTimer = createTicker(1000, () => {
           if (paused || !authenticated || refreshInFlight) return;
           if (document.hidden) {
             hiddenPollTick += 1;
@@ -1919,7 +2051,30 @@ export function renderUiPage() {
           }
           hiddenPollTick = 0;
           void refreshAll();
-        }, 1000);
+        });
+      }
+
+      async function toggleDesktopNotifications() {
+        if (typeof Notification === "undefined") return;
+        if (notifyEnabled) {
+          notifyEnabled = false;
+          try { window.localStorage && window.localStorage.setItem(NOTIFY_PREF_KEY, "0"); } catch {}
+          syncNotifyButton();
+          lastAttentionSignature = "";
+          renderAttentionSlot(getAllRuns());
+          return;
+        }
+        let perm = Notification.permission;
+        if (perm === "default") {
+          try { perm = await Notification.requestPermission(); } catch {}
+        }
+        if (perm === "granted") {
+          notifyEnabled = true;
+          try { window.localStorage && window.localStorage.setItem(NOTIFY_PREF_KEY, "1"); } catch {}
+        }
+        syncNotifyButton();
+        lastAttentionSignature = "";
+        renderAttentionSlot(getAllRuns());
       }
 
       notifyEnabled = loadNotifyPref();
@@ -1927,23 +2082,12 @@ export function renderUiPage() {
 
       const notifyBtn = document.getElementById("toggle-notify");
       if (notifyBtn) {
-        notifyBtn.addEventListener("click", async () => {
-          if (typeof Notification === "undefined") return;
-          if (notifyEnabled) {
-            notifyEnabled = false;
-            try { window.localStorage && window.localStorage.setItem(NOTIFY_PREF_KEY, "0"); } catch {}
-            syncNotifyButton();
-            return;
-          }
-          let perm = Notification.permission;
-          if (perm === "default") {
-            try { perm = await Notification.requestPermission(); } catch {}
-          }
-          if (perm === "granted") {
-            notifyEnabled = true;
-            try { window.localStorage && window.localStorage.setItem(NOTIFY_PREF_KEY, "1"); } catch {}
-          }
-          syncNotifyButton();
+        notifyBtn.addEventListener("click", () => { void toggleDesktopNotifications(); });
+      }
+      if (typeof window.addEventListener === "function") {
+        window.addEventListener("beforeunload", () => {
+          if (pollTimer) pollTimer.stop();
+          if (titleBlinkTimer) titleBlinkTimer.stop();
         });
       }
 

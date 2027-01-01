@@ -101,6 +101,7 @@ import {
 } from "./index.js";
 import { statusLabels, complexityLabels, triggerLabel } from "./core/labels.js";
 import { isHangupIgnored } from "./core/hangup.js";
+import { startCliPromptAttention } from "./tui/attention.js";
 
 export interface ParsedCliArgs {
   command: "tui" | "run" | "ui" | "list" | "validate" | "doctor" | "mcp" | "models" | "workflow" | "history" | "resume" | "worktree" | "help";
@@ -822,6 +823,14 @@ export function createApprovalPrompt(onInterrupt?: () => void, redact = (text: s
       signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
+  const withPromptAttention = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const stopAttention = startCliPromptAttention("Aguardando você", "devx", outputStream);
+    try {
+      return await fn();
+    } finally {
+      stopAttention();
+    }
+  };
   return {
     close: () => {
       clearWaiting(undefined);
@@ -830,6 +839,7 @@ export function createApprovalPrompt(onInterrupt?: () => void, redact = (text: s
     },
     async ask(request: HumanApprovalRequest, signal?: AbortSignal): Promise<GateDecision> {
       if (signal?.aborted) return { action: "abort" };
+      return withPromptAttention(async () => {
       if (request.kind === "optional_stage") {
         print(`\n=== Etapa opcional: ${request.stageTitle} ===`);
         print(request.summary);
@@ -901,10 +911,12 @@ export function createApprovalPrompt(onInterrupt?: () => void, redact = (text: s
         }
         return { action: "abort", feedback: "Execução encerrada sem aprovação." };
       }
+      });
     },
     async askWorktreeFinalize(
       request: WorktreeFinalizeRequest,
     ): Promise<WorktreeFinalizeDecision> {
+      return withPromptAttention(async () => {
       print(`\n=== Finalização da Worktree (${request.branch}) ===`);
       print(
         `Diff acumulado: ${request.diffSummary.filesChanged} arquivo(s), +${request.diffSummary.insertions} -${request.diffSummary.deletions}`,
@@ -936,13 +948,15 @@ export function createApprovalPrompt(onInterrupt?: () => void, redact = (text: s
           continue;
         }
       }
+      });
     },
     async askUser(request: UserInputRequest, signal?: AbortSignal): Promise<UserInputResponse> {
       signal?.throwIfAborted();
-      return await askUser(request, signal);
+      return withPromptAttention(() => askUser(request, signal));
     },
     async askElicitation(request: ElicitationRequest, signal?: AbortSignal): Promise<ElicitationResponse> {
       signal?.throwIfAborted();
+      return withPromptAttention(async () => {
       print(`\n=== Formulário do agente: ${request.stageTitle} (${request.agentId}) ===`);
       print(request.message);
       print('(Digite "defer"/"adiar" para bloquear e responder depois, "decline" para recusar ou "cancel" para cancelar)');
@@ -1136,9 +1150,11 @@ export function createApprovalPrompt(onInterrupt?: () => void, redact = (text: s
         action: "accept",
         content: validation.action === "accept" ? validation.content : undefined,
       };
+      });
     },
     async askPermission(request: PermissionPromptRequest, signal?: AbortSignal): Promise<PermissionPromptResponse> {
       signal?.throwIfAborted();
+      return withPromptAttention(async () => {
       print(`\n=== Permissão (${permissionCategoryLabel(request.category)}): ${request.stageTitle} ===`);
       print(request.summary);
       for (const detail of request.details ?? []) {
@@ -1159,6 +1175,7 @@ export function createApprovalPrompt(onInterrupt?: () => void, redact = (text: s
         if (answer === "n" || answer === "negar" || answer === "deny") return { action: "deny" };
         if (answer === "q" || answer === "abortar" || answer === "abort") return { action: "abort" };
       }
+      });
     },
     async askShellAuth(request: ShellAuthRequest, signal?: AbortSignal): Promise<ShellAuthResponse> {
       if (!inputStream.isTTY || !outputStream.isTTY || signal?.aborted) {
@@ -1175,6 +1192,7 @@ export function createApprovalPrompt(onInterrupt?: () => void, redact = (text: s
         rl = undefined;
         eofReached = false;
       }
+      return withPromptAttention(() => {
       print(`\n=== Autenticação de shell (${request.program}) ===`);
       print(`Comando: ${request.command}`);
       outputStream.write(`${sanitizeTerminalDiffText(redact(request.prompt))} ${request.inputKind === "confirm" ? "[s/n]" : "(entrada oculta)"}: `);
@@ -1236,6 +1254,7 @@ export function createApprovalPrompt(onInterrupt?: () => void, redact = (text: s
         } catch {
           finish({ action: "cancel" });
         }
+      });
       });
     },
   };

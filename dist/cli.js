@@ -7,6 +7,7 @@ import { stdin as inputStream, stdout as outputStream } from "node:process";
 import { assertModelAllowedByGovernance, assertPermissionModeAllowedByGovernance, budgetUsage, createHarness, formatBudgetLimit, formatUsageDetails, getArrayEnumOptions, getDevxVersion, getGovernanceRedactPatterns, SecretFilter, getFieldEnumOptions, isModelAllowedByGovernance, isPermissionModeBlockedByGovernance, redactSecrets, resolveRunAttachments, validateElicitationResponse, AgentIdSchema, ArtifactKeySchema, ModelIdSchema, PermissionPolicyModeSchema, ReasoningEffortSchema, SandboxModeSchema, loadDevxConfig, resolveInfiniteSessionsConfig, resolveSandboxConfig, saveUserDevxConfig, permissionCategoryLabel, permissionDecisionLabel, WorkflowStore, SessionStore, DEFAULT_UI_PORT, LOCAL_PID_SPACE, LiveInboxReader, LiveRunReader, createDaemonLoginUrl, ensureDevxUiRunning, probeUiDaemon, probeUiDaemonDetailed, runDevxUiBackgroundServer, shouldAutoStartUi, startDevxUiServer, stopDevxUiDaemon, loadOrCreateUiToken, buildResumePlan, computeResumePoint, formatSessionListCli, formatSessionDetailCli, formatSessionStatsCli, runDoctor, formatDoctorReportCli, WorkflowIdSchema, RuntimeIdSchema, DEFAULT_RUNTIME_ID, createDefaultRuntimeRegistry, resolveFallbackModels, RecordReplayRuntime, migrateCassette, GitWorktreeSandbox, isWorktreeGone, findNestedBackup, sanitizeTerminalDiffText, SessionIdSchema, createExistingWorktreeContext, WorktreeFinalizeSchema, } from "./index.js";
 import { statusLabels, complexityLabels, triggerLabel } from "./core/labels.js";
 import { isHangupIgnored } from "./core/hangup.js";
+import { startCliPromptAttention } from "./tui/attention.js";
 export const CLI_EXIT_CODES = {
     OK: 0,
     ERROR: 1,
@@ -720,6 +721,15 @@ export function createApprovalPrompt(onInterrupt, redact = (text) => text) {
             signal?.addEventListener("abort", onAbort, { once: true });
         });
     }
+    const withPromptAttention = async (fn) => {
+        const stopAttention = startCliPromptAttention("Aguardando você", "devx", outputStream);
+        try {
+            return await fn();
+        }
+        finally {
+            stopAttention();
+        }
+    };
     return {
         close: () => {
             clearWaiting(undefined);
@@ -729,192 +739,284 @@ export function createApprovalPrompt(onInterrupt, redact = (text) => text) {
         async ask(request, signal) {
             if (signal?.aborted)
                 return { action: "abort" };
-            if (request.kind === "optional_stage") {
-                print(`\n=== Etapa opcional: ${request.stageTitle} ===`);
-                print(request.summary);
-                if (request.output)
-                    print(request.output);
-                const answer = (await read("[e] Executar / [n] Executar com orientação / [s] Pular / [q] Abortar: ", signal))?.toLowerCase();
-                if (signal?.aborted)
-                    return { action: "abort" };
-                if (answer === "e" || answer === "executar" || answer === "run" || answer === "a") {
-                    return { action: "approve" };
-                }
-                if (answer === "n" || answer === "nota" || answer === "r") {
-                    const feedback = await read("Orientação para a etapa: ", signal);
+            return withPromptAttention(async () => {
+                if (request.kind === "optional_stage") {
+                    print(`\n=== Etapa opcional: ${request.stageTitle} ===`);
+                    print(request.summary);
+                    if (request.output)
+                        print(request.output);
+                    const answer = (await read("[e] Executar / [n] Executar com orientação / [s] Pular / [q] Abortar: ", signal))?.toLowerCase();
                     if (signal?.aborted)
                         return { action: "abort" };
-                    if (feedback)
-                        return { action: "approve", feedback };
+                    if (answer === "e" || answer === "executar" || answer === "run" || answer === "a") {
+                        return { action: "approve" };
+                    }
+                    if (answer === "n" || answer === "nota" || answer === "r") {
+                        const feedback = await read("Orientação para a etapa: ", signal);
+                        if (signal?.aborted)
+                            return { action: "abort" };
+                        if (feedback)
+                            return { action: "approve", feedback };
+                        return { action: "abort", feedback: "Execução encerrada na etapa opcional." };
+                    }
+                    if (answer === "s" || answer === "pular" || answer === "skip")
+                        return { action: "skip" };
                     return { action: "abort", feedback: "Execução encerrada na etapa opcional." };
                 }
-                if (answer === "s" || answer === "pular" || answer === "skip")
-                    return { action: "skip" };
-                return { action: "abort", feedback: "Execução encerrada na etapa opcional." };
-            }
-            print(`\n=== Aprovação: ${request.stageTitle} ===`);
-            print(request.summary);
-            if (request.verdict) {
-                print(`Veredito: ${request.verdict.field}=${request.verdict.value} -> ${request.verdict.target}`);
-            }
-            if (request.diffSummary) {
-                print(`Diff da etapa: ${request.diffSummary.filesChanged} arquivo(s) (+${request.diffSummary.insertions} -${request.diffSummary.deletions})`);
-                if (request.cumulativeDiffSummary) {
-                    print(`Diff acumulado: ${request.cumulativeDiffSummary.filesChanged} arquivo(s) (+${request.cumulativeDiffSummary.insertions} -${request.cumulativeDiffSummary.deletions})`);
+                print(`\n=== Aprovação: ${request.stageTitle} ===`);
+                print(request.summary);
+                if (request.verdict) {
+                    print(`Veredito: ${request.verdict.field}=${request.verdict.value} -> ${request.verdict.target}`);
                 }
+                if (request.diffSummary) {
+                    print(`Diff da etapa: ${request.diffSummary.filesChanged} arquivo(s) (+${request.diffSummary.insertions} -${request.diffSummary.deletions})`);
+                    if (request.cumulativeDiffSummary) {
+                        print(`Diff acumulado: ${request.cumulativeDiffSummary.filesChanged} arquivo(s) (+${request.cumulativeDiffSummary.insertions} -${request.cumulativeDiffSummary.deletions})`);
+                    }
+                    if (request.diffSummary.statText) {
+                        print(request.diffSummary.statText);
+                    }
+                }
+                else if (request.changePreview) {
+                    const src = request.changePreview.source === "sdk-experimental"
+                        ? "SDK experimental"
+                        : "Git sem preparação (alternativa)";
+                    print(`Alterações (${src}): ${request.changePreview.statText}`);
+                }
+                print(request.output);
+                const allowSkip = request.allowSkip !== false;
+                const revertOpt = request.canRevertStage ? " / [x] Revisar e reverter etapa" : "";
+                const promptText = allowSkip
+                    ? `[a] Aprovar / [r] Revisar${revertOpt} / [s] Pular / [q] Abortar: `
+                    : `[a] Aprovar / [r] Revisar${revertOpt} / [q] Abortar (aprovação obrigatória): `;
+                while (true) {
+                    const answer = (await read(promptText, signal))?.toLowerCase();
+                    if (signal?.aborted)
+                        return { action: "abort" };
+                    if (answer === "a" || answer === "aprovar" || answer === "approve")
+                        return { action: "approve" };
+                    if (answer === "r" || answer === "revisar" || answer === "revise") {
+                        const feedback = await read("Ajustes solicitados: ", signal);
+                        if (signal?.aborted)
+                            return { action: "abort" };
+                        if (feedback !== undefined)
+                            return { action: "revise", feedback };
+                        return { action: "abort", feedback: "Execução encerrada sem aprovação." };
+                    }
+                    if (request.canRevertStage && (answer === "x" || answer === "reverter" || answer === "revert")) {
+                        const feedback = await read("Ajustes após reverter a etapa: ", signal);
+                        if (signal?.aborted)
+                            return { action: "abort" };
+                        if (feedback !== undefined)
+                            return { action: "revise", feedback, revertChanges: true };
+                        return { action: "abort", feedback: "Execução encerrada sem aprovação." };
+                    }
+                    if (answer === "s" || answer === "pular" || answer === "skip") {
+                        if (allowSkip)
+                            return { action: "skip" };
+                        print("Esta etapa tem aprovação obrigatória (gate_allow_skip = false) e não pode ser pulada.");
+                        continue;
+                    }
+                    return { action: "abort", feedback: "Execução encerrada sem aprovação." };
+                }
+            });
+        },
+        async askWorktreeFinalize(request) {
+            return withPromptAttention(async () => {
+                print(`\n=== Finalização da Worktree (${request.branch}) ===`);
+                print(`Diff acumulado: ${request.diffSummary.filesChanged} arquivo(s), +${request.diffSummary.insertions} -${request.diffSummary.deletions}`);
                 if (request.diffSummary.statText) {
                     print(request.diffSummary.statText);
                 }
-            }
-            else if (request.changePreview) {
-                const src = request.changePreview.source === "sdk-experimental"
-                    ? "SDK experimental"
-                    : "Git sem preparação (alternativa)";
-                print(`Alterações (${src}): ${request.changePreview.statText}`);
-            }
-            print(request.output);
-            const allowSkip = request.allowSkip !== false;
-            const revertOpt = request.canRevertStage ? " / [x] Revisar e reverter etapa" : "";
-            const promptText = allowSkip
-                ? `[a] Aprovar / [r] Revisar${revertOpt} / [s] Pular / [q] Abortar: `
-                : `[a] Aprovar / [r] Revisar${revertOpt} / [q] Abortar (aprovação obrigatória): `;
-            while (true) {
-                const answer = (await read(promptText, signal))?.toLowerCase();
-                if (signal?.aborted)
-                    return { action: "abort" };
-                if (answer === "a" || answer === "aprovar" || answer === "approve")
-                    return { action: "approve" };
-                if (answer === "r" || answer === "revisar" || answer === "revise") {
-                    const feedback = await read("Ajustes solicitados: ", signal);
-                    if (signal?.aborted)
-                        return { action: "abort" };
-                    if (feedback !== undefined)
-                        return { action: "revise", feedback };
-                    return { action: "abort", feedback: "Execução encerrada sem aprovação." };
-                }
-                if (request.canRevertStage && (answer === "x" || answer === "reverter" || answer === "revert")) {
-                    const feedback = await read("Ajustes após reverter a etapa: ", signal);
-                    if (signal?.aborted)
-                        return { action: "abort" };
-                    if (feedback !== undefined)
-                        return { action: "revise", feedback, revertChanges: true };
-                    return { action: "abort", feedback: "Execução encerrada sem aprovação." };
-                }
-                if (answer === "s" || answer === "pular" || answer === "skip") {
-                    if (allowSkip)
-                        return { action: "skip" };
-                    print("Esta etapa tem aprovação obrigatória (gate_allow_skip = false) e não pode ser pulada.");
-                    continue;
-                }
-                return { action: "abort", feedback: "Execução encerrada sem aprovação." };
-            }
-        },
-        async askWorktreeFinalize(request) {
-            print(`\n=== Finalização da Worktree (${request.branch}) ===`);
-            print(`Diff acumulado: ${request.diffSummary.filesChanged} arquivo(s), +${request.diffSummary.insertions} -${request.diffSummary.deletions}`);
-            if (request.diffSummary.statText) {
-                print(request.diffSummary.statText);
-            }
-            if (request.lastApplyError?.reason) {
-                printError(`Não foi possível aplicar: ${request.lastApplyError.reason}`);
-                if (request.lastApplyError.conflicts?.length) {
-                    printError(`Conflitos: ${request.lastApplyError.conflicts.join(", ")}`);
-                }
-            }
-            while (true) {
-                const answer = (await read("[a] Aplicar no repositório original / [k] Manter branch e worktree / [d] Descartar: "))?.toLowerCase();
-                if (answer === "a" || answer === "aplicar" || answer === "apply" || answer === "1") {
-                    return { action: "apply" };
-                }
-                if (!answer || answer === "k" || answer === "manter" || answer === "keep" || answer === "2") {
-                    return { action: "keep" };
-                }
-                if (answer === "d" || answer === "descartar" || answer === "discard" || answer === "3") {
-                    const confirm = (await read("Confirmar descarte da worktree e da branch isolada? [s/N]: "))?.toLowerCase();
-                    if (confirm === "s" || confirm === "sim" || confirm === "y" || confirm === "yes") {
-                        return { action: "discard" };
+                if (request.lastApplyError?.reason) {
+                    printError(`Não foi possível aplicar: ${request.lastApplyError.reason}`);
+                    if (request.lastApplyError.conflicts?.length) {
+                        printError(`Conflitos: ${request.lastApplyError.conflicts.join(", ")}`);
                     }
-                    continue;
                 }
-            }
+                while (true) {
+                    const answer = (await read("[a] Aplicar no repositório original / [k] Manter branch e worktree / [d] Descartar: "))?.toLowerCase();
+                    if (answer === "a" || answer === "aplicar" || answer === "apply" || answer === "1") {
+                        return { action: "apply" };
+                    }
+                    if (!answer || answer === "k" || answer === "manter" || answer === "keep" || answer === "2") {
+                        return { action: "keep" };
+                    }
+                    if (answer === "d" || answer === "descartar" || answer === "discard" || answer === "3") {
+                        const confirm = (await read("Confirmar descarte da worktree e da branch isolada? [s/N]: "))?.toLowerCase();
+                        if (confirm === "s" || confirm === "sim" || confirm === "y" || confirm === "yes") {
+                            return { action: "discard" };
+                        }
+                        continue;
+                    }
+                }
+            });
         },
         async askUser(request, signal) {
             signal?.throwIfAborted();
-            return await askUser(request, signal);
+            return withPromptAttention(() => askUser(request, signal));
         },
         async askElicitation(request, signal) {
             signal?.throwIfAborted();
-            print(`\n=== Formulário do agente: ${request.stageTitle} (${request.agentId}) ===`);
-            print(request.message);
-            print('(Digite "defer"/"adiar" para bloquear e responder depois, "decline" para recusar ou "cancel" para cancelar)');
-            const requiredSet = new Set(request.requestedSchema.required ?? []);
-            const content = {};
-            for (const [key, field] of Object.entries(request.requestedSchema.properties)) {
-                const label = field.title || key;
-                const isRequired = requiredSet.has(key);
-                const enumOpts = getFieldEnumOptions(field);
-                const arrayOpts = getArrayEnumOptions(field);
-                if (enumOpts) {
-                    print(`\n${label}${isRequired ? " *" : ""}${field.description ? ` — ${field.description}` : ""}:`);
-                    enumOpts.forEach((opt, idx) => print(`  [${idx + 1}] ${opt.label} (${opt.value})`));
-                }
-                else if (arrayOpts) {
-                    print(`\n${label}${isRequired ? " *" : ""}${field.description ? ` — ${field.description}` : ""} (separe por vírgula):`);
-                    arrayOpts.forEach((opt, idx) => print(`  [${idx + 1}] ${opt.label} (${opt.value})`));
-                }
-                while (true) {
-                    const defaultHint = field.type === "boolean"
-                        ? typeof field.default === "boolean" ? ` [padrão: ${field.default ? "s" : "n"}]` : " [s/n]"
-                        : "default" in field && field.default !== undefined && !Array.isArray(field.default)
-                            ? ` [padrão: ${String(field.default)}]`
-                            : "";
-                    const promptLabel = enumOpts
-                        ? `Escolha para ${label}${defaultHint}: `
-                        : arrayOpts
-                            ? `Opções para ${label} (vírgula)${field.default ? ` [padrão: ${field.default}]` : ""}: `
-                            : `${label}${isRequired ? " *" : ""}${defaultHint}: `;
-                    const raw = await read(promptLabel, signal);
-                    signal?.throwIfAborted();
-                    if (raw === undefined) {
-                        throw new Error("Formulário interrompido por fim da entrada ou Ctrl+C.");
+            return withPromptAttention(async () => {
+                print(`\n=== Formulário do agente: ${request.stageTitle} (${request.agentId}) ===`);
+                print(request.message);
+                print('(Digite "defer"/"adiar" para bloquear e responder depois, "decline" para recusar ou "cancel" para cancelar)');
+                const requiredSet = new Set(request.requestedSchema.required ?? []);
+                const content = {};
+                for (const [key, field] of Object.entries(request.requestedSchema.properties)) {
+                    const label = field.title || key;
+                    const isRequired = requiredSet.has(key);
+                    const enumOpts = getFieldEnumOptions(field);
+                    const arrayOpts = getArrayEnumOptions(field);
+                    if (enumOpts) {
+                        print(`\n${label}${isRequired ? " *" : ""}${field.description ? ` — ${field.description}` : ""}:`);
+                        enumOpts.forEach((opt, idx) => print(`  [${idx + 1}] ${opt.label} (${opt.value})`));
                     }
-                    const lower = raw.toLowerCase();
-                    if (lower === "defer" || lower === "adiar" || lower === "bloquear") {
-                        return { action: "defer" };
+                    else if (arrayOpts) {
+                        print(`\n${label}${isRequired ? " *" : ""}${field.description ? ` — ${field.description}` : ""} (separe por vírgula):`);
+                        arrayOpts.forEach((opt, idx) => print(`  [${idx + 1}] ${opt.label} (${opt.value})`));
                     }
-                    if (lower === "cancel" || lower === "cancelar") {
-                        return { action: "cancel" };
-                    }
-                    if (lower === "decline" || lower === "recusar") {
-                        return { action: "decline" };
-                    }
-                    if (!raw && field.default === undefined && !isRequired)
-                        break;
-                    const valid = (value) => {
-                        const result = validateElicitationResponse({ type: "object", properties: { [key]: field }, required: isRequired ? [key] : [] }, { action: "accept", content: { [key]: value } });
-                        if (!result.ok)
-                            print(result.error);
-                        return result.ok;
-                    };
-                    if (field.type === "boolean") {
-                        if (!raw && typeof field.default === "boolean") {
-                            content[key] = field.default;
+                    while (true) {
+                        const defaultHint = field.type === "boolean"
+                            ? typeof field.default === "boolean" ? ` [padrão: ${field.default ? "s" : "n"}]` : " [s/n]"
+                            : "default" in field && field.default !== undefined && !Array.isArray(field.default)
+                                ? ` [padrão: ${String(field.default)}]`
+                                : "";
+                        const promptLabel = enumOpts
+                            ? `Escolha para ${label}${defaultHint}: `
+                            : arrayOpts
+                                ? `Opções para ${label} (vírgula)${field.default ? ` [padrão: ${field.default}]` : ""}: `
+                                : `${label}${isRequired ? " *" : ""}${defaultHint}: `;
+                        const raw = await read(promptLabel, signal);
+                        signal?.throwIfAborted();
+                        if (raw === undefined) {
+                            throw new Error("Formulário interrompido por fim da entrada ou Ctrl+C.");
+                        }
+                        const lower = raw.toLowerCase();
+                        if (lower === "defer" || lower === "adiar" || lower === "bloquear") {
+                            return { action: "defer" };
+                        }
+                        if (lower === "cancel" || lower === "cancelar") {
+                            return { action: "cancel" };
+                        }
+                        if (lower === "decline" || lower === "recusar") {
+                            return { action: "decline" };
+                        }
+                        if (!raw && field.default === undefined && !isRequired)
+                            break;
+                        const valid = (value) => {
+                            const result = validateElicitationResponse({ type: "object", properties: { [key]: field }, required: isRequired ? [key] : [] }, { action: "accept", content: { [key]: value } });
+                            if (!result.ok)
+                                print(result.error);
+                            return result.ok;
+                        };
+                        if (field.type === "boolean") {
+                            if (!raw && typeof field.default === "boolean") {
+                                content[key] = field.default;
+                                break;
+                            }
+                            if (["s", "sim", "y", "yes", "true", "1"].includes(lower)) {
+                                content[key] = true;
+                                break;
+                            }
+                            if (["n", "nao", "não", "no", "false", "0"].includes(lower)) {
+                                content[key] = false;
+                                break;
+                            }
+                            print('Resposta inválida. Informe "s" (sim) ou "n" (não).');
+                            continue;
+                        }
+                        if (field.type === "number" || field.type === "integer") {
+                            if (!raw) {
+                                if (typeof field.default === "number") {
+                                    content[key] = field.default;
+                                    break;
+                                }
+                                if (!isRequired) {
+                                    content[key] = undefined;
+                                    break;
+                                }
+                                print(`O campo "${label}" é obrigatório.`);
+                                continue;
+                            }
+                            const parsedNum = Number(raw.replace(",", "."));
+                            if (!Number.isFinite(parsedNum) || (field.type === "integer" && !Number.isInteger(parsedNum))) {
+                                print(`Valor inválido para "${label}". Informe um número${field.type === "integer" ? " inteiro" : ""}.`);
+                                continue;
+                            }
+                            if (field.minimum !== undefined && parsedNum < field.minimum) {
+                                print(`O valor deve ser >= ${field.minimum}.`);
+                                continue;
+                            }
+                            if (field.maximum !== undefined && parsedNum > field.maximum) {
+                                print(`O valor deve ser <= ${field.maximum}.`);
+                                continue;
+                            }
+                            content[key] = parsedNum;
                             break;
                         }
-                        if (["s", "sim", "y", "yes", "true", "1"].includes(lower)) {
-                            content[key] = true;
+                        if (enumOpts) {
+                            if (!raw && typeof field.default === "string" && enumOpts.some((o) => o.value === field.default)) {
+                                content[key] = field.default;
+                                break;
+                            }
+                            if (!raw && !isRequired) {
+                                content[key] = undefined;
+                                break;
+                            }
+                            const num = Number(raw);
+                            if (Number.isInteger(num) && num >= 1 && num <= enumOpts.length) {
+                                content[key] = enumOpts[num - 1].value;
+                                break;
+                            }
+                            const exact = enumOpts.find((o) => o.value === raw || o.label === raw);
+                            if (exact) {
+                                content[key] = exact.value;
+                                break;
+                            }
+                            print(`Opção inválida. Informe um número de 1 a ${enumOpts.length} ou um dos valores listados.`);
+                            continue;
+                        }
+                        if (field.type === "array" && arrayOpts) {
+                            if (!raw) {
+                                if (field.default) {
+                                    content[key] = field.default;
+                                    break;
+                                }
+                                print(`O campo "${label}" exige ao menos uma opção.`);
+                                continue;
+                            }
+                            const parts = raw.split(",").map((p) => p.trim()).filter(Boolean);
+                            const selected = [];
+                            let invalid = false;
+                            for (const part of parts) {
+                                const num = Number(part);
+                                if (Number.isInteger(num) && num >= 1 && num <= arrayOpts.length) {
+                                    selected.push(arrayOpts[num - 1].value);
+                                }
+                                else {
+                                    const exact = arrayOpts.find((o) => o.value === part || o.label === part);
+                                    if (exact)
+                                        selected.push(exact.value);
+                                    else {
+                                        invalid = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (invalid) {
+                                print("Uma ou mais opções são inválidas.");
+                                continue;
+                            }
+                            if (!valid(selected))
+                                continue;
+                            content[key] = selected;
                             break;
                         }
-                        if (["n", "nao", "não", "no", "false", "0"].includes(lower)) {
-                            content[key] = false;
-                            break;
-                        }
-                        print('Resposta inválida. Informe "s" (sim) ou "n" (não).');
-                        continue;
-                    }
-                    if (field.type === "number" || field.type === "integer") {
+                        // Plain string
                         if (!raw) {
-                            if (typeof field.default === "number") {
+                            if (typeof field.default === "string" && field.default) {
                                 content[key] = field.default;
                                 break;
                             }
@@ -922,142 +1024,58 @@ export function createApprovalPrompt(onInterrupt, redact = (text) => text) {
                                 content[key] = undefined;
                                 break;
                             }
-                            print(`O campo "${label}" é obrigatório.`);
+                            print(`O campo obrigatório "${label}" não pode ficar vazio.`);
                             continue;
                         }
-                        const parsedNum = Number(raw.replace(",", "."));
-                        if (!Number.isFinite(parsedNum) || (field.type === "integer" && !Number.isInteger(parsedNum))) {
-                            print(`Valor inválido para "${label}". Informe um número${field.type === "integer" ? " inteiro" : ""}.`);
+                        if (!valid(raw))
                             continue;
-                        }
-                        if (field.minimum !== undefined && parsedNum < field.minimum) {
-                            print(`O valor deve ser >= ${field.minimum}.`);
-                            continue;
-                        }
-                        if (field.maximum !== undefined && parsedNum > field.maximum) {
-                            print(`O valor deve ser <= ${field.maximum}.`);
-                            continue;
-                        }
-                        content[key] = parsedNum;
+                        content[key] = raw;
                         break;
                     }
-                    if (enumOpts) {
-                        if (!raw && typeof field.default === "string" && enumOpts.some((o) => o.value === field.default)) {
-                            content[key] = field.default;
-                            break;
-                        }
-                        if (!raw && !isRequired) {
-                            content[key] = undefined;
-                            break;
-                        }
-                        const num = Number(raw);
-                        if (Number.isInteger(num) && num >= 1 && num <= enumOpts.length) {
-                            content[key] = enumOpts[num - 1].value;
-                            break;
-                        }
-                        const exact = enumOpts.find((o) => o.value === raw || o.label === raw);
-                        if (exact) {
-                            content[key] = exact.value;
-                            break;
-                        }
-                        print(`Opção inválida. Informe um número de 1 a ${enumOpts.length} ou um dos valores listados.`);
-                        continue;
-                    }
-                    if (field.type === "array" && arrayOpts) {
-                        if (!raw) {
-                            if (field.default) {
-                                content[key] = field.default;
-                                break;
-                            }
-                            print(`O campo "${label}" exige ao menos uma opção.`);
-                            continue;
-                        }
-                        const parts = raw.split(",").map((p) => p.trim()).filter(Boolean);
-                        const selected = [];
-                        let invalid = false;
-                        for (const part of parts) {
-                            const num = Number(part);
-                            if (Number.isInteger(num) && num >= 1 && num <= arrayOpts.length) {
-                                selected.push(arrayOpts[num - 1].value);
-                            }
-                            else {
-                                const exact = arrayOpts.find((o) => o.value === part || o.label === part);
-                                if (exact)
-                                    selected.push(exact.value);
-                                else {
-                                    invalid = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (invalid) {
-                            print("Uma ou mais opções são inválidas.");
-                            continue;
-                        }
-                        if (!valid(selected))
-                            continue;
-                        content[key] = selected;
-                        break;
-                    }
-                    // Plain string
-                    if (!raw) {
-                        if (typeof field.default === "string" && field.default) {
-                            content[key] = field.default;
-                            break;
-                        }
-                        if (!isRequired) {
-                            content[key] = undefined;
-                            break;
-                        }
-                        print(`O campo obrigatório "${label}" não pode ficar vazio.`);
-                        continue;
-                    }
-                    if (!valid(raw))
-                        continue;
-                    content[key] = raw;
-                    break;
                 }
-            }
-            const validation = validateElicitationResponse(request.requestedSchema, {
-                action: "accept",
-                content,
+                const validation = validateElicitationResponse(request.requestedSchema, {
+                    action: "accept",
+                    content,
+                });
+                if (!validation.ok) {
+                    print(`Formulário inválido: ${validation.error}`);
+                    return { action: "cancel" };
+                }
+                return {
+                    action: "accept",
+                    content: validation.action === "accept" ? validation.content : undefined,
+                };
             });
-            if (!validation.ok) {
-                print(`Formulário inválido: ${validation.error}`);
-                return { action: "cancel" };
-            }
-            return {
-                action: "accept",
-                content: validation.action === "accept" ? validation.content : undefined,
-            };
         },
         async askPermission(request, signal) {
             signal?.throwIfAborted();
-            print(`\n=== Permissão (${permissionCategoryLabel(request.category)}): ${request.stageTitle} ===`);
-            print(request.summary);
-            for (const detail of request.details ?? []) {
-                print(`  ${detail}`);
-            }
-            const onceOnly = request.managedApprovalRequired || request.noSession;
-            const promptText = onceOnly
-                ? "[a] Aprovar uma vez / [n] Negar / [q] Abortar: "
-                : `[a] Aprovar uma vez / [s] Sempre nesta sessão (${request.sessionRuleLabel}) / [n] Negar / [q] Abortar: `;
-            while (true) {
-                const answer = (await read(promptText, signal))?.toLowerCase();
-                if (signal?.aborted)
-                    return { action: "abort" };
-                if (answer === undefined)
-                    return { action: "abort" };
-                if (answer === "a" || answer === "aprovar" || answer === "approve")
-                    return { action: "approve_once" };
-                if (!onceOnly && (answer === "s" || answer === "sempre" || answer === "session")) {
-                    return { action: "approve_session" };
+            return withPromptAttention(async () => {
+                print(`\n=== Permissão (${permissionCategoryLabel(request.category)}): ${request.stageTitle} ===`);
+                print(request.summary);
+                for (const detail of request.details ?? []) {
+                    print(`  ${detail}`);
                 }
-                if (answer === "n" || answer === "negar" || answer === "deny")
-                    return { action: "deny" };
-                if (answer === "q" || answer === "abortar" || answer === "abort")
-                    return { action: "abort" };
-            }
+                const onceOnly = request.managedApprovalRequired || request.noSession;
+                const promptText = onceOnly
+                    ? "[a] Aprovar uma vez / [n] Negar / [q] Abortar: "
+                    : `[a] Aprovar uma vez / [s] Sempre nesta sessão (${request.sessionRuleLabel}) / [n] Negar / [q] Abortar: `;
+                while (true) {
+                    const answer = (await read(promptText, signal))?.toLowerCase();
+                    if (signal?.aborted)
+                        return { action: "abort" };
+                    if (answer === undefined)
+                        return { action: "abort" };
+                    if (answer === "a" || answer === "aprovar" || answer === "approve")
+                        return { action: "approve_once" };
+                    if (!onceOnly && (answer === "s" || answer === "sempre" || answer === "session")) {
+                        return { action: "approve_session" };
+                    }
+                    if (answer === "n" || answer === "negar" || answer === "deny")
+                        return { action: "deny" };
+                    if (answer === "q" || answer === "abortar" || answer === "abort")
+                        return { action: "abort" };
+                }
+            });
         },
         async askShellAuth(request, signal) {
             if (!inputStream.isTTY || !outputStream.isTTY || signal?.aborted) {
@@ -1074,72 +1092,74 @@ export function createApprovalPrompt(onInterrupt, redact = (text) => text) {
                 rl = undefined;
                 eofReached = false;
             }
-            print(`\n=== Autenticação de shell (${request.program}) ===`);
-            print(`Comando: ${request.command}`);
-            outputStream.write(`${sanitizeTerminalDiffText(redact(request.prompt))} ${request.inputKind === "confirm" ? "[s/n]" : "(entrada oculta)"}: `);
-            return new Promise((resolve) => {
-                let buffer = "";
-                let settled = false;
-                const prevRaw = inputStream.isRaw;
-                const finish = (response) => {
-                    if (settled)
-                        return;
-                    settled = true;
-                    inputStream.off("data", onData);
-                    inputStream.off("end", onAbort);
-                    inputStream.off("close", onAbort);
-                    signal?.removeEventListener("abort", onAbort);
+            return withPromptAttention(() => {
+                print(`\n=== Autenticação de shell (${request.program}) ===`);
+                print(`Comando: ${request.command}`);
+                outputStream.write(`${sanitizeTerminalDiffText(redact(request.prompt))} ${request.inputKind === "confirm" ? "[s/n]" : "(entrada oculta)"}: `);
+                return new Promise((resolve) => {
+                    let buffer = "";
+                    let settled = false;
+                    const prevRaw = inputStream.isRaw;
+                    const finish = (response) => {
+                        if (settled)
+                            return;
+                        settled = true;
+                        inputStream.off("data", onData);
+                        inputStream.off("end", onAbort);
+                        inputStream.off("close", onAbort);
+                        signal?.removeEventListener("abort", onAbort);
+                        try {
+                            inputStream.setRawMode(Boolean(prevRaw));
+                        }
+                        catch {
+                            // ignora erro ao restaurar modo do terminal
+                        }
+                        inputStream.pause();
+                        outputStream.write("\n");
+                        buffer = "";
+                        resolve(response);
+                    };
+                    const onAbort = () => finish({ action: "cancel" });
+                    const onData = (chunk) => {
+                        const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+                        for (const ch of text) {
+                            if (ch === "\u0003" || ch === "\u001b") {
+                                finish({ action: "cancel" });
+                                if (ch === "\u0003")
+                                    onInterrupt?.();
+                                return;
+                            }
+                            if (ch === "\r" || ch === "\n") {
+                                const value = buffer;
+                                if (request.inputKind === "confirm") {
+                                    finish(/^(s|sim|y|yes)$/i.test(value) ? { action: "accept", value: "yes" } : { action: "cancel" });
+                                }
+                                else {
+                                    finish(value ? { action: "accept", value } : { action: "cancel" });
+                                }
+                                return;
+                            }
+                            if (ch === "\u007f" || ch === "\b") {
+                                buffer = Array.from(buffer).slice(0, -1).join("");
+                                continue;
+                            }
+                            if (ch >= " ") {
+                                buffer += ch;
+                            }
+                        }
+                    };
                     try {
-                        inputStream.setRawMode(Boolean(prevRaw));
+                        inputStream.setRawMode(true);
+                        inputStream.resume();
+                        inputStream.on("data", onData);
+                        inputStream.once("end", onAbort);
+                        inputStream.once("close", onAbort);
+                        signal?.addEventListener("abort", onAbort, { once: true });
                     }
                     catch {
-                        // ignora erro ao restaurar modo do terminal
+                        finish({ action: "cancel" });
                     }
-                    inputStream.pause();
-                    outputStream.write("\n");
-                    buffer = "";
-                    resolve(response);
-                };
-                const onAbort = () => finish({ action: "cancel" });
-                const onData = (chunk) => {
-                    const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-                    for (const ch of text) {
-                        if (ch === "\u0003" || ch === "\u001b") {
-                            finish({ action: "cancel" });
-                            if (ch === "\u0003")
-                                onInterrupt?.();
-                            return;
-                        }
-                        if (ch === "\r" || ch === "\n") {
-                            const value = buffer;
-                            if (request.inputKind === "confirm") {
-                                finish(/^(s|sim|y|yes)$/i.test(value) ? { action: "accept", value: "yes" } : { action: "cancel" });
-                            }
-                            else {
-                                finish(value ? { action: "accept", value } : { action: "cancel" });
-                            }
-                            return;
-                        }
-                        if (ch === "\u007f" || ch === "\b") {
-                            buffer = Array.from(buffer).slice(0, -1).join("");
-                            continue;
-                        }
-                        if (ch >= " ") {
-                            buffer += ch;
-                        }
-                    }
-                };
-                try {
-                    inputStream.setRawMode(true);
-                    inputStream.resume();
-                    inputStream.on("data", onData);
-                    inputStream.once("end", onAbort);
-                    inputStream.once("close", onAbort);
-                    signal?.addEventListener("abort", onAbort, { once: true });
-                }
-                catch {
-                    finish({ action: "cancel" });
-                }
+                });
             });
         },
     };

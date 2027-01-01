@@ -13,7 +13,7 @@ import { DEFAULT_FALLBACK_MODELS } from "../runtime/agent-runtime.js";
 import { feedLayout, frameHeight, eraseLast, useTerminalSize } from "./input.js";
 import { activeStageIndex, appendTimelineItem, buildFeedRows, computeStagePipelineHitRegions, stagePipelineWidth, createStageRunRecord, withToolHistory, } from "./feed-model.js";
 import { clickedLabel, createMouseInput, writeMouseTracking } from "./mouse.js";
-import { writeTerminalBell, writeTerminalTitle } from "./attention.js";
+import { flashWindowsTaskbar, writeTerminalBell, writeTerminalTaskbarState, writeTerminalTitle, } from "./attention.js";
 import { Header } from "./components/Header.js";
 import { StagePipeline, pipelineDetails } from "./components/StagePipeline.js";
 import { ActivityFeed, feedTabLabels, } from "./components/ActivityFeed.js";
@@ -426,7 +426,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
     const baseTermTitle = `${cliName ?? "devx"} · ${repoLabel}`;
     const baseTermTitleRef = useRef(baseTermTitle);
     baseTermTitleRef.current = baseTermTitle;
-    // Dispara um único BEL (\x07) ao surgir nova pendência local ou nova/maior pendência externa (nunca em loop).
+    // Dispara um único BEL (\x07) e FlashWindowEx (Windows) ao surgir nova pendência local ou externa.
     useEffect(() => {
         const newLocal = Boolean(localAttentionKey && localAttentionKey !== lastBellLocalKeyRef.current);
         const hasNewSig = Boolean(uiPendingSignature &&
@@ -438,15 +438,18 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
         lastBellWebSigRef.current = uiPendingSignature;
         if (newLocal || newExternal) {
             writeTerminalBell(stdout);
+            flashWindowsTaskbar(true, { stdout });
         }
     }, [localAttentionKey, uiPendingCount, uiPendingSignature, stdout]);
-    // Pulsa badges visuais e alterna título OSC 0 da aba do terminal enquanto houver pendência humana.
+    // Pulsa badges visuais, alterna título OSC 0 da aba e pisca a barra de tarefas do Windows (OSC 9;4).
     useEffect(() => {
         if (totalAttentionCount <= 0) {
             setAttentionBlink(false);
             if (hadAttentionTitleRef.current) {
                 hadAttentionTitleRef.current = false;
+                writeTerminalTaskbarState("clear", stdout);
                 writeTerminalTitle(baseTermTitle, stdout);
+                flashWindowsTaskbar(false, { stdout });
             }
             return;
         }
@@ -454,27 +457,30 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
         setAttentionBlink(true);
         hadAttentionTitleRef.current = true;
         const prefixCount = totalAttentionCount > 1 ? `(${totalAttentionCount}) ` : "";
-        const updateTitle = () => {
+        const updateAttention = () => {
             const icon = phase ? "🔴" : "⏸";
             writeTerminalTitle(`${icon} ${prefixCount}Aguardando você · ${baseTermTitle}`, stdout);
+            writeTerminalTaskbarState(phase ? "error" : "clear", stdout);
         };
-        updateTitle();
+        updateAttention();
         const timer = setInterval(() => {
             phase = !phase;
             setAttentionBlink(phase);
-            updateTitle();
+            updateAttention();
         }, 850);
         timer.unref?.();
         return () => {
             clearInterval(timer);
         };
     }, [totalAttentionCount, baseTermTitle, stdout]);
-    // Ao desmontar a TUI, restaura o título limpo caso algum alerta tenha alterado o título da aba.
+    // Ao desmontar a TUI, limpa o indicador da barra de tarefas e restaura o título limpo.
     useEffect(() => {
         return () => {
             if (hadAttentionTitleRef.current) {
                 hadAttentionTitleRef.current = false;
+                writeTerminalTaskbarState("clear", stdout);
                 writeTerminalTitle(baseTermTitleRef.current, stdout);
+                flashWindowsTaskbar(false, { stdout });
             }
         };
     }, [stdout]);
