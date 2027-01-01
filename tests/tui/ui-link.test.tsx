@@ -328,13 +328,13 @@ describe("TUI Web UI link (porta + clique + Ctrl+U) e destravamento via Inbox We
           const f = lastUiFrame();
           expect(f).not.toContain("47321");
           expect(f).not.toMatch(/🔔\s?2/);
+          const lastOsc = [...rawWrites].reverse().find((c) => c.startsWith("\x1b]0;"));
+          expect(lastOsc).toBeDefined();
+          expect(lastOsc).not.toContain("Aguardando você");
+          expect(lastOsc).toContain("devx ·");
         },
         6_000,
       );
-      const lastOsc = [...rawWrites].reverse().find((c) => c.startsWith("\x1b]0;"));
-      expect(lastOsc).toBeDefined();
-      expect(lastOsc).not.toContain("Aguardando você");
-      expect(lastOsc).toContain("devx ·");
     } finally {
       app.unmount();
       if (prevCi !== undefined) process.env.CI = prevCi;
