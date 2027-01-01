@@ -28,6 +28,7 @@ export declare function runHarnessTui(options: {
     onOpenUi?: HarnessAppProps["onOpenUi"];
     uiServerUrl?: HarnessAppProps["uiServerUrl"];
     resolveUiUrl?: HarnessAppProps["resolveUiUrl"];
+    resolveUiStatus?: HarnessAppProps["resolveUiStatus"];
     interactiveLoop?: boolean;
     onUnmount?: () => () => void;
     fullScreen?: boolean;

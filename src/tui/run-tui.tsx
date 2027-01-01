@@ -89,6 +89,7 @@ export async function runHarnessTui(options: {
   onOpenUi?: HarnessAppProps["onOpenUi"];
   uiServerUrl?: HarnessAppProps["uiServerUrl"];
   resolveUiUrl?: HarnessAppProps["resolveUiUrl"];
+  resolveUiStatus?: HarnessAppProps["resolveUiStatus"];
   interactiveLoop?: boolean;
   onUnmount?: () => () => void;
   fullScreen?: boolean;
@@ -119,6 +120,7 @@ export async function runHarnessTui(options: {
       onOpenUi={options.onOpenUi}
       uiServerUrl={options.uiServerUrl}
       resolveUiUrl={options.resolveUiUrl}
+      resolveUiStatus={options.resolveUiStatus}
       interactiveLoop={stayOpen}
       fullScreen={useFullScreen}
       onRun={(pending) => { pendingRun = pending; }}

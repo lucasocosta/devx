@@ -19,6 +19,8 @@ export interface InteractiveComposerProps {
     hasMcpManager?: boolean;
     uiUrl?: string | null;
     canOpenUi?: boolean;
+    uiPendingCount?: number;
+    uiAttentionBlink?: boolean;
     uiLinkRef?: React.RefObject<DOMElement>;
     canResume?: boolean;
     resumeAdjustment?: string | null;

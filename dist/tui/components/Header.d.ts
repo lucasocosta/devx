@@ -18,6 +18,8 @@ export interface HeaderProps {
     attachmentsCount?: number;
     worktreeBranch?: string;
     autopilotEnabled?: boolean;
+    /** Pulsa o badge de status quando há pedido humano pendente. */
+    attentionBlink?: boolean;
 }
 export declare function formatDuration(seconds: number): string;
 export declare const Header: React.FC<HeaderProps>;

@@ -27,6 +27,8 @@ export interface HeaderProps {
   attachmentsCount?: number;
   worktreeBranch?: string;
   autopilotEnabled?: boolean;
+  /** Pulsa o badge de status quando há pedido humano pendente. */
+  attentionBlink?: boolean;
 }
 
 export function formatDuration(seconds: number): string {
@@ -73,6 +75,7 @@ export const Header: React.FC<HeaderProps> = ({
   attachmentsCount = 0,
   worktreeBranch,
   autopilotEnabled = false,
+  attentionBlink = false,
 }) => {
   const badge = statusDisplay(status);
   const showTimer = typeof elapsedSeconds === "number" && status !== "idle";
@@ -133,7 +136,7 @@ export const Header: React.FC<HeaderProps> = ({
             </Text>
           ) : null}
           <Box flexShrink={0}>
-            <Text bold color={badge.color}>
+            <Text bold color={badge.color} inverse={attentionBlink}>
               {badge.icon} {badge.label}
               {showTimer ? ` · ${formatDuration(elapsedSeconds)}` : ""}
             </Text>

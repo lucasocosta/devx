@@ -122,7 +122,7 @@ export function resolveComposeMatchedWorkflow(availableWorkflows, selectedWorkfl
             : undefined,
     })), taskDraft, detectedComplexity).selected;
 }
-export const ComposeView = ({ taskDraft, workflowChoices, columns, rows, isFullScreen, stageScrollOffset = 0, selectedWorkflowChoice, selectedModel, reasoningEffort, modelStatusNote, agentModelOverrides = {}, availableWorkflows, detectedComplexity, loadedCount = 0, availableAgentsCount, availableSkillsCount, availableMcpCount = 0, hasMcpManager = false, initialArtifacts, attachments = [], attachmentNote, fromStage, workingDirectory, hasHistory = false, autopilotEnabled = false, autopilotNote = null, uiUrl = null, canOpenUi = false, uiLinkRef, }) => {
+export const ComposeView = ({ taskDraft, workflowChoices, columns, rows, isFullScreen, stageScrollOffset = 0, selectedWorkflowChoice, selectedModel, reasoningEffort, modelStatusNote, agentModelOverrides = {}, availableWorkflows, detectedComplexity, loadedCount = 0, availableAgentsCount, availableSkillsCount, availableMcpCount = 0, hasMcpManager = false, initialArtifacts, attachments = [], attachmentNote, fromStage, workingDirectory, hasHistory = false, autopilotEnabled = false, autopilotNote = null, uiUrl = null, canOpenUi = false, uiPendingCount = 0, uiAttentionBlink = false, uiLinkRef, }) => {
     const matchedWorkflow = resolveComposeMatchedWorkflow(availableWorkflows, selectedWorkflowChoice, taskDraft, detectedComplexity);
     // Reserve bordas, margens, rótulo, destaque e atalho. Os IDs são ASCII.
     const largura = columns ? columns - 8 - "Workflow: ".length - "  [Tab] trocar".length - 2 : Infinity;
@@ -183,20 +183,85 @@ export const ComposeView = ({ taskDraft, workflowChoices, columns, rows, isFullS
                                         .map(([agentId, modelId]) => `${agentId}=${modelId}`)
                                         .join(" · ") })] }) })) : null, (initialArtifacts && Object.keys(initialArtifacts).length > 0) || fromStage ? (_jsx(Box, { marginTop: 0, children: _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: [fromStage ? _jsxs(Text, { color: "yellow", children: ["Iniciar em: ", fromStage, " \u00B7 "] }) : null, initialArtifacts && Object.keys(initialArtifacts).length > 0 ? (_jsxs(Text, { color: "cyan", children: ["Artefatos pr\u00E9-carregados: ", Object.keys(initialArtifacts).join(", ")] })) : null] }) })) : null] }), (() => {
                 const uiPort = uiUrl ? /:(\d+)$/.exec(uiUrl)?.[1] : undefined;
-                const showUiBadge = Boolean(uiUrl || canOpenUi);
-                const uiWideLabel = uiUrl
-                    ? `Web UI: servindo em ${uiUrl} [Ctrl+U]`
-                    : "[Ctrl+U] Abrir Web UI";
-                const uiCompactLabel = uiPort
-                    ? `Web :${uiPort} [Ctrl+U]`
-                    : "[Ctrl+U] Web";
+                const showUiBadge = Boolean(uiUrl || canOpenUi || uiPendingCount > 0);
+                const hasPending = uiPendingCount > 0;
+                const uiWideLabel = hasPending
+                    ? uiPort
+                        ? `🔔 ${uiPendingCount} aguardando · Web :${uiPort} [Ctrl+U]`
+                        : `🔔 ${uiPendingCount} aguardando na Web [Ctrl+U]`
+                    : uiUrl
+                        ? `Web UI: servindo em ${uiUrl} [Ctrl+U]`
+                        : "[Ctrl+U] Abrir Web UI";
+                const uiCompactLabel = hasPending
+                    ? uiPort
+                        ? `🔔${uiPendingCount} Web :${uiPort} [Ctrl+U]`
+                        : `🔔${uiPendingCount} [Ctrl+U]`
+                    : uiPort
+                        ? `Web :${uiPort} [Ctrl+U]`
+                        : "[Ctrl+U] Web";
+                const uiMicroLabel = hasPending ? `🔔${uiPendingCount} [Ctrl+U]` : "[Ctrl+U] Web";
                 const totalCols = columns || 80;
-                const compactFooter = Boolean(shortFooter || (showUiBadge && totalCols < (hasHistory ? 122 : 106)));
-                const uiLabel = totalCols >= 130 && stringWidth(uiWideLabel) + 74 <= totalCols
-                    ? uiWideLabel
-                    : uiCompactLabel;
-                const showCwd = Boolean(workingDirectory && !compactFooter && (!showUiBadge || totalCols >= 145));
-                return (_jsxs(Box, { marginTop: margin, justifyContent: "space-between", gap: 2, paddingX: 1, children: [_jsxs(Box, { gap: compactFooter || totalCols < 114 ? 1 : 2, flexShrink: 0, children: [_jsxs(Text, { wrap: "truncate-end", children: [_jsx(Text, { bold: true, color: "cyan", children: "[Enter]" }), compactFooter ? null : _jsx(Text, { dimColor: true, children: " Iniciar" })] }), _jsxs(Text, { wrap: "truncate-end", children: [_jsx(Text, { bold: true, color: "cyan", children: "[Tab]" }), compactFooter ? null : _jsx(Text, { dimColor: true, children: " Workflow" })] }), _jsxs(Text, { wrap: "truncate-end", children: [_jsx(Text, { bold: true, color: "magenta", children: "[Ctrl+P]" }), compactFooter ? null : _jsx(Text, { dimColor: true, children: " Modelo" })] }), hasMcpManager ? (_jsxs(Text, { wrap: "truncate-end", children: [_jsx(Text, { bold: true, color: "cyan", children: "[Ctrl+K]" }), compactFooter ? null : _jsx(Text, { dimColor: true, children: " MCPs" })] })) : null, _jsxs(Text, { wrap: "truncate-end", children: [_jsx(Text, { bold: true, color: autopilotEnabled ? "yellow" : "cyan", children: "[Ctrl+Y]" }), _jsx(Text, { color: autopilotEnabled ? "yellow" : undefined, dimColor: !autopilotEnabled, children: autopilotEnabled ? " Piloto:on" : " Piloto:off" })] }), hasHistory ? (_jsxs(Text, { wrap: "truncate-end", children: [_jsx(Text, { bold: true, color: "cyan", children: "[Ctrl+L]" }), compactFooter ? null : _jsx(Text, { dimColor: true, children: " Hist\u00F3rico" })] })) : null, _jsxs(Text, { wrap: "truncate-end", children: [_jsx(Text, { bold: true, color: "cyan", children: "[Esc]" }), " ", _jsx(Text, { dimColor: true, children: "Sair" })] })] }), _jsxs(Box, { gap: 2, flexShrink: 1, children: [showUiBadge ? (_jsx(Box, { ref: uiLinkRef, flexShrink: 0, children: _jsx(Text, { color: "cyan", underline: Boolean(uiUrl), wrap: "truncate-end", children: uiLabel }) })) : null, showCwd ? _jsx(Text, { dimColor: true, wrap: "truncate-start", children: workingDirectory }) : null] })] }));
+                // Calcula largura real das combinações de atalhos + badge descontando padding externo da TUI + paddingX (e gap se houver badge).
+                const availableCols = Math.max(36, totalCols - (showUiBadge ? 6 : 4));
+                const autopilotFull = autopilotEnabled ? "[Ctrl+Y] Piloto:on" : "[Ctrl+Y] Piloto:off";
+                const fullItems = [
+                    "[Enter] Iniciar",
+                    "[Tab] Workflow",
+                    "[Ctrl+P] Modelo",
+                    ...(hasMcpManager ? ["[Ctrl+K] MCPs"] : []),
+                    autopilotFull,
+                    ...(hasHistory ? ["[Ctrl+L] Histórico"] : []),
+                    "[Esc] Sair",
+                ];
+                const compactItems = [
+                    "[Enter]",
+                    "[Tab]",
+                    "[Ctrl+P]",
+                    ...(hasMcpManager ? ["[Ctrl+K]"] : []),
+                    autopilotFull,
+                    ...(hasHistory ? ["[Ctrl+L]"] : []),
+                    "[Esc] Sair",
+                ];
+                const microItems = [
+                    "[Enter]",
+                    "[Tab]",
+                    "[Ctrl+P]",
+                    ...(hasMcpManager ? ["[Ctrl+K]"] : []),
+                    "[Ctrl+Y]",
+                    ...(hasHistory ? ["[Ctrl+L]"] : []),
+                    "[Esc]",
+                ];
+                const measureRow = (items, gap) => items.reduce((acc, s) => acc + stringWidth(s), 0) + Math.max(0, items.length - 1) * gap;
+                const fullGap = totalCols < 114 ? 1 : 2;
+                const fullLeftW = measureRow(fullItems, fullGap);
+                const compactLeftW = measureRow(compactItems, 1);
+                const microLeftW = measureRow(microItems, 1);
+                const wideBadgeW = showUiBadge ? stringWidth(uiWideLabel) : 0;
+                const compactBadgeW = showUiBadge ? stringWidth(uiCompactLabel) : 0;
+                const microBadgeW = showUiBadge ? stringWidth(uiMicroLabel) : 0;
+                const canFitFullWithWide = !shortFooter && fullLeftW + wideBadgeW <= availableCols;
+                const canFitFullWithCompact = !shortFooter && fullLeftW + compactBadgeW <= availableCols;
+                const canFitCompactWithWide = compactLeftW + wideBadgeW <= availableCols;
+                const canFitCompactWithCompact = compactLeftW + compactBadgeW <= availableCols;
+                const compactFooter = !(canFitFullWithWide || canFitFullWithCompact);
+                const microFooter = compactFooter && !canFitCompactWithCompact;
+                const uiLabel = !showUiBadge
+                    ? ""
+                    : canFitFullWithWide
+                        ? uiWideLabel
+                        : canFitFullWithCompact
+                            ? uiCompactLabel
+                            : canFitCompactWithWide
+                                ? uiWideLabel
+                                : canFitCompactWithCompact
+                                    ? uiCompactLabel
+                                    : microLeftW + compactBadgeW <= availableCols
+                                        ? uiCompactLabel
+                                        : uiMicroLabel;
+                const chosenLeftW = microFooter ? microLeftW : compactFooter ? compactLeftW : fullLeftW;
+                const chosenBadgeW = showUiBadge ? stringWidth(uiLabel) : 0;
+                const showCwd = Boolean(workingDirectory && !compactFooter && chosenLeftW + chosenBadgeW + 18 <= availableCols);
+                return (_jsxs(Box, { marginTop: margin, justifyContent: "space-between", gap: 2, paddingX: 1, children: [_jsxs(Box, { gap: compactFooter || totalCols < 114 ? 1 : 2, flexShrink: 0, children: [_jsxs(Text, { wrap: "truncate-end", children: [_jsx(Text, { bold: true, color: "cyan", children: "[Enter]" }), compactFooter ? null : _jsx(Text, { dimColor: true, children: " Iniciar" })] }), _jsxs(Text, { wrap: "truncate-end", children: [_jsx(Text, { bold: true, color: "cyan", children: "[Tab]" }), compactFooter ? null : _jsx(Text, { dimColor: true, children: " Workflow" })] }), _jsxs(Text, { wrap: "truncate-end", children: [_jsx(Text, { bold: true, color: "magenta", children: "[Ctrl+P]" }), compactFooter ? null : _jsx(Text, { dimColor: true, children: " Modelo" })] }), hasMcpManager ? (_jsxs(Text, { wrap: "truncate-end", children: [_jsx(Text, { bold: true, color: "cyan", children: "[Ctrl+K]" }), compactFooter ? null : _jsx(Text, { dimColor: true, children: " MCPs" })] })) : null, _jsxs(Text, { wrap: "truncate-end", children: [_jsx(Text, { bold: true, color: autopilotEnabled ? "yellow" : "cyan", children: "[Ctrl+Y]" }), microFooter ? null : (_jsx(Text, { color: autopilotEnabled ? "yellow" : undefined, dimColor: !autopilotEnabled, children: autopilotEnabled ? " Piloto:on" : " Piloto:off" }))] }), hasHistory ? (_jsxs(Text, { wrap: "truncate-end", children: [_jsx(Text, { bold: true, color: "cyan", children: "[Ctrl+L]" }), compactFooter ? null : _jsx(Text, { dimColor: true, children: " Hist\u00F3rico" })] })) : null, _jsxs(Text, { wrap: "truncate-end", children: [_jsx(Text, { bold: true, color: "cyan", children: "[Esc]" }), microFooter ? null : _jsx(Text, { dimColor: true, children: " Sair" })] })] }), _jsxs(Box, { gap: 2, flexShrink: 1, children: [showUiBadge ? (_jsx(Box, { ref: uiLinkRef, flexShrink: 0, children: _jsx(Text, { color: hasPending ? "yellow" : "cyan", bold: hasPending, inverse: hasPending && uiAttentionBlink, underline: !hasPending && Boolean(uiUrl), wrap: "truncate-end", children: uiLabel }) })) : null, showCwd ? _jsx(Text, { dimColor: true, wrap: "truncate-start", children: workingDirectory }) : null] })] }));
             })()] }));
 };
 //# sourceMappingURL=ComposeView.js.map

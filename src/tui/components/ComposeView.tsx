@@ -192,6 +192,8 @@ export interface ComposeViewProps {
   autopilotNote?: string | null;
   uiUrl?: string | null;
   canOpenUi?: boolean;
+  uiPendingCount?: number;
+  uiAttentionBlink?: boolean;
   uiLinkRef?: React.RefObject<DOMElement>;
 }
 
@@ -246,6 +248,8 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   autopilotNote = null,
   uiUrl = null,
   canOpenUi = false,
+  uiPendingCount = 0,
+  uiAttentionBlink = false,
   uiLinkRef,
 }) => {
   const matchedWorkflow = resolveComposeMatchedWorkflow(
@@ -519,21 +523,89 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
       {/* Footer Keybindings */}
       {(() => {
         const uiPort = uiUrl ? /:(\d+)$/.exec(uiUrl)?.[1] : undefined;
-        const showUiBadge = Boolean(uiUrl || canOpenUi);
-        const uiWideLabel = uiUrl
-          ? `Web UI: servindo em ${uiUrl} [Ctrl+U]`
-          : "[Ctrl+U] Abrir Web UI";
-        const uiCompactLabel = uiPort
-          ? `Web :${uiPort} [Ctrl+U]`
-          : "[Ctrl+U] Web";
+        const showUiBadge = Boolean(uiUrl || canOpenUi || uiPendingCount > 0);
+        const hasPending = uiPendingCount > 0;
+        const uiWideLabel = hasPending
+          ? uiPort
+            ? `🔔 ${uiPendingCount} aguardando · Web :${uiPort} [Ctrl+U]`
+            : `🔔 ${uiPendingCount} aguardando na Web [Ctrl+U]`
+          : uiUrl
+            ? `Web UI: servindo em ${uiUrl} [Ctrl+U]`
+            : "[Ctrl+U] Abrir Web UI";
+        const uiCompactLabel = hasPending
+          ? uiPort
+            ? `🔔${uiPendingCount} Web :${uiPort} [Ctrl+U]`
+            : `🔔${uiPendingCount} [Ctrl+U]`
+          : uiPort
+            ? `Web :${uiPort} [Ctrl+U]`
+            : "[Ctrl+U] Web";
+        const uiMicroLabel = hasPending ? `🔔${uiPendingCount} [Ctrl+U]` : "[Ctrl+U] Web";
         const totalCols = columns || 80;
-        const compactFooter = Boolean(
-          shortFooter || (showUiBadge && totalCols < (hasHistory ? 122 : 106)),
+        // Calcula largura real das combinações de atalhos + badge descontando padding externo da TUI + paddingX (e gap se houver badge).
+        const availableCols = Math.max(36, totalCols - (showUiBadge ? 6 : 4));
+        const autopilotFull = autopilotEnabled ? "[Ctrl+Y] Piloto:on" : "[Ctrl+Y] Piloto:off";
+        const fullItems = [
+          "[Enter] Iniciar",
+          "[Tab] Workflow",
+          "[Ctrl+P] Modelo",
+          ...(hasMcpManager ? ["[Ctrl+K] MCPs"] : []),
+          autopilotFull,
+          ...(hasHistory ? ["[Ctrl+L] Histórico"] : []),
+          "[Esc] Sair",
+        ];
+        const compactItems = [
+          "[Enter]",
+          "[Tab]",
+          "[Ctrl+P]",
+          ...(hasMcpManager ? ["[Ctrl+K]"] : []),
+          autopilotFull,
+          ...(hasHistory ? ["[Ctrl+L]"] : []),
+          "[Esc] Sair",
+        ];
+        const microItems = [
+          "[Enter]",
+          "[Tab]",
+          "[Ctrl+P]",
+          ...(hasMcpManager ? ["[Ctrl+K]"] : []),
+          "[Ctrl+Y]",
+          ...(hasHistory ? ["[Ctrl+L]"] : []),
+          "[Esc]",
+        ];
+        const measureRow = (items: string[], gap: number) =>
+          items.reduce((acc, s) => acc + stringWidth(s), 0) + Math.max(0, items.length - 1) * gap;
+        const fullGap = totalCols < 114 ? 1 : 2;
+        const fullLeftW = measureRow(fullItems, fullGap);
+        const compactLeftW = measureRow(compactItems, 1);
+        const microLeftW = measureRow(microItems, 1);
+        const wideBadgeW = showUiBadge ? stringWidth(uiWideLabel) : 0;
+        const compactBadgeW = showUiBadge ? stringWidth(uiCompactLabel) : 0;
+        const microBadgeW = showUiBadge ? stringWidth(uiMicroLabel) : 0;
+
+        const canFitFullWithWide = !shortFooter && fullLeftW + wideBadgeW <= availableCols;
+        const canFitFullWithCompact = !shortFooter && fullLeftW + compactBadgeW <= availableCols;
+        const canFitCompactWithWide = compactLeftW + wideBadgeW <= availableCols;
+        const canFitCompactWithCompact = compactLeftW + compactBadgeW <= availableCols;
+
+        const compactFooter = !(canFitFullWithWide || canFitFullWithCompact);
+        const microFooter = compactFooter && !canFitCompactWithCompact;
+        const uiLabel = !showUiBadge
+          ? ""
+          : canFitFullWithWide
+            ? uiWideLabel
+            : canFitFullWithCompact
+              ? uiCompactLabel
+              : canFitCompactWithWide
+                ? uiWideLabel
+                : canFitCompactWithCompact
+                  ? uiCompactLabel
+                  : microLeftW + compactBadgeW <= availableCols
+                    ? uiCompactLabel
+                    : uiMicroLabel;
+        const chosenLeftW = microFooter ? microLeftW : compactFooter ? compactLeftW : fullLeftW;
+        const chosenBadgeW = showUiBadge ? stringWidth(uiLabel) : 0;
+        const showCwd = Boolean(
+          workingDirectory && !compactFooter && chosenLeftW + chosenBadgeW + 18 <= availableCols,
         );
-        const uiLabel = totalCols >= 130 && stringWidth(uiWideLabel) + 74 <= totalCols
-          ? uiWideLabel
-          : uiCompactLabel;
-        const showCwd = Boolean(workingDirectory && !compactFooter && (!showUiBadge || totalCols >= 145));
         return (
           <Box marginTop={margin} justifyContent="space-between" gap={2} paddingX={1}>
             <Box gap={compactFooter || totalCols < 114 ? 1 : 2} flexShrink={0}>
@@ -553,9 +625,11 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
               ) : null}
               <Text wrap="truncate-end">
                 <Text bold color={autopilotEnabled ? "yellow" : "cyan"}>[Ctrl+Y]</Text>
-                <Text color={autopilotEnabled ? "yellow" : undefined} dimColor={!autopilotEnabled}>
-                  {autopilotEnabled ? " Piloto:on" : " Piloto:off"}
-                </Text>
+                {microFooter ? null : (
+                  <Text color={autopilotEnabled ? "yellow" : undefined} dimColor={!autopilotEnabled}>
+                    {autopilotEnabled ? " Piloto:on" : " Piloto:off"}
+                  </Text>
+                )}
               </Text>
               {hasHistory ? (
                 <Text wrap="truncate-end">
@@ -563,13 +637,19 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                 </Text>
               ) : null}
               <Text wrap="truncate-end">
-                <Text bold color="cyan">[Esc]</Text> <Text dimColor>Sair</Text>
+                <Text bold color="cyan">[Esc]</Text>{microFooter ? null : <Text dimColor> Sair</Text>}
               </Text>
             </Box>
             <Box gap={2} flexShrink={1}>
               {showUiBadge ? (
                 <Box ref={uiLinkRef} flexShrink={0}>
-                  <Text color="cyan" underline={Boolean(uiUrl)} wrap="truncate-end">
+                  <Text
+                    color={hasPending ? "yellow" : "cyan"}
+                    bold={hasPending}
+                    inverse={hasPending && uiAttentionBlink}
+                    underline={!hasPending && Boolean(uiUrl)}
+                    wrap="truncate-end"
+                  >
                     {uiLabel}
                   </Text>
                 </Box>

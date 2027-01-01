@@ -38,6 +38,9 @@ import {
   WorkflowStore,
   SessionStore,
   DEFAULT_UI_PORT,
+  LOCAL_PID_SPACE,
+  LiveInboxReader,
+  LiveRunReader,
   createDaemonLoginUrl,
   ensureDevxUiRunning,
   probeUiDaemon,
@@ -2348,9 +2351,42 @@ async function executeCli(argv: string[], cliName: string, secrets: SecretFilter
     await (await import("open")).default(login?.loginUrl ?? live.url).catch(() => {});
     return live.url;
   };
-  const resolveActiveUiUrl = async (): Promise<string | undefined> => {
+  const resolveActiveUiStatus = async (): Promise<{ url?: string; pendingCount: number; pendingSignature?: string } | undefined> => {
     const live = await probeUiDaemon().catch(() => undefined);
-    return live?.url;
+    const liveReader = new LiveRunReader({ pruneStale: false });
+    const [activeRuns, inboxItems] = await Promise.all([
+      liveReader.listActive().catch(() => []),
+      live?.token
+        ? new LiveInboxReader({ liveDir: liveReader.liveDir, authToken: live.token }).listActive().catch(() => [])
+        : Promise.resolve([]),
+    ]);
+    const localRunIds = new Set<string>();
+    const remoteRunIds = new Set<string>();
+    const waitingRunIds = new Set<string>();
+    for (const run of activeRuns) {
+      const isSelf = run.pid === process.pid && (!run.pidSpace || run.pidSpace === LOCAL_PID_SPACE);
+      if (isSelf) {
+        localRunIds.add(run.runId);
+        continue;
+      }
+      remoteRunIds.add(run.runId);
+      if (run.pendingHuman || run.status === "blocked") {
+        waitingRunIds.add(run.runId);
+      }
+    }
+    for (const item of inboxItems) {
+      const isSelfItem = localRunIds.has(item.runId) || (item.pid === process.pid && !remoteRunIds.has(item.runId));
+      if (!isSelfItem) {
+        waitingRunIds.add(item.runId);
+      }
+    }
+    if (!live && waitingRunIds.size === 0) return undefined;
+    const pendingSignature = Array.from(waitingRunIds).sort().join(",");
+    return {
+      ...(live?.url ? { url: live.url } : {}),
+      pendingCount: waitingRunIds.size,
+      ...(pendingSignature ? { pendingSignature } : {}),
+    };
   };
   if (parsed.command === "tui") {
     await Promise.all([
@@ -2430,7 +2466,7 @@ async function executeCli(argv: string[], cliName: string, secrets: SecretFilter
         return { defaultModel: config.default_model, defaultReasoningEffort: config.default_reasoning_effort };
       },
       onOpenUi: openUiInBrowser,
-      resolveUiUrl: resolveActiveUiUrl,
+      resolveUiStatus: resolveActiveUiStatus,
       interactiveLoop: true,
     }).finally(() => stopRuntime(runtime, printError));
     return exitCodeForWorkflowStatus(state?.status, { emptyOk: true });
@@ -2630,7 +2666,7 @@ async function executeCli(argv: string[], cliName: string, secrets: SecretFilter
     cliName,
     appVersion: cliVersion,
     onOpenUi: openUiInBrowser,
-    resolveUiUrl: resolveActiveUiUrl,
+    resolveUiStatus: resolveActiveUiStatus,
     onUnmount: exitOnNextSignal,
     runOptions: {
       task: effectiveTask,
