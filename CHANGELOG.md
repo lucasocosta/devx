@@ -3,6 +3,18 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [2.7.3] - 2027-01-01
+
+### Adicionado
+
+- **Visualização `Fluxo agêntico` na Torre de Controle Web (`src/ui/page.ts`):**
+  - Novo modo de visualização persistente (`Fluxo agêntico`) que renderiza cada execução como um mapa conectado de etapas com trilho animado (`.wire.moving`), pill explícito de posição (`Etapa N/M · Executando: ...` / `Pausado em: ... · Aguardando você` / `Bloqueado em: ...`), tipo da etapa (**Agente / Script / Sub-workflow / Paralelo**), destaque do nó atual (**Aqui · em execução**, **Aguardando você**, **Bloqueado aqui**, **Falhou aqui**), `agentId · model`, ação atual, medidor `% ctx`, `Tentativa ×N`, duração e badges de veredito diferenciando avanço (`→`) e retorno (`↶`).
+  - Sub-etapas aninhadas (`isNested`, como sub-workflows e `for_each`) renderizadas como ramos visuais abaixo da etapa pai, link direto de decisão humana conectado ao nó pausado, carregamento sob demanda do fluxo completo para execuções históricas e navegação direta de qualquer nó para o painel lateral com mini-mapa **Onde estamos** no topo da aba **Etapas**.
+- **Redesign completo da Torre de Controle Web (`src/ui/page.ts`):**
+  - Visual de Mission Control 100% autocontido (zero dependências externas, zero `innerHTML`, CSP estrita preservada) com **tema Escuro/Claro** persistido em `localStorage` e respeito a `prefers-reduced-motion`.
+  - **4 KPIs clicáveis** para filtrar diretamente (**Ativos**, **Aguardando você**, **Bloqueados**, **Créditos totais**), **seletor de visualização persistente** (**Por repositório**, **Fluxo agêntico**, **Quadro Kanban** em 3 colunas e **Lista compacta**) e separação entre **Execuções Ativas** e **Histórico recente** recolhível (`<details>`).
+  - Central de Ação (Inbox HITL) com toast de confirmação (`202` / `409` / `410`), painel lateral com linha do tempo vertical, visualizador de artefatos com **`Copiar conteúdo`** e alternância de quebra de linha (preservando scroll horizontal/vertical e seleção), e atalhos de teclado (`/` buscar, `j`/`k` navegar, `r` atualizar, `Esc` fechar drawer).
+
 ## [2.7.2] - 2027-01-01
 
 ### Corrigido
