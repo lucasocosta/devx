@@ -15,6 +15,7 @@ import {
   LOCAL_BOOT_ID,
   LOCAL_MACHINE_ID,
   LOCAL_PID_SPACE,
+  LiveRunPublisher,
   parseCliArgs,
   probeUiDaemon,
   probeUiDaemonDetailed,
@@ -791,10 +792,13 @@ describe("devx ui HTTP server & integração live com WorkflowEngine", () => {
       initialHash: string;
       initialCookie?: string;
       initialStorage?: Record<string, string>;
+      initialHidden?: boolean;
+      enableNotifications?: boolean;
       onBeforeFetch?: (ctx: {
         urlPath: string;
         callIndex: number;
         setCookieJar: (val: string) => void;
+        setHidden: (val: boolean) => void;
         storage: Map<string, string>;
       }) => void | Promise<void>;
       waitUntil: (state: {
@@ -807,10 +811,17 @@ describe("devx ui HTTP server & integração live com WorkflowEngine", () => {
           status: number;
         }>;
         authDisplay: string;
+        title: string;
+        titleHistory: string[];
+        faviconHref: string | null;
+        kpiChildren: number;
+        notifications: Array<{ title: string; body?: string; tag?: string }>;
       }) => boolean;
+      waitTimeoutMs?: number;
     }) {
       const elements = new Map<string, any>();
       const makeNode = (tag: string, id?: string) => {
+        const attrs = new Map<string, string>();
         const node: any = {
           tagName: tag.toUpperCase(),
           id: id ?? "",
@@ -819,14 +830,27 @@ describe("devx ui HTTP server & integração live com WorkflowEngine", () => {
           textContent: "",
           value: "",
           children: [] as any[],
+          options: [] as any[],
           scrollTop: 0,
           setAttribute(k: string, v: string) {
+            attrs.set(k, String(v));
             if (k === "id") {
               this.id = v;
               elements.set(v, this);
             }
           },
-          addEventListener() {},
+          getAttribute(k: string) {
+            return attrs.get(k) ?? null;
+          },
+          addEventListener(type: string, fn: (...args: any[]) => void) {
+            if (!this._listeners) this._listeners = new Map();
+            const list = this._listeners.get(type) ?? [];
+            list.push(fn);
+            this._listeners.set(type, list);
+          },
+          trigger(type: string, ev: any = {}) {
+            for (const fn of (this._listeners?.get(type) ?? [])) fn(ev);
+          },
           appendChild(child: any) {
             this.children.push(child);
             return child;
@@ -842,6 +866,7 @@ describe("devx ui HTTP server & integração live com WorkflowEngine", () => {
       };
 
       for (const id of [
+        "favicon", "kpis", "attention-slot", "runs-slot", "toggle-notify",
         "auth-container", "layout", "main", "drawer", "status-dot",
         "last-updated", "repo-filter", "status-filter", "search-input",
         "refresh-now", "toggle-poll", "summary-count", "summary-live",
@@ -864,6 +889,18 @@ describe("devx ui HTTP server & integração live com WorkflowEngine", () => {
         status: number;
       }> = [];
       const timers: ReturnType<typeof setInterval>[] = [];
+      const notifications: Array<{ title: string; body?: string; tag?: string }> = [];
+      let docTitle = "devx · Torre de Controle";
+      const titleHistory: string[] = [docTitle];
+      class FakeNotification {
+        static permission = options.enableNotifications ? "granted" : "default";
+        static async requestPermission() { return FakeNotification.permission; }
+        onclick: (() => void) | null = null;
+        constructor(title: string, init?: { body?: string; tag?: string }) {
+          notifications.push({ title, body: init?.body, tag: init?.tag });
+        }
+        close() {}
+      }
 
       const sandbox: Record<string, unknown> = {
         URLSearchParams,
@@ -887,7 +924,9 @@ describe("devx ui HTTP server & integração live com WorkflowEngine", () => {
           return t;
         },
         clearInterval,
+        ...(options.enableNotifications ? { Notification: FakeNotification } : {}),
         window: {
+          focus: () => {},
           location: { pathname: "/", search: "", get hash() { return currentHash; } },
           history: {
             replaceState: (_s: unknown, _t: string, nextUrl: string) => {
@@ -903,7 +942,12 @@ describe("devx ui HTTP server & integração live com WorkflowEngine", () => {
           getSelection: () => null,
         },
         document: {
-          hidden: false,
+          get title() { return docTitle; },
+          set title(v: string) {
+            docTitle = String(v);
+            if (titleHistory[titleHistory.length - 1] !== docTitle) titleHistory.push(docTitle);
+          },
+          hidden: Boolean(options.initialHidden),
           getElementById: (id: string) => elements.get(id) ?? null,
           createElement: (tag: string) => makeNode(tag),
           createTextNode: (txt: string) => ({ textContent: txt }),
@@ -922,6 +966,7 @@ describe("devx ui HTTP server & integração live com WorkflowEngine", () => {
               urlPath,
               callIndex: requests.length,
               setCookieJar: (val: string) => { cookieJar = val; },
+              setHidden: (val: boolean) => { (sandbox.document as { hidden: boolean }).hidden = val; },
               storage,
             });
           }
@@ -948,10 +993,15 @@ describe("devx ui HTTP server & integração live com WorkflowEngine", () => {
             options.waitUntil({
               requests,
               authDisplay: elements.get("auth-container").style.display,
+              title: docTitle,
+              titleHistory,
+              faviconHref: elements.get("favicon").getAttribute("href"),
+              kpiChildren: elements.get("kpis").children.length,
+              notifications,
             })
               ? true
               : undefined,
-          3_000,
+          options.waitTimeoutMs ?? 5_000,
         );
       } finally {
         for (const t of timers) clearInterval(t);
@@ -962,6 +1012,12 @@ describe("devx ui HTTP server & integração live com WorkflowEngine", () => {
         cookieJar,
         storage: Object.fromEntries(storage.entries()),
         requests,
+        title: docTitle,
+        titleHistory,
+        faviconHref: elements.get("favicon").getAttribute("href"),
+        statusDotClass: elements.get("status-dot").className,
+        kpiChildren: elements.get("kpis").children.length,
+        notifications,
         authDisplay: elements.get("auth-container").style.display,
         layoutDisplay: elements.get("layout").style.display,
       };
@@ -1043,7 +1099,352 @@ describe("devx ui HTTP server & integração live com WorkflowEngine", () => {
     expect(twoTabBoot.requests[1]).toMatchObject({ path: "/api/overview?limit=40", status: 200 });
     expect(twoTabBoot.storage.devx_ui_origin_proof).toBe(freshProof);
     expect(twoTabBoot.authDisplay).toBe("none");
-  });
+
+    // 6) Na MESMA instância da SPA: surge pendência com aba oculta -> pisca duas fases (🔴 e ⏸),
+    // dispara Notification genérica (sem texto livre) uma única vez -> limpa ao encerrar -> e 401 zera KPIs/título/pisca.
+    const livePub = new LiveRunPublisher({
+      homeDir,
+      workingDirectory: homeDir,
+      runtimeName: "mock",
+      sandboxKind: "local",
+    });
+    livePub.onEvent({
+      type: "workflow.started",
+      runId: "run-blink-alert",
+      timestamp: new Date().toISOString(),
+      workingDirectory: homeDir,
+      workflowId: "feature",
+      workflowName: "Feature",
+      task: "Decidir integração de pagamento",
+      complexity: "standard",
+      stages: [{ id: "plan", title: "Planejar", kind: "agent" }],
+    });
+    await livePub.flush();
+    try {
+      let triggeredPending = false;
+      let clearedPending = false;
+      let observedBothBlinkPhases = false;
+      const alertBoot = await runSpaBoot({
+        initialHash: "",
+        initialCookie: freshCookie,
+        initialStorage: { devx_ui_origin_proof: freshProof, devx_ui_notify: "1" },
+        initialHidden: true,
+        enableNotifications: true,
+        waitTimeoutMs: 11_000,
+        onBeforeFetch: async ({ callIndex, setHidden }) => {
+          // 1ª resposta: baseline sem pendência; publica gate.requested com aba oculta (poll 3s)
+          if (callIndex === 0 && !triggeredPending) {
+            triggeredPending = true;
+            livePub.onEvent({
+              type: "gate.requested",
+              runId: "run-blink-alert",
+              timestamp: new Date().toISOString(),
+              request: {
+                stageId: "plan",
+                stageTitle: "Planejar",
+                attempt: 1,
+                output: "SEGREDO_TEXTO_LIVRE_NAO_EXPOR",
+                allowSkip: false,
+                workflowId: "feature",
+                summary: "SEGREDO_TEXTO_LIVRE_NAO_EXPOR",
+              },
+            });
+            await livePub.flush();
+          }
+          // Assim que o poll em segundo plano (hidden=true) detectar o alerta, volta a aba a visível (poll 1s)
+          // para validar 2ª checagem sem duplicar Notification e limpeza rápida na mesma instância.
+          if (callIndex === 1) {
+            setHidden(false);
+          }
+          // Após observar as duas fases do pisca e um poll adicional sem duplicar Notification, encerra a pendência
+          if (observedBothBlinkPhases && !clearedPending && callIndex >= 2) {
+            clearedPending = true;
+            await livePub.close();
+          }
+        },
+        waitUntil: ({ title, titleHistory, faviconHref, notifications }) => {
+          const sawRed = titleHistory.some((t) => t.startsWith("🔴 (1)"));
+          const sawPause = titleHistory.some((t) => t.startsWith("⏸ (1)"));
+          if (sawRed && sawPause) observedBothBlinkPhases = true;
+          return (
+            clearedPending &&
+            title === "devx · Torre de Controle" &&
+            Boolean(faviconHref?.includes("%2358a6ff")) &&
+            notifications.length === 1
+          );
+        },
+      });
+      expect(alertBoot.titleHistory.some((t) => t.startsWith("🔴 (1)"))).toBe(true);
+      expect(alertBoot.titleHistory.some((t) => t.startsWith("⏸ (1)"))).toBe(true);
+      expect(alertBoot.title).toBe("devx · Torre de Controle");
+      expect(alertBoot.faviconHref).toContain("%2358a6ff");
+      expect(alertBoot.notifications).toHaveLength(1);
+      expect(alertBoot.notifications[0]?.title).toContain("Aguardando você");
+      expect(alertBoot.notifications[0]?.body).toContain("plan");
+      expect(alertBoot.notifications[0]?.body).not.toContain("SEGREDO_TEXTO_LIVRE_NAO_EXPOR");
+
+      // 7) 401 durante estado piscante interrompe o pisca, limpa KPIs fora do layout e exibe auth-gate
+      const livePub401 = new LiveRunPublisher({
+        homeDir,
+        workingDirectory: homeDir,
+        runtimeName: "mock",
+        sandboxKind: "local",
+      });
+      livePub401.onEvent({
+        type: "workflow.started",
+        runId: "run-blink-401",
+        timestamp: new Date().toISOString(),
+        workingDirectory: homeDir,
+        workflowId: "feature",
+        workflowName: "Feature",
+        task: "Teste 401",
+        complexity: "standard",
+        stages: [{ id: "plan", title: "Planejar", kind: "agent" }],
+      });
+      livePub401.onEvent({
+        type: "gate.requested",
+        runId: "run-blink-401",
+        timestamp: new Date().toISOString(),
+        request: {
+          stageId: "plan",
+          stageTitle: "Planejar",
+          attempt: 1,
+          output: "ok",
+          allowSkip: false,
+          workflowId: "feature",
+          summary: "Aprovar",
+        },
+      });
+      await livePub401.flush();
+      try {
+        let sawBlinkBefore401 = false;
+        const boot401 = await runSpaBoot({
+          initialHash: "",
+          initialCookie: freshCookie,
+          initialStorage: { devx_ui_origin_proof: freshProof },
+          onBeforeFetch: ({ callIndex, setCookieJar }) => {
+            if (callIndex === 0) {
+              // Revoga cookie para que o próximo poll receba 401
+              setCookieJar("");
+            }
+          },
+          waitUntil: ({ title, titleHistory, authDisplay, kpiChildren, faviconHref }) => {
+            if (titleHistory.some((t) => t.startsWith("🔴 (1)"))) sawBlinkBefore401 = true;
+            return (
+              sawBlinkBefore401 &&
+              authDisplay === "block" &&
+              title === "devx · Torre de Controle" &&
+              kpiChildren === 0 &&
+              Boolean(faviconHref?.includes("%2358a6ff"))
+            );
+          },
+        });
+        expect(boot401.authDisplay).toBe("block");
+        expect(boot401.title).toBe("devx · Torre de Controle");
+        expect(boot401.kpiChildren).toBe(0);
+      } finally {
+        await livePub401.close().catch(() => {});
+      }
+
+      // 8) POST tardio que recebe 401 após reautenticação em nova geração NÃO pode reenviar a decisão na nova sessão
+      const postAttempts: Array<{ url: string; proof: string | undefined }> = [];
+      let releaseFirstPost!: () => void;
+      const firstPostGate = new Promise<void>((resolve) => { releaseFirstPost = resolve; });
+      const inboxFakeItems = [
+        {
+          version: 1,
+          requestId: "11111111-1111-4111-8111-111111111111",
+          runId: "run-post-race",
+          instanceId: "inst-1",
+          pid: process.pid,
+          kind: "gate",
+          stageId: "plan",
+          stageTitle: "Planejar",
+          repoName: "repo",
+          workflowId: "feature",
+          summary: "Aprovar plano",
+          allowSkip: false,
+          createdAt: new Date().toISOString(),
+        },
+      ];
+      let firstPostSent = false;
+      let secondSessionCookie = "";
+      let secondSessionProof = "";
+      const postRaceElements = new Map<string, any>();
+      const makeRaceNode = (tag: string, id?: string) => {
+        const attrs = new Map<string, string>();
+        const listeners = new Map<string, Array<(...args: any[]) => void>>();
+        const node: any = {
+          tagName: tag.toUpperCase(),
+          id: id ?? "",
+          style: {} as Record<string, string>,
+          className: "",
+          textContent: "",
+          value: "",
+          children: [] as any[],
+          options: [] as any[],
+          scrollTop: 0,
+          setAttribute(k: string, v: string) {
+            attrs.set(k, String(v));
+            if (k === "id") { this.id = v; postRaceElements.set(v, this); }
+          },
+          getAttribute(k: string) { return attrs.get(k) ?? null; },
+          addEventListener(type: string, fn: (...args: any[]) => void) {
+            const list = listeners.get(type) ?? [];
+            list.push(fn);
+            listeners.set(type, list);
+          },
+          click() { for (const fn of (listeners.get("click") ?? [])) fn({ stopPropagation() {} }); },
+          appendChild(child: any) { this.children.push(child); return child; },
+          replaceChildren(...kids: any[]) { this.children = kids; },
+          querySelector() { return null; },
+          contains() { return false; },
+        };
+        if (id) postRaceElements.set(id, node);
+        return node;
+      };
+      for (const id of [
+        "favicon", "kpis", "attention-slot", "runs-slot", "toggle-notify",
+        "auth-container", "layout", "main", "drawer", "status-dot",
+        "last-updated", "repo-filter", "status-filter", "search-input",
+        "refresh-now", "toggle-poll", "summary-count", "summary-live",
+        "summary-human", "summary-cost",
+      ]) makeRaceNode("div", id);
+      postRaceElements.get("auth-container").style.display = "none";
+
+      const raceStorage = new Map<string, string>([["devx_ui_origin_proof", freshProof]]);
+      const raceTimers: ReturnType<typeof setInterval>[] = [];
+      let overviewCount = 0;
+      const raceSandbox: Record<string, unknown> = {
+        URLSearchParams, Date, Math, Number, String, Object, Array, Map, Set, Promise, Error, JSON,
+        encodeURIComponent, setTimeout, clearTimeout, clearInterval,
+        setInterval: (fn: () => void, ms: number) => { const t = setInterval(fn, ms); raceTimers.push(t); return t; },
+        window: {
+          focus: () => {},
+          location: { pathname: "/", search: "", hash: "" },
+          history: { replaceState: () => {} },
+          localStorage: {
+            getItem: (k: string) => raceStorage.get(k) ?? null,
+            setItem: (k: string, v: string) => { raceStorage.set(k, String(v)); },
+            removeItem: (k: string) => { raceStorage.delete(k); },
+          },
+          getSelection: () => null,
+        },
+        document: {
+          title: "devx · Torre de Controle",
+          hidden: false,
+          getElementById: (id: string) => postRaceElements.get(id) ?? null,
+          createElement: (tag: string) => makeRaceNode(tag),
+          createTextNode: (txt: string) => ({ textContent: txt }),
+          addEventListener: () => {},
+        },
+        navigator: { clipboard: { writeText: async () => {} } },
+        fetch: async (urlPath: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
+          const method = init?.method ?? "GET";
+          const proof = init?.headers?.["X-Devx-Ui-Proof"];
+          if (urlPath.startsWith("/api/overview")) {
+            overviewCount += 1;
+            if (overviewCount === 1) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  version: 1,
+                  generatedAt: new Date().toISOString(),
+                  active: [],
+                  recent: [],
+                  inbox: inboxFakeItems,
+                  totals: { activeCount: 0, waitingHumanCount: 1, blockedCount: 0, recentCount: 0 },
+                }),
+              };
+            }
+            if (overviewCount === 2) {
+              // Força expiração de sessão (401) enquanto o POST antigo está em voo
+              return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                version: 1,
+                generatedAt: new Date().toISOString(),
+                active: [],
+                recent: [],
+                inbox: [],
+                totals: { activeCount: 0, waitingHumanCount: 0, blockedCount: 0, recentCount: 0 },
+              }),
+            };
+          }
+          if (urlPath === "/api/auth" && method === "POST") {
+            secondSessionCookie = "sid-new";
+            secondSessionProof = "proof-new-session";
+            return { ok: true, status: 200, json: async () => ({ originProof: secondSessionProof }) };
+          }
+          if (urlPath.startsWith("/api/inbox/") && method === "POST") {
+            postAttempts.push({ url: urlPath, proof });
+            if (!firstPostSent) {
+              firstPostSent = true;
+              await firstPostGate;
+              return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
+            }
+            return { ok: true, status: 202, json: async () => ({ ok: true }) };
+          }
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      };
+      const findButtonByText = (root: any, label: string): any => {
+        if (!root) return null;
+        if (root.tagName === "BUTTON") {
+          const txt = (root.children ?? []).map((c: any) => c.textContent ?? "").join("");
+          if (txt.includes(label)) return root;
+        }
+        for (const ch of (root.children ?? [])) {
+          const hit = findButtonByText(ch, label);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const findInput = (root: any): any => {
+        if (!root) return null;
+        if (root.tagName === "INPUT") return root;
+        for (const ch of (root.children ?? [])) {
+          const hit = findInput(ch);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      try {
+        vm.runInNewContext(scriptSource, raceSandbox);
+        // 1. Aguarda o botão "Aprovar" renderizar na inbox e dispara POST antigo (fica retido em firstPostGate)
+        const approveBtn = await waitFor(async () => findButtonByText(postRaceElements.get("attention-slot"), "Aprovar") ?? undefined, 2_000);
+        approveBtn.click();
+        await waitFor(async () => (firstPostSent ? true : undefined), 2_000);
+
+        // 2. Próximo poll (/api/overview #2) retorna 401 -> abre auth-gate e avança authGeneration
+        await waitFor(async () => (postRaceElements.get("auth-container").style.display === "block" ? true : undefined), 3_000);
+
+        // 3. Usuário faz novo login no auth-gate -> grava secondSessionProof em localStorage e avança authGeneration
+        const tokenInput = findInput(postRaceElements.get("auth-container"));
+        const connectBtn = findButtonByText(postRaceElements.get("auth-container"), "Conectar");
+        expect(tokenInput).toBeTruthy();
+        expect(connectBtn).toBeTruthy();
+        tokenInput.value = "novo-token-sessao-2";
+        connectBtn.click();
+        await waitFor(async () => (secondSessionProof && postRaceElements.get("auth-container").style.display === "none" ? true : undefined), 2_000);
+
+        // 4. Libera o 401 tardio do POST da sessão anterior: NÃO pode reenviar o POST com a prova da nova sessão!
+        releaseFirstPost();
+        await new Promise((r) => setTimeout(r, 150));
+        expect(secondSessionCookie).toBe("sid-new");
+        expect(postAttempts).toHaveLength(1);
+        expect(postAttempts[0]?.proof).toBe(freshProof);
+      } finally {
+        for (const t of raceTimers) clearInterval(t);
+      }
+    } finally {
+      await livePub.close().catch(() => {});
+    }
+  }, 20_000);
 
   it("invalida cookie+prova ao reiniciar servidor na mesma porta e recupera ui.json de boot anterior pós-reboot", async () => {
     const homeDir = await makeTempDir();

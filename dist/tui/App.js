@@ -1,5 +1,6 @@
 import { jsx as _jsx, jsxs as _jsxs, Fragment as _Fragment } from "react/jsx-runtime";
 import { GitWorktreeSandbox, sanitizeTerminalDiffText } from "../sandbox/git-worktree-sandbox.js";
+import path from "node:path";
 import { statusLabels, decisionLabels, optionalDecisionLabels } from "../core/labels.js";
 import { accumulateUsage, createEmptyUsageMetrics, mergeUsageMetrics, formatAiCreditsBadge } from "../core/usage.js";
 import { useCallback, useEffect, useMemo, useLayoutEffect, useRef, useState } from "react";
@@ -12,6 +13,7 @@ import { DEFAULT_FALLBACK_MODELS } from "../runtime/agent-runtime.js";
 import { feedLayout, frameHeight, eraseLast, useTerminalSize } from "./input.js";
 import { activeStageIndex, appendTimelineItem, buildFeedRows, computeStagePipelineHitRegions, stagePipelineWidth, createStageRunRecord, withToolHistory, } from "./feed-model.js";
 import { clickedLabel, createMouseInput, writeMouseTracking } from "./mouse.js";
+import { writeTerminalBell, writeTerminalTitle } from "./attention.js";
 import { Header } from "./components/Header.js";
 import { StagePipeline, pipelineDetails } from "./components/StagePipeline.js";
 import { ActivityFeed, feedTabLabels, } from "./components/ActivityFeed.js";
@@ -54,7 +56,7 @@ function summarizeMessageText(content) {
         return undefined;
     return cleaned.length > 130 ? `${cleaned.slice(0, 127)}...` : cleaned;
 }
-export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, cliName, appVersion, runOptions, runtimeName, sandboxKind, availableWorkflows = [], availableAgentsCount = 0, availableSkillsCount = 0, availableMcpCount = 0, availableModels, loadModels, onSaveDefaultModel, onOpenUi, uiServerUrl, resolveUiUrl, interactiveLoop = false, fullScreen = false, onRun, onComplete, onError, onInterrupt, }) => {
+export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, cliName, appVersion, runOptions, runtimeName, sandboxKind, availableWorkflows = [], availableAgentsCount = 0, availableSkillsCount = 0, availableMcpCount = 0, availableModels, loadModels, onSaveDefaultModel, onOpenUi, uiServerUrl, resolveUiUrl, resolveUiStatus, interactiveLoop = false, fullScreen = false, onRun, onComplete, onError, onInterrupt, }) => {
     const { exit } = useApp();
     const { stdout } = useStdout();
     const hasInitialTask = Boolean(runOptions.task?.trim());
@@ -163,6 +165,10 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
     /** Logins ainda sem conclusão. Sem `confirm`, o navegador já foi aberto. */
     const [logins, setLogins] = useState([]);
     const [resolvedUiUrl, setResolvedUiUrl] = useState(uiServerUrl ?? null);
+    const [uiPending, setUiPending] = useState({ count: 0, signature: "" });
+    const uiPendingCount = uiPending.count;
+    const uiPendingSignature = uiPending.signature;
+    const [attentionBlink, setAttentionBlink] = useState(false);
     const uiLinkRef = useRef(null);
     const [pendingShellAuth, setPendingShellAuth] = useState(null);
     const autopilotBlockedByGovernance = isPermissionModeBlockedByGovernance(engine.governance, "approve-all");
@@ -333,35 +339,145 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
         }
     }, [uiServerUrl]);
     useEffect(() => {
-        if (!resolveUiUrl)
+        if (!resolveUiStatus && !resolveUiUrl)
             return;
         let cancelled = false;
-        const delays = [0, 350, 1_000, 2_200];
+        let probeInFlight = false;
         const timers = [];
+        let pollInterval;
         const probe = async () => {
+            if (probeInFlight || cancelled)
+                return;
+            probeInFlight = true;
             try {
-                const url = await resolveUiUrl();
-                if (!cancelled && url) {
-                    setResolvedUiUrl(url);
-                    for (const t of timers)
-                        clearTimeout(t);
+                if (resolveUiStatus) {
+                    const st = await resolveUiStatus();
+                    if (cancelled)
+                        return;
+                    if (!st) {
+                        setResolvedUiUrl(uiServerUrl ?? null);
+                        setUiPending((prev) => (prev.count === 0 && prev.signature === "" ? prev : { count: 0, signature: "" }));
+                        return;
+                    }
+                    setResolvedUiUrl(st.url ?? uiServerUrl ?? null);
+                    const nextCount = Math.max(0, Math.floor(st.pendingCount || 0));
+                    const nextSig = nextCount > 0 ? (st.pendingSignature ?? "") : "";
+                    setUiPending((prev) => (prev.count === nextCount && prev.signature === nextSig ? prev : { count: nextCount, signature: nextSig }));
+                    return;
+                }
+                if (resolveUiUrl) {
+                    const url = await resolveUiUrl();
+                    if (!cancelled && url) {
+                        setResolvedUiUrl(url);
+                        for (const t of timers)
+                            clearTimeout(t);
+                    }
                 }
             }
             catch {
                 // ignora erro transitório de probe
             }
+            finally {
+                probeInFlight = false;
+            }
         };
-        for (const delay of delays) {
+        for (const delay of [0, 350, 1_000, 2_200]) {
             const t = setTimeout(() => { void probe(); }, delay);
             t.unref?.();
             timers.push(t);
+        }
+        if (resolveUiStatus) {
+            pollInterval = setInterval(() => { void probe(); }, 3_000);
+            pollInterval.unref?.();
         }
         return () => {
             cancelled = true;
             for (const t of timers)
                 clearTimeout(t);
+            if (pollInterval)
+                clearInterval(pollInterval);
         };
-    }, [resolveUiUrl]);
+    }, [resolveUiStatus, resolveUiUrl, uiServerUrl]);
+    const pendingConfirmLogin = logins.find((l) => Boolean(l.confirm));
+    const localAttentionKey = pendingShellAuth
+        ? `shell:${pendingShellAuth.id}`
+        : pendingPermission
+            ? `perm:${pendingPermission.id}`
+            : pendingElicitation
+                ? `el:${pendingElicitation.id}`
+                : pendingUserInput
+                    ? `ask:${pendingUserInput.id}`
+                    : pendingGate
+                        ? `gate:${pendingGate.stageId}:${pendingGate.attempt}`
+                        : pendingWorktreeFinalize
+                            ? `worktree:${pendingWorktreeFinalize.branch}`
+                            : pendingConfirmLogin
+                                ? `login:${pendingConfirmLogin.server}`
+                                : !viewingHistorySession && status === "blocked"
+                                    ? `blocked:${currentRunIdRef.current ?? "run"}`
+                                    : "";
+    const hasLocalAttention = Boolean(localAttentionKey);
+    const totalAttentionCount = (hasLocalAttention ? 1 : 0) + uiPendingCount;
+    const lastBellLocalKeyRef = useRef("");
+    const lastBellWebCountRef = useRef(0);
+    const lastBellWebSigRef = useRef("");
+    const hadAttentionTitleRef = useRef(false);
+    const repoLabel = path.basename(path.resolve(runOptions.workingDirectory)) || "devx";
+    const baseTermTitle = `${cliName ?? "devx"} · ${repoLabel}`;
+    const baseTermTitleRef = useRef(baseTermTitle);
+    baseTermTitleRef.current = baseTermTitle;
+    // Dispara um único BEL (\x07) ao surgir nova pendência local ou nova/maior pendência externa (nunca em loop).
+    useEffect(() => {
+        const newLocal = Boolean(localAttentionKey && localAttentionKey !== lastBellLocalKeyRef.current);
+        const hasNewSig = Boolean(uiPendingSignature &&
+            uiPendingSignature !== lastBellWebSigRef.current &&
+            uiPendingSignature.split(",").some((id) => id && !lastBellWebSigRef.current.split(",").includes(id)));
+        const newExternal = uiPendingCount > lastBellWebCountRef.current || hasNewSig;
+        lastBellLocalKeyRef.current = localAttentionKey;
+        lastBellWebCountRef.current = uiPendingCount;
+        lastBellWebSigRef.current = uiPendingSignature;
+        if (newLocal || newExternal) {
+            writeTerminalBell(stdout);
+        }
+    }, [localAttentionKey, uiPendingCount, uiPendingSignature, stdout]);
+    // Pulsa badges visuais e alterna título OSC 0 da aba do terminal enquanto houver pendência humana.
+    useEffect(() => {
+        if (totalAttentionCount <= 0) {
+            setAttentionBlink(false);
+            if (hadAttentionTitleRef.current) {
+                hadAttentionTitleRef.current = false;
+                writeTerminalTitle(baseTermTitle, stdout);
+            }
+            return;
+        }
+        let phase = true;
+        setAttentionBlink(true);
+        hadAttentionTitleRef.current = true;
+        const prefixCount = totalAttentionCount > 1 ? `(${totalAttentionCount}) ` : "";
+        const updateTitle = () => {
+            const icon = phase ? "🔴" : "⏸";
+            writeTerminalTitle(`${icon} ${prefixCount}Aguardando você · ${baseTermTitle}`, stdout);
+        };
+        updateTitle();
+        const timer = setInterval(() => {
+            phase = !phase;
+            setAttentionBlink(phase);
+            updateTitle();
+        }, 850);
+        timer.unref?.();
+        return () => {
+            clearInterval(timer);
+        };
+    }, [totalAttentionCount, baseTermTitle, stdout]);
+    // Ao desmontar a TUI, restaura o título limpo caso algum alerta tenha alterado o título da aba.
+    useEffect(() => {
+        return () => {
+            if (hadAttentionTitleRef.current) {
+                hadAttentionTitleRef.current = false;
+                writeTerminalTitle(baseTermTitleRef.current, stdout);
+            }
+        };
+    }, [stdout]);
     const autopilotEnabledRef = useRef(autopilotEnabled);
     const modelPickerOpenRef = useRef(modelPickerOpen);
     modelPickerOpenRef.current = modelPickerOpen;
@@ -2771,14 +2887,15 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
     const promptNotice = (text) => draftHold
         ? _jsx(HeldDraft, { value: composerInput })
         : _jsxs(Text, { dimColor: true, wrap: "truncate-end", children: [!login && waitingLogin ? `Login MCP · ${waitingLogin.server} no navegador · ` : "", text] });
+    const promptBlinkMarker = (_jsx(Text, { color: "yellow", bold: true, inverse: attentionBlink, children: "\uD83D\uDD14" }));
     if (login) {
-        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsxs(Text, { bold: true, children: ["Autentica\u00E7\u00E3o MCP \u00B7 ", login.server] }), _jsx(Text, { children: login.origin }), promptNotice(`${login.confirm ? "[Enter] Abrir navegador" : "Conclua o login no navegador…"} · [Esc] Cancelar execução`)] }));
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsxs(Text, { bold: true, children: [login.confirm ? promptBlinkMarker : null, login.confirm ? " " : "", "Autentica\u00E7\u00E3o MCP \u00B7 ", login.server] }), _jsx(Text, { children: login.origin }), promptNotice(`${login.confirm ? "[Enter] Abrir navegador" : "Conclua o login no navegador…"} · [Esc] Cancelar execução`)] }));
     }
     if (pendingShellAuth) {
-        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), promptNotice("Autenticação de shell solicitada pelo comando (resposta enviada apenas ao processo)"), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ShellAuthPrompt, { paused: draftHold, modalInput: modalInput, request: pendingShellAuth, onResolve: handleResolveShellAuth }, pendingShellAuth.id) })] }));
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [promptBlinkMarker, " ", workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["\u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), promptNotice("Autenticação de shell solicitada pelo comando (resposta enviada apenas ao processo)"), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ShellAuthPrompt, { paused: draftHold, modalInput: modalInput, request: pendingShellAuth, onResolve: handleResolveShellAuth }, pendingShellAuth.id) })] }));
     }
     if (pendingPermission) {
-        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), promptNotice(pendingPermission.managedApprovalRequired ? "Confirmação humana obrigatória" : "Confirmação de permissão"), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(PermissionPrompt, { modalInput: modalInput, request: pendingPermission, onResolve: handleResolvePermission, onEnableAutopilot: autopilotBlockedByGovernance ? undefined : () => {
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [promptBlinkMarker, " ", workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), promptNotice(pendingPermission.managedApprovalRequired ? "Confirmação humana obrigatória" : "Confirmação de permissão"), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(PermissionPrompt, { modalInput: modalInput, request: pendingPermission, onResolve: handleResolvePermission, onEnableAutopilot: autopilotBlockedByGovernance ? undefined : () => {
                             if (activePermissionEntryRef.current?.request === pendingPermission) {
                                 if (runOptions.enableWebInbox) {
                                     // Com Web Inbox ativa, arbitra primeiro no WorkflowEngine; o piloto só liga via onAutopilotActivated se o terminal vencer!
@@ -2791,19 +2908,19 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
                         } }) })] }));
     }
     if (pendingElicitation) {
-        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), promptNotice("Formulário estruturado do agente (preencha para continuar na mesma sessão)"), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ElicitationPrompt, { modalInput: modalInput, request: pendingElicitation, onResolve: handleResolveElicitation }) })] }));
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [promptBlinkMarker, " ", workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), promptNotice("Formulário estruturado do agente (preencha para continuar na mesma sessão)"), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ElicitationPrompt, { modalInput: modalInput, request: pendingElicitation, onResolve: handleResolveElicitation }) })] }));
     }
     if (pendingUserInput) {
-        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), promptNotice("Pergunta interativa do agente (responda para continuar na mesma sessão)"), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(UserInputPrompt, { modalInput: modalInput, request: pendingUserInput, onResolve: handleResolveUserInput }) })] }));
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [promptBlinkMarker, " ", workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), promptNotice("Pergunta interativa do agente (responda para continuar na mesma sessão)"), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(UserInputPrompt, { modalInput: modalInput, request: pendingUserInput, onResolve: handleResolveUserInput }) })] }));
     }
     if (pendingGate) {
-        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), promptNotice(pendingGate.kind === "optional_stage"
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [promptBlinkMarker, " ", workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), promptNotice(pendingGate.kind === "optional_stage"
                     ? "Etapa opcional (custo zero se pulada — nenhum agente/skill carregado)"
                     : `Sob demanda: ${pendingGate.loadedSkills.join(", ")}`), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ApprovalPrompt, { modalMouse: modalMouse, modalInput: modalInput, maxPreviewLines: Math.max(1, gateRows - (pendingGate.diffSummary || pendingGate.changePreview ? 1 : 0) - (pendingGate.verdict ? 1 : 0)), request: pendingGate, onResolve: handleResolveGate }) })] }));
     }
     if (pendingWorktreeFinalize) {
         const wtRows = Math.max(1, (termRows || 24) - 10 - (draftHold ? 1 : 0));
-        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { bold: true, color: "green", wrap: "truncate-end", children: [workflowName, " \u00B7 worktree:", sanitizeTerminalDiffText(pendingWorktreeFinalize.branch)] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), draftHold ? _jsx(HeldDraft, { value: composerInput }) : null, _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(WorktreeFinalizePrompt, { modalInput: modalInput, maxPreviewLines: Math.max(1, wtRows), request: pendingWorktreeFinalize, onResolve: (decision) => {
+        return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { bold: true, color: "green", wrap: "truncate-end", children: [promptBlinkMarker, " ", workflowName, " \u00B7 worktree:", sanitizeTerminalDiffText(pendingWorktreeFinalize.branch)] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), draftHold ? _jsx(HeldDraft, { value: composerInput }) : null, _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(WorktreeFinalizePrompt, { modalInput: modalInput, maxPreviewLines: Math.max(1, wtRows), request: pendingWorktreeFinalize, onResolve: (decision) => {
                             const resolver = worktreeFinalizeResolverRef.current;
                             worktreeFinalizeResolverRef.current = null;
                             setPendingWorktreeFinalize(null);
@@ -2816,7 +2933,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
         : undefined;
     const displayedRuntimeName = viewingHistorySession ? viewingHistorySession.runtimeName : runtimeName;
     const displayedSandboxKind = viewingHistorySession ? viewingHistorySession.sandboxKind : worktreeBranch ? "git-worktree" : sandboxKind;
-    return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsx(Header, { cliName: cliName, appVersion: appVersion, workflowName: workflowName, workflowId: mode === "compose" ? selectedWorkflowChoice : workflowId, complexity: mode === "compose" ? adaptivePreview?.complexity : complexity, runtimeName: displayedRuntimeName, modelName: displayedModel, reasoningEffort: mode === "compose" ? selectedEffort : activeEffort, sandboxKind: displayedSandboxKind, status: status, task: activeTask || taskDraft || "(aguardando tarefa do desenvolvedor)", elapsedSeconds: mode === "compose" ? undefined : elapsedSeconds, usage: displayedUsage, budget: sessionBudget, attachmentsCount: viewingHistorySession ? (viewingHistorySession.attachments?.length ?? 0) : attachments.length, worktreeBranch: viewingHistorySession ? viewingHistorySession.worktree?.branch : worktreeBranch, autopilotEnabled: autopilotEnabled }), mcpManagerOpen && hasMcpManager ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(McpManagerModal, { mcpRegistry: mcpRegistry, workingDirectory: runOptions.workingDirectory, homeDir: sessionStore?.homeDir, modalInput: modalInput, maxContentLines: termRows ? frameHeight(termRows) - (isFullScreen ? 2 : 4) : 18, ops: mcpManagerOps, onCountChange: setMcpCount, onClose: () => {
+    return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, children: [_jsx(Header, { cliName: cliName, appVersion: appVersion, workflowName: workflowName, workflowId: mode === "compose" ? selectedWorkflowChoice : workflowId, complexity: mode === "compose" ? adaptivePreview?.complexity : complexity, runtimeName: displayedRuntimeName, modelName: displayedModel, reasoningEffort: mode === "compose" ? selectedEffort : activeEffort, sandboxKind: displayedSandboxKind, status: status, task: activeTask || taskDraft || "(aguardando tarefa do desenvolvedor)", elapsedSeconds: mode === "compose" ? undefined : elapsedSeconds, usage: displayedUsage, budget: sessionBudget, attachmentsCount: viewingHistorySession ? (viewingHistorySession.attachments?.length ?? 0) : attachments.length, worktreeBranch: viewingHistorySession ? viewingHistorySession.worktree?.branch : worktreeBranch, autopilotEnabled: autopilotEnabled, attentionBlink: hasLocalAttention && attentionBlink }), mcpManagerOpen && hasMcpManager ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(McpManagerModal, { mcpRegistry: mcpRegistry, workingDirectory: runOptions.workingDirectory, homeDir: sessionStore?.homeDir, modalInput: modalInput, maxContentLines: termRows ? frameHeight(termRows) - (isFullScreen ? 2 : 4) : 18, ops: mcpManagerOps, onCountChange: setMcpCount, onClose: () => {
                         mcpManagerOpenRef.current = false;
                         setMcpManagerOpen(false);
                     } }) })) : historyOpen && sessionStore ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(SessionHistoryModal, { sessionStore: sessionStore, workingDirectory: runOptions.workingDirectory, modalInput: modalInput, modalMouse: modalMouse, firstListRow: isFullScreen ? 7 : 8, maxContentLines: termRows ? frameHeight(termRows) - (isFullScreen ? 2 : 4) : 18, onOpenSession: openHistoricalSession, onResumeSession: resumeHistoricalSession, onClose: () => {
@@ -2825,7 +2942,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
                     } }) })) : mode === "compose" ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: modelPickerOpen ? (_jsx(ModelPicker, { models: modelsCatalog.filter(model => isModelAllowedByGovernance(engine.governance, model.id)), modalInput: modalInput, currentEffort: selectedEffort, currentModel: selectedModel, loading: loadingModels, onSelect: handleSelectModel, onCancel: () => {
                         modelPickerOpenRef.current = false;
                         setModelPickerOpen(false);
-                    } })) : (_jsx(ComposeView, { taskDraft: taskDraft, workflowChoices: workflowChoices, columns: termColumns, rows: termRows, isFullScreen: isFullScreen, stageScrollOffset: composeStageViewport.scrollOffset, selectedWorkflowChoice: selectedWorkflowChoice, selectedModel: selectedModel, reasoningEffort: selectedEffort, modelStatusNote: modelStatusNote, agentModelOverrides: runOptions.agentModelOverrides, availableWorkflows: availableWorkflows, detectedComplexity: adaptivePreview?.complexity, loadedCount: loadedAgents.length + loadedSkills.length, availableAgentsCount: availableAgentsCount, availableSkillsCount: availableSkillsCount, availableMcpCount: mcpCount, hasMcpManager: hasMcpManager, initialArtifacts: runController.current ? undefined : runOptions.initialArtifacts, attachments: attachments.map(toAttachmentMetadata), attachmentNote: attachmentNote, fromStage: runController.current ? undefined : runOptions.fromStage, workingDirectory: runOptions.workingDirectory, hasHistory: Boolean(sessionStore), autopilotEnabled: autopilotEnabled, autopilotNote: autopilotNote, uiUrl: resolvedUiUrl, canOpenUi: Boolean(onOpenUi), uiLinkRef: uiLinkRef })) })) : errorModalOpen && errorDetail ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ErrorDetailModal, { detail: errorDetail, maxContentLines: agentModalRows, modalInput: modalInput, modalMouse: modalMouse, onClose: () => {
+                    } })) : (_jsx(ComposeView, { taskDraft: taskDraft, workflowChoices: workflowChoices, columns: termColumns, rows: termRows, isFullScreen: isFullScreen, stageScrollOffset: composeStageViewport.scrollOffset, selectedWorkflowChoice: selectedWorkflowChoice, selectedModel: selectedModel, reasoningEffort: selectedEffort, modelStatusNote: modelStatusNote, agentModelOverrides: runOptions.agentModelOverrides, availableWorkflows: availableWorkflows, detectedComplexity: adaptivePreview?.complexity, loadedCount: loadedAgents.length + loadedSkills.length, availableAgentsCount: availableAgentsCount, availableSkillsCount: availableSkillsCount, availableMcpCount: mcpCount, hasMcpManager: hasMcpManager, initialArtifacts: runController.current ? undefined : runOptions.initialArtifacts, attachments: attachments.map(toAttachmentMetadata), attachmentNote: attachmentNote, fromStage: runController.current ? undefined : runOptions.fromStage, workingDirectory: runOptions.workingDirectory, hasHistory: Boolean(sessionStore), autopilotEnabled: autopilotEnabled, autopilotNote: autopilotNote, uiUrl: resolvedUiUrl, canOpenUi: Boolean(onOpenUi), uiPendingCount: uiPendingCount, uiAttentionBlink: uiPendingCount > 0 && attentionBlink, uiLinkRef: uiLinkRef })) })) : errorModalOpen && errorDetail ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ErrorDetailModal, { detail: errorDetail, maxContentLines: agentModalRows, modalInput: modalInput, modalMouse: modalMouse, onClose: () => {
                         errorModalOpenRef.current = false;
                         setErrorModalOpen(false);
                     } }) })) : inspectedAgent && inspectedStageRun ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(AgentModal, { stageRun: inspectedStageRun, initialTab: inspectedAgent.tab, initialToolCallId: inspectedAgent.toolCallId, workingDirectory: displayedDirectory, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, maxContentLines: agentModalRows, modalInput: modalInput, modalMouse: modalMouse, topRow: isFullScreen ? 4 : 5, onClose: () => {
@@ -2840,7 +2957,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
                             (errorDetail?.diagnosticPaths && errorDetail.diagnosticPaths.length > 0) ||
                             stringWidth(prefix + singleLine) > innerWidth);
                         return (_jsxs(Box, { ref: bannerRef, flexShrink: 0, borderStyle: "round", borderColor: blocked ? "yellow" : "red", paddingX: 1, marginTop: 1, width: "100%", justifyContent: "space-between", gap: 1, children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { color: blocked ? "yellow" : "red", wrap: "truncate-end", children: [prefix, singleLine] }) }), hasExtraDetail ? (_jsx(Box, { flexShrink: 0, children: _jsx(Text, { dimColor: true, children: "[Ctrl+E]" }) })) : null] }));
-                    })() : null, _jsx(InteractiveComposer, { mode: mode, value: composerInput, interactiveLoop: interactiveLoop, lastSentNote: lastSentNote, hasArtifacts: artifacts.length > 0, activeTab: activeTab, showDetails: showDetails, mouseEnabled: mouseEnabled, autopilotEnabled: autopilotEnabled, hasHistory: Boolean(sessionStore), hasMcpManager: hasMcpManager, uiUrl: resolvedUiUrl, canOpenUi: Boolean(onOpenUi), uiLinkRef: uiLinkRef, resumeAdjustment: resumeAdjustment, canResume: Boolean(sessionStore && (viewingHistorySession ? activeHistoryResumePoint : currentRunIdRef.current && status !== "completed")), historySession: viewingHistorySession
+                    })() : null, _jsx(InteractiveComposer, { mode: mode, value: composerInput, interactiveLoop: interactiveLoop, lastSentNote: lastSentNote, hasArtifacts: artifacts.length > 0, activeTab: activeTab, showDetails: showDetails, mouseEnabled: mouseEnabled, autopilotEnabled: autopilotEnabled, hasHistory: Boolean(sessionStore), hasMcpManager: hasMcpManager, uiUrl: resolvedUiUrl, canOpenUi: Boolean(onOpenUi), uiPendingCount: uiPendingCount, uiAttentionBlink: uiPendingCount > 0 && attentionBlink, uiLinkRef: uiLinkRef, resumeAdjustment: resumeAdjustment, canResume: Boolean(sessionStore && (viewingHistorySession ? activeHistoryResumePoint : currentRunIdRef.current && status !== "completed")), historySession: viewingHistorySession
                             ? {
                                 runId: viewingHistorySession.runId,
                                 resumableFromStage: activeHistoryResumePoint?.fromStage,

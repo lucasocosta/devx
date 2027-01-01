@@ -35,6 +35,12 @@ export interface HarnessAppProps {
     uiServerUrl?: string;
     /** Consulta autenticada opcional da URL/porta real da Web UI (nunca usa porta estimada). */
     resolveUiUrl?: () => Promise<string | undefined>;
+    /** Consulta autenticada opcional da URL real da Web UI e quantidade de pendências em outros processos. */
+    resolveUiStatus?: () => Promise<{
+        url?: string;
+        pendingCount: number;
+        pendingSignature?: string;
+    } | undefined>;
     /**
      * When true, the TUI stays open on completion until the user starts a new task or presses [Esc].
      */

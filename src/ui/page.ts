@@ -9,6 +9,7 @@ export function renderUiPage(): string {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>devx · Torre de Controle</title>
+  <link id="favicon" rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='%2358a6ff'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-size='16' font-family='sans-serif' font-weight='bold' fill='%230d1117'%3ED%3C/text%3E%3C/svg%3E" />
   <style>
     :root {
       --bg: #0d1117;
@@ -77,6 +78,38 @@ export function renderUiPage(): string {
     }
     .dot.paused { background: var(--muted); }
     .dot.error { background: var(--red); }
+    .dot.waiting {
+      background: var(--amber);
+      box-shadow: 0 0 0 0 rgba(210, 153, 34, 0.75);
+      animation: devx-dot-pulse 1.2s infinite;
+    }
+    .kpi.warn.pulsing {
+      animation: devx-card-pulse 1.4s ease-in-out infinite;
+    }
+    .attention-box.pulsing {
+      animation: devx-box-pulse 1.6s ease-in-out infinite;
+    }
+    @keyframes devx-dot-pulse {
+      0% { box-shadow: 0 0 0 0 rgba(210, 153, 34, 0.75); }
+      70% { box-shadow: 0 0 0 8px rgba(210, 153, 34, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(210, 153, 34, 0); }
+    }
+    @keyframes devx-box-pulse {
+      0%, 100% { border-color: rgba(210, 153, 34, 0.55); box-shadow: 0 0 0 0 rgba(210, 153, 34, 0); }
+      50% { border-color: rgba(248, 81, 73, 0.85); box-shadow: 0 0 14px rgba(210, 153, 34, 0.28); }
+    }
+    @keyframes devx-card-pulse {
+      0%, 100% { background: var(--surface); border-color: rgba(210, 153, 34, 0.6); }
+      50% { background: rgba(210, 153, 34, 0.2); border-color: rgba(248, 81, 73, 0.85); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .dot.waiting, .kpi.warn.pulsing, .attention-box.pulsing { animation: none; }
+    }
+    button.notify-on {
+      background: rgba(210, 153, 34, 0.16);
+      border-color: rgba(210, 153, 34, 0.55);
+      color: #f0c05a;
+    }
     .kpis {
       display: flex;
       flex-wrap: wrap;
@@ -403,6 +436,7 @@ export function renderUiPage(): string {
     <input id="search-input" type="search" placeholder="Filtrar por tarefa, workflow ou runId…" />
     <span class="spacer"></span>
     <span id="last-updated" style="font-size:12px;color:var(--muted);"></span>
+    <button id="toggle-notify" class="small" title="Receber notificação do navegador quando um processo precisar de você">🔔 Alertas</button>
     <button id="toggle-poll" class="small">Pausar</button>
     <button id="refresh-now" class="small">Atualizar</button>
   </div>
@@ -419,13 +453,25 @@ export function renderUiPage(): string {
   <script>
     (function () {
       const ORIGIN_PROOF_KEY = "devx_ui_origin_proof";
+      const NOTIFY_PREF_KEY = "devx_ui_notify";
+      const BASE_TITLE = "devx · Torre de Controle";
+      const FAVICON_IDLE = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='%2358a6ff'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-size='16' font-family='sans-serif' font-weight='bold' fill='%230d1117'%3ED%3C/text%3E%3C/svg%3E";
+      const FAVICON_ALERT_ON = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%23f85149'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-size='18' font-family='sans-serif' font-weight='bold' fill='%23ffffff'%3E!%3C/text%3E%3C/svg%3E";
+      const FAVICON_ALERT_ALT = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%23d29922'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-size='18' font-family='sans-serif' font-weight='bold' fill='%230d1117'%3E!%3C/text%3E%3C/svg%3E";
       let originProofMem = "";
       let authenticated = true;
       let authGeneration = 0;
       let authVisible = false;
       let paused = false;
       let pollTimer = null;
+      let hiddenPollTick = 0;
       let refreshInFlight = false;
+      let titleBlinkTimer = null;
+      let titleBlinkPhase = false;
+      let currentAttentionCount = 0;
+      let notifyEnabled = false;
+      let alertsBaselineReady = false;
+      let knownAlertKeys = new Set();
       let overview = null;
       let selectedRunId = null;
       let selectedTab = "stages";
@@ -592,9 +638,9 @@ export function renderUiPage(): string {
         });
         if (res.status === 401) {
           const currentProof = getOriginProof();
-          // Outra aba gravou uma prova mais nova em localStorage enquanto esta requisição estava em voo:
-          // preservar a prova nova e repetir uma única vez sem abrir auth-gate.
-          if (!retried && currentProof && currentProof !== usedProof) {
+          // Só repete na mesma geração de autenticação (outra aba gravou prova nova durante o voo).
+          // Se esta aba já reautenticou ou abriu auth-gate (gen !== authGeneration), nunca reenvia pedido antigo.
+          if (!retried && gen === authGeneration && currentProof && currentProof !== usedProof) {
             return apiFetch(url, true);
           }
           if (gen === authGeneration) {
@@ -606,9 +652,12 @@ export function renderUiPage(): string {
           }
           throw new Error("unauthorized");
         }
+        if (gen !== authGeneration) throw new Error("unauthorized");
         if (!res.ok) throw new Error("HTTP " + res.status);
+        const data = await res.json();
+        if (gen !== authGeneration) throw new Error("unauthorized");
         authenticated = true;
-        return res.json();
+        return data;
       }
 
       async function apiPostInbox(requestId, payload, retried) {
@@ -625,7 +674,7 @@ export function renderUiPage(): string {
         });
         if (res.status === 401) {
           const currentProof = getOriginProof();
-          if (!retried && currentProof && currentProof !== usedProof) {
+          if (!retried && gen === authGeneration && currentProof && currentProof !== usedProof) {
             return apiPostInbox(requestId, payload, true);
           }
           if (gen === authGeneration) {
@@ -635,11 +684,30 @@ export function renderUiPage(): string {
           }
           return { status: 401, data: { ok: false, error: "Sessão expirada." } };
         }
+        if (gen !== authGeneration) {
+          return { status: 401, data: { ok: false, error: "Sessão expirada." } };
+        }
         const data = await res.json().catch(() => ({ ok: false, error: "Resposta inválida do servidor." }));
+        if (gen !== authGeneration) {
+          return { status: 401, data: { ok: false, error: "Sessão expirada." } };
+        }
         return { status: res.status, data };
       }
 
       function showAuthGate(message) {
+        authGeneration += 1;
+        authenticated = false;
+        overview = null;
+        lastAttentionSignature = "";
+        stopAttentionBlink();
+        alertsBaselineReady = false;
+        knownAlertKeys = new Set();
+        const kpis = document.getElementById("kpis");
+        if (kpis) kpis.replaceChildren();
+        const attentionSlot = document.getElementById("attention-slot");
+        if (attentionSlot) attentionSlot.replaceChildren();
+        const runsSlot = document.getElementById("runs-slot");
+        if (runsSlot) runsSlot.replaceChildren();
         const box = document.getElementById("auth-container");
         const layout = document.getElementById("layout");
         layout.style.display = "none";
@@ -700,9 +768,120 @@ export function renderUiPage(): string {
         return el("div", { class: "cmd-box" }, el("code", null, cmd), btn);
       }
 
+      function setFavicon(href) {
+        const link = document.getElementById("favicon");
+        if (link && link.getAttribute("href") !== href) {
+          link.setAttribute("href", href);
+        }
+      }
+
+      function applyAttentionTitle() {
+        if (currentAttentionCount <= 0) {
+          document.title = BASE_TITLE;
+          setFavicon(FAVICON_IDLE);
+          return;
+        }
+        if (titleBlinkPhase) {
+          document.title = "🔴 (" + currentAttentionCount + ") Aguardando você — devx";
+          setFavicon(FAVICON_ALERT_ON);
+        } else {
+          document.title = "⏸ (" + currentAttentionCount + ") " + BASE_TITLE;
+          setFavicon(FAVICON_ALERT_ALT);
+        }
+      }
+
+      function stopAttentionBlink() {
+        currentAttentionCount = 0;
+        titleBlinkPhase = false;
+        if (titleBlinkTimer) {
+          clearInterval(titleBlinkTimer);
+          titleBlinkTimer = null;
+        }
+        applyAttentionTitle();
+      }
+
+      function syncAttentionBlink(count) {
+        currentAttentionCount = count;
+        if (count <= 0) {
+          stopAttentionBlink();
+          return;
+        }
+        if (!titleBlinkTimer) {
+          titleBlinkPhase = true;
+          applyAttentionTitle();
+          titleBlinkTimer = setInterval(() => {
+            titleBlinkPhase = !titleBlinkPhase;
+            applyAttentionTitle();
+          }, 1000);
+        } else {
+          applyAttentionTitle();
+        }
+      }
+
+      function loadNotifyPref() {
+        try {
+          if (typeof Notification === "undefined") return false;
+          return Notification.permission === "granted" && window.localStorage && window.localStorage.getItem(NOTIFY_PREF_KEY) === "1";
+        } catch {
+          return false;
+        }
+      }
+
+      function syncNotifyButton() {
+        const btn = document.getElementById("toggle-notify");
+        if (!btn) return;
+        if (typeof Notification === "undefined") {
+          btn.style.display = "none";
+          return;
+        }
+        if (notifyEnabled && Notification.permission === "granted") {
+          btn.textContent = "🔔 Alertas: ON";
+          btn.className = "small notify-on";
+        } else if (Notification.permission === "denied") {
+          btn.textContent = "🔕 Bloqueado";
+          btn.className = "small";
+        } else {
+          btn.textContent = "🔔 Alertas";
+          btn.className = "small";
+        }
+      }
+
+      function dispatchDesktopNotifications(entries) {
+        const nextKeys = new Set();
+        for (const entry of entries) {
+          nextKeys.add(entry.key);
+          if (entry.publishCompatKey) nextKeys.add(entry.publishCompatKey);
+        }
+        if (!alertsBaselineReady) {
+          alertsBaselineReady = true;
+          knownAlertKeys = nextKeys;
+          return;
+        }
+        if (notifyEnabled && typeof Notification !== "undefined" && Notification.permission === "granted") {
+          for (const entry of entries) {
+            if (knownAlertKeys.has(entry.key)) continue;
+            if (entry.matchCompatKey && knownAlertKeys.has(entry.matchCompatKey)) continue;
+            try {
+              const n = new Notification(entry.title, {
+                body: entry.body,
+                tag: entry.key,
+              });
+              n.onclick = () => {
+                try { window.focus(); } catch {}
+                if (entry.runId) selectRun(entry.runId, "stages");
+                try { n.close(); } catch {}
+              };
+            } catch {}
+          }
+        }
+        knownAlertKeys = nextKeys;
+      }
+
       function updateStatusDot(state) {
         const dot = document.getElementById("status-dot");
-        dot.className = "dot" + (state === "paused" ? " paused" : state === "error" ? " error" : "");
+        if (!dot) return;
+        const effective = state === "ok" && currentAttentionCount > 0 ? "waiting" : state;
+        dot.className = "dot" + (effective === "paused" ? " paused" : effective === "error" ? " error" : effective === "waiting" ? " waiting" : "");
       }
 
       function normalizeRun(item, isLive) {
@@ -763,14 +942,18 @@ export function renderUiPage(): string {
 
       function renderKpis(runs) {
         const kpis = document.getElementById("kpis");
+        if (!kpis || !authenticated) return;
         const activeCount = runs.filter((r) => r.isLive).length;
-        const waitingCount = runs.filter((r) => r.pendingHuman).length;
-        const blockedCount = runs.filter((r) => r.status === "blocked").length;
+        const inboxItems = (overview && overview.inbox) || [];
+        const inboxRunIds = new Set(inboxItems.map((i) => i.runId));
+        const extraPendingCount = runs.filter((r) => r.pendingHuman && (r.pendingHuman.kind === "shell_auth" || !inboxRunIds.has(r.runId))).length;
+        const waitingCount = inboxItems.length + extraPendingCount;
+        const blockedCount = runs.filter((r) => !r.pendingHuman && r.status === "blocked").length;
         const totalCredits = runs.reduce((acc, r) => acc + (r.usage && Number.isFinite(r.usage.aiCredits) ? r.usage.aiCredits : 0), 0);
         kpis.replaceChildren(
           el("span", { class: "kpi" }, el("strong", null, activeCount), " ativos"),
-          el("span", { class: "kpi" + (waitingCount ? " warn" : "") }, el("strong", null, waitingCount), " aguardando você"),
-          el("span", { class: "kpi" + (blockedCount ? " warn" : "") }, el("strong", null, blockedCount), " bloqueados"),
+          el("span", { class: "kpi" + (waitingCount ? " warn pulsing" : "") }, el("strong", null, waitingCount), " aguardando você"),
+          el("span", { class: "kpi" + (blockedCount ? " warn pulsing" : "") }, el("strong", null, blockedCount), " bloqueados"),
           el("span", { class: "kpi" }, "⚡ ", el("strong", null, totalCredits.toFixed(3)), " cr"),
         );
       }
@@ -785,12 +968,17 @@ export function renderUiPage(): string {
       }
 
       async function submitInboxAction(item, payload) {
+        if (!authenticated) return;
         const reqId = item.requestId;
         inboxState.set(reqId, { status: "submitting", message: "Enviando resposta…" });
         lastAttentionSignature = "";
         renderAttentionSlot(getAllRuns());
         try {
           const res = await apiPostInbox(reqId, payload);
+          if (res.status === 401 || !authenticated) {
+            inboxState.delete(reqId);
+            return;
+          }
           if (res.status === 202 && res.data && res.data.ok) {
             inboxDrafts.delete(reqId);
             inboxState.set(reqId, { status: "accepted", message: "✓ Resposta enviada — aguardando confirmação do processo…" });
@@ -817,8 +1005,10 @@ export function renderUiPage(): string {
           }
           inboxState.set(reqId, { status: "error", message: (res.data && res.data.error) || ("Erro HTTP " + res.status) });
         } catch (err) {
+          if (!authenticated) return;
           inboxState.set(reqId, { status: "error", message: (err && err.message) || "Falha de rede ao enviar resposta." });
         }
+        if (!authenticated) return;
         lastAttentionSignature = "";
         renderAttentionSlot(getAllRuns());
       }
@@ -1137,7 +1327,7 @@ export function renderUiPage(): string {
 
       function renderAttentionSlot(runs) {
         const slot = document.getElementById("attention-slot");
-        if (!slot) return;
+        if (!slot || !authenticated) return;
         const inboxItems = (overview && overview.inbox) || [];
         const inboxRunIds = new Set(inboxItems.map((i) => i.runId));
 
@@ -1158,6 +1348,35 @@ export function renderUiPage(): string {
           return false;
         });
 
+        const total = inboxItems.length + readOnlyItems.length;
+        syncAttentionBlink(total);
+        updateStatusDot(paused ? "paused" : "ok");
+        // Identidade por requestId para diferenciar pedidos consecutivos na mesma etapa,
+        // com compatKey transitória ao promover pendingHuman (live) -> inbox sem duplicar Notification,
+        // e corpo genérico sem texto livre em tela bloqueada.
+        dispatchDesktopNotifications([
+          ...inboxItems.map((i) => ({
+            key: "inbox:" + i.requestId,
+            matchCompatKey: "human:" + i.runId + ":" + i.kind + ":" + i.stageId,
+            runId: i.runId,
+            title: "devx · Aguardando você (" + i.repoName + ")",
+            body: (HUMAN_KIND_LABEL[i.kind] || "Decisão pendente") + " na etapa " + i.stageId + ". Clique para responder.",
+          })),
+          ...readOnlyItems.map((r) => ({
+            key: r.pendingHuman
+              ? "pending:" + r.runId + ":" + r.pendingHuman.requestId
+              : "blocked:" + r.runId,
+            ...(r.pendingHuman
+              ? { publishCompatKey: "human:" + r.runId + ":" + r.pendingHuman.kind + ":" + r.pendingHuman.stageId }
+              : {}),
+            runId: r.runId,
+            title: "devx · " + (r.pendingHuman ? "Aguardando você" : "Bloqueado") + " (" + r.repoName + ")",
+            body: r.pendingHuman
+              ? (HUMAN_KIND_LABEL[r.pendingHuman.kind] || "Pendência") + " na etapa " + r.pendingHuman.stageId + ". Clique para ver."
+              : "Execução bloqueada" + (r.blocker && r.blocker.stageId ? " na etapa " + r.blocker.stageId : "") + ". Clique para retomar.",
+          })),
+        ]);
+
         const sig = JSON.stringify({
           inbox: inboxItems.map((i) => [i.requestId, i.webReplyBlocked ? 1 : 0, inboxState.get(i.requestId) || null]),
           ro: readOnlyItems.map((r) => [r.runId, r.status, r.pendingHuman ? r.pendingHuman.requestId : ""]),
@@ -1165,7 +1384,6 @@ export function renderUiPage(): string {
         if (sig === lastAttentionSignature) return;
         lastAttentionSignature = sig;
 
-        const total = inboxItems.length + readOnlyItems.length;
         if (!total) {
           slot.replaceChildren();
           return;
@@ -1198,8 +1416,8 @@ export function renderUiPage(): string {
         ];
 
         slot.replaceChildren(
-          el("section", { class: "attention-box" },
-            el("h2", { class: "section-title", style: "color:#f0c05a;" }, "Aguardando você (" + total + ")"),
+          el("section", { class: "attention-box pulsing" },
+            el("h2", { class: "section-title", style: "color:#f0c05a;" }, "🔔 Aguardando você (" + total + ")"),
             el("div", { class: "attention-grid" }, ...cards),
           ),
         );
@@ -1268,6 +1486,7 @@ export function renderUiPage(): string {
       }
 
       function renderMain() {
+        if (!authenticated) return;
         const runsSlot = document.getElementById("runs-slot") || document.getElementById("main");
         const runs = getAllRuns();
         renderKpis(runs);
@@ -1670,8 +1889,11 @@ export function renderUiPage(): string {
       async function refreshAll() {
         if (!authenticated || refreshInFlight) return;
         refreshInFlight = true;
+        const gen = authGeneration;
         try {
-          overview = await apiFetch("/api/overview?limit=40");
+          const nextOverview = await apiFetch("/api/overview?limit=40");
+          if (gen !== authGeneration || !authenticated) return;
+          overview = nextOverview;
           updateStatusDot(paused ? "paused" : "ok");
           document.getElementById("last-updated").textContent = "Atualizado " + new Date().toLocaleTimeString("pt-BR");
           renderMain();
@@ -1680,6 +1902,7 @@ export function renderUiPage(): string {
           }
         } catch (err) {
           if (err && err.message === "unauthorized") return;
+          if (gen !== authGeneration || !authenticated) return;
           updateStatusDot("error");
         } finally {
           refreshInFlight = false;
@@ -1689,9 +1912,39 @@ export function renderUiPage(): string {
       function schedulePoll() {
         if (pollTimer) clearInterval(pollTimer);
         pollTimer = setInterval(() => {
-          if (paused || document.hidden || !authenticated || refreshInFlight) return;
+          if (paused || !authenticated || refreshInFlight) return;
+          if (document.hidden) {
+            hiddenPollTick += 1;
+            if (hiddenPollTick < 3) return;
+          }
+          hiddenPollTick = 0;
           void refreshAll();
         }, 1000);
+      }
+
+      notifyEnabled = loadNotifyPref();
+      syncNotifyButton();
+
+      const notifyBtn = document.getElementById("toggle-notify");
+      if (notifyBtn) {
+        notifyBtn.addEventListener("click", async () => {
+          if (typeof Notification === "undefined") return;
+          if (notifyEnabled) {
+            notifyEnabled = false;
+            try { window.localStorage && window.localStorage.setItem(NOTIFY_PREF_KEY, "0"); } catch {}
+            syncNotifyButton();
+            return;
+          }
+          let perm = Notification.permission;
+          if (perm === "default") {
+            try { perm = await Notification.requestPermission(); } catch {}
+          }
+          if (perm === "granted") {
+            notifyEnabled = true;
+            try { window.localStorage && window.localStorage.setItem(NOTIFY_PREF_KEY, "1"); } catch {}
+          }
+          syncNotifyButton();
+        });
       }
 
       document.getElementById("repo-filter").addEventListener("change", renderMain);
@@ -1705,7 +1958,10 @@ export function renderUiPage(): string {
         if (!paused) void refreshAll();
       });
       document.addEventListener("visibilitychange", () => {
-        if (!document.hidden && !paused && authenticated) void refreshAll();
+        if (!document.hidden && !paused && authenticated) {
+          hiddenPollTick = 0;
+          void refreshAll();
+        }
       });
       document.addEventListener("keydown", (ev) => {
         if (ev.key === "Escape" && selectedRunId) closeDrawer();

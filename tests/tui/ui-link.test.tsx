@@ -2,6 +2,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import React from "react";
+import { Box } from "ink";
+import stringWidth from "string-width";
 import { render } from "ink-testing-library";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -14,6 +16,14 @@ import {
   type WorkflowRunState,
 } from "../../src/index.js";
 import { HarnessApp } from "../../src/tui/App.js";
+import { ComposeView } from "../../src/tui/components/ComposeView.js";
+import {
+  formatOscWindowTitle,
+  isTerminalBellEnabled,
+  TERMINAL_BELL,
+  writeTerminalBell,
+  writeTerminalTitle,
+} from "../../src/tui/attention.js";
 import { waitFor, waitForFrame, waitForKeyboard } from "./wait.js";
 
 const tempDirs: string[] = [];
@@ -185,4 +195,150 @@ describe("TUI Web UI link (porta + clique + Ctrl+U) e destravamento via Inbox We
       app.unmount();
     }
   });
+
+  it("sinaliza pendências externas no badge da Web UI (🔔) e protege BEL/OSC 0 por TTY e DEVX_NO_BELL", async () => {
+    // 1. Sanitização e guardas de attention.ts
+    expect(formatOscWindowTitle("devx\x07\x1b[31m · repo\nmalicioso")).toBe("\x1b]0;devx · repo malicioso\x07");
+    expect(isTerminalBellEnabled({})).toBe(true);
+    expect(isTerminalBellEnabled({ DEVX_NO_BELL: "1" })).toBe(false);
+    expect(isTerminalBellEnabled({ CI: "true" })).toBe(false);
+
+    const written: string[] = [];
+    const fakeTty = { isTTY: true, write: (chunk: string) => { written.push(chunk); return true; } };
+    const fakePipe = { isTTY: false, write: (chunk: string) => { written.push(chunk); return true; } };
+    expect(writeTerminalBell(fakePipe, {})).toBe(false);
+    expect(writeTerminalTitle("teste", fakePipe, {})).toBe(false);
+    expect(writeTerminalBell(fakeTty, { DEVX_NO_BELL: "1" })).toBe(false);
+    expect(writeTerminalBell(fakeTty, {})).toBe(true);
+    expect(writeTerminalTitle("🔴 Aguardando você · devx", fakeTty, {})).toBe(true);
+    expect(written).toEqual([TERMINAL_BELL, "\x1b]0;🔴 Aguardando você · devx\x07"]);
+
+    // 2. ComposeView com Histórico + MCP + badge 🔔2 não estoura largura nem em 80x24 nem em 132x30
+    for (const cols of [80, 132]) {
+      const node = (
+        <Box width={cols}>
+          <ComposeView
+            taskDraft=""
+            workflowChoices={["auto", "feature"]}
+            availableWorkflows={[
+              { id: "feature", name: "Feature", complexities: ["standard"], stageCount: 4 },
+            ]}
+            columns={cols}
+            rows={24}
+            isFullScreen
+            selectedWorkflowChoice="auto"
+            selectedModel="gpt-5.4"
+            workingDirectory="/tmp/meu-projeto"
+            hasHistory
+            hasMcpManager
+            uiUrl="http://127.0.0.1:47321"
+            canOpenUi
+            uiPendingCount={2}
+            uiAttentionBlink
+          />
+        </Box>
+      );
+      const composeApp = render(node);
+      try {
+        Object.defineProperties(composeApp.stdout, {
+          rows: { value: 24, configurable: true },
+          columns: { value: cols, configurable: true },
+        });
+        composeApp.rerender(node);
+        const frame = composeApp.lastFrame() ?? "";
+        expect(frame).toMatch(/🔔\s?2/);
+        expect(frame).toContain("[Ctrl+U]");
+        const overflowing = frame.split("\n").filter((line) => stringWidth(line) > cols);
+        expect(overflowing).toEqual([]);
+      } finally {
+        composeApp.unmount();
+      }
+    }
+
+    // 3. Na TUI real: transição 0 -> 2 dispara BEL (\x07) + título OSC 0 + badge 🔔 2, e stop limpa porta e restaura título
+    const projectDir = await makeTempDir();
+    const harness = createHarness({ workingDirectory: projectDir, mock: true });
+    await harness.workflowRegistry.discover();
+    const onOpenUi = vi.fn();
+    let probeResult: { url?: string; pendingCount: number; pendingSignature?: string } | undefined = {
+      url: "http://127.0.0.1:47321",
+      pendingCount: 0,
+    };
+
+    const prevCi = process.env.CI;
+    const prevNoBell = process.env.DEVX_NO_BELL;
+    delete process.env.CI;
+    delete process.env.DEVX_NO_BELL;
+
+    const app = render(
+      <HarnessApp
+        engine={harness.engine}
+        runOptions={{ workingDirectory: projectDir }}
+        runtimeName={harness.runtime.name}
+        sandboxKind={harness.sandbox.kind}
+        availableWorkflows={harness.workflowRegistry.list().map((w) => ({
+          id: w.id,
+          name: w.name,
+          complexities: w.routing?.complexities ?? [],
+          stageCount: w.stages.length,
+        }))}
+        onOpenUi={onOpenUi}
+        resolveUiStatus={async () => probeResult}
+        fullScreen
+        interactiveLoop
+      />,
+    );
+
+    const rawWrites: string[] = [];
+    const stdoutMock = app.stdout as unknown as { isTTY?: boolean; write: (chunk: string) => void };
+    stdoutMock.isTTY = true;
+    const origWrite = stdoutMock.write.bind(stdoutMock);
+    stdoutMock.write = (chunk: string) => {
+      rawWrites.push(String(chunk));
+      origWrite(chunk);
+    };
+
+    const lastUiFrame = () => [...app.frames].reverse().find((f) => f.includes("╭")) ?? "";
+
+    try {
+      await waitForFrame(lastUiFrame, (f) => f.includes("47321"));
+
+      // Surgem 2 pendências externas -> dispara exatamente 1 BEL, OSC 0 piscante nas duas fases (🔴 e ⏸) e badge 🔔 2
+      probeResult = { url: "http://127.0.0.1:47321", pendingCount: 2, pendingSignature: "run-a,run-b" };
+      const frame = await waitForFrame(
+        lastUiFrame,
+        (f) => /🔔\s?2/.test(f) && f.includes("47321") && f.includes("[Ctrl+U]"),
+      );
+      expect(frame).toMatch(/🔔\s?2/);
+      await waitFor(
+        () => {
+          expect(rawWrites.filter((c) => c === TERMINAL_BELL)).toHaveLength(1);
+          expect(rawWrites.some((c) => c.includes("\x1b]0;🔴 (2) Aguardando você"))).toBe(true);
+          expect(rawWrites.some((c) => c.includes("\x1b]0;⏸ (2) Aguardando você"))).toBe(true);
+        },
+        2_500,
+      );
+      // Continua com exatamente 1 BEL (não dispara em loop durante o pisca)
+      expect(rawWrites.filter((c) => c === TERMINAL_BELL)).toHaveLength(1);
+
+      // Simula `devx ui stop` (daemon parado e sem pendências): limpa porta/badge e restaura título limpo
+      probeResult = undefined;
+      await waitFor(
+        () => {
+          const f = lastUiFrame();
+          expect(f).not.toContain("47321");
+          expect(f).not.toMatch(/🔔\s?2/);
+          const lastOsc = [...rawWrites].reverse().find((c) => c.startsWith("\x1b]0;"));
+          expect(lastOsc).toBeDefined();
+          expect(lastOsc).not.toContain("Aguardando você");
+          expect(lastOsc).toContain("devx ·");
+        },
+        6_000,
+      );
+    } finally {
+      app.unmount();
+      if (prevCi !== undefined) process.env.CI = prevCi;
+      if (prevNoBell !== undefined) process.env.DEVX_NO_BELL = prevNoBell;
+    }
+  }, 15_000);
 });

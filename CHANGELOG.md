@@ -3,6 +3,23 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [2.7.1] - 2027-01-01
+
+### Adicionado
+
+- **Notificações piscantes de atenção na Web UI (`src/ui/page.ts`):**
+  - Quando qualquer processo aguarda decisão humana (`gate`, `ask_user`, `elicitation`, `permission`, `shell_auth` ou sessão `blocked`), a aba do navegador alterna o título (`🔴 (N) Aguardando você — devx` ↔ `⏸ (N) devx · Torre de Controle`) e o favicon SVG dinâmico (vermelho ↔ âmbar), além de pulsar o indicador de status, os KPIs de espera/bloqueio e a caixa **Aguardando você** (respeitando `prefers-reduced-motion`).
+  - Polling reduzido em segundo plano (`3 s` quando `document.hidden === true`) para detectar novas pendências mesmo quando o usuário está em outra aba/janela, com reset imediato ao resolver ou em `401`.
+  - Botão opcional **`🔔 Alertas`** (Web `Notification` API) com persistência em `localStorage`, deduplicação por pedido (sem duplicar na transição `pendingHuman` → `inbox`) e corpo genérico sem expor texto livre de perguntas ou bloqueios em tela bloqueada; clicar na notificação traz a aba para frente e abre o run.
+- **Notificações piscantes e de terminal na TUI (`src/tui/attention.ts`, `src/tui/App.tsx`, `src/tui/components/Header.tsx`, `src/tui/components/ComposeView.tsx`, `src/tui/components/InteractiveComposer.tsx` e `src/cli.ts`):**
+  - Dispara um único `BEL` (`\x07`) por nova pendência local ou externa (com opt-out em `DEVX_NO_BELL=1` e desabilitado automaticamente em `CI` ou `stdout` não-TTY) e alterna o título da aba/janela do terminal via OSC 0 sanitizado (`🔴`/`⏸` + contagem + `Aguardando você · devx · <repo>`), restaurando o título original ao zerar ou desmontar.
+  - Badge piscante (`inverse`) no `Header`, marcador `🔔` piscante nos prompts ativos (`gate`, `permission`, `ask_user`, `elicitation`, `shell_auth`, `worktreeFinalize` e `login`) e indicador piscante de pendências de outros processos no rodapé da Web UI (`🔔 N aguardando · Web :47321 [Ctrl+U]` / `🔔N [Ctrl+U]`) com medição exata de largura (`80x24`, `100` e `132+`) e limpeza automática da URL caso o daemon pare (`devx ui stop`).
+
+### Corrigido
+
+- **Sessão e arbitragem de retry em `401` na Web UI (`src/ui/page.ts`):** `showAuthGate` invalida a geração de autenticação, limpa `overview`/KPIs e interrompe o pisca imediatamente, impedindo que um `GET` ou `POST` tardio da sessão anterior reabilite polling ou reenvie uma decisão na nova sessão após novo login.
+- **Consistência de estado e alertas na TUI (`src/tui/App.tsx` e `src/cli.ts`):** atualiza `uiPending` atomicamente (evitando disparo duplo de `BEL` no reconciliador síncrono do Ink), ignora sessões históricas bloqueadas ao navegar no histórico (`Ctrl+L`), respeita `pidSpace` ao filtrar processos externos e acompanha troca de pendências com mesma contagem via `pendingSignature`.
+
 ## [2.7.0] - 2027-01-01
 
 ### Adicionado

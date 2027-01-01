@@ -24,6 +24,8 @@ export interface InteractiveComposerProps {
   hasMcpManager?: boolean;
   uiUrl?: string | null;
   canOpenUi?: boolean;
+  uiPendingCount?: number;
+  uiAttentionBlink?: boolean;
   uiLinkRef?: React.RefObject<DOMElement>;
   canResume?: boolean;
   resumeAdjustment?: string | null;
@@ -47,6 +49,8 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
   hasMcpManager = false,
   uiUrl = null,
   canOpenUi = false,
+  uiPendingCount = 0,
+  uiAttentionBlink = false,
   uiLinkRef,
   canResume = false,
   resumeAdjustment,
@@ -58,11 +62,24 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
   const mouse = `[Ctrl+T] Mouse:${mouseEnabled ? "on" : "off"}`;
   const totalCols = columns || 80;
   const uiPort = uiUrl ? /:(\d+)$/.exec(uiUrl)?.[1] : undefined;
-  const showUiBadge = Boolean(uiUrl || canOpenUi);
-  const uiWideText = uiUrl ? `Web UI: servindo em :${uiPort ?? "?"} [Ctrl+U]` : "[Ctrl+U] Web UI";
-  const uiCompactText = uiPort ? `Web :${uiPort} [Ctrl+U]` : "[Ctrl+U] Web";
+  const hasPending = uiPendingCount > 0;
+  const showUiBadge = Boolean(uiUrl || canOpenUi || hasPending);
+  const uiWideText = hasPending
+    ? uiPort
+      ? `🔔 ${uiPendingCount} aguardando · Web :${uiPort} [Ctrl+U]`
+      : `🔔 ${uiPendingCount} aguardando na Web [Ctrl+U]`
+    : uiUrl
+      ? `Web UI: servindo em :${uiPort ?? "?"} [Ctrl+U]`
+      : "[Ctrl+U] Web UI";
+  const uiCompactText = hasPending
+    ? uiPort
+      ? `🔔${uiPendingCount} Web :${uiPort} [Ctrl+U]`
+      : `🔔${uiPendingCount} [Ctrl+U]`
+    : uiPort
+      ? `Web :${uiPort} [Ctrl+U]`
+      : "[Ctrl+U] Web";
   const uiLabel = totalCols >= 110 && stringWidth(uiWideText) + 52 <= totalCols ? uiWideText : uiCompactText;
-  const compact = totalCols < (mode === "running" ? (showUiBadge ? 148 : 125) : (showUiBadge ? 185 : 165));
+  const compact = totalCols < (mode === "running" ? (showUiBadge ? (hasPending ? 158 : 148) : 125) : (showUiBadge ? (hasPending ? 195 : 185) : 165));
 
   if (mode === "finished") {
     if (!interactiveLoop) {
@@ -122,7 +139,13 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
           </Box>
           {showUiBadge ? (
             <Box ref={uiLinkRef} flexShrink={0}>
-              <Text color="cyan" underline={Boolean(uiUrl)} wrap="truncate-end">
+              <Text
+                color={hasPending ? "yellow" : "cyan"}
+                bold={hasPending}
+                inverse={hasPending && uiAttentionBlink}
+                underline={!hasPending && Boolean(uiUrl)}
+                wrap="truncate-end"
+              >
                 {uiLabel}
               </Text>
             </Box>
@@ -195,7 +218,13 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
         </Box>
         {showUiBadge ? (
           <Box ref={uiLinkRef} flexShrink={0}>
-            <Text color="cyan" underline={Boolean(uiUrl)} wrap="truncate-end">
+            <Text
+              color={hasPending ? "yellow" : "cyan"}
+              bold={hasPending}
+              inverse={hasPending && uiAttentionBlink}
+              underline={!hasPending && Boolean(uiUrl)}
+              wrap="truncate-end"
+            >
               {uiLabel}
             </Text>
           </Box>

@@ -82,6 +82,8 @@ export interface ComposeViewProps {
     autopilotNote?: string | null;
     uiUrl?: string | null;
     canOpenUi?: boolean;
+    uiPendingCount?: number;
+    uiAttentionBlink?: boolean;
     uiLinkRef?: React.RefObject<DOMElement>;
 }
 export declare function resolveComposeMatchedWorkflow(availableWorkflows: TuiWorkflowSummary[], selectedWorkflowChoice: string, taskDraft: string, detectedComplexity?: TaskComplexity): TuiWorkflowSummary | undefined;

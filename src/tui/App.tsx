@@ -55,6 +55,7 @@ import {
   type StageRunRecord,
 } from "./feed-model.js";
 import { clickedLabel, createMouseInput, writeMouseTracking, type MouseEvent } from "./mouse.js";
+import { writeTerminalBell, writeTerminalTitle } from "./attention.js";
 import { Header } from "./components/Header.js";
 import { StagePipeline, pipelineDetails, type StageSummaryItem } from "./components/StagePipeline.js";
 import {
@@ -136,6 +137,8 @@ export interface HarnessAppProps {
   uiServerUrl?: string;
   /** Consulta autenticada opcional da URL/porta real da Web UI (nunca usa porta estimada). */
   resolveUiUrl?: () => Promise<string | undefined>;
+  /** Consulta autenticada opcional da URL real da Web UI e quantidade de pendências em outros processos. */
+  resolveUiStatus?: () => Promise<{ url?: string; pendingCount: number; pendingSignature?: string } | undefined>;
   /**
    * When true, the TUI stays open on completion until the user starts a new task or presses [Esc].
    */
@@ -188,6 +191,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   onOpenUi,
   uiServerUrl,
   resolveUiUrl,
+  resolveUiStatus,
   interactiveLoop = false,
   fullScreen = false,
   onRun,
@@ -321,6 +325,10 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   /** Logins ainda sem conclusão. Sem `confirm`, o navegador já foi aberto. */
   const [logins, setLogins] = useState<Array<{server:string; origin:string; confirm?:()=>void}>>([]);
   const [resolvedUiUrl, setResolvedUiUrl] = useState<string | null>(uiServerUrl ?? null);
+  const [uiPending, setUiPending] = useState<{ count: number; signature: string }>({ count: 0, signature: "" });
+  const uiPendingCount = uiPending.count;
+  const uiPendingSignature = uiPending.signature;
+  const [attentionBlink, setAttentionBlink] = useState(false);
   const uiLinkRef = useRef<DOMElement | null>(null);
   const [pendingShellAuth, setPendingShellAuth] = useState<ShellAuthRequest | null>(null);
   const autopilotBlockedByGovernance = isPermissionModeBlockedByGovernance(engine.governance, "approve-all");
@@ -568,31 +576,143 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   }, [uiServerUrl]);
 
   useEffect(() => {
-    if (!resolveUiUrl) return;
+    if (!resolveUiStatus && !resolveUiUrl) return;
     let cancelled = false;
-    const delays = [0, 350, 1_000, 2_200];
+    let probeInFlight = false;
     const timers: ReturnType<typeof setTimeout>[] = [];
+    let pollInterval: ReturnType<typeof setInterval> | undefined;
     const probe = async () => {
+      if (probeInFlight || cancelled) return;
+      probeInFlight = true;
       try {
-        const url = await resolveUiUrl();
-        if (!cancelled && url) {
-          setResolvedUiUrl(url);
-          for (const t of timers) clearTimeout(t);
+        if (resolveUiStatus) {
+          const st = await resolveUiStatus();
+          if (cancelled) return;
+          if (!st) {
+            setResolvedUiUrl(uiServerUrl ?? null);
+            setUiPending((prev) => (prev.count === 0 && prev.signature === "" ? prev : { count: 0, signature: "" }));
+            return;
+          }
+          setResolvedUiUrl(st.url ?? uiServerUrl ?? null);
+          const nextCount = Math.max(0, Math.floor(st.pendingCount || 0));
+          const nextSig = nextCount > 0 ? (st.pendingSignature ?? "") : "";
+          setUiPending((prev) => (prev.count === nextCount && prev.signature === nextSig ? prev : { count: nextCount, signature: nextSig }));
+          return;
+        }
+        if (resolveUiUrl) {
+          const url = await resolveUiUrl();
+          if (!cancelled && url) {
+            setResolvedUiUrl(url);
+            for (const t of timers) clearTimeout(t);
+          }
         }
       } catch {
         // ignora erro transitório de probe
+      } finally {
+        probeInFlight = false;
       }
     };
-    for (const delay of delays) {
+    for (const delay of [0, 350, 1_000, 2_200]) {
       const t = setTimeout(() => { void probe(); }, delay);
       t.unref?.();
       timers.push(t);
     }
+    if (resolveUiStatus) {
+      pollInterval = setInterval(() => { void probe(); }, 3_000);
+      pollInterval.unref?.();
+    }
     return () => {
       cancelled = true;
       for (const t of timers) clearTimeout(t);
+      if (pollInterval) clearInterval(pollInterval);
     };
-  }, [resolveUiUrl]);
+  }, [resolveUiStatus, resolveUiUrl, uiServerUrl]);
+
+  const pendingConfirmLogin = logins.find((l) => Boolean(l.confirm));
+  const localAttentionKey = pendingShellAuth
+    ? `shell:${pendingShellAuth.id}`
+    : pendingPermission
+      ? `perm:${pendingPermission.id}`
+      : pendingElicitation
+        ? `el:${pendingElicitation.id}`
+        : pendingUserInput
+          ? `ask:${pendingUserInput.id}`
+          : pendingGate
+            ? `gate:${pendingGate.stageId}:${pendingGate.attempt}`
+            : pendingWorktreeFinalize
+              ? `worktree:${pendingWorktreeFinalize.branch}`
+              : pendingConfirmLogin
+                ? `login:${pendingConfirmLogin.server}`
+                : !viewingHistorySession && status === "blocked"
+                  ? `blocked:${currentRunIdRef.current ?? "run"}`
+                  : "";
+  const hasLocalAttention = Boolean(localAttentionKey);
+  const totalAttentionCount = (hasLocalAttention ? 1 : 0) + uiPendingCount;
+  const lastBellLocalKeyRef = useRef("");
+  const lastBellWebCountRef = useRef(0);
+  const lastBellWebSigRef = useRef("");
+  const hadAttentionTitleRef = useRef(false);
+  const repoLabel = path.basename(path.resolve(runOptions.workingDirectory)) || "devx";
+  const baseTermTitle = `${cliName ?? "devx"} · ${repoLabel}`;
+  const baseTermTitleRef = useRef(baseTermTitle);
+  baseTermTitleRef.current = baseTermTitle;
+
+  // Dispara um único BEL (\x07) ao surgir nova pendência local ou nova/maior pendência externa (nunca em loop).
+  useEffect(() => {
+    const newLocal = Boolean(localAttentionKey && localAttentionKey !== lastBellLocalKeyRef.current);
+    const hasNewSig = Boolean(
+      uiPendingSignature &&
+      uiPendingSignature !== lastBellWebSigRef.current &&
+      uiPendingSignature.split(",").some((id) => id && !lastBellWebSigRef.current.split(",").includes(id)),
+    );
+    const newExternal = uiPendingCount > lastBellWebCountRef.current || hasNewSig;
+    lastBellLocalKeyRef.current = localAttentionKey;
+    lastBellWebCountRef.current = uiPendingCount;
+    lastBellWebSigRef.current = uiPendingSignature;
+    if (newLocal || newExternal) {
+      writeTerminalBell(stdout);
+    }
+  }, [localAttentionKey, uiPendingCount, uiPendingSignature, stdout]);
+
+  // Pulsa badges visuais e alterna título OSC 0 da aba do terminal enquanto houver pendência humana.
+  useEffect(() => {
+    if (totalAttentionCount <= 0) {
+      setAttentionBlink(false);
+      if (hadAttentionTitleRef.current) {
+        hadAttentionTitleRef.current = false;
+        writeTerminalTitle(baseTermTitle, stdout);
+      }
+      return;
+    }
+    let phase = true;
+    setAttentionBlink(true);
+    hadAttentionTitleRef.current = true;
+    const prefixCount = totalAttentionCount > 1 ? `(${totalAttentionCount}) ` : "";
+    const updateTitle = () => {
+      const icon = phase ? "🔴" : "⏸";
+      writeTerminalTitle(`${icon} ${prefixCount}Aguardando você · ${baseTermTitle}`, stdout);
+    };
+    updateTitle();
+    const timer = setInterval(() => {
+      phase = !phase;
+      setAttentionBlink(phase);
+      updateTitle();
+    }, 850);
+    timer.unref?.();
+    return () => {
+      clearInterval(timer);
+    };
+  }, [totalAttentionCount, baseTermTitle, stdout]);
+
+  // Ao desmontar a TUI, restaura o título limpo caso algum alerta tenha alterado o título da aba.
+  useEffect(() => {
+    return () => {
+      if (hadAttentionTitleRef.current) {
+        hadAttentionTitleRef.current = false;
+        writeTerminalTitle(baseTermTitleRef.current, stdout);
+      }
+    };
+  }, [stdout]);
   const autopilotEnabledRef = useRef(autopilotEnabled);
   const modelPickerOpenRef = useRef(modelPickerOpen);
   modelPickerOpenRef.current = modelPickerOpen;
@@ -3153,10 +3273,14 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     ? <HeldDraft value={composerInput} />
     : <Text dimColor wrap="truncate-end">{!login && waitingLogin ? `Login MCP · ${waitingLogin.server} no navegador · ` : ""}{text}</Text>;
 
+  const promptBlinkMarker = (
+    <Text color="yellow" bold inverse={attentionBlink}>🔔</Text>
+  );
+
   if (login) {
     return (
       <Box flexDirection="column" {...rootBoxProps}>
-        <Text bold>Autenticação MCP · {login.server}</Text>
+        <Text bold>{login.confirm ? promptBlinkMarker : null}{login.confirm ? " " : ""}Autenticação MCP · {login.server}</Text>
         <Text>{login.origin}</Text>
         {promptNotice(`${login.confirm ? "[Enter] Abrir navegador" : "Conclua o login no navegador…"} · [Esc] Cancelar execução`)}
       </Box>
@@ -3169,7 +3293,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         <Box justifyContent="space-between" gap={2} width="100%">
           <Box flexShrink={1}>
             <Text wrap="truncate-end">
-              {workflowName} · {displayedModel}
+              {promptBlinkMarker} {workflowName} · {displayedModel}
               {activeEffort ? ` (${activeEffort})` : ""}
             </Text>
           </Box>
@@ -3204,7 +3328,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         <Box justifyContent="space-between" gap={2} width="100%">
           <Box flexShrink={1}>
             <Text wrap="truncate-end">
-              {workflowName} · {displayedModel}
+              {promptBlinkMarker} {workflowName} · {displayedModel}
               {activeEffort ? ` (${activeEffort})` : ""}
             </Text>
           </Box>
@@ -3247,7 +3371,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         <Box justifyContent="space-between" gap={2} width="100%">
           <Box flexShrink={1}>
             <Text wrap="truncate-end">
-              {workflowName} · {displayedModel}
+              {promptBlinkMarker} {workflowName} · {displayedModel}
               {activeEffort ? ` (${activeEffort})` : ""}
             </Text>
           </Box>
@@ -3280,7 +3404,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         <Box justifyContent="space-between" gap={2} width="100%">
           <Box flexShrink={1}>
             <Text wrap="truncate-end">
-              {workflowName} · {displayedModel}
+              {promptBlinkMarker} {workflowName} · {displayedModel}
               {activeEffort ? ` (${activeEffort})` : ""}
             </Text>
           </Box>
@@ -3313,7 +3437,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         <Box justifyContent="space-between" gap={2} width="100%">
           <Box flexShrink={1}>
             <Text wrap="truncate-end">
-              {workflowName} · {displayedModel}
+              {promptBlinkMarker} {workflowName} · {displayedModel}
               {activeEffort ? ` (${activeEffort})` : ""}
             </Text>
           </Box>
@@ -3351,7 +3475,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         <Box justifyContent="space-between" gap={2}>
           <Box flexShrink={1}>
             <Text bold color="green" wrap="truncate-end">
-              {workflowName} · worktree:{sanitizeTerminalDiffText(pendingWorktreeFinalize.branch)}
+              {promptBlinkMarker} {workflowName} · worktree:{sanitizeTerminalDiffText(pendingWorktreeFinalize.branch)}
             </Text>
           </Box>
           <Box flexShrink={0}>
@@ -3410,6 +3534,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         attachmentsCount={viewingHistorySession ? (viewingHistorySession.attachments?.length ?? 0) : attachments.length}
         worktreeBranch={viewingHistorySession ? viewingHistorySession.worktree?.branch : worktreeBranch}
         autopilotEnabled={autopilotEnabled}
+        attentionBlink={hasLocalAttention && attentionBlink}
       />
 
       {mcpManagerOpen && hasMcpManager ? (
@@ -3505,6 +3630,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
               autopilotNote={autopilotNote}
               uiUrl={resolvedUiUrl}
               canOpenUi={Boolean(onOpenUi)}
+              uiPendingCount={uiPendingCount}
+              uiAttentionBlink={uiPendingCount > 0 && attentionBlink}
               uiLinkRef={uiLinkRef}
             />
           )}
@@ -3640,6 +3767,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             hasMcpManager={hasMcpManager}
             uiUrl={resolvedUiUrl}
             canOpenUi={Boolean(onOpenUi)}
+            uiPendingCount={uiPendingCount}
+            uiAttentionBlink={uiPendingCount > 0 && attentionBlink}
             uiLinkRef={uiLinkRef}
             resumeAdjustment={resumeAdjustment}
             canResume={Boolean(sessionStore && (viewingHistorySession ? activeHistoryResumePoint : currentRunIdRef.current && status !== "completed"))}

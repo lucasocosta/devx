@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { stdin as inputStream, stdout as outputStream } from "node:process";
-import { assertModelAllowedByGovernance, assertPermissionModeAllowedByGovernance, budgetUsage, createHarness, formatBudgetLimit, formatUsageDetails, getArrayEnumOptions, getDevxVersion, getGovernanceRedactPatterns, SecretFilter, getFieldEnumOptions, isModelAllowedByGovernance, isPermissionModeBlockedByGovernance, redactSecrets, resolveRunAttachments, validateElicitationResponse, AgentIdSchema, ArtifactKeySchema, ModelIdSchema, PermissionPolicyModeSchema, ReasoningEffortSchema, SandboxModeSchema, loadDevxConfig, resolveInfiniteSessionsConfig, resolveSandboxConfig, saveUserDevxConfig, permissionCategoryLabel, permissionDecisionLabel, WorkflowStore, SessionStore, DEFAULT_UI_PORT, createDaemonLoginUrl, ensureDevxUiRunning, probeUiDaemon, probeUiDaemonDetailed, runDevxUiBackgroundServer, shouldAutoStartUi, startDevxUiServer, stopDevxUiDaemon, loadOrCreateUiToken, buildResumePlan, computeResumePoint, formatSessionListCli, formatSessionDetailCli, formatSessionStatsCli, runDoctor, formatDoctorReportCli, WorkflowIdSchema, RuntimeIdSchema, DEFAULT_RUNTIME_ID, createDefaultRuntimeRegistry, resolveFallbackModels, RecordReplayRuntime, migrateCassette, GitWorktreeSandbox, isWorktreeGone, findNestedBackup, sanitizeTerminalDiffText, SessionIdSchema, createExistingWorktreeContext, WorktreeFinalizeSchema, } from "./index.js";
+import { assertModelAllowedByGovernance, assertPermissionModeAllowedByGovernance, budgetUsage, createHarness, formatBudgetLimit, formatUsageDetails, getArrayEnumOptions, getDevxVersion, getGovernanceRedactPatterns, SecretFilter, getFieldEnumOptions, isModelAllowedByGovernance, isPermissionModeBlockedByGovernance, redactSecrets, resolveRunAttachments, validateElicitationResponse, AgentIdSchema, ArtifactKeySchema, ModelIdSchema, PermissionPolicyModeSchema, ReasoningEffortSchema, SandboxModeSchema, loadDevxConfig, resolveInfiniteSessionsConfig, resolveSandboxConfig, saveUserDevxConfig, permissionCategoryLabel, permissionDecisionLabel, WorkflowStore, SessionStore, DEFAULT_UI_PORT, LOCAL_PID_SPACE, LiveInboxReader, LiveRunReader, createDaemonLoginUrl, ensureDevxUiRunning, probeUiDaemon, probeUiDaemonDetailed, runDevxUiBackgroundServer, shouldAutoStartUi, startDevxUiServer, stopDevxUiDaemon, loadOrCreateUiToken, buildResumePlan, computeResumePoint, formatSessionListCli, formatSessionDetailCli, formatSessionStatsCli, runDoctor, formatDoctorReportCli, WorkflowIdSchema, RuntimeIdSchema, DEFAULT_RUNTIME_ID, createDefaultRuntimeRegistry, resolveFallbackModels, RecordReplayRuntime, migrateCassette, GitWorktreeSandbox, isWorktreeGone, findNestedBackup, sanitizeTerminalDiffText, SessionIdSchema, createExistingWorktreeContext, WorktreeFinalizeSchema, } from "./index.js";
 import { statusLabels, complexityLabels, triggerLabel } from "./core/labels.js";
 import { isHangupIgnored } from "./core/hangup.js";
 export const CLI_EXIT_CODES = {
@@ -2181,9 +2181,43 @@ async function executeCli(argv, cliName, secrets, extensions) {
         await (await import("open")).default(login?.loginUrl ?? live.url).catch(() => { });
         return live.url;
     };
-    const resolveActiveUiUrl = async () => {
+    const resolveActiveUiStatus = async () => {
         const live = await probeUiDaemon().catch(() => undefined);
-        return live?.url;
+        const liveReader = new LiveRunReader({ pruneStale: false });
+        const [activeRuns, inboxItems] = await Promise.all([
+            liveReader.listActive().catch(() => []),
+            live?.token
+                ? new LiveInboxReader({ liveDir: liveReader.liveDir, authToken: live.token }).listActive().catch(() => [])
+                : Promise.resolve([]),
+        ]);
+        const localRunIds = new Set();
+        const remoteRunIds = new Set();
+        const waitingRunIds = new Set();
+        for (const run of activeRuns) {
+            const isSelf = run.pid === process.pid && (!run.pidSpace || run.pidSpace === LOCAL_PID_SPACE);
+            if (isSelf) {
+                localRunIds.add(run.runId);
+                continue;
+            }
+            remoteRunIds.add(run.runId);
+            if (run.pendingHuman || run.status === "blocked") {
+                waitingRunIds.add(run.runId);
+            }
+        }
+        for (const item of inboxItems) {
+            const isSelfItem = localRunIds.has(item.runId) || (item.pid === process.pid && !remoteRunIds.has(item.runId));
+            if (!isSelfItem) {
+                waitingRunIds.add(item.runId);
+            }
+        }
+        if (!live && waitingRunIds.size === 0)
+            return undefined;
+        const pendingSignature = Array.from(waitingRunIds).sort().join(",");
+        return {
+            ...(live?.url ? { url: live.url } : {}),
+            pendingCount: waitingRunIds.size,
+            ...(pendingSignature ? { pendingSignature } : {}),
+        };
     };
     if (parsed.command === "tui") {
         await Promise.all([
@@ -2261,7 +2295,7 @@ async function executeCli(argv, cliName, secrets, extensions) {
                 return { defaultModel: config.default_model, defaultReasoningEffort: config.default_reasoning_effort };
             },
             onOpenUi: openUiInBrowser,
-            resolveUiUrl: resolveActiveUiUrl,
+            resolveUiStatus: resolveActiveUiStatus,
             interactiveLoop: true,
         }).finally(() => stopRuntime(runtime, printError));
         return exitCodeForWorkflowStatus(state?.status, { emptyOk: true });
@@ -2439,7 +2473,7 @@ async function executeCli(argv, cliName, secrets, extensions) {
         cliName,
         appVersion: cliVersion,
         onOpenUi: openUiInBrowser,
-        resolveUiUrl: resolveActiveUiUrl,
+        resolveUiStatus: resolveActiveUiStatus,
         onUnmount: exitOnNextSignal,
         runOptions: {
             task: effectiveTask,
