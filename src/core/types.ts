@@ -159,6 +159,7 @@ export interface HumanApprovalRequest extends EventScopeMeta {
 
 export type HumanApprovalHandler = (
   request: HumanApprovalRequest,
+  signal?: AbortSignal,
 ) => Promise<GateDecision> | GateDecision;
 
 export type AskUserMode = "legacy" | "elicitation";

@@ -25,6 +25,7 @@ export interface WorkflowEngineDependencies {
     sandbox?: ExecutionSandbox;
     integrations?: IntegrationProvider[];
     sessionStore?: SessionStore;
+    liveStateDir?: string;
     observers?: readonly RunObserver[];
     governance?: GovernancePolicy;
 }
@@ -85,8 +86,18 @@ export interface WorkflowRunOptions {
     permissions?: PermissionPolicyConfig;
     /** Callback dinâmico (ex.: toggle "Piloto automático" da TUI) para ativar/desativar aprovação automática de permissões em runtime. */
     isAutopilotEnabled?: () => boolean;
+    /** Callback acionado APENAS após vitória do terminal + validação de governança ao escolher `approve_autopilot`. */
+    onAutopilotActivated?: () => void;
     sandboxConfig?: RuntimeSandboxConfig;
     autoApprove?: boolean;
+    /**
+     * Habilita a caixa de entrada interativa da Web UI (`~/.devx/live/inbox/`) em corrida
+     * com os handlers do terminal (first valid response wins). Deve ser opt-in explícito
+     * apenas em execuções interativas — nunca para handlers programáticos ou `-y`.
+     */
+    enableWebInbox?: boolean;
+    /** Token opcional para exigir assinatura HMAC em respostas `.res.json` da Web UI. */
+    webInboxAuthToken?: string;
     /** Teto opcional de etapas executadas, incluindo filhos, tentativas e ramos paralelos. */
     maxTotalSteps?: number;
     /** Orçamento agregado máximo de AI credits para esta execução (precedência sobre config.toml e workflow.toml). */
@@ -176,6 +187,7 @@ export declare class WorkflowEngine {
     private readonly sandbox;
     private readonly integrations;
     private readonly sessionStore?;
+    private readonly liveStateDir?;
     private readonly observers;
     readonly governance?: GovernancePolicy;
     private readonly extraRedactPatterns;
@@ -184,6 +196,7 @@ export declare class WorkflowEngine {
     private activeStageId?;
     private activeRecorder?;
     private activeObserver?;
+    private activeLivePublisher?;
     private activeSecrets?;
     private activeAgentRunCount;
     private activeParallelCount;

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { type ReasoningEffort, type ElicitationRequest, type ElicitationResponse, type GateDecision, type GovernancePolicy, type HumanApprovalRequest, type IntegrationProvider, type PermissionPolicyMode, type PermissionPromptRequest, type PermissionPromptResponse, type RunObserver, type SandboxMode, type ShellAuthRequest, type ShellAuthResponse, type TaskComplexity, type UserInputRequest, type UserInputResponse, type WorkflowRunState, type WorktreeFinalizeAction, type WorktreeFinalizeDecision, type WorktreeFinalizeRequest } from "./index.js";
 export interface ParsedCliArgs {
-    command: "tui" | "run" | "list" | "validate" | "doctor" | "mcp" | "models" | "workflow" | "history" | "resume" | "worktree" | "help";
+    command: "tui" | "run" | "ui" | "list" | "validate" | "doctor" | "mcp" | "models" | "workflow" | "history" | "resume" | "worktree" | "help";
     subArgs?: string[];
     task?: string;
     resumeTarget?: string;
@@ -48,6 +48,10 @@ export interface ParsedCliArgs {
     recordPath?: string;
     replayPath?: string;
     dryRun?: boolean;
+    uiPort?: number;
+    noOpen?: boolean;
+    uiForeground?: boolean;
+    uiServeBackground?: boolean;
 }
 export declare const CLI_EXIT_CODES: {
     readonly OK: 0;
@@ -75,8 +79,8 @@ export interface DevxCliExtensions {
 }
 /** `onInterrupt` recebe o Ctrl+C digitado em um pedido, quando o terminal não gera SIGINT. */
 export declare function createApprovalPrompt(onInterrupt?: () => void, redact?: (text: string) => string): {
-    close: () => void | undefined;
-    ask(request: HumanApprovalRequest): Promise<GateDecision>;
+    close: () => void;
+    ask(request: HumanApprovalRequest, signal?: AbortSignal): Promise<GateDecision>;
     askWorktreeFinalize(request: WorktreeFinalizeRequest): Promise<WorktreeFinalizeDecision>;
     askUser(request: UserInputRequest, signal?: AbortSignal): Promise<UserInputResponse>;
     askElicitation(request: ElicitationRequest, signal?: AbortSignal): Promise<ElicitationResponse>;

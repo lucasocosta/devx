@@ -3,6 +3,24 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [2.7.0] - 2027-01-01
+
+### Adicionado
+
+- **Torre de Controle Web local (`devx ui`, `src/ui/server.ts`, `src/ui/daemon.ts`, `src/ui/page.ts` e `src/core/live-state.ts`):**
+  - Visualização em tempo real (polling 1 s, zero dependências novas e zero manifesto de workspace) de **todos os processos `devx` em execução simultânea** em múltiplos repositórios/pastas, com status por etapa (incluindo sub-workflows e `for_each`), alertas de espera humana, custos e inspeção de artefatos com `stale-while-revalidate` e preservação de scroll/seleção.
+  - **Auto-start silencioso em segundo plano** ao rodar `devx`, `devx run` ou `devx resume` interativamente (porta padrão `http://127.0.0.1:47321` com fallback efêmero, sem desligamento por ociosidade, upgrade automático por versão e opt-out via `DEVX_NO_UI=1`), além dos subcomandos `devx ui [status|stop|--foreground|--no-open|--port <n>]`.
+  - **Segurança local endurecida:** login por código descartável de uso único (`60 s` em `#code=...`, sem nunca expor o Bearer permanente em `argv`, stdout ou cookie), sessão vinculada à origem (`Cookie HttpOnly; SameSite=Strict` + `X-Devx-Ui-Proof` assinados por chave efêmera por instância `instanceSessionKey`), desafio HMAC em `/api/health?nonce=...`, comandos administrativos sobre o mesmo socket TCP autenticado sem reconexão nem Bearer na rede, token `0600` atômico e recuperação segura pós-reboot Linux/WSL via `machineId` + `bootId`.
+- **Inbox HITL interativa na Web UI (`src/core/live-inbox.ts` e `POST /api/inbox/:requestId`):**
+  - Permite aprovar/revisar/pular/abortar `gate` (`approval` e `optional_stage`), responder `ask_user` (opções opacas, texto livre ou adiar), preencher formulários `elicitation` e decidir `permission` direto no navegador, em corrida limpa (*first valid response wins*) com o terminal (TUI e CLI) e preservação de rascunhos entre atualizações.
+  - Canal privado `0600` em `~/.devx/live/inbox/` com opt-in explícito (`enableWebInbox`), fail-closed com assinatura HMAC-SHA256 em `.req.json` e `.res.json`, revalidação contra o pedido original em memória, exclusão de `shell_auth`, login MCP, `worktreeFinalize`, permissões `managedApprovalRequired`, esquemas sensíveis, conteúdo essencial truncado, `approve_autopilot` e `revertChanges` pela Web, além de proteção em `permissions.ts` bloqueando acesso de ferramentas do agente a `~/.devx/live`, `ui.token` e `ui.json`.
+- **Indicador clicável da Web UI na TUI (`ComposeView`, `InteractiveComposer` e `App.tsx`):** exibe a porta autenticada real do servidor (`Web UI: servindo em ... [Ctrl+U]` / `Web :47321 [Ctrl+U]`) clicável com o mouse (SGR/Yoga) ou acionável via **`Ctrl+U`**.
+- **Skill reutilizável de escalonamento humano (`skills/pedir-decisao-humana/SKILL.md`) e `ask_user = true` na `software-factory`:** define fronteira objetiva entre decidir sozinho vs. consultar o humano (contexto curto + 2–3 opções + recomendação; proíbe pedir segredos; bloqueia sem interação) e ativa `ask_user` na etapa `construir` de `examples/software-factory/workflow.toml` preservando integralmente os bloqueios absolutos.
+
+### Corrigido
+
+- **Cancelamento limpo de prompts no terminal (`src/cli.ts`, `src/tui/App.tsx` e `src/core/workflow-engine.ts`):** `HumanApprovalHandler` recebe `AbortSignal`, `createApprovalPrompt` usa fila de linhas com buffer (preservando pipes em lote, EOF e cancelamento por pedido sem fechar `rl`), `App.tsx` protege resolvers contra closures obsoletas e só ativa Piloto automático após o terminal vencer a arbitragem contra a Web Inbox e passar pela governança, e `LiveRunPublisher` correlaciona múltiplas pendências humanas por ID/`callPath`.
+
 ## [2.6.0] - 2026-12-30
 
 ### Adicionado

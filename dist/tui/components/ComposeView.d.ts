@@ -1,4 +1,5 @@
 import React from "react";
+import { type DOMElement } from "ink";
 import type { GateMode, RunAttachmentMetadata, TaskComplexity } from "../../core/types.js";
 export interface TuiWorkflowStagePreview {
     id: string;
@@ -79,6 +80,9 @@ export interface ComposeViewProps {
     hasHistory?: boolean;
     autopilotEnabled?: boolean;
     autopilotNote?: string | null;
+    uiUrl?: string | null;
+    canOpenUi?: boolean;
+    uiLinkRef?: React.RefObject<DOMElement>;
 }
 export declare function resolveComposeMatchedWorkflow(availableWorkflows: TuiWorkflowSummary[], selectedWorkflowChoice: string, taskDraft: string, detectedComplexity?: TaskComplexity): TuiWorkflowSummary | undefined;
 export declare const ComposeView: React.FC<ComposeViewProps>;

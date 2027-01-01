@@ -821,7 +821,7 @@ export async function evaluatePermissionRequest(input) {
         ...(reason ? { reason } : {}),
     });
     if (input.protectedWrite) {
-        const reason = "Artefato de outra etapa protegido contra escrita.";
+        const reason = input.protectedWriteReason ?? "Artefato de outra etapa protegido contra escrita.";
         const record = buildRecord("denied_by_rules", reason);
         input.onDecisionRecorded?.(record);
         return { approved: false, aborted: false, decision: record.decision,
@@ -960,12 +960,39 @@ export const describeSdkPermissionRequest = describePermissionRequest;
 export function createPermissionHandler(options) {
     return async (request, invocation) => {
         const descriptor = describePermissionRequest(request, invocation, options.policy.workingDirectory, options.redact);
-        const paths = request.kind === "write" ? [
+        const writePaths = request.kind === "write" ? [
             request.fileName, request.resolvedPath,
             ...(request.fileEdits ?? []).flatMap(edit => [edit.before?.path, edit.after?.path]),
         ] : [];
+        const readPaths = request.kind === "read" ? [
+            request.path, request.resolvedPath,
+        ] : [];
+        const isInsideDir = (candidate, dir) => {
+            const rel = path.relative(canonicalPath(dir, options.policy.workingDirectory), canonicalPath(candidate, options.policy.workingDirectory));
+            return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+        };
+        const isSameFile = (candidate, file) => path.relative(canonicalPath(file, options.policy.workingDirectory), canonicalPath(candidate, options.policy.workingDirectory)) === "";
+        const hitsArtifact = Boolean(options.readOnlyFiles?.some(file => writePaths.some(candidate => candidate && isSameFile(candidate, file))));
+        // Defesa em profundidade textual para comandos shell; não substitui isolamento de SO/sandbox
+        // contra processos arbitrários do mesmo UID quando o sandbox do runtime estiver desativado.
+        const shellCommandText = request.kind === "shell"
+            ? [
+                request.fullCommandText ?? "",
+                ...Object.values(request.resolvedPaths ?? {}),
+            ].join(" ")
+            : "";
+        const shellTargetsProtectedUi = Boolean(shellCommandText) &&
+            (/(?:^|[\s"'=/\\])(?:\.devx[\\/]+(?:ui\.token|ui\.json|live(?:[\\/]+inbox)?)|ui\.token)(?:$|[\s"'/\\;:|&])/i.test(shellCommandText) ||
+                Boolean(options.protectedDirs?.some((dir) => shellCommandText.includes(dir)) ||
+                    options.protectedSecretFiles?.some((file) => shellCommandText.includes(file))));
+        const hitsUiProtected = Boolean(shellTargetsProtectedUi ||
+            options.protectedDirs?.some(dir => [...writePaths, ...readPaths].some(candidate => candidate && isInsideDir(candidate, dir))) ||
+            options.protectedSecretFiles?.some(file => [...writePaths, ...readPaths].some(candidate => candidate && isSameFile(candidate, file))));
         const evaluated = await evaluatePermissionRequest({
-            protectedWrite: options.readOnlyFiles?.some(file => paths.some(candidate => candidate && path.relative(canonicalPath(file, options.policy.workingDirectory), canonicalPath(candidate, options.policy.workingDirectory)) === "")),
+            protectedWrite: hitsArtifact || hitsUiProtected,
+            protectedWriteReason: hitsUiProtected
+                ? "Estado interno e credenciais do devx ui são protegidos contra acesso do agente."
+                : undefined,
             redact: options.redact,
             policy: options.policy,
             memory: options.memory,

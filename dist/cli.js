@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { stdin as inputStream, stdout as outputStream } from "node:process";
-import { assertModelAllowedByGovernance, assertPermissionModeAllowedByGovernance, budgetUsage, createHarness, formatBudgetLimit, formatUsageDetails, getArrayEnumOptions, getDevxVersion, getGovernanceRedactPatterns, SecretFilter, getFieldEnumOptions, isModelAllowedByGovernance, isPermissionModeBlockedByGovernance, redactSecrets, resolveRunAttachments, validateElicitationResponse, AgentIdSchema, ArtifactKeySchema, ModelIdSchema, PermissionPolicyModeSchema, ReasoningEffortSchema, SandboxModeSchema, loadDevxConfig, resolveInfiniteSessionsConfig, resolveSandboxConfig, saveUserDevxConfig, permissionCategoryLabel, permissionDecisionLabel, WorkflowStore, SessionStore, buildResumePlan, computeResumePoint, formatSessionListCli, formatSessionDetailCli, formatSessionStatsCli, runDoctor, formatDoctorReportCli, WorkflowIdSchema, RuntimeIdSchema, DEFAULT_RUNTIME_ID, createDefaultRuntimeRegistry, resolveFallbackModels, RecordReplayRuntime, migrateCassette, GitWorktreeSandbox, isWorktreeGone, findNestedBackup, sanitizeTerminalDiffText, SessionIdSchema, createExistingWorktreeContext, WorktreeFinalizeSchema, } from "./index.js";
+import { assertModelAllowedByGovernance, assertPermissionModeAllowedByGovernance, budgetUsage, createHarness, formatBudgetLimit, formatUsageDetails, getArrayEnumOptions, getDevxVersion, getGovernanceRedactPatterns, SecretFilter, getFieldEnumOptions, isModelAllowedByGovernance, isPermissionModeBlockedByGovernance, redactSecrets, resolveRunAttachments, validateElicitationResponse, AgentIdSchema, ArtifactKeySchema, ModelIdSchema, PermissionPolicyModeSchema, ReasoningEffortSchema, SandboxModeSchema, loadDevxConfig, resolveInfiniteSessionsConfig, resolveSandboxConfig, saveUserDevxConfig, permissionCategoryLabel, permissionDecisionLabel, WorkflowStore, SessionStore, DEFAULT_UI_PORT, createDaemonLoginUrl, ensureDevxUiRunning, probeUiDaemon, probeUiDaemonDetailed, runDevxUiBackgroundServer, shouldAutoStartUi, startDevxUiServer, stopDevxUiDaemon, loadOrCreateUiToken, buildResumePlan, computeResumePoint, formatSessionListCli, formatSessionDetailCli, formatSessionStatsCli, runDoctor, formatDoctorReportCli, WorkflowIdSchema, RuntimeIdSchema, DEFAULT_RUNTIME_ID, createDefaultRuntimeRegistry, resolveFallbackModels, RecordReplayRuntime, migrateCassette, GitWorktreeSandbox, isWorktreeGone, findNestedBackup, sanitizeTerminalDiffText, SessionIdSchema, createExistingWorktreeContext, WorktreeFinalizeSchema, } from "./index.js";
 import { statusLabels, complexityLabels, triggerLabel } from "./core/labels.js";
 import { isHangupIgnored } from "./core/hangup.js";
 export const CLI_EXIT_CODES = {
@@ -268,6 +268,21 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
         else if (token === "--dry-run") {
             result.dryRun = true;
         }
+        else if (token === "--port") {
+            const port = parseNonNegativeIntFlag(token, valueFor(), 0);
+            if (port > 65535)
+                throw new Error(`Valor inválido para --port: "${port}". Use um número entre 0 e 65535.`);
+            result.uiPort = port;
+        }
+        else if (token === "--no-open") {
+            result.noOpen = true;
+        }
+        else if (token === "--foreground") {
+            result.uiForeground = true;
+        }
+        else if (token === "--serve-background") {
+            result.uiServeBackground = true;
+        }
         else if (token === "--record") {
             result.recordPath = valueFor();
         }
@@ -367,6 +382,22 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
             allowed.add("-y");
         }
     }
+    else if (command === "ui") {
+        const uiAction = positionals[1];
+        if (uiAction !== undefined && uiAction !== "stop" && uiAction !== "status") {
+            throw new Error("Uso: devx ui [status | stop] [--port <n>] [--no-open] [--foreground]");
+        }
+        if (positionals.length > 2) {
+            throw new Error("Uso: devx ui [status | stop] [--port <n>] [--no-open] [--foreground]");
+        }
+        allowed.delete("--cwd");
+        if (!uiAction) {
+            allowed.add("--port");
+            allowed.add("--no-open");
+            allowed.add("--foreground");
+            allowed.add("--serve-background");
+        }
+    }
     else if (command === "list" || command === "validate" || command === "help") {
         if (positionals.length > 1)
             throw new Error(`Uso: devx ${command}`);
@@ -393,6 +424,11 @@ export function parseCliArgs(argv, defaultCwd = process.cwd()) {
         return result;
     }
     const first = positionals[0];
+    if (first === "ui") {
+        result.command = "ui";
+        result.subArgs = positionals.slice(1);
+        return result;
+    }
     if (first === "list" || first === "validate" || first === "doctor" || first === "help") {
         result.command = first;
         return result;
@@ -485,6 +521,7 @@ Uso:
   ${cliName} list [--cwd <dir>]              Lista workflows, agentes, skills, ferramentas e servidores MCP
   ${cliName} validate [--cwd <dir>]          Valida workflows TOML e referências cruzadas
   ${cliName} doctor [-w <id>] [--worktree] [--mock] [--json] [--check-network]  Diagnóstico de ambiente, contexto, MCP e scripts
+  ${cliName} ui [status|stop] [--port <n>] [--no-open] [--foreground]  Abre/gerencia a Torre de Controle web local (sobe em segundo plano automaticamente)
 
 Opções:
   -w, --workflow <id>                  Workflow TOML explícito (padrão: roteamento adaptativo)
@@ -528,6 +565,9 @@ Opções:
       --include-blocked                Em \`${cliName} history prune\`, também remove sessões bloqueadas
       --json                           Saída estruturada em JSON (histórico e doctor)
       --dry-run                        Em \`${cliName} history migrate\`, verifica a conversão sem gravar
+      --port <n>                       Em \`${cliName} ui\`, porta local fixa em 127.0.0.1 (padrão: ${DEFAULT_UI_PORT})
+      --no-open                        Em \`${cliName} ui\`, não abre o navegador automaticamente
+      --foreground                     Em \`${cliName} ui\`, mantém o servidor no terminal atual até Ctrl+C
       --record <cassette.jsonl>        Grava eventos do Copilot SDK em JSON Lines para replay offline
       --replay <cassette.jsonl>        Reproduz uma gravação local (também aceita o formato .json antigo)
   -h, --help                           Exibe esta ajuda
@@ -622,34 +662,88 @@ export function createApprovalPrompt(onInterrupt, redact = (text) => text) {
     const print = (text) => console.log(sanitizeTerminalDiffText(redact(text)));
     const printError = (text) => console.error(sanitizeTerminalDiffText(redact(text)));
     let rl;
-    let lines;
-    async function read(prompt) {
-        if (!rl) {
-            rl = createInterface({ input: inputStream, output: outputStream });
-            rl.on("SIGINT", () => {
-                onInterrupt?.();
-                rl?.close();
-            });
-            lines = rl[Symbol.asyncIterator]();
-        }
+    const lineQueue = [];
+    let eofReached = false;
+    let waitingLine;
+    function clearWaiting(value) {
+        if (!waitingLine)
+            return;
+        const w = waitingLine;
+        waitingLine = undefined;
+        if (w.signal && w.onAbort)
+            w.signal.removeEventListener("abort", w.onAbort);
+        w.resolve(value);
+    }
+    function ensureRl() {
+        if (rl || eofReached)
+            return;
+        rl = createInterface({ input: inputStream, output: outputStream });
+        rl.on("line", (line) => {
+            const trimmed = line.trim();
+            if (waitingLine) {
+                clearWaiting(trimmed);
+            }
+            else {
+                lineQueue.push(trimmed);
+            }
+        });
+        rl.on("close", () => {
+            eofReached = true;
+            rl = undefined;
+            clearWaiting(undefined);
+        });
+        rl.on("SIGINT", () => {
+            onInterrupt?.();
+            rl?.close();
+        });
+    }
+    async function read(prompt, signal) {
+        if (signal?.aborted)
+            return undefined;
+        ensureRl();
         outputStream.write(sanitizeTerminalDiffText(redact(prompt)));
-        const line = await lines.next();
-        return line.done ? undefined : line.value.trim();
+        if (lineQueue.length > 0) {
+            return lineQueue.shift();
+        }
+        if (eofReached) {
+            return undefined;
+        }
+        return new Promise((resolve) => {
+            const onAbort = () => {
+                if (waitingLine?.resolve === resolve) {
+                    waitingLine = undefined;
+                    outputStream.write("\n");
+                    resolve(undefined);
+                }
+            };
+            waitingLine = { resolve, signal, onAbort };
+            signal?.addEventListener("abort", onAbort, { once: true });
+        });
     }
     return {
-        close: () => rl?.close(),
-        async ask(request) {
+        close: () => {
+            clearWaiting(undefined);
+            rl?.close();
+            rl = undefined;
+        },
+        async ask(request, signal) {
+            if (signal?.aborted)
+                return { action: "abort" };
             if (request.kind === "optional_stage") {
                 print(`\n=== Etapa opcional: ${request.stageTitle} ===`);
                 print(request.summary);
                 if (request.output)
                     print(request.output);
-                const answer = (await read("[e] Executar / [n] Executar com orientação / [s] Pular / [q] Abortar: "))?.toLowerCase();
+                const answer = (await read("[e] Executar / [n] Executar com orientação / [s] Pular / [q] Abortar: ", signal))?.toLowerCase();
+                if (signal?.aborted)
+                    return { action: "abort" };
                 if (answer === "e" || answer === "executar" || answer === "run" || answer === "a") {
                     return { action: "approve" };
                 }
                 if (answer === "n" || answer === "nota" || answer === "r") {
-                    const feedback = await read("Orientação para a etapa: ");
+                    const feedback = await read("Orientação para a etapa: ", signal);
+                    if (signal?.aborted)
+                        return { action: "abort" };
                     if (feedback)
                         return { action: "approve", feedback };
                     return { action: "abort", feedback: "Execução encerrada na etapa opcional." };
@@ -685,17 +779,23 @@ export function createApprovalPrompt(onInterrupt, redact = (text) => text) {
                 ? `[a] Aprovar / [r] Revisar${revertOpt} / [s] Pular / [q] Abortar: `
                 : `[a] Aprovar / [r] Revisar${revertOpt} / [q] Abortar (aprovação obrigatória): `;
             while (true) {
-                const answer = (await read(promptText))?.toLowerCase();
+                const answer = (await read(promptText, signal))?.toLowerCase();
+                if (signal?.aborted)
+                    return { action: "abort" };
                 if (answer === "a" || answer === "aprovar" || answer === "approve")
                     return { action: "approve" };
                 if (answer === "r" || answer === "revisar" || answer === "revise") {
-                    const feedback = await read("Ajustes solicitados: ");
+                    const feedback = await read("Ajustes solicitados: ", signal);
+                    if (signal?.aborted)
+                        return { action: "abort" };
                     if (feedback !== undefined)
                         return { action: "revise", feedback };
                     return { action: "abort", feedback: "Execução encerrada sem aprovação." };
                 }
                 if (request.canRevertStage && (answer === "x" || answer === "reverter" || answer === "revert")) {
-                    const feedback = await read("Ajustes após reverter a etapa: ");
+                    const feedback = await read("Ajustes após reverter a etapa: ", signal);
+                    if (signal?.aborted)
+                        return { action: "abort" };
                     if (feedback !== undefined)
                         return { action: "revise", feedback, revertChanges: true };
                     return { action: "abort", feedback: "Execução encerrada sem aprovação." };
@@ -739,179 +839,82 @@ export function createApprovalPrompt(onInterrupt, redact = (text) => text) {
             }
         },
         async askUser(request, signal) {
-            const close = () => rl?.close();
             signal?.throwIfAborted();
-            signal?.addEventListener("abort", close, { once: true });
-            try {
-                return await askUser(request);
-            }
-            finally {
-                signal?.removeEventListener("abort", close);
-            }
+            return await askUser(request, signal);
         },
         async askElicitation(request, signal) {
-            const close = () => rl?.close();
             signal?.throwIfAborted();
-            signal?.addEventListener("abort", close, { once: true });
-            try {
-                print(`\n=== Formulário do agente: ${request.stageTitle} (${request.agentId}) ===`);
-                print(request.message);
-                print('(Digite "defer"/"adiar" para bloquear e responder depois, "decline" para recusar ou "cancel" para cancelar)');
-                const requiredSet = new Set(request.requestedSchema.required ?? []);
-                const content = {};
-                for (const [key, field] of Object.entries(request.requestedSchema.properties)) {
-                    const label = field.title || key;
-                    const isRequired = requiredSet.has(key);
-                    const enumOpts = getFieldEnumOptions(field);
-                    const arrayOpts = getArrayEnumOptions(field);
-                    if (enumOpts) {
-                        print(`\n${label}${isRequired ? " *" : ""}${field.description ? ` — ${field.description}` : ""}:`);
-                        enumOpts.forEach((opt, idx) => print(`  [${idx + 1}] ${opt.label} (${opt.value})`));
+            print(`\n=== Formulário do agente: ${request.stageTitle} (${request.agentId}) ===`);
+            print(request.message);
+            print('(Digite "defer"/"adiar" para bloquear e responder depois, "decline" para recusar ou "cancel" para cancelar)');
+            const requiredSet = new Set(request.requestedSchema.required ?? []);
+            const content = {};
+            for (const [key, field] of Object.entries(request.requestedSchema.properties)) {
+                const label = field.title || key;
+                const isRequired = requiredSet.has(key);
+                const enumOpts = getFieldEnumOptions(field);
+                const arrayOpts = getArrayEnumOptions(field);
+                if (enumOpts) {
+                    print(`\n${label}${isRequired ? " *" : ""}${field.description ? ` — ${field.description}` : ""}:`);
+                    enumOpts.forEach((opt, idx) => print(`  [${idx + 1}] ${opt.label} (${opt.value})`));
+                }
+                else if (arrayOpts) {
+                    print(`\n${label}${isRequired ? " *" : ""}${field.description ? ` — ${field.description}` : ""} (separe por vírgula):`);
+                    arrayOpts.forEach((opt, idx) => print(`  [${idx + 1}] ${opt.label} (${opt.value})`));
+                }
+                while (true) {
+                    const defaultHint = field.type === "boolean"
+                        ? typeof field.default === "boolean" ? ` [padrão: ${field.default ? "s" : "n"}]` : " [s/n]"
+                        : "default" in field && field.default !== undefined && !Array.isArray(field.default)
+                            ? ` [padrão: ${String(field.default)}]`
+                            : "";
+                    const promptLabel = enumOpts
+                        ? `Escolha para ${label}${defaultHint}: `
+                        : arrayOpts
+                            ? `Opções para ${label} (vírgula)${field.default ? ` [padrão: ${field.default}]` : ""}: `
+                            : `${label}${isRequired ? " *" : ""}${defaultHint}: `;
+                    const raw = await read(promptLabel, signal);
+                    signal?.throwIfAborted();
+                    if (raw === undefined) {
+                        throw new Error("Formulário interrompido por fim da entrada ou Ctrl+C.");
                     }
-                    else if (arrayOpts) {
-                        print(`\n${label}${isRequired ? " *" : ""}${field.description ? ` — ${field.description}` : ""} (separe por vírgula):`);
-                        arrayOpts.forEach((opt, idx) => print(`  [${idx + 1}] ${opt.label} (${opt.value})`));
+                    const lower = raw.toLowerCase();
+                    if (lower === "defer" || lower === "adiar" || lower === "bloquear") {
+                        return { action: "defer" };
                     }
-                    while (true) {
-                        const defaultHint = field.type === "boolean"
-                            ? typeof field.default === "boolean" ? ` [padrão: ${field.default ? "s" : "n"}]` : " [s/n]"
-                            : "default" in field && field.default !== undefined && !Array.isArray(field.default)
-                                ? ` [padrão: ${String(field.default)}]`
-                                : "";
-                        const promptLabel = enumOpts
-                            ? `Escolha para ${label}${defaultHint}: `
-                            : arrayOpts
-                                ? `Opções para ${label} (vírgula)${field.default ? ` [padrão: ${field.default}]` : ""}: `
-                                : `${label}${isRequired ? " *" : ""}${defaultHint}: `;
-                        const raw = await read(promptLabel);
-                        signal?.throwIfAborted();
-                        if (raw === undefined) {
-                            throw new Error("Formulário interrompido por fim da entrada ou Ctrl+C.");
-                        }
-                        const lower = raw.toLowerCase();
-                        if (lower === "defer" || lower === "adiar" || lower === "bloquear") {
-                            return { action: "defer" };
-                        }
-                        if (lower === "cancel" || lower === "cancelar") {
-                            return { action: "cancel" };
-                        }
-                        if (lower === "decline" || lower === "recusar") {
-                            return { action: "decline" };
-                        }
-                        if (!raw && field.default === undefined && !isRequired)
-                            break;
-                        const valid = (value) => {
-                            const result = validateElicitationResponse({ type: "object", properties: { [key]: field }, required: isRequired ? [key] : [] }, { action: "accept", content: { [key]: value } });
-                            if (!result.ok)
-                                print(result.error);
-                            return result.ok;
-                        };
-                        if (field.type === "boolean") {
-                            if (!raw && typeof field.default === "boolean") {
-                                content[key] = field.default;
-                                break;
-                            }
-                            if (["s", "sim", "y", "yes", "true", "1"].includes(lower)) {
-                                content[key] = true;
-                                break;
-                            }
-                            if (["n", "nao", "não", "no", "false", "0"].includes(lower)) {
-                                content[key] = false;
-                                break;
-                            }
-                            print('Resposta inválida. Informe "s" (sim) ou "n" (não).');
-                            continue;
-                        }
-                        if (field.type === "number" || field.type === "integer") {
-                            if (!raw) {
-                                if (typeof field.default === "number") {
-                                    content[key] = field.default;
-                                    break;
-                                }
-                                if (!isRequired) {
-                                    content[key] = undefined;
-                                    break;
-                                }
-                                print(`O campo "${label}" é obrigatório.`);
-                                continue;
-                            }
-                            const parsedNum = Number(raw.replace(",", "."));
-                            if (!Number.isFinite(parsedNum) || (field.type === "integer" && !Number.isInteger(parsedNum))) {
-                                print(`Valor inválido para "${label}". Informe um número${field.type === "integer" ? " inteiro" : ""}.`);
-                                continue;
-                            }
-                            if (field.minimum !== undefined && parsedNum < field.minimum) {
-                                print(`O valor deve ser >= ${field.minimum}.`);
-                                continue;
-                            }
-                            if (field.maximum !== undefined && parsedNum > field.maximum) {
-                                print(`O valor deve ser <= ${field.maximum}.`);
-                                continue;
-                            }
-                            content[key] = parsedNum;
+                    if (lower === "cancel" || lower === "cancelar") {
+                        return { action: "cancel" };
+                    }
+                    if (lower === "decline" || lower === "recusar") {
+                        return { action: "decline" };
+                    }
+                    if (!raw && field.default === undefined && !isRequired)
+                        break;
+                    const valid = (value) => {
+                        const result = validateElicitationResponse({ type: "object", properties: { [key]: field }, required: isRequired ? [key] : [] }, { action: "accept", content: { [key]: value } });
+                        if (!result.ok)
+                            print(result.error);
+                        return result.ok;
+                    };
+                    if (field.type === "boolean") {
+                        if (!raw && typeof field.default === "boolean") {
+                            content[key] = field.default;
                             break;
                         }
-                        if (enumOpts) {
-                            if (!raw && typeof field.default === "string" && enumOpts.some((o) => o.value === field.default)) {
-                                content[key] = field.default;
-                                break;
-                            }
-                            if (!raw && !isRequired) {
-                                content[key] = undefined;
-                                break;
-                            }
-                            const num = Number(raw);
-                            if (Number.isInteger(num) && num >= 1 && num <= enumOpts.length) {
-                                content[key] = enumOpts[num - 1].value;
-                                break;
-                            }
-                            const exact = enumOpts.find((o) => o.value === raw || o.label === raw);
-                            if (exact) {
-                                content[key] = exact.value;
-                                break;
-                            }
-                            print(`Opção inválida. Informe um número de 1 a ${enumOpts.length} ou um dos valores listados.`);
-                            continue;
-                        }
-                        if (field.type === "array" && arrayOpts) {
-                            if (!raw) {
-                                if (field.default) {
-                                    content[key] = field.default;
-                                    break;
-                                }
-                                print(`O campo "${label}" exige ao menos uma opção.`);
-                                continue;
-                            }
-                            const parts = raw.split(",").map((p) => p.trim()).filter(Boolean);
-                            const selected = [];
-                            let invalid = false;
-                            for (const part of parts) {
-                                const num = Number(part);
-                                if (Number.isInteger(num) && num >= 1 && num <= arrayOpts.length) {
-                                    selected.push(arrayOpts[num - 1].value);
-                                }
-                                else {
-                                    const exact = arrayOpts.find((o) => o.value === part || o.label === part);
-                                    if (exact)
-                                        selected.push(exact.value);
-                                    else {
-                                        invalid = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if (invalid) {
-                                print("Uma ou mais opções são inválidas.");
-                                continue;
-                            }
-                            if (!valid(selected))
-                                continue;
-                            content[key] = selected;
+                        if (["s", "sim", "y", "yes", "true", "1"].includes(lower)) {
+                            content[key] = true;
                             break;
                         }
-                        // Plain string
+                        if (["n", "nao", "não", "no", "false", "0"].includes(lower)) {
+                            content[key] = false;
+                            break;
+                        }
+                        print('Resposta inválida. Informe "s" (sim) ou "n" (não).');
+                        continue;
+                    }
+                    if (field.type === "number" || field.type === "integer") {
                         if (!raw) {
-                            if (typeof field.default === "string" && field.default) {
+                            if (typeof field.default === "number") {
                                 content[key] = field.default;
                                 break;
                             }
@@ -919,63 +922,141 @@ export function createApprovalPrompt(onInterrupt, redact = (text) => text) {
                                 content[key] = undefined;
                                 break;
                             }
-                            print(`O campo obrigatório "${label}" não pode ficar vazio.`);
+                            print(`O campo "${label}" é obrigatório.`);
                             continue;
                         }
-                        if (!valid(raw))
+                        const parsedNum = Number(raw.replace(",", "."));
+                        if (!Number.isFinite(parsedNum) || (field.type === "integer" && !Number.isInteger(parsedNum))) {
+                            print(`Valor inválido para "${label}". Informe um número${field.type === "integer" ? " inteiro" : ""}.`);
                             continue;
-                        content[key] = raw;
+                        }
+                        if (field.minimum !== undefined && parsedNum < field.minimum) {
+                            print(`O valor deve ser >= ${field.minimum}.`);
+                            continue;
+                        }
+                        if (field.maximum !== undefined && parsedNum > field.maximum) {
+                            print(`O valor deve ser <= ${field.maximum}.`);
+                            continue;
+                        }
+                        content[key] = parsedNum;
                         break;
                     }
+                    if (enumOpts) {
+                        if (!raw && typeof field.default === "string" && enumOpts.some((o) => o.value === field.default)) {
+                            content[key] = field.default;
+                            break;
+                        }
+                        if (!raw && !isRequired) {
+                            content[key] = undefined;
+                            break;
+                        }
+                        const num = Number(raw);
+                        if (Number.isInteger(num) && num >= 1 && num <= enumOpts.length) {
+                            content[key] = enumOpts[num - 1].value;
+                            break;
+                        }
+                        const exact = enumOpts.find((o) => o.value === raw || o.label === raw);
+                        if (exact) {
+                            content[key] = exact.value;
+                            break;
+                        }
+                        print(`Opção inválida. Informe um número de 1 a ${enumOpts.length} ou um dos valores listados.`);
+                        continue;
+                    }
+                    if (field.type === "array" && arrayOpts) {
+                        if (!raw) {
+                            if (field.default) {
+                                content[key] = field.default;
+                                break;
+                            }
+                            print(`O campo "${label}" exige ao menos uma opção.`);
+                            continue;
+                        }
+                        const parts = raw.split(",").map((p) => p.trim()).filter(Boolean);
+                        const selected = [];
+                        let invalid = false;
+                        for (const part of parts) {
+                            const num = Number(part);
+                            if (Number.isInteger(num) && num >= 1 && num <= arrayOpts.length) {
+                                selected.push(arrayOpts[num - 1].value);
+                            }
+                            else {
+                                const exact = arrayOpts.find((o) => o.value === part || o.label === part);
+                                if (exact)
+                                    selected.push(exact.value);
+                                else {
+                                    invalid = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (invalid) {
+                            print("Uma ou mais opções são inválidas.");
+                            continue;
+                        }
+                        if (!valid(selected))
+                            continue;
+                        content[key] = selected;
+                        break;
+                    }
+                    // Plain string
+                    if (!raw) {
+                        if (typeof field.default === "string" && field.default) {
+                            content[key] = field.default;
+                            break;
+                        }
+                        if (!isRequired) {
+                            content[key] = undefined;
+                            break;
+                        }
+                        print(`O campo obrigatório "${label}" não pode ficar vazio.`);
+                        continue;
+                    }
+                    if (!valid(raw))
+                        continue;
+                    content[key] = raw;
+                    break;
                 }
-                const validation = validateElicitationResponse(request.requestedSchema, {
-                    action: "accept",
-                    content,
-                });
-                if (!validation.ok) {
-                    print(`Formulário inválido: ${validation.error}`);
-                    return { action: "cancel" };
-                }
-                return {
-                    action: "accept",
-                    content: validation.action === "accept" ? validation.content : undefined,
-                };
             }
-            finally {
-                signal?.removeEventListener("abort", close);
+            const validation = validateElicitationResponse(request.requestedSchema, {
+                action: "accept",
+                content,
+            });
+            if (!validation.ok) {
+                print(`Formulário inválido: ${validation.error}`);
+                return { action: "cancel" };
             }
+            return {
+                action: "accept",
+                content: validation.action === "accept" ? validation.content : undefined,
+            };
         },
         async askPermission(request, signal) {
-            const close = () => rl?.close();
             signal?.throwIfAborted();
-            signal?.addEventListener("abort", close, { once: true });
-            try {
-                print(`\n=== Permissão (${permissionCategoryLabel(request.category)}): ${request.stageTitle} ===`);
-                print(request.summary);
-                for (const detail of request.details ?? []) {
-                    print(`  ${detail}`);
-                }
-                const onceOnly = request.managedApprovalRequired || request.noSession;
-                const promptText = onceOnly
-                    ? "[a] Aprovar uma vez / [n] Negar / [q] Abortar: "
-                    : `[a] Aprovar uma vez / [s] Sempre nesta sessão (${request.sessionRuleLabel}) / [n] Negar / [q] Abortar: `;
-                while (true) {
-                    const answer = (await read(promptText))?.toLowerCase();
-                    if (answer === undefined)
-                        return { action: "abort" };
-                    if (answer === "a" || answer === "aprovar" || answer === "approve")
-                        return { action: "approve_once" };
-                    if (!onceOnly && (answer === "s" || answer === "sempre" || answer === "session")) {
-                        return { action: "approve_session" };
-                    }
-                    if (answer === "n" || answer === "negar" || answer === "deny")
-                        return { action: "deny" };
-                    if (answer === "q" || answer === "abortar" || answer === "abort")
-                        return { action: "abort" };
-                }
+            print(`\n=== Permissão (${permissionCategoryLabel(request.category)}): ${request.stageTitle} ===`);
+            print(request.summary);
+            for (const detail of request.details ?? []) {
+                print(`  ${detail}`);
             }
-            finally {
-                signal?.removeEventListener("abort", close);
+            const onceOnly = request.managedApprovalRequired || request.noSession;
+            const promptText = onceOnly
+                ? "[a] Aprovar uma vez / [n] Negar / [q] Abortar: "
+                : `[a] Aprovar uma vez / [s] Sempre nesta sessão (${request.sessionRuleLabel}) / [n] Negar / [q] Abortar: `;
+            while (true) {
+                const answer = (await read(promptText, signal))?.toLowerCase();
+                if (signal?.aborted)
+                    return { action: "abort" };
+                if (answer === undefined)
+                    return { action: "abort" };
+                if (answer === "a" || answer === "aprovar" || answer === "approve")
+                    return { action: "approve_once" };
+                if (!onceOnly && (answer === "s" || answer === "sempre" || answer === "session")) {
+                    return { action: "approve_session" };
+                }
+                if (answer === "n" || answer === "negar" || answer === "deny")
+                    return { action: "deny" };
+                if (answer === "q" || answer === "abortar" || answer === "abort")
+                    return { action: "abort" };
             }
         },
         async askShellAuth(request, signal) {
@@ -987,9 +1068,11 @@ export function createApprovalPrompt(onInterrupt, redact = (text) => text) {
                 return { action: "cancel" };
             }
             if (rl) {
+                clearWaiting(undefined);
+                rl.removeAllListeners("close");
                 rl.close();
                 rl = undefined;
-                lines = undefined;
+                eofReached = false;
             }
             print(`\n=== Autenticação de shell (${request.program}) ===`);
             print(`Comando: ${request.command}`);
@@ -1060,7 +1143,7 @@ export function createApprovalPrompt(onInterrupt, redact = (text) => text) {
             });
         },
     };
-    async function askUser(request) {
+    async function askUser(request, signal) {
         print(`\n=== Pergunta do agente: ${request.stageTitle} (${request.agentId}) ===`);
         print(request.question);
         const choices = request.choices ?? [];
@@ -1074,8 +1157,8 @@ export function createApprovalPrompt(onInterrupt, redact = (text) => text) {
                     ? `Escolha (1-${choices.length}), digite sua resposta ou "adiar": `
                     : `Escolha uma opção (1-${choices.length}) ou "adiar": `)
                 : 'Sua resposta (ou "adiar"): ';
-            const raw = await read(promptLabel);
-            if (raw === undefined) {
+            const raw = await read(promptLabel, signal);
+            if (signal?.aborted || raw === undefined) {
                 return { answer: "", wasFreeform: true, cancelled: true };
             }
             if (!raw)
@@ -1138,6 +1221,116 @@ async function executeCli(argv, cliName, secrets, extensions) {
     const parsed = parseCliArgs(argv);
     if (parsed.command === "help") {
         printHelp(cliName, extensions?.version?.trim());
+        return 0;
+    }
+    if (parsed.command === "ui") {
+        const uiAction = parsed.subArgs?.[0];
+        const redactPatterns = getGovernanceRedactPatterns(governance);
+        if (uiAction === "stop") {
+            const res = await stopDevxUiDaemon();
+            if (res.status === "stopped") {
+                print(`✓ Torre de Controle ${cliName} encerrada (porta ${res.port}).`);
+                return 0;
+            }
+            if (res.status === "not_running") {
+                print(`Torre de Controle ${cliName} não estava em execução.`);
+                return 0;
+            }
+            printError(res.error ?? `Falha ao encerrar a Torre de Controle ${cliName}.`);
+            return 1;
+        }
+        if (uiAction === "status") {
+            const probe = await probeUiDaemonDetailed();
+            if (probe.status === "live") {
+                print(`✓ Torre de Controle ${cliName} ativa em ${probe.url} (PID ${probe.state.pid}${probe.appVersion ? `, v${probe.appVersion}` : ""})`);
+                return 0;
+            }
+            if (probe.status === "none") {
+                print(`Torre de Controle ${cliName} inativa. Ela sobe automaticamente ao rodar \`${cliName}\` ou com \`${cliName} ui\`.`);
+                return 0;
+            }
+            printError(`Torre de Controle ${cliName} em estado inconsistente: ${probe.detail}`);
+            return 1;
+        }
+        if (parsed.uiServeBackground) {
+            const uiHomeDir = process.env.DEVX_UI_HOME_DIR?.trim() || undefined;
+            const uiAppVersion = process.env.DEVX_UI_APP_VERSION?.trim() || cliVersion;
+            let releaseWait;
+            const done = new Promise((resolve) => { releaseWait = resolve; });
+            const handle = await runDevxUiBackgroundServer({
+                port: parsed.uiPort,
+                homeDir: uiHomeDir,
+                appVersion: uiAppVersion,
+                extraRedactPatterns: redactPatterns,
+                onShutdown: () => releaseWait(),
+            });
+            if (!handle)
+                return 0;
+            let closing = false;
+            const shutdown = () => {
+                if (closing)
+                    return;
+                closing = true;
+                process.off("SIGINT", shutdown);
+                process.off("SIGTERM", shutdown);
+                void handle.close().finally(releaseWait);
+            };
+            process.on("SIGINT", shutdown);
+            process.on("SIGTERM", shutdown);
+            await done;
+            process.off("SIGINT", shutdown);
+            process.off("SIGTERM", shutdown);
+            return 0;
+        }
+        if (parsed.uiForeground) {
+            const token = await loadOrCreateUiToken();
+            const uiServer = await startDevxUiServer({
+                port: parsed.uiPort,
+                token,
+                appVersion: cliVersion,
+                sessionStore: new SessionStore({ extraRedactPatterns: redactPatterns }),
+            });
+            print(`Torre de Controle ${cliName} ativa em ${uiServer.url}`);
+            print("Pressione Ctrl+C para encerrar.");
+            if (!parsed.noOpen) {
+                try {
+                    await (await import("open")).default(uiServer.createLoginUrl());
+                }
+                catch {
+                    printWarning(`Não foi possível abrir o navegador automaticamente. Acesse ${uiServer.url}.`);
+                }
+            }
+            await new Promise((resolve) => {
+                let closing = false;
+                const shutdown = () => {
+                    if (closing)
+                        return;
+                    closing = true;
+                    process.off("SIGINT", shutdown);
+                    process.off("SIGTERM", shutdown);
+                    void uiServer.close().finally(resolve);
+                };
+                process.on("SIGINT", shutdown);
+                process.on("SIGTERM", shutdown);
+            });
+            return 0;
+        }
+        // Padrão: garante o servidor em segundo plano (sem prender o terminal) e abre no navegador com código descartável de 60s.
+        const live = await ensureDevxUiRunning({ port: parsed.uiPort, appVersion: cliVersion, waitForReady: true });
+        if (!live) {
+            printError("Não foi possível iniciar a Torre de Controle em segundo plano. Tente `devx ui --foreground`.");
+            return 1;
+        }
+        print(`✓ Torre de Controle ${cliName} ativa em ${live.url} (em segundo plano; use \`${cliName} ui stop\` para encerrar)`);
+        if (!parsed.noOpen) {
+            const login = await createDaemonLoginUrl();
+            try {
+                await (await import("open")).default(login?.loginUrl ?? live.url);
+            }
+            catch {
+                printWarning(`Não foi possível abrir o navegador automaticamente. Acesse ${live.url}.`);
+            }
+        }
         return 0;
     }
     // Handle global workflow store subcommands BEFORE loading project config/runtime
@@ -1969,6 +2162,29 @@ async function executeCli(argv, cliName, secrets, extensions) {
         ? await resolveRunAttachments(parsed.attachSpecs, effectiveCwd)
         : undefined;
     const inCI = !!process.env.CI && !["0", "false"].includes(process.env.CI);
+    const interactiveTty = Boolean(process.stdout.isTTY && process.stdin.isTTY) && !parsed.headless;
+    const autoStartUi = shouldAutoStartUi({
+        mock: parsed.mock || effectiveRuntimeId === "mock",
+        replay: Boolean(parsed.replayPath),
+        nonInteractive: parsed.nonInteractive,
+        interactive: interactiveTty,
+        inCI,
+    });
+    if (autoStartUi) {
+        void ensureDevxUiRunning({ appVersion: cliVersion, waitForReady: false }).catch(() => { });
+    }
+    const openUiInBrowser = async () => {
+        const live = await ensureDevxUiRunning({ appVersion: cliVersion, waitForReady: true }).catch(() => undefined);
+        if (!live)
+            return undefined;
+        const login = await createDaemonLoginUrl().catch(() => undefined);
+        await (await import("open")).default(login?.loginUrl ?? live.url).catch(() => { });
+        return live.url;
+    };
+    const resolveActiveUiUrl = async () => {
+        const live = await probeUiDaemon().catch(() => undefined);
+        return live?.url;
+    };
     if (parsed.command === "tui") {
         await Promise.all([
             harness.workflowRegistry.discover(),
@@ -2003,6 +2219,7 @@ async function executeCli(argv, cliName, secrets, extensions) {
                 projectContext: devxConfig.project_context ?? {},
                 disableProjectContext: parsed.noProjectContext,
                 autoApprove: parsed.autoApprove,
+                enableWebInbox: !parsed.nonInteractive && !parsed.autoApprove && interactiveTty,
                 worktreeFinalize: effectiveWorktreeFinalize,
                 trackFileChanges: effectiveTrackChanges,
             },
@@ -2043,6 +2260,8 @@ async function executeCli(argv, cliName, secrets, extensions) {
                 const { config } = await saveUserDevxConfig({ default_model: modelId, default_reasoning_effort: effort ?? null });
                 return { defaultModel: config.default_model, defaultReasoningEffort: config.default_reasoning_effort };
             },
+            onOpenUi: openUiInBrowser,
+            resolveUiUrl: resolveActiveUiUrl,
             interactiveLoop: true,
         }).finally(() => stopRuntime(runtime, printError));
         return exitCodeForWorkflowStatus(state?.status, { emptyOk: true });
@@ -2174,6 +2393,7 @@ async function executeCli(argv, cliName, secrets, extensions) {
             ...resumeContext,
             automaticResume,
             autoApprove: parsed.autoApprove,
+            enableWebInbox: !parsed.nonInteractive && !parsed.autoApprove && interactiveTty,
             worktreeFinalize: effectiveWorktreeFinalize,
             trackFileChanges: effectiveTrackChanges,
             worktreeFinalizeHandler: parsed.nonInteractive || parsed.autoApprove || !inputStream.isTTY || !outputStream.isTTY
@@ -2218,6 +2438,8 @@ async function executeCli(argv, cliName, secrets, extensions) {
         mcpRegistry: harness.mcpRegistry,
         cliName,
         appVersion: cliVersion,
+        onOpenUi: openUiInBrowser,
+        resolveUiUrl: resolveActiveUiUrl,
         onUnmount: exitOnNextSignal,
         runOptions: {
             task: effectiveTask,
@@ -2237,6 +2459,7 @@ async function executeCli(argv, cliName, secrets, extensions) {
             ...resumeContext,
             automaticResume,
             autoApprove: parsed.autoApprove,
+            enableWebInbox: !parsed.nonInteractive && !parsed.autoApprove && interactiveTty,
             worktreeFinalize: effectiveWorktreeFinalize,
             trackFileChanges: effectiveTrackChanges,
         },

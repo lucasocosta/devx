@@ -1012,8 +1012,8 @@ describe("Skill devx-workflow-authoring e workflow embutido workflow-author", ()
           "curador-fabrica": { role: "reviewer", tools: RO },
         },
         assignments: {
-          pedido: { agent: "especificador-fabrica", skills: ["repo-analysis"], optional_skills: [], isolated: false, read_only: false },
-          construir: { agent: "construtor-fabrica", skills: ["fabrica-construir"], optional_skills: ["repo-analysis", "typescript-engineering"], isolated: false, read_only: false },
+          pedido: { agent: "especificador-fabrica", skills: ["repo-analysis", "pedir-decisao-humana"], optional_skills: [], isolated: false, read_only: false },
+          construir: { agent: "construtor-fabrica", skills: ["fabrica-construir", "pedir-decisao-humana"], optional_skills: ["repo-analysis", "typescript-engineering"], isolated: false, read_only: false },
           revisar: { agent: "revisor-fabrica", skills: ["fabrica-revisar"], optional_skills: [], isolated: true, read_only: true },
           "fechar-circulo": { agent: "curador-fabrica", skills: [], optional_skills: [], isolated: true, read_only: true },
         },
