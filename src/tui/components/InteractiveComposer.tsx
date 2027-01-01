@@ -1,6 +1,7 @@
 import React from "react";
 import { useTerminalSize } from "../input.js";
-import { Box } from "ink";
+import { Box, type DOMElement } from "ink";
+import stringWidth from "string-width";
 import { Text } from "./Text.js";
 import type { InterventionDelivery } from "../../core/types.js";
 
@@ -21,6 +22,9 @@ export interface InteractiveComposerProps {
   autopilotEnabled?: boolean;
   hasHistory?: boolean;
   hasMcpManager?: boolean;
+  uiUrl?: string | null;
+  canOpenUi?: boolean;
+  uiLinkRef?: React.RefObject<DOMElement>;
   canResume?: boolean;
   resumeAdjustment?: string | null;
   historySession?: {
@@ -41,6 +45,9 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
   autopilotEnabled = false,
   hasHistory = false,
   hasMcpManager = false,
+  uiUrl = null,
+  canOpenUi = false,
+  uiLinkRef,
   canResume = false,
   resumeAdjustment,
   historySession = null,
@@ -49,7 +56,13 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
   const { columns } = useTerminalSize();
   const pilot = `[Ctrl+Y] Piloto:${autopilotEnabled ? "on" : "off"}`;
   const mouse = `[Ctrl+T] Mouse:${mouseEnabled ? "on" : "off"}`;
-  const compact = (columns || 80) < (mode === "running" ? 125 : 165);
+  const totalCols = columns || 80;
+  const uiPort = uiUrl ? /:(\d+)$/.exec(uiUrl)?.[1] : undefined;
+  const showUiBadge = Boolean(uiUrl || canOpenUi);
+  const uiWideText = uiUrl ? `Web UI: servindo em :${uiPort ?? "?"} [Ctrl+U]` : "[Ctrl+U] Web UI";
+  const uiCompactText = uiPort ? `Web :${uiPort} [Ctrl+U]` : "[Ctrl+U] Web";
+  const uiLabel = totalCols >= 110 && stringWidth(uiWideText) + 52 <= totalCols ? uiWideText : uiCompactText;
+  const compact = totalCols < (mode === "running" ? (showUiBadge ? 148 : 125) : (showUiBadge ? 185 : 165));
 
   if (mode === "finished") {
     if (!interactiveLoop) {
@@ -99,11 +112,22 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
             )}
           </Box>
         </Box>
-        <Text dimColor wrap="truncate-end">
-          {compact
-            ? `${pilot}  ${mouse}  [Ctrl+N] Início  [Esc] Sair`
-            : `[Enter] ${isTyping ? "Rodar" : "Abrir"} · [Ctrl+O] Agente${historySession?.resumableFromStage ? " · [Ctrl+R] Retomar" : ""}${hasHistory ? " · [Ctrl+L] Histórico" : ""}${hasMcpManager ? " · [Ctrl+K] MCPs" : ""} · [Ctrl+N] Início · [Esc] Sair${hasArtifacts ? " · [Tab]" : ""} · ${pilot} · ${mouse}`}
-        </Text>
+        <Box justifyContent="space-between" gap={2} width="100%">
+          <Box flexShrink={1}>
+            <Text dimColor wrap="truncate-end">
+              {compact
+                ? `${pilot}  ${mouse}  [Ctrl+N] Início  [Esc] Sair`
+                : `[Enter] ${isTyping ? "Rodar" : "Abrir"} · [Ctrl+O] Agente${historySession?.resumableFromStage ? " · [Ctrl+R] Retomar" : ""}${hasHistory ? " · [Ctrl+L] Histórico" : ""}${hasMcpManager ? " · [Ctrl+K] MCPs" : ""} · [Ctrl+N] Início · [Esc] Sair${hasArtifacts ? " · [Tab]" : ""} · ${pilot} · ${mouse}`}
+            </Text>
+          </Box>
+          {showUiBadge ? (
+            <Box ref={uiLinkRef} flexShrink={0}>
+              <Text color="cyan" underline={Boolean(uiUrl)} wrap="truncate-end">
+                {uiLabel}
+              </Text>
+            </Box>
+          ) : null}
+        </Box>
       </Box>
     );
   }
@@ -161,11 +185,22 @@ export const InteractiveComposer: React.FC<InteractiveComposerProps> = ({
         </Box>
       </Box>
 
-      <Text dimColor wrap="truncate-end">
-        {compact
-          ? `${pilot}  ${mouse}  [Ctrl+O] Agente  [Ctrl+C] Sair`
-          : `[Enter] ${isTyping ? "Enviar" : "Abrir"} · [Ctrl+O] Agente · [Ctrl+D] ${showDetails ? "Ocultar" : "Detalhes"} · [Ctrl+C] Sair${hasArtifacts ? " · [Tab]" : ""} · ${pilot} · ${mouse}`}
-      </Text>
+      <Box justifyContent="space-between" gap={2} width="100%">
+        <Box flexShrink={1}>
+          <Text dimColor wrap="truncate-end">
+            {compact
+              ? `${pilot}  ${mouse}  [Ctrl+O] Agente  [Ctrl+C] Sair`
+              : `[Enter] ${isTyping ? "Enviar" : "Abrir"} · [Ctrl+O] Agente · [Ctrl+D] ${showDetails ? "Ocultar" : "Detalhes"} · [Ctrl+C] Sair${hasArtifacts ? " · [Tab]" : ""} · ${pilot} · ${mouse}`}
+          </Text>
+        </Box>
+        {showUiBadge ? (
+          <Box ref={uiLinkRef} flexShrink={0}>
+            <Text color="cyan" underline={Boolean(uiUrl)} wrap="truncate-end">
+              {uiLabel}
+            </Text>
+          </Box>
+        ) : null}
+      </Box>
     </Box>
   );
 };

@@ -1,4 +1,5 @@
 import React from "react";
+import { type DOMElement } from "ink";
 import type { InterventionDelivery } from "../../core/types.js";
 export interface SentNoteInfo {
     text: string;
@@ -16,6 +17,9 @@ export interface InteractiveComposerProps {
     autopilotEnabled?: boolean;
     hasHistory?: boolean;
     hasMcpManager?: boolean;
+    uiUrl?: string | null;
+    canOpenUi?: boolean;
+    uiLinkRef?: React.RefObject<DOMElement>;
     canResume?: boolean;
     resumeAdjustment?: string | null;
     historySession?: {

@@ -1,5 +1,8 @@
 import { redactSecrets, redactSecretsInPayload } from "./redact.js";
-import { lstat, mkdir, rm } from "node:fs/promises";
+import { LiveRunPublisher, resolveLiveDir } from "./live-state.js";
+import { buildAskUserInboxRequest, buildElicitationInboxRequest, buildGateInboxRequest, buildPermissionInboxRequest, materializeElicitationResponse, materializeGateDecision, materializePermissionResponse, materializeUserInputResponse, raceHandlerWithInbox, } from "./live-inbox.js";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, rm } from "node:fs/promises";
 import { stripVTControlCharacters } from "node:util";
 import path from "node:path";
 import { statusLabels, complexityLabels } from "./labels.js";
@@ -194,6 +197,7 @@ export class WorkflowEngine {
     sandbox;
     integrations;
     sessionStore;
+    liveStateDir;
     observers;
     governance;
     extraRedactPatterns;
@@ -202,6 +206,7 @@ export class WorkflowEngine {
     activeStageId;
     activeRecorder;
     activeObserver;
+    activeLivePublisher;
     activeSecrets;
     activeAgentRunCount = 0;
     activeParallelCount = 0;
@@ -220,6 +225,7 @@ export class WorkflowEngine {
         this.sandbox = deps.sandbox ?? new LocalSandbox();
         this.integrations = deps.integrations ?? [];
         this.sessionStore = deps.sessionStore;
+        this.liveStateDir = deps.liveStateDir;
         this.observers = deps.observers ? [...deps.observers] : [];
         this.governance = deps.governance;
         this.extraRedactPatterns = getGovernanceRedactPatterns(deps.governance);
@@ -290,6 +296,7 @@ export class WorkflowEngine {
     emit(event) {
         this.activeRecorder?.onEvent(event);
         this.activeObserver?.onHarnessEvent(event);
+        this.activeLivePublisher?.onEvent(event);
         if (!this.listeners.size)
             return;
         const visible = this.activeSecrets?.payload(event) ?? event;
@@ -315,6 +322,7 @@ export class WorkflowEngine {
         this.running = true;
         const sandbox = options.sandboxOverride ?? this.sandbox;
         let recorder;
+        let livePublisher;
         const runSecrets = new SecretFilter(options.permissions?.secret_env, this.extraRedactPatterns);
         this.activeSecrets = runSecrets;
         const pendingRunId = `run-${randomUUID().slice(0, 8)}`;
@@ -344,6 +352,25 @@ export class WorkflowEngine {
                 });
             }
             this.activeRecorder = recorder;
+            const resolvedLiveDir = this.liveStateDir ??
+                (this.sessionStore && options.recordHistory !== false
+                    ? this.homeDir || this.sessionStore.homeDir
+                        ? resolveLiveDir(this.homeDir ?? this.sessionStore.homeDir)
+                        : path.basename(this.sessionStore.sessionsDir) === "sessions"
+                            ? path.join(path.dirname(this.sessionStore.sessionsDir), "live")
+                            : path.join(this.sessionStore.sessionsDir, ".live")
+                    : undefined);
+            if (resolvedLiveDir) {
+                livePublisher = new LiveRunPublisher({
+                    liveDir: resolvedLiveDir,
+                    workingDirectory: options.workingDirectory,
+                    runtimeName: this.runtime.name,
+                    sandboxKind: sandbox.kind,
+                    extraRedactPatterns: this.extraRedactPatterns,
+                    redactText: runSecrets.redact,
+                });
+            }
+            this.activeLivePublisher = livePublisher;
             return this.runWorkflow(options, pendingRunId, previous);
         };
         try {
@@ -360,7 +387,9 @@ export class WorkflowEngine {
         }
         finally {
             await observerDispatcher?.flush();
+            await livePublisher?.close();
             this.activeObserver = undefined;
+            this.activeLivePublisher = undefined;
             this.activeSecrets = undefined;
             this.activeRecorder = undefined;
             this.pendingInterventions.length = 0;
@@ -618,6 +647,7 @@ export class WorkflowEngine {
         if (resumedInPlace && previous) {
             state.resumeCount = (previous.resumeCount ?? 0) + 1;
             state.usage = structuredClone(previous.usage);
+            this.activeLivePublisher?.seedUsage(state.usage);
             if (previous.resumedFromRunId)
                 state.resumedFromRunId = previous.resumedFromRunId;
             for (let i = 0; i < startCursor; i++) {
@@ -720,6 +750,7 @@ export class WorkflowEngine {
             : undefined;
         if (sandboxCtx.worktree) {
             state.worktree = structuredClone(sandboxCtx.worktree);
+            this.activeLivePublisher?.setWorktreeBranch(sandboxCtx.worktree.branch);
         }
         const isSimulatedRuntime = (this.runtime.scriptMode === "mock" && this.scriptExecutor instanceof MockScriptExecutor) ||
             this.runtime.scriptMode === "blocked";
@@ -757,7 +788,76 @@ export class WorkflowEngine {
                 result.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
             });
         }
-        const { permissionHandler, userInputHandler, shellAuthHandler, mcpLoginHandler, isAutopilotEnabled } = options;
+        const { permissionHandler, userInputHandler, elicitationHandler, shellAuthHandler, mcpLoginHandler, isAutopilotEnabled, onAutopilotActivated } = options;
+        const livePub = this.activeLivePublisher;
+        const webInboxMeta = options.enableWebInbox && livePub && !options.autoApprove
+            ? {
+                runId,
+                instanceId: livePub.instanceId,
+                workflowId: workflow.id,
+                workflowName: workflow.name,
+                workingDirectory: options.workingDirectory,
+                extraRedactPatterns: this.extraRedactPatterns,
+                redactText: this.activeSecrets?.redact,
+            }
+            : undefined;
+        const resolveInboxAuthToken = async () => {
+            if (options.webInboxAuthToken)
+                return options.webInboxAuthToken;
+            if (!livePub)
+                return undefined;
+            const tokenPath = path.join(path.dirname(livePub.liveDir), "ui.token");
+            try {
+                const pre = await lstat(tokenPath);
+                if (pre.isSymbolicLink() || !pre.isFile() || pre.size > 1024)
+                    return undefined;
+                const flags = constants.O_RDONLY |
+                    (constants.O_NOFOLLOW ?? 0) |
+                    (process.platform !== "win32" ? (constants.O_NONBLOCK ?? 0) : 0);
+                const handle = await open(tokenPath, flags);
+                try {
+                    const st = await handle.stat();
+                    if (!st.isFile() || st.size > 1024)
+                        return undefined;
+                    if (process.platform !== "win32") {
+                        const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+                        if (st.nlink !== 1 || (uid !== undefined && st.uid !== uid) || (st.mode & 0o077) !== 0) {
+                            return undefined;
+                        }
+                    }
+                    const raw = (await handle.readFile({ encoding: "utf8" })).trim();
+                    return /^[a-fA-F0-9]{64}$/.test(raw) ? raw : undefined;
+                }
+                finally {
+                    await handle.close();
+                }
+            }
+            catch {
+                return undefined;
+            }
+        };
+        const rawApprovalHandler = options.approvalHandler;
+        const wrappedApprovalHandler = rawApprovalHandler
+            ? webInboxMeta && livePub
+                ? (req, signal) => enqueue(signal, async () => {
+                    const authToken = await resolveInboxAuthToken();
+                    // Fail-closed: sem ui.token válido (0600), usa exclusivamente o terminal!
+                    if (!authToken) {
+                        return rawApprovalHandler(req, signal);
+                    }
+                    const inboxReq = buildGateInboxRequest(webInboxMeta, req);
+                    const { response } = await raceHandlerWithInbox({
+                        liveDir: livePub.liveDir,
+                        inboxRequest: inboxReq,
+                        upstreamSignal: signal,
+                        authToken,
+                        terminalHandler: (termSignal) => rawApprovalHandler(req, termSignal),
+                        materializeWebResponse: (submission) => materializeGateDecision(req, submission),
+                    });
+                    return response;
+                })
+                : rawApprovalHandler
+            : undefined;
         options = {
             ...options,
             ...(autopilotBlockedByGovernance
@@ -771,13 +871,73 @@ export class WorkflowEngine {
                         } }
                     : {}),
             permissionHandler: permissionHandler && ((req, signal) => enqueue(signal, async () => {
-                const response = await permissionHandler(req, signal);
+                let source = "terminal";
+                let response;
+                if (webInboxMeta && livePub) {
+                    const authToken = await resolveInboxAuthToken();
+                    if (authToken) {
+                        const raced = await raceHandlerWithInbox({
+                            liveDir: livePub.liveDir,
+                            inboxRequest: buildPermissionInboxRequest(webInboxMeta, req),
+                            upstreamSignal: signal,
+                            authToken,
+                            terminalHandler: (termSignal) => permissionHandler(req, termSignal),
+                            materializeWebResponse: (submission) => materializePermissionResponse(req, submission),
+                        });
+                        source = raced.source;
+                        response = raced.response;
+                    }
+                    else {
+                        response = await permissionHandler(req, signal);
+                    }
+                }
+                else {
+                    response = await permissionHandler(req, signal);
+                }
                 if (response.action === "approve_autopilot") {
                     assertPermissionModeAllowedByGovernance(this.governance, "approve-all", "piloto automático");
+                    if (source === "terminal") {
+                        onAutopilotActivated?.();
+                    }
                 }
                 return response;
             })),
-            userInputHandler: userInputHandler && ((req, signal) => enqueue(signal, () => userInputHandler(req, signal))),
+            userInputHandler: userInputHandler && ((req, signal) => enqueue(signal, async () => {
+                if (webInboxMeta && livePub) {
+                    const authToken = await resolveInboxAuthToken();
+                    if (authToken) {
+                        const inboxReq = buildAskUserInboxRequest(webInboxMeta, req);
+                        const raced = await raceHandlerWithInbox({
+                            liveDir: livePub.liveDir,
+                            inboxRequest: inboxReq,
+                            upstreamSignal: signal,
+                            authToken,
+                            terminalHandler: (termSignal) => userInputHandler(req, termSignal),
+                            materializeWebResponse: (submission) => materializeUserInputResponse(req, submission),
+                        });
+                        return raced.response;
+                    }
+                }
+                return userInputHandler(req, signal);
+            })),
+            elicitationHandler: elicitationHandler && (async (req, signal) => {
+                if (webInboxMeta && livePub) {
+                    const authToken = await resolveInboxAuthToken();
+                    if (authToken) {
+                        const inboxReq = buildElicitationInboxRequest(webInboxMeta, req);
+                        const raced = await raceHandlerWithInbox({
+                            liveDir: livePub.liveDir,
+                            inboxRequest: inboxReq,
+                            upstreamSignal: signal,
+                            authToken,
+                            terminalHandler: (termSignal) => elicitationHandler(req, termSignal),
+                            materializeWebResponse: (submission) => materializeElicitationResponse(req, submission),
+                        });
+                        return raced.response;
+                    }
+                }
+                return elicitationHandler(req, signal);
+            }),
             shellAuthHandler: shellAuthHandler && ((req, signal) => enqueue(signal, () => shellAuthHandler(req, signal))),
             // A fila só ordena os pedidos: a resposta é a do handler, e o cancelamento equivale a recusar o login.
             mcpLoginHandler: mcpLoginHandler && ((server, origin, signal) => new Promise((resolve, reject) => {
@@ -807,7 +967,7 @@ export class WorkflowEngine {
             sandboxConfig,
             interactivePermissions,
             enforceLocalTrust,
-            approvalHandler: options.approvalHandler ??
+            approvalHandler: wrappedApprovalHandler ??
                 (options.autoApprove
                     ? () => ({ action: "approve" })
                     : () => {
@@ -1329,6 +1489,8 @@ export class WorkflowEngine {
         };
         this.activeRecorder?.onEvent(completedEvent);
         await this.activeRecorder?.flush();
+        this.activeLivePublisher?.onEvent(completedEvent);
+        await this.activeLivePublisher?.close();
         const visible = this.listeners.size ? runSecrets.payload(completedEvent) : completedEvent;
         for (const listener of this.listeners) {
             listener(visible);
@@ -3819,6 +3981,7 @@ export class WorkflowEngine {
                                     stageUserInputs.push(record);
                                     rootState.userInputs ??= [];
                                     rootState.userInputs.push(record);
+                                    this.activeLivePublisher?.onEvent(event);
                                     for (const listener of this.listeners)
                                         listener(event);
                                     if (validation.action === "defer") {
@@ -3952,8 +4115,17 @@ export class WorkflowEngine {
                                     }
                                 }
                             }
+                            // Protege SEMPRE o estado/credenciais da UI (~/.devx/live, ui.token, ui.json), mesmo sem histórico/livePublisher.
+                            const liveProtectedDir = this.activeLivePublisher?.liveDir ??
+                                this.liveStateDir ??
+                                resolveLiveDir(this.homeDir ?? this.sessionStore?.homeDir);
                             const sdkPermissionHandler = createPermissionHandler({
                                 readOnlyFiles: [...protectedFiles.keys()],
+                                protectedDirs: [liveProtectedDir],
+                                protectedSecretFiles: [
+                                    path.join(path.dirname(liveProtectedDir), "ui.token"),
+                                    path.join(path.dirname(liveProtectedDir), "ui.json"),
+                                ],
                                 policy: shared.permissionPolicy,
                                 memory: shared.permissionMemory,
                                 context: {
@@ -4006,6 +4178,12 @@ export class WorkflowEngine {
                                     command: sanitizePermissionText(runtimeReq.command, secrets.redact),
                                     cwd: sanitizePermissionText(runtimeReq.cwd, secrets.redact),
                                 };
+                                this.activeLivePublisher?.setShellAuthPending({
+                                    requestId: shellReq.id,
+                                    stageId: stage.id,
+                                    stageTitle: displayTitle,
+                                    program: shellReq.program,
+                                });
                                 try {
                                     const res = await options.shellAuthHandler(shellReq, signal);
                                     if (signal?.aborted)
@@ -4016,6 +4194,9 @@ export class WorkflowEngine {
                                 }
                                 catch {
                                     return { action: "cancel" };
+                                }
+                                finally {
+                                    this.activeLivePublisher?.clearShellAuthPending(shellReq.id);
                                 }
                             };
                             options.signal?.throwIfAborted();
@@ -5411,7 +5592,7 @@ async function waitForApproval(handler, request, signal) {
     });
     signal.addEventListener("abort", abort, { once: true });
     try {
-        return await Promise.race([cancelled, handler(request)]);
+        return await Promise.race([cancelled, handler(request, signal)]);
     }
     finally {
         signal.removeEventListener("abort", abort);

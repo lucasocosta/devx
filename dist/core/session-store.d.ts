@@ -256,6 +256,8 @@ export interface ListSessionsOptions {
     realOnly?: boolean;
     days?: number;
     limit?: number;
+    /** Quando true, nunca grava ou reconstrói o índice em disco (consulta somente leitura). */
+    readOnly?: boolean;
 }
 export interface SessionStatsOptions {
     workingDirectory?: string;
@@ -490,6 +492,8 @@ export declare class SessionStore {
     save(record: SessionRecord, redactText?: (text: string) => string): Promise<void>;
     list(options?: ListSessionsOptions): Promise<SessionSummary[]>;
     resolveRunId(runIdOrPrefix: string): Promise<string | undefined>;
+    /** Leitura estritamente somente leitura por ID exato (sem resolução de prefixo nem escrita em disco). */
+    getExact(runId: string): Promise<SessionRecord | undefined>;
     get(runIdOrPrefix: string): Promise<SessionRecord | undefined>;
     stats(options?: SessionStatsOptions): Promise<SessionStats>;
     /** De um registro ilegível só se conhece o ID. */

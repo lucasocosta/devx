@@ -25,6 +25,9 @@ export declare function runHarnessTui(options: {
     availableModels?: RuntimeModelInfo[];
     loadModels?: () => Promise<RuntimeModelInfo[]>;
     onSaveDefaultModel?: HarnessAppProps["onSaveDefaultModel"];
+    onOpenUi?: HarnessAppProps["onOpenUi"];
+    uiServerUrl?: HarnessAppProps["uiServerUrl"];
+    resolveUiUrl?: HarnessAppProps["resolveUiUrl"];
     interactiveLoop?: boolean;
     onUnmount?: () => () => void;
     fullScreen?: boolean;

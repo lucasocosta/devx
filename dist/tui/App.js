@@ -54,7 +54,7 @@ function summarizeMessageText(content) {
         return undefined;
     return cleaned.length > 130 ? `${cleaned.slice(0, 127)}...` : cleaned;
 }
-export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, cliName, appVersion, runOptions, runtimeName, sandboxKind, availableWorkflows = [], availableAgentsCount = 0, availableSkillsCount = 0, availableMcpCount = 0, availableModels, loadModels, onSaveDefaultModel, interactiveLoop = false, fullScreen = false, onRun, onComplete, onError, onInterrupt, }) => {
+export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, cliName, appVersion, runOptions, runtimeName, sandboxKind, availableWorkflows = [], availableAgentsCount = 0, availableSkillsCount = 0, availableMcpCount = 0, availableModels, loadModels, onSaveDefaultModel, onOpenUi, uiServerUrl, resolveUiUrl, interactiveLoop = false, fullScreen = false, onRun, onComplete, onError, onInterrupt, }) => {
     const { exit } = useApp();
     const { stdout } = useStdout();
     const hasInitialTask = Boolean(runOptions.task?.trim());
@@ -162,6 +162,8 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
     const [pendingPermission, setPendingPermission] = useState(null);
     /** Logins ainda sem conclusão. Sem `confirm`, o navegador já foi aberto. */
     const [logins, setLogins] = useState([]);
+    const [resolvedUiUrl, setResolvedUiUrl] = useState(uiServerUrl ?? null);
+    const uiLinkRef = useRef(null);
     const [pendingShellAuth, setPendingShellAuth] = useState(null);
     const autopilotBlockedByGovernance = isPermissionModeBlockedByGovernance(engine.governance, "approve-all");
     const [autopilotEnabled, setAutopilotEnabled] = useState(() => !autopilotBlockedByGovernance && runOptions.permissions?.mode === "approve-all");
@@ -177,7 +179,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
     const [runStartedAtMs, setRunStartedAtMs] = useState(hasInitialTask ? Date.now() : null);
     const [nowMs, setNowMs] = useState(() => Date.now());
     const [spinnerIdx, setSpinnerIdx] = useState(0);
-    const gateResolverRef = useRef(null);
+    const activeGateEntryRef = useRef(null);
     const worktreeFinalizeResolverRef = useRef(null);
     const pendingWorktreeFinalizeRef = useRef(pendingWorktreeFinalize);
     pendingWorktreeFinalizeRef.current = pendingWorktreeFinalize;
@@ -267,8 +269,9 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
         runController.current?.abort();
         worktreeFinalizeResolverRef.current?.({ action: "keep" });
         worktreeFinalizeResolverRef.current = null;
-        gateResolverRef.current?.({ action: "abort" });
-        gateResolverRef.current = null;
+        activeGateEntryRef.current?.cleanup?.();
+        activeGateEntryRef.current?.resolve({ action: "abort" });
+        activeGateEntryRef.current = null;
         const cancelResponse = { answer: "", wasFreeform: true, cancelled: true };
         activeUserInputEntryRef.current?.cleanup?.();
         activeUserInputEntryRef.current?.resolve(cancelResponse);
@@ -309,6 +312,56 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
     pendingPermissionRef.current = pendingPermission;
     const pendingShellAuthRef = useRef(pendingShellAuth);
     pendingShellAuthRef.current = pendingShellAuth;
+    const askingLoginRef = useRef(false);
+    askingLoginRef.current = logins.some((item) => Boolean(item.confirm));
+    const openUiAction = useCallback(() => {
+        if (!onOpenUi)
+            return;
+        void Promise.resolve(onOpenUi())
+            .then((url) => {
+            if (typeof url === "string" && url.trim() && !unmounted.current) {
+                setResolvedUiUrl(url.trim());
+            }
+        })
+            .catch(() => { });
+    }, [onOpenUi]);
+    const openUiActionRef = useRef(openUiAction);
+    openUiActionRef.current = openUiAction;
+    useEffect(() => {
+        if (uiServerUrl) {
+            setResolvedUiUrl(uiServerUrl);
+        }
+    }, [uiServerUrl]);
+    useEffect(() => {
+        if (!resolveUiUrl)
+            return;
+        let cancelled = false;
+        const delays = [0, 350, 1_000, 2_200];
+        const timers = [];
+        const probe = async () => {
+            try {
+                const url = await resolveUiUrl();
+                if (!cancelled && url) {
+                    setResolvedUiUrl(url);
+                    for (const t of timers)
+                        clearTimeout(t);
+                }
+            }
+            catch {
+                // ignora erro transitório de probe
+            }
+        };
+        for (const delay of delays) {
+            const t = setTimeout(() => { void probe(); }, delay);
+            t.unref?.();
+            timers.push(t);
+        }
+        return () => {
+            cancelled = true;
+            for (const t of timers)
+                clearTimeout(t);
+        };
+    }, [resolveUiUrl]);
     const autopilotEnabledRef = useRef(autopilotEnabled);
     const modelPickerOpenRef = useRef(modelPickerOpen);
     modelPickerOpenRef.current = modelPickerOpen;
@@ -541,14 +594,32 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
     }, [activeTab, selectedRowId, termRows, ensureRowVisible]);
     const tracking = useRef(mouseEnabled);
     tracking.current = mouseEnabled;
+    const isClickInsideElement = (el, ev) => {
+        if (!el?.yogaNode)
+            return false;
+        const { width, height } = el.yogaNode.getComputedLayout();
+        if (width <= 0 || height <= 0)
+            return false;
+        let left = 0;
+        let top = 0;
+        for (let node = el; node?.yogaNode; node = node.parentNode) {
+            left += node.yogaNode.getComputedLeft();
+            top += node.yogaNode.getComputedTop();
+        }
+        return ev.x > left && ev.x <= left + width && ev.y > top && ev.y <= top + height;
+    };
     const handleMouseEvent = useCallback((ev) => {
-        if (!tracking.current || modelPickerOpenRef.current || mcpManagerOpenRef.current)
+        if (!tracking.current || modelPickerOpenRef.current || mcpManagerOpenRef.current || askingLoginRef.current || loginRef.current)
             return;
         if (pendingWorktreeFinalizeRef.current || pendingShellAuthRef.current || pendingPermissionRef.current || pendingElicitationRef.current || pendingUserInputRef.current || pendingGateRef.current || historyOpenRef.current || inspectedAgentRef.current || errorModalOpenRef.current) {
             modalMouse.current?.(ev);
             return;
         }
         if (modeRef.current === "compose") {
+            if (ev.kind === "left_press" && isClickInsideElement(uiLinkRef.current, ev)) {
+                openUiActionRef.current();
+                return;
+            }
             if (ev.kind === "wheel_up" || ev.kind === "wheel_down") {
                 const delta = ev.kind === "wheel_down" ? 1 : -1;
                 setComposeStageScroll((prev) => Math.max(0, Math.min(composeStageMaxScrollRef.current, prev + delta)));
@@ -562,6 +633,10 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
         }
         if (ev.kind !== "left_press")
             return;
+        if (isClickInsideElement(uiLinkRef.current, ev)) {
+            openUiActionRef.current();
+            return;
+        }
         const topOffset = isFullScreenRef.current ? 0 : 1;
         const stepperRow = 5 + topOffset;
         const summaryRow = 6 + topOffset;
@@ -795,6 +870,11 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
             defaultReasoningEffort: defaultEffort,
             reasoningEffortOverride: effortOverride,
             isAutopilotEnabled: () => autopilotEnabledRef.current,
+            onAutopilotActivated: () => {
+                if (!unmounted.current) {
+                    setAutopilotStateRef.current(true);
+                }
+            },
             attachments: attachmentsRef.current.length ? attachmentsRef.current : undefined,
             worktreeFinalizeHandler: runOptions.autoApprove
                 ? undefined
@@ -806,14 +886,25 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
                         setPendingWorktreeFinalize(request);
                     });
                 },
-            approvalHandler: async (request) => {
-                if (controller.signal.aborted)
+            approvalHandler: async (request, signal) => {
+                if (controller.signal.aborted || signal?.aborted)
                     return { action: "abort" };
                 if (runOptions.autoApprove) {
                     return { action: "approve" };
                 }
                 return new Promise((resolve) => {
-                    gateResolverRef.current = resolve;
+                    const entry = { request, resolve };
+                    const onAbort = () => {
+                        if (activeGateEntryRef.current === entry) {
+                            activeGateEntryRef.current = null;
+                            setPendingGate(null);
+                        }
+                        resolve({ action: "abort" });
+                    };
+                    const combined = signal ? AbortSignal.any([runSignal, signal]) : runSignal;
+                    combined.addEventListener("abort", onAbort, { once: true });
+                    entry.cleanup = () => combined.removeEventListener("abort", onAbort);
+                    activeGateEntryRef.current = entry;
                     setPendingGate(request);
                 });
             },
@@ -997,7 +1088,8 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
                 return;
             setStreamingText("");
             setActiveAgent(undefined);
-            gateResolverRef.current = null;
+            activeGateEntryRef.current?.cleanup?.();
+            activeGateEntryRef.current = null;
             setPendingGate(null);
             activeUserInputEntryRef.current?.cleanup?.();
             activeUserInputEntryRef.current?.resolve({ answer: "", wasFreeform: true, cancelled: true });
@@ -1378,8 +1470,23 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
             return;
         }
         // Atalho global Ctrl+Y alterna o Piloto automático em qualquer tela (incluindo PermissionPrompt).
+        // Quando há uma permissão ativa e o piloto ainda está desligado, envia `approve_autopilot` ao árbitro
+        // do engine (para só ligar o piloto se o terminal vencer contra a Web Inbox e passar pela governança!).
         if (key.ctrl && input.toLowerCase() === "y") {
-            setAutopilotStateRef.current(!autopilotEnabledRef.current);
+            if (runOptions.enableWebInbox &&
+                !autopilotEnabledRef.current &&
+                pendingPermissionRef.current &&
+                !pendingPermissionRef.current.managedApprovalRequired &&
+                !isPermissionModeBlockedByGovernance(engine.governance, "approve-all")) {
+                handleResolvePermissionRef.current({ action: "approve_autopilot" });
+            }
+            else {
+                setAutopilotStateRef.current(!autopilotEnabledRef.current);
+            }
+            return;
+        }
+        if (key.ctrl && input.toLowerCase() === "u" && onOpenUi) {
+            openUiActionRef.current();
             return;
         }
         if (interrupt)
@@ -2237,7 +2344,8 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
                     break;
                 }
                 case "gate.resolved": {
-                    gateResolverRef.current = null;
+                    activeGateEntryRef.current?.cleanup?.();
+                    activeGateEntryRef.current = null;
                     setPendingGate(null);
                     activeUserInputEntryRef.current?.cleanup?.();
                     activeUserInputEntryRef.current?.resolve({ answer: "", wasFreeform: true, cancelled: true });
@@ -2519,14 +2627,17 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
         };
     }, [engine, hasInitialTask, openAgentModalForStageKey, openHistoricalSession, pushTimelineEvent, runOptions.task, runOptions.workflowId, runOptions.continueRunId, sessionStore]);
     const handleResolveGate = (decision) => {
-        const resolver = gateResolverRef.current;
-        gateResolverRef.current = null;
+        const active = activeGateEntryRef.current;
+        if (!active || active.request !== pendingGateRef.current)
+            return;
+        activeGateEntryRef.current = null;
+        active.cleanup?.();
         setPendingGate(null);
-        resolver?.(decision);
+        active.resolve(decision);
     };
     const handleResolveUserInput = (response) => {
         const active = activeUserInputEntryRef.current;
-        if (!active || active.request.id !== pendingUserInput?.id)
+        if (!active || active.request.id !== pendingUserInputRef.current?.id)
             return;
         activeUserInputEntryRef.current = null;
         active?.cleanup?.();
@@ -2537,7 +2648,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
     };
     const handleResolveElicitation = (response) => {
         const active = activeElicitationEntryRef.current;
-        if (!active || active.request.id !== pendingElicitation?.id)
+        if (!active || active.request.id !== pendingElicitationRef.current?.id)
             return;
         activeElicitationEntryRef.current = null;
         active?.cleanup?.();
@@ -2548,7 +2659,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
     };
     const handleResolvePermission = (response) => {
         const active = activePermissionEntryRef.current;
-        if (!active || active.request !== pendingPermission)
+        if (!active || active.request !== pendingPermissionRef.current)
             return;
         activePermissionEntryRef.current = null;
         active?.cleanup?.();
@@ -2557,9 +2668,11 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
         setPendingPermission(next?.request ?? null);
         active?.resolve(response);
     };
+    const handleResolvePermissionRef = useRef(handleResolvePermission);
+    handleResolvePermissionRef.current = handleResolvePermission;
     const handleResolveShellAuth = (response) => {
         const active = activeShellAuthEntryRef.current;
-        if (!active || active.request.id !== pendingShellAuth?.id)
+        if (!active || active.request.id !== pendingShellAuthRef.current?.id)
             return;
         activeShellAuthEntryRef.current = null;
         active?.cleanup?.();
@@ -2667,7 +2780,13 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
     if (pendingPermission) {
         return (_jsxs(Box, { flexDirection: "column", ...rootBoxProps, paddingY: 0, children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { wrap: "truncate-end", children: [workflowName, " \u00B7 ", displayedModel, activeEffort ? ` (${activeEffort})` : ""] }) }), _jsx(Box, { flexShrink: 0, children: _jsxs(Text, { color: "yellow", bold: true, children: ["[Ctrl+Y] Piloto:", autopilotEnabled ? "on" : "off", " \u00B7 \u26A1 ", formatAiCreditsBadge(sessionUsage)] }) })] }), promptNotice(pendingPermission.managedApprovalRequired ? "Confirmação humana obrigatória" : "Confirmação de permissão"), _jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(PermissionPrompt, { modalInput: modalInput, request: pendingPermission, onResolve: handleResolvePermission, onEnableAutopilot: autopilotBlockedByGovernance ? undefined : () => {
                             if (activePermissionEntryRef.current?.request === pendingPermission) {
-                                setAutopilotStateRef.current(true);
+                                if (runOptions.enableWebInbox) {
+                                    // Com Web Inbox ativa, arbitra primeiro no WorkflowEngine; o piloto só liga via onAutopilotActivated se o terminal vencer!
+                                    handleResolvePermissionRef.current({ action: "approve_autopilot" });
+                                }
+                                else {
+                                    setAutopilotStateRef.current(true);
+                                }
                             }
                         } }) })] }));
     }
@@ -2706,7 +2825,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
                     } }) })) : mode === "compose" ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: modelPickerOpen ? (_jsx(ModelPicker, { models: modelsCatalog.filter(model => isModelAllowedByGovernance(engine.governance, model.id)), modalInput: modalInput, currentEffort: selectedEffort, currentModel: selectedModel, loading: loadingModels, onSelect: handleSelectModel, onCancel: () => {
                         modelPickerOpenRef.current = false;
                         setModelPickerOpen(false);
-                    } })) : (_jsx(ComposeView, { taskDraft: taskDraft, workflowChoices: workflowChoices, columns: termColumns, rows: termRows, isFullScreen: isFullScreen, stageScrollOffset: composeStageViewport.scrollOffset, selectedWorkflowChoice: selectedWorkflowChoice, selectedModel: selectedModel, reasoningEffort: selectedEffort, modelStatusNote: modelStatusNote, agentModelOverrides: runOptions.agentModelOverrides, availableWorkflows: availableWorkflows, detectedComplexity: adaptivePreview?.complexity, loadedCount: loadedAgents.length + loadedSkills.length, availableAgentsCount: availableAgentsCount, availableSkillsCount: availableSkillsCount, availableMcpCount: mcpCount, hasMcpManager: hasMcpManager, initialArtifacts: runController.current ? undefined : runOptions.initialArtifacts, attachments: attachments.map(toAttachmentMetadata), attachmentNote: attachmentNote, fromStage: runController.current ? undefined : runOptions.fromStage, workingDirectory: runOptions.workingDirectory, hasHistory: Boolean(sessionStore), autopilotEnabled: autopilotEnabled, autopilotNote: autopilotNote })) })) : errorModalOpen && errorDetail ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ErrorDetailModal, { detail: errorDetail, maxContentLines: agentModalRows, modalInput: modalInput, modalMouse: modalMouse, onClose: () => {
+                    } })) : (_jsx(ComposeView, { taskDraft: taskDraft, workflowChoices: workflowChoices, columns: termColumns, rows: termRows, isFullScreen: isFullScreen, stageScrollOffset: composeStageViewport.scrollOffset, selectedWorkflowChoice: selectedWorkflowChoice, selectedModel: selectedModel, reasoningEffort: selectedEffort, modelStatusNote: modelStatusNote, agentModelOverrides: runOptions.agentModelOverrides, availableWorkflows: availableWorkflows, detectedComplexity: adaptivePreview?.complexity, loadedCount: loadedAgents.length + loadedSkills.length, availableAgentsCount: availableAgentsCount, availableSkillsCount: availableSkillsCount, availableMcpCount: mcpCount, hasMcpManager: hasMcpManager, initialArtifacts: runController.current ? undefined : runOptions.initialArtifacts, attachments: attachments.map(toAttachmentMetadata), attachmentNote: attachmentNote, fromStage: runController.current ? undefined : runOptions.fromStage, workingDirectory: runOptions.workingDirectory, hasHistory: Boolean(sessionStore), autopilotEnabled: autopilotEnabled, autopilotNote: autopilotNote, uiUrl: resolvedUiUrl, canOpenUi: Boolean(onOpenUi), uiLinkRef: uiLinkRef })) })) : errorModalOpen && errorDetail ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(ErrorDetailModal, { detail: errorDetail, maxContentLines: agentModalRows, modalInput: modalInput, modalMouse: modalMouse, onClose: () => {
                         errorModalOpenRef.current = false;
                         setErrorModalOpen(false);
                     } }) })) : inspectedAgent && inspectedStageRun ? (_jsx(Box, { flexDirection: "column", flexGrow: isFullScreen ? 1 : 0, flexBasis: isFullScreen ? 0 : undefined, overflow: "hidden", children: _jsx(AgentModal, { stageRun: inspectedStageRun, initialTab: inspectedAgent.tab, initialToolCallId: inspectedAgent.toolCallId, workingDirectory: displayedDirectory, spinnerFrame: SPINNER_FRAMES[spinnerIdx], nowMs: nowMs, maxContentLines: agentModalRows, modalInput: modalInput, modalMouse: modalMouse, topRow: isFullScreen ? 4 : 5, onClose: () => {
@@ -2721,7 +2840,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
                             (errorDetail?.diagnosticPaths && errorDetail.diagnosticPaths.length > 0) ||
                             stringWidth(prefix + singleLine) > innerWidth);
                         return (_jsxs(Box, { ref: bannerRef, flexShrink: 0, borderStyle: "round", borderColor: blocked ? "yellow" : "red", paddingX: 1, marginTop: 1, width: "100%", justifyContent: "space-between", gap: 1, children: [_jsx(Box, { flexShrink: 1, children: _jsxs(Text, { color: blocked ? "yellow" : "red", wrap: "truncate-end", children: [prefix, singleLine] }) }), hasExtraDetail ? (_jsx(Box, { flexShrink: 0, children: _jsx(Text, { dimColor: true, children: "[Ctrl+E]" }) })) : null] }));
-                    })() : null, _jsx(InteractiveComposer, { mode: mode, value: composerInput, interactiveLoop: interactiveLoop, lastSentNote: lastSentNote, hasArtifacts: artifacts.length > 0, activeTab: activeTab, showDetails: showDetails, mouseEnabled: mouseEnabled, autopilotEnabled: autopilotEnabled, hasHistory: Boolean(sessionStore), hasMcpManager: hasMcpManager, resumeAdjustment: resumeAdjustment, canResume: Boolean(sessionStore && (viewingHistorySession ? activeHistoryResumePoint : currentRunIdRef.current && status !== "completed")), historySession: viewingHistorySession
+                    })() : null, _jsx(InteractiveComposer, { mode: mode, value: composerInput, interactiveLoop: interactiveLoop, lastSentNote: lastSentNote, hasArtifacts: artifacts.length > 0, activeTab: activeTab, showDetails: showDetails, mouseEnabled: mouseEnabled, autopilotEnabled: autopilotEnabled, hasHistory: Boolean(sessionStore), hasMcpManager: hasMcpManager, uiUrl: resolvedUiUrl, canOpenUi: Boolean(onOpenUi), uiLinkRef: uiLinkRef, resumeAdjustment: resumeAdjustment, canResume: Boolean(sessionStore && (viewingHistorySession ? activeHistoryResumePoint : currentRunIdRef.current && status !== "completed")), historySession: viewingHistorySession
                             ? {
                                 runId: viewingHistorySession.runId,
                                 resumableFromStage: activeHistoryResumePoint?.fromStage,

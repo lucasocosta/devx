@@ -59,7 +59,7 @@ id = "pedido"
 title = "Definir pedido verificável"
 description = "Transforma a tarefa em um pedido de uma página (Quem sofre, Agora, Quero, Prova, Não faça, Tamanho) com critério de prova combinado antes de escrever código."
 agent = "especificador-fabrica"
-skills = ["repo-analysis"]
+skills = ["repo-analysis", "pedir-decisao-humana"]
 ask_user = true
 gate = "approval"
 gate_message = "Confirme o pedido e a prova combinada antes de iniciar a construção."
@@ -104,8 +104,9 @@ id = "construir"
 title = "Construir mudança e teste de prova"
 description = "Implementa estritamente o pedido, mantendo a prateleira organizada e escrevendo o teste que falha no código base e passa no código novo."
 agent = "construtor-fabrica"
-skills = ["fabrica-construir"]
+skills = ["fabrica-construir", "pedir-decisao-humana"]
 optional_skills = ["repo-analysis", "typescript-engineering"]
+ask_user = true
 reuse_session = true
 max_attempts = 3
 verdict_field = "VERDICT"
@@ -114,11 +115,15 @@ Implemente estritamente o pedido aprovado abaixo (não faça mudanças "já que 
 
 Tarefa: {{task}}
 
+Respostas humanas já coletadas (se houver):
+{{user_inputs}}
+
 Regras inegociáveis:
 - Siga a skill `fabrica-construir`: mantenha regras/cálculos na camada de serviço, não misture na camada de apresentação ou persistência.
+- Siga a skill `pedir-decisao-humana`: só use `ask_user` em modo interativo diante de ambiguidade real de regra de negócio, decisão arquitetural difícil de reverter ou bloqueio após 2 tentativas distintas (sempre com contexto curto + 2–3 opções + recomendação, e NUNCA pedindo senhas/tokens). Se estiver sem interação e faltar decisão essencial, encerre com `MOTIVO: ...`, `ACAO: ...` e `VERDICT: bloquear`.
 - Escreva ou atualize o teste de prova que FALHA no código da baseline (o SHA `BASE_HEAD` está registrado no artefato `baseline`, NÃO é uma ref Git) e PASSA após a sua mudança, mantendo toda a suíte existente verde. Quando o artefato `baseline` indicar `BASE_EMPTY: true` (projeto greenfield/árvore base vazia), a etapa automática `provar` dispensa a execução na base vazia e exige prova funcional verde no `HEAD` (`pass >= 1`) + suíte completa verde; você não precisa criar worktree nem checkout.
 - NUNCA edite `factory/`, `.factory-risk.json` ou `.factory-prove.json`, nem apague, desative (`.skip`) ou afrouxe testes existentes para fazer passar.
-- Se o pedido exigir alterar arquivos fora do escopo, exceder ~100 linhas sem autorização, ou tocar dinheiro/login/exclusão de dados sem autorização explícita no pedido, PARE imediatamente e encerre com `MOTIVO: ...`, `ACAO: ...` e `VERDICT: bloquear` (com precedência absoluta — NÃO emita `VERDICT: pronto` nesse caso).
+- Se o pedido exigir alterar arquivos fora do escopo, exceder ~100 linhas sem autorização, ou tocar dinheiro/login/exclusão de dados sem autorização explícita no pedido, PARE imediatamente e encerre com `MOTIVO: ...`, `ACAO: ...` e `VERDICT: bloquear` (com precedência absoluta — NÃO emita `VERDICT: pronto` nem use `ask_user` para contornar esse bloqueio).
 - Quando a implementação for concluída dentro do escopo, sua resposta final DEVE conter exatamente as seções Markdown `## Alterações`, `## Teste de Prova` e `## Desfazer`.
 - Em `## Teste de Prova`, declare em linhas próprias (sem Markdown) o caminho do teste e, opcionalmente, o preset de executor permitido (`node-test`, `python-unittest`, `pytest`, `vitest`, `npm-test`):
   `TEST_FILE: <caminho/relativo/do/arquivo-de-teste>`

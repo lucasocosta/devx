@@ -1,13 +1,20 @@
 import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
 import { useTerminalSize } from "../input.js";
 import { Box } from "ink";
+import stringWidth from "string-width";
 import { Text } from "./Text.js";
-export const InteractiveComposer = ({ mode, value, interactiveLoop = false, lastSentNote, hasArtifacts = false, activeTab = "feed", showDetails = false, mouseEnabled = true, autopilotEnabled = false, hasHistory = false, hasMcpManager = false, canResume = false, resumeAdjustment, historySession = null, }) => {
+export const InteractiveComposer = ({ mode, value, interactiveLoop = false, lastSentNote, hasArtifacts = false, activeTab = "feed", showDetails = false, mouseEnabled = true, autopilotEnabled = false, hasHistory = false, hasMcpManager = false, uiUrl = null, canOpenUi = false, uiLinkRef, canResume = false, resumeAdjustment, historySession = null, }) => {
     const isTyping = value.length > 0;
     const { columns } = useTerminalSize();
     const pilot = `[Ctrl+Y] Piloto:${autopilotEnabled ? "on" : "off"}`;
     const mouse = `[Ctrl+T] Mouse:${mouseEnabled ? "on" : "off"}`;
-    const compact = (columns || 80) < (mode === "running" ? 125 : 165);
+    const totalCols = columns || 80;
+    const uiPort = uiUrl ? /:(\d+)$/.exec(uiUrl)?.[1] : undefined;
+    const showUiBadge = Boolean(uiUrl || canOpenUi);
+    const uiWideText = uiUrl ? `Web UI: servindo em :${uiPort ?? "?"} [Ctrl+U]` : "[Ctrl+U] Web UI";
+    const uiCompactText = uiPort ? `Web :${uiPort} [Ctrl+U]` : "[Ctrl+U] Web";
+    const uiLabel = totalCols >= 110 && stringWidth(uiWideText) + 52 <= totalCols ? uiWideText : uiCompactText;
+    const compact = totalCols < (mode === "running" ? (showUiBadge ? 148 : 125) : (showUiBadge ? 185 : 165));
     if (mode === "finished") {
         if (!interactiveLoop) {
             return null;
@@ -19,9 +26,9 @@ export const InteractiveComposer = ({ mode, value, interactiveLoop = false, last
                                                 : "Enter inicia · [Ctrl+N] início · [Esc] sair" }) })] }), _jsxs(Box, { width: "100%", children: [_jsx(Text, { bold: true, color: isTyping ? "cyan" : historySession ? "yellow" : "green", children: "❯ " }), isTyping ? (_jsxs(Text, { color: "white", wrap: "truncate-start", children: [value.replace(/\s+/g, " "), _jsx(Text, { color: "cyan", children: "\u258C" })] })) : (_jsx(Text, { dimColor: true, wrap: "truncate-end", children: resumeAdjustment ? "Orientação adicional para a etapa (opcional)..."
                                         : historySession?.resumableFromStage
                                             ? `Retomar em "${historySession.resumableFromStage}" com novas tentativas ou digitar nova tarefa...`
-                                            : "Digite uma nova tarefa direto aqui, ou [Ctrl+N] / [Esc]..." }))] })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: compact
-                        ? `${pilot}  ${mouse}  [Ctrl+N] Início  [Esc] Sair`
-                        : `[Enter] ${isTyping ? "Rodar" : "Abrir"} · [Ctrl+O] Agente${historySession?.resumableFromStage ? " · [Ctrl+R] Retomar" : ""}${hasHistory ? " · [Ctrl+L] Histórico" : ""}${hasMcpManager ? " · [Ctrl+K] MCPs" : ""} · [Ctrl+N] Início · [Esc] Sair${hasArtifacts ? " · [Tab]" : ""} · ${pilot} · ${mouse}` })] }));
+                                            : "Digite uma nova tarefa direto aqui, ou [Ctrl+N] / [Esc]..." }))] })] }), _jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsx(Text, { dimColor: true, wrap: "truncate-end", children: compact
+                                    ? `${pilot}  ${mouse}  [Ctrl+N] Início  [Esc] Sair`
+                                    : `[Enter] ${isTyping ? "Rodar" : "Abrir"} · [Ctrl+O] Agente${historySession?.resumableFromStage ? " · [Ctrl+R] Retomar" : ""}${hasHistory ? " · [Ctrl+L] Histórico" : ""}${hasMcpManager ? " · [Ctrl+K] MCPs" : ""} · [Ctrl+N] Início · [Esc] Sair${hasArtifacts ? " · [Tab]" : ""} · ${pilot} · ${mouse}` }) }), showUiBadge ? (_jsx(Box, { ref: uiLinkRef, flexShrink: 0, children: _jsx(Text, { color: "cyan", underline: Boolean(uiUrl), wrap: "truncate-end", children: uiLabel }) })) : null] })] }));
     }
     return (_jsxs(Box, { flexDirection: "column", flexShrink: 0, marginTop: 1, width: "100%", children: [_jsxs(Box, { flexDirection: "column", borderStyle: "round", borderColor: isTyping ? "cyan" : "gray", paddingX: 1, width: "100%", children: [_jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsx(Text, { bold: true, color: isTyping ? "cyan" : "white", dimColor: !isTyping, wrap: "truncate-end", children: "\u25B8 Comunica\u00E7\u00E3o / Ajustes ao vivo" }) }), _jsx(Box, { flexShrink: 0, children: _jsx(Text, { dimColor: true, children: isTyping
                                         ? "Enter envia ao vivo ou enfileira · Esc limpa"
@@ -37,9 +44,9 @@ export const InteractiveComposer = ({ mode, value, interactiveLoop = false, last
                                                 const compact = noteText.replace(/\s+/g, " ");
                                                 return `${prefix}: "${compact.slice(0, 30)}${compact.length > 30 ? "..." : ""}"`;
                                             })()
-                                            : "Enter envia ao vivo (ou enfileira)" }) })] }), _jsxs(Box, { width: "100%", children: [_jsx(Text, { bold: true, color: isTyping ? "cyan" : "gray", children: "❯ " }), isTyping ? (_jsxs(Text, { color: "white", wrap: "truncate-start", children: [value.replace(/\s+/g, " "), _jsx(Text, { color: "cyan", children: "\u258C" })] })) : (_jsx(Text, { dimColor: true, wrap: "truncate-end", children: "Escreva um ajuste ou orienta\u00E7\u00E3o durante a execu\u00E7\u00E3o..." }))] })] }), _jsx(Text, { dimColor: true, wrap: "truncate-end", children: compact
-                    ? `${pilot}  ${mouse}  [Ctrl+O] Agente  [Ctrl+C] Sair`
-                    : `[Enter] ${isTyping ? "Enviar" : "Abrir"} · [Ctrl+O] Agente · [Ctrl+D] ${showDetails ? "Ocultar" : "Detalhes"} · [Ctrl+C] Sair${hasArtifacts ? " · [Tab]" : ""} · ${pilot} · ${mouse}` })] }));
+                                            : "Enter envia ao vivo (ou enfileira)" }) })] }), _jsxs(Box, { width: "100%", children: [_jsx(Text, { bold: true, color: isTyping ? "cyan" : "gray", children: "❯ " }), isTyping ? (_jsxs(Text, { color: "white", wrap: "truncate-start", children: [value.replace(/\s+/g, " "), _jsx(Text, { color: "cyan", children: "\u258C" })] })) : (_jsx(Text, { dimColor: true, wrap: "truncate-end", children: "Escreva um ajuste ou orienta\u00E7\u00E3o durante a execu\u00E7\u00E3o..." }))] })] }), _jsxs(Box, { justifyContent: "space-between", gap: 2, width: "100%", children: [_jsx(Box, { flexShrink: 1, children: _jsx(Text, { dimColor: true, wrap: "truncate-end", children: compact
+                                ? `${pilot}  ${mouse}  [Ctrl+O] Agente  [Ctrl+C] Sair`
+                                : `[Enter] ${isTyping ? "Enviar" : "Abrir"} · [Ctrl+O] Agente · [Ctrl+D] ${showDetails ? "Ocultar" : "Detalhes"} · [Ctrl+C] Sair${hasArtifacts ? " · [Tab]" : ""} · ${pilot} · ${mouse}` }) }), showUiBadge ? (_jsx(Box, { ref: uiLinkRef, flexShrink: 0, children: _jsx(Text, { color: "cyan", underline: Boolean(uiUrl), wrap: "truncate-end", children: uiLabel }) })) : null] })] }));
 };
 /** Rascunho que segura o teclado enquanto um pedido aguarda resposta. */
 export const HeldDraft = ({ value }) => {

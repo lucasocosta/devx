@@ -194,6 +194,7 @@ export interface PermissionEvaluationDescriptor {
 export declare function describePermissionRequest(request: RuntimePermissionRequest, invocation: RuntimePermissionInvocation, workingDirectory: string, redact?: (value: string) => string): PermissionEvaluationDescriptor;
 export interface EvaluatePermissionInput {
     protectedWrite?: boolean;
+    protectedWriteReason?: string;
     redact?: (value: string) => string;
     policy: ResolvedPermissionPolicy;
     memory: PermissionSessionMemory;
@@ -226,6 +227,10 @@ export declare function evaluatePermissionRequest(input: EvaluatePermissionInput
 export declare const describeSdkPermissionRequest: typeof describePermissionRequest;
 export declare function createPermissionHandler(options: {
     readOnlyFiles?: readonly string[];
+    /** Diretórios internos do devx protegidos contra leitura/escrita pelo agente (ex.: live/inbox). */
+    protectedDirs?: readonly string[];
+    /** Arquivos internos secretos do devx protegidos contra leitura/escrita pelo agente (ex.: ui.token). */
+    protectedSecretFiles?: readonly string[];
     redact?: (value: string) => string;
     policy: ResolvedPermissionPolicy;
     memory: PermissionSessionMemory;

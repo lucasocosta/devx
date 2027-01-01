@@ -2,7 +2,7 @@ import { formatAttachmentBadge } from "../../core/attachments.js";
 import { selectAutomaticWorkflow } from "../../core/workflow-registry.js";
 import { complexityLabels } from "../../core/labels.js";
 import React from "react";
-import { Box } from "ink";
+import { Box, type DOMElement } from "ink";
 import { Text } from "./Text.js";
 import wrapAnsi from "wrap-ansi";
 import stringWidth from "string-width";
@@ -190,6 +190,9 @@ export interface ComposeViewProps {
   hasHistory?: boolean;
   autopilotEnabled?: boolean;
   autopilotNote?: string | null;
+  uiUrl?: string | null;
+  canOpenUi?: boolean;
+  uiLinkRef?: React.RefObject<DOMElement>;
 }
 
 export function resolveComposeMatchedWorkflow(
@@ -241,6 +244,9 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   hasHistory = false,
   autopilotEnabled = false,
   autopilotNote = null,
+  uiUrl = null,
+  canOpenUi = false,
+  uiLinkRef,
 }) => {
   const matchedWorkflow = resolveComposeMatchedWorkflow(
     availableWorkflows,
@@ -511,39 +517,68 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
       </Box>
 
       {/* Footer Keybindings */}
-      <Box marginTop={margin} justifyContent="space-between" gap={2} paddingX={1}>
-        <Box gap={columns && columns < 114 ? 1 : 2} flexShrink={0}>
-          <Text wrap="truncate-end">
-            <Text bold color="cyan">[Enter]</Text>{shortFooter ? null : <Text dimColor> Iniciar</Text>}
-          </Text>
-          <Text wrap="truncate-end">
-            <Text bold color="cyan">[Tab]</Text>{shortFooter ? null : <Text dimColor> Workflow</Text>}
-          </Text>
-          <Text wrap="truncate-end">
-            <Text bold color="magenta">[Ctrl+P]</Text>{shortFooter ? null : <Text dimColor> Modelo</Text>}
-          </Text>
-          {hasMcpManager ? (
-            <Text wrap="truncate-end">
-              <Text bold color="cyan">[Ctrl+K]</Text>{shortFooter ? null : <Text dimColor> MCPs</Text>}
-            </Text>
-          ) : null}
-          <Text wrap="truncate-end">
-            <Text bold color={autopilotEnabled ? "yellow" : "cyan"}>[Ctrl+Y]</Text>
-            <Text color={autopilotEnabled ? "yellow" : undefined} dimColor={!autopilotEnabled}>
-              {autopilotEnabled ? " Piloto:on" : " Piloto:off"}
-            </Text>
-          </Text>
-          {hasHistory ? (
-            <Text wrap="truncate-end">
-              <Text bold color="cyan">[Ctrl+L]</Text>{shortFooter ? null : <Text dimColor> Histórico</Text>}
-            </Text>
-          ) : null}
-          <Text wrap="truncate-end">
-            <Text bold color="cyan">[Esc]</Text> <Text dimColor>Sair</Text>
-          </Text>
-        </Box>
-        {workingDirectory && !shortFooter ? <Text dimColor wrap="truncate-start">{workingDirectory}</Text> : null}
-      </Box>
+      {(() => {
+        const uiPort = uiUrl ? /:(\d+)$/.exec(uiUrl)?.[1] : undefined;
+        const showUiBadge = Boolean(uiUrl || canOpenUi);
+        const uiWideLabel = uiUrl
+          ? `Web UI: servindo em ${uiUrl} [Ctrl+U]`
+          : "[Ctrl+U] Abrir Web UI";
+        const uiCompactLabel = uiPort
+          ? `Web :${uiPort} [Ctrl+U]`
+          : "[Ctrl+U] Web";
+        const totalCols = columns || 80;
+        const compactFooter = Boolean(
+          shortFooter || (showUiBadge && totalCols < (hasHistory ? 122 : 106)),
+        );
+        const uiLabel = totalCols >= 130 && stringWidth(uiWideLabel) + 74 <= totalCols
+          ? uiWideLabel
+          : uiCompactLabel;
+        const showCwd = Boolean(workingDirectory && !compactFooter && (!showUiBadge || totalCols >= 145));
+        return (
+          <Box marginTop={margin} justifyContent="space-between" gap={2} paddingX={1}>
+            <Box gap={compactFooter || totalCols < 114 ? 1 : 2} flexShrink={0}>
+              <Text wrap="truncate-end">
+                <Text bold color="cyan">[Enter]</Text>{compactFooter ? null : <Text dimColor> Iniciar</Text>}
+              </Text>
+              <Text wrap="truncate-end">
+                <Text bold color="cyan">[Tab]</Text>{compactFooter ? null : <Text dimColor> Workflow</Text>}
+              </Text>
+              <Text wrap="truncate-end">
+                <Text bold color="magenta">[Ctrl+P]</Text>{compactFooter ? null : <Text dimColor> Modelo</Text>}
+              </Text>
+              {hasMcpManager ? (
+                <Text wrap="truncate-end">
+                  <Text bold color="cyan">[Ctrl+K]</Text>{compactFooter ? null : <Text dimColor> MCPs</Text>}
+                </Text>
+              ) : null}
+              <Text wrap="truncate-end">
+                <Text bold color={autopilotEnabled ? "yellow" : "cyan"}>[Ctrl+Y]</Text>
+                <Text color={autopilotEnabled ? "yellow" : undefined} dimColor={!autopilotEnabled}>
+                  {autopilotEnabled ? " Piloto:on" : " Piloto:off"}
+                </Text>
+              </Text>
+              {hasHistory ? (
+                <Text wrap="truncate-end">
+                  <Text bold color="cyan">[Ctrl+L]</Text>{compactFooter ? null : <Text dimColor> Histórico</Text>}
+                </Text>
+              ) : null}
+              <Text wrap="truncate-end">
+                <Text bold color="cyan">[Esc]</Text> <Text dimColor>Sair</Text>
+              </Text>
+            </Box>
+            <Box gap={2} flexShrink={1}>
+              {showUiBadge ? (
+                <Box ref={uiLinkRef} flexShrink={0}>
+                  <Text color="cyan" underline={Boolean(uiUrl)} wrap="truncate-end">
+                    {uiLabel}
+                  </Text>
+                </Box>
+              ) : null}
+              {showCwd ? <Text dimColor wrap="truncate-start">{workingDirectory}</Text> : null}
+            </Box>
+          </Box>
+        );
+      })()}
     </Box>
   );
 };

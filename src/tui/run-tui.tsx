@@ -86,6 +86,9 @@ export async function runHarnessTui(options: {
   availableModels?: RuntimeModelInfo[];
   loadModels?: () => Promise<RuntimeModelInfo[]>;
   onSaveDefaultModel?: HarnessAppProps["onSaveDefaultModel"];
+  onOpenUi?: HarnessAppProps["onOpenUi"];
+  uiServerUrl?: HarnessAppProps["uiServerUrl"];
+  resolveUiUrl?: HarnessAppProps["resolveUiUrl"];
   interactiveLoop?: boolean;
   onUnmount?: () => () => void;
   fullScreen?: boolean;
@@ -113,6 +116,9 @@ export async function runHarnessTui(options: {
       availableModels={options.availableModels}
       loadModels={options.loadModels}
       onSaveDefaultModel={options.onSaveDefaultModel}
+      onOpenUi={options.onOpenUi}
+      uiServerUrl={options.uiServerUrl}
+      resolveUiUrl={options.resolveUiUrl}
       interactiveLoop={stayOpen}
       fullScreen={useFullScreen}
       onRun={(pending) => { pendingRun = pending; }}

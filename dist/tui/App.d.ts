@@ -30,6 +30,11 @@ export interface HarnessAppProps {
         defaultModel?: string;
         defaultReasoningEffort?: ReasoningEffort;
     }> | void;
+    onOpenUi?: () => Promise<string | void> | string | void;
+    /** URL autenticada real do servidor Web UI quando já conhecida. */
+    uiServerUrl?: string;
+    /** Consulta autenticada opcional da URL/porta real da Web UI (nunca usa porta estimada). */
+    resolveUiUrl?: () => Promise<string | undefined>;
     /**
      * When true, the TUI stays open on completion until the user starts a new task or presses [Esc].
      */

@@ -626,6 +626,8 @@ export interface ListSessionsOptions {
   realOnly?: boolean;
   days?: number;
   limit?: number;
+  /** Quando true, nunca grava ou reconstrói o índice em disco (consulta somente leitura). */
+  readOnly?: boolean;
 }
 
 export interface SessionStatsOptions {
@@ -2682,12 +2684,13 @@ export class SessionStore {
     await this.writeQueue.catch(() => {});
     let index = await this.cachedIndex();
     if (!index) {
-      // Recheck under the writer lock to avoid publishing over a newer checkpoint.
-      index = await this.enqueue(async () => {
-        const current = await this.readIndexUnsafe();
-        await this.writeIndex(current);
-        return current;
-      }).catch(() => this.rebuildIndexFromDiskUnsafe());
+      index = options.readOnly
+        ? await this.rebuildIndexFromDiskUnsafe()
+        : await this.enqueue(async () => {
+            const current = await this.readIndexUnsafe();
+            await this.writeIndex(current);
+            return current;
+          }).catch(() => this.rebuildIndexFromDiskUnsafe());
     }
     const targetDir =
       !options.all && options.workingDirectory
@@ -2747,6 +2750,28 @@ export class SessionStore {
       );
     }
     return undefined;
+  }
+
+  /** Leitura estritamente somente leitura por ID exato (sem resolução de prefixo nem escrita em disco). */
+  async getExact(runId: string): Promise<SessionRecord | undefined> {
+    const trimmed = runId.trim();
+    if (!trimmed || !SessionIdSchema.safeParse(trimmed).success) return undefined;
+    await this.writeQueue.catch(() => {});
+    try {
+      const parsed = (await this.readRecord(trimmed))?.record;
+      if (!parsed || parsed.runId !== trimmed) return undefined;
+      const last = parsed.stageRuns.at(-1);
+      if (!parsed.pendingJump && parsed.status === "failed" && last?.status === "failed" &&
+          !last.parentStageKey && last.verdictTarget && last.verdict && last.output &&
+          last.error?.includes("atingiu o limite de tentativas/passos ao redirecionar o veredito")) {
+        parsed.pendingJump = { target: last.verdictTarget, source: last.stageId, feedback: last.output };
+      }
+      parsed.resumePoint = computeResumePoint(parsed);
+      return parsed;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
   }
 
   async get(runIdOrPrefix: string): Promise<SessionRecord | undefined> {

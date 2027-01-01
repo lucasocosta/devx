@@ -135,7 +135,7 @@ export interface HumanApprovalRequest extends EventScopeMeta {
     worktreeBranch?: string;
     canRevertStage?: boolean;
 }
-export type HumanApprovalHandler = (request: HumanApprovalRequest) => Promise<GateDecision> | GateDecision;
+export type HumanApprovalHandler = (request: HumanApprovalRequest, signal?: AbortSignal) => Promise<GateDecision> | GateDecision;
 export type AskUserMode = "legacy" | "elicitation";
 export type ElicitationAction = "accept" | "decline" | "cancel" | "defer";
 export type BlockerSource = "verdict" | "user_input";

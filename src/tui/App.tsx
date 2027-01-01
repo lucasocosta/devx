@@ -131,6 +131,11 @@ export interface HarnessAppProps {
   loadModels?: () => Promise<RuntimeModelInfo[]>;
   onSaveDefaultModel?: (modelId: string | null, effort?: ReasoningEffort) =>
     Promise<void | { defaultModel?: string; defaultReasoningEffort?: ReasoningEffort }> | void;
+  onOpenUi?: () => Promise<string | void> | string | void;
+  /** URL autenticada real do servidor Web UI quando já conhecida. */
+  uiServerUrl?: string;
+  /** Consulta autenticada opcional da URL/porta real da Web UI (nunca usa porta estimada). */
+  resolveUiUrl?: () => Promise<string | undefined>;
   /**
    * When true, the TUI stays open on completion until the user starts a new task or presses [Esc].
    */
@@ -180,6 +185,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   availableModels,
   loadModels,
   onSaveDefaultModel,
+  onOpenUi,
+  uiServerUrl,
+  resolveUiUrl,
   interactiveLoop = false,
   fullScreen = false,
   onRun,
@@ -312,6 +320,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [pendingPermission, setPendingPermission] = useState<PermissionPromptRequest | null>(null);
   /** Logins ainda sem conclusão. Sem `confirm`, o navegador já foi aberto. */
   const [logins, setLogins] = useState<Array<{server:string; origin:string; confirm?:()=>void}>>([]);
+  const [resolvedUiUrl, setResolvedUiUrl] = useState<string | null>(uiServerUrl ?? null);
+  const uiLinkRef = useRef<DOMElement | null>(null);
   const [pendingShellAuth, setPendingShellAuth] = useState<ShellAuthRequest | null>(null);
   const autopilotBlockedByGovernance = isPermissionModeBlockedByGovernance(engine.governance, "approve-all");
   const [autopilotEnabled, setAutopilotEnabled] = useState<boolean>(
@@ -332,7 +342,11 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [spinnerIdx, setSpinnerIdx] = useState(0);
 
-  const gateResolverRef = useRef<((decision: GateDecision) => void) | null>(null);
+  const activeGateEntryRef = useRef<{
+    request: HumanApprovalRequest;
+    resolve: (decision: GateDecision) => void;
+    cleanup?: () => void;
+  } | null>(null);
   const worktreeFinalizeResolverRef = useRef<((decision: WorktreeFinalizeDecision) => void) | null>(null);
   const pendingWorktreeFinalizeRef = useRef(pendingWorktreeFinalize);
   pendingWorktreeFinalizeRef.current = pendingWorktreeFinalize;
@@ -486,8 +500,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       runController.current?.abort();
       worktreeFinalizeResolverRef.current?.({ action: "keep" });
       worktreeFinalizeResolverRef.current = null;
-      gateResolverRef.current?.({ action: "abort" });
-      gateResolverRef.current = null;
+      activeGateEntryRef.current?.cleanup?.();
+      activeGateEntryRef.current?.resolve({ action: "abort" });
+      activeGateEntryRef.current = null;
       const cancelResponse: UserInputResponse = { answer: "", wasFreeform: true, cancelled: true };
       activeUserInputEntryRef.current?.cleanup?.();
       activeUserInputEntryRef.current?.resolve(cancelResponse);
@@ -531,6 +546,53 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   pendingPermissionRef.current = pendingPermission;
   const pendingShellAuthRef = useRef(pendingShellAuth);
   pendingShellAuthRef.current = pendingShellAuth;
+  const askingLoginRef = useRef(false);
+  askingLoginRef.current = logins.some((item) => Boolean(item.confirm));
+  const openUiAction = useCallback(() => {
+    if (!onOpenUi) return;
+    void Promise.resolve(onOpenUi())
+      .then((url) => {
+        if (typeof url === "string" && url.trim() && !unmounted.current) {
+          setResolvedUiUrl(url.trim());
+        }
+      })
+      .catch(() => {});
+  }, [onOpenUi]);
+  const openUiActionRef = useRef(openUiAction);
+  openUiActionRef.current = openUiAction;
+
+  useEffect(() => {
+    if (uiServerUrl) {
+      setResolvedUiUrl(uiServerUrl);
+    }
+  }, [uiServerUrl]);
+
+  useEffect(() => {
+    if (!resolveUiUrl) return;
+    let cancelled = false;
+    const delays = [0, 350, 1_000, 2_200];
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const probe = async () => {
+      try {
+        const url = await resolveUiUrl();
+        if (!cancelled && url) {
+          setResolvedUiUrl(url);
+          for (const t of timers) clearTimeout(t);
+        }
+      } catch {
+        // ignora erro transitório de probe
+      }
+    };
+    for (const delay of delays) {
+      const t = setTimeout(() => { void probe(); }, delay);
+      t.unref?.();
+      timers.push(t);
+    }
+    return () => {
+      cancelled = true;
+      for (const t of timers) clearTimeout(t);
+    };
+  }, [resolveUiUrl]);
   const autopilotEnabledRef = useRef(autopilotEnabled);
   const modelPickerOpenRef = useRef(modelPickerOpen);
   modelPickerOpenRef.current = modelPickerOpen;
@@ -777,14 +839,30 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
 
   const tracking = useRef(mouseEnabled);
   tracking.current = mouseEnabled;
+  const isClickInsideElement = (el: DOMElement | null, ev: MouseEvent): boolean => {
+    if (!el?.yogaNode) return false;
+    const { width, height } = el.yogaNode.getComputedLayout();
+    if (width <= 0 || height <= 0) return false;
+    let left = 0;
+    let top = 0;
+    for (let node: DOMElement | undefined = el; node?.yogaNode; node = node.parentNode) {
+      left += node.yogaNode.getComputedLeft();
+      top += node.yogaNode.getComputedTop();
+    }
+    return ev.x > left && ev.x <= left + width && ev.y > top && ev.y <= top + height;
+  };
   const handleMouseEvent = useCallback(
     (ev: MouseEvent) => {
-      if (!tracking.current || modelPickerOpenRef.current || mcpManagerOpenRef.current) return;
+      if (!tracking.current || modelPickerOpenRef.current || mcpManagerOpenRef.current || askingLoginRef.current || loginRef.current) return;
       if (pendingWorktreeFinalizeRef.current || pendingShellAuthRef.current || pendingPermissionRef.current || pendingElicitationRef.current || pendingUserInputRef.current || pendingGateRef.current || historyOpenRef.current || inspectedAgentRef.current || errorModalOpenRef.current) {
         modalMouse.current?.(ev);
         return;
       }
       if (modeRef.current === "compose") {
+        if (ev.kind === "left_press" && isClickInsideElement(uiLinkRef.current, ev)) {
+          openUiActionRef.current();
+          return;
+        }
         if (ev.kind === "wheel_up" || ev.kind === "wheel_down") {
           const delta = ev.kind === "wheel_down" ? 1 : -1;
           setComposeStageScroll((prev) =>
@@ -803,6 +881,11 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
       }
 
       if (ev.kind !== "left_press") return;
+
+      if (isClickInsideElement(uiLinkRef.current, ev)) {
+        openUiActionRef.current();
+        return;
+      }
 
       const topOffset = isFullScreenRef.current ? 0 : 1;
       const stepperRow = 5 + topOffset;
@@ -1079,6 +1162,11 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           defaultReasoningEffort: defaultEffort,
           reasoningEffortOverride: effortOverride,
           isAutopilotEnabled: () => autopilotEnabledRef.current,
+          onAutopilotActivated: () => {
+            if (!unmounted.current) {
+              setAutopilotStateRef.current(true);
+            }
+          },
           attachments: attachmentsRef.current.length ? attachmentsRef.current : undefined,
           worktreeFinalizeHandler: runOptions.autoApprove
             ? undefined
@@ -1089,13 +1177,28 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
                   setPendingWorktreeFinalize(request);
                 });
               },
-          approvalHandler: async (request) => {
-            if (controller.signal.aborted) return { action: "abort" };
+          approvalHandler: async (request, signal) => {
+            if (controller.signal.aborted || signal?.aborted) return { action: "abort" };
             if (runOptions.autoApprove) {
               return { action: "approve" };
             }
             return new Promise<GateDecision>((resolve) => {
-              gateResolverRef.current = resolve;
+              const entry: {
+                request: HumanApprovalRequest;
+                resolve: (decision: GateDecision) => void;
+                cleanup?: () => void;
+              } = { request, resolve };
+              const onAbort = () => {
+                if (activeGateEntryRef.current === entry) {
+                  activeGateEntryRef.current = null;
+                  setPendingGate(null);
+                }
+                resolve({ action: "abort" });
+              };
+              const combined = signal ? AbortSignal.any([runSignal, signal]) : runSignal;
+              combined.addEventListener("abort", onAbort, { once: true });
+              entry.cleanup = () => combined.removeEventListener("abort", onAbort);
+              activeGateEntryRef.current = entry;
               setPendingGate(request);
             });
           },
@@ -1280,7 +1383,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
           if (controller.signal.aborted && cancelledAtLogin.current !== controller) return;
           setStreamingText("");
           setActiveAgent(undefined);
-          gateResolverRef.current = null;
+          activeGateEntryRef.current?.cleanup?.();
+          activeGateEntryRef.current = null;
           setPendingGate(null);
           activeUserInputEntryRef.current?.cleanup?.();
           activeUserInputEntryRef.current?.resolve({ answer: "", wasFreeform: true, cancelled: true });
@@ -1672,8 +1776,24 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         return;
       }
       // Atalho global Ctrl+Y alterna o Piloto automático em qualquer tela (incluindo PermissionPrompt).
+      // Quando há uma permissão ativa e o piloto ainda está desligado, envia `approve_autopilot` ao árbitro
+      // do engine (para só ligar o piloto se o terminal vencer contra a Web Inbox e passar pela governança!).
       if (key.ctrl && input.toLowerCase() === "y") {
-        setAutopilotStateRef.current(!autopilotEnabledRef.current);
+        if (
+          runOptions.enableWebInbox &&
+          !autopilotEnabledRef.current &&
+          pendingPermissionRef.current &&
+          !pendingPermissionRef.current.managedApprovalRequired &&
+          !isPermissionModeBlockedByGovernance(engine.governance, "approve-all")
+        ) {
+          handleResolvePermissionRef.current({ action: "approve_autopilot" });
+        } else {
+          setAutopilotStateRef.current(!autopilotEnabledRef.current);
+        }
+        return;
+      }
+      if (key.ctrl && input.toLowerCase() === "u" && onOpenUi) {
+        openUiActionRef.current();
         return;
       }
       if (interrupt) notifyInterrupt();
@@ -2548,7 +2668,8 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
         }
 
         case "gate.resolved": {
-          gateResolverRef.current = null;
+          activeGateEntryRef.current?.cleanup?.();
+          activeGateEntryRef.current = null;
           setPendingGate(null);
           activeUserInputEntryRef.current?.cleanup?.();
           activeUserInputEntryRef.current?.resolve({ answer: "", wasFreeform: true, cancelled: true });
@@ -2880,15 +3001,17 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
   }, [engine, hasInitialTask, openAgentModalForStageKey, openHistoricalSession, pushTimelineEvent, runOptions.task, runOptions.workflowId, runOptions.continueRunId, sessionStore]);
 
   const handleResolveGate = (decision: GateDecision) => {
-    const resolver = gateResolverRef.current;
-    gateResolverRef.current = null;
+    const active = activeGateEntryRef.current;
+    if (!active || active.request !== pendingGateRef.current) return;
+    activeGateEntryRef.current = null;
+    active.cleanup?.();
     setPendingGate(null);
-    resolver?.(decision);
+    active.resolve(decision);
   };
 
   const handleResolveUserInput = (response: UserInputResponse) => {
     const active = activeUserInputEntryRef.current;
-    if (!active || active.request.id !== pendingUserInput?.id) return;
+    if (!active || active.request.id !== pendingUserInputRef.current?.id) return;
     activeUserInputEntryRef.current = null;
     active?.cleanup?.();
     const next = userInputQueueRef.current.shift() ?? null;
@@ -2899,7 +3022,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
 
   const handleResolveElicitation = (response: ElicitationResponse) => {
     const active = activeElicitationEntryRef.current;
-    if (!active || active.request.id !== pendingElicitation?.id) return;
+    if (!active || active.request.id !== pendingElicitationRef.current?.id) return;
     activeElicitationEntryRef.current = null;
     active?.cleanup?.();
     const next = elicitationQueueRef.current.shift() ?? null;
@@ -2910,7 +3033,7 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
 
   const handleResolvePermission = (response: PermissionPromptResponse) => {
     const active = activePermissionEntryRef.current;
-    if (!active || active.request !== pendingPermission) return;
+    if (!active || active.request !== pendingPermissionRef.current) return;
     activePermissionEntryRef.current = null;
     active?.cleanup?.();
     const next = permissionQueueRef.current.shift() ?? null;
@@ -2918,10 +3041,12 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
     setPendingPermission(next?.request ?? null);
     active?.resolve(response);
   };
+  const handleResolvePermissionRef = useRef(handleResolvePermission);
+  handleResolvePermissionRef.current = handleResolvePermission;
 
   const handleResolveShellAuth = (response: ShellAuthResponse) => {
     const active = activeShellAuthEntryRef.current;
-    if (!active || active.request.id !== pendingShellAuth?.id) return;
+    if (!active || active.request.id !== pendingShellAuthRef.current?.id) return;
     activeShellAuthEntryRef.current = null;
     active?.cleanup?.();
     const next = shellAuthQueueRef.current.shift() ?? null;
@@ -3102,7 +3227,12 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             onResolve={handleResolvePermission}
             onEnableAutopilot={autopilotBlockedByGovernance ? undefined : () => {
               if (activePermissionEntryRef.current?.request === pendingPermission) {
-                setAutopilotStateRef.current(true);
+                if (runOptions.enableWebInbox) {
+                  // Com Web Inbox ativa, arbitra primeiro no WorkflowEngine; o piloto só liga via onAutopilotActivated se o terminal vencer!
+                  handleResolvePermissionRef.current({ action: "approve_autopilot" });
+                } else {
+                  setAutopilotStateRef.current(true);
+                }
               }
             }}
           />
@@ -3373,6 +3503,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
               hasHistory={Boolean(sessionStore)}
               autopilotEnabled={autopilotEnabled}
               autopilotNote={autopilotNote}
+              uiUrl={resolvedUiUrl}
+              canOpenUi={Boolean(onOpenUi)}
+              uiLinkRef={uiLinkRef}
             />
           )}
         </Box>
@@ -3505,6 +3638,9 @@ export const HarnessApp: React.FC<HarnessAppProps> = ({
             autopilotEnabled={autopilotEnabled}
             hasHistory={Boolean(sessionStore)}
             hasMcpManager={hasMcpManager}
+            uiUrl={resolvedUiUrl}
+            canOpenUi={Boolean(onOpenUi)}
+            uiLinkRef={uiLinkRef}
             resumeAdjustment={resumeAdjustment}
             canResume={Boolean(sessionStore && (viewingHistorySession ? activeHistoryResumePoint : currentRunIdRef.current && status !== "completed"))}
             historySession={
