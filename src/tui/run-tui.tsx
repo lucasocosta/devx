@@ -6,6 +6,7 @@ import type { SessionStore } from "../core/session-store.js";
 import type { WorkflowRunState } from "../core/types.js";
 import type { RuntimeModelInfo } from "../runtime/agent-runtime.js";
 import { HarnessApp, type HarnessAppProps, type TuiWorkflowSummary } from "./App.js";
+import { clearTerminalTaskbarStateIfActive } from "./attention.js";
 import { writeMouseTracking } from "./mouse.js";
 
 const ENTER_ALT_SCREEN = "\x1b[?1049h\x1b[2J\x1b[H";
@@ -21,6 +22,7 @@ export function enterFullScreen(stdout: NodeJS.WriteStream = process.stdout): ()
     if (restored) return;
     restored = true;
     try {
+      clearTerminalTaskbarStateIfActive(stdout);
       stdout.write(EXIT_ALT_SCREEN);
     } catch {
       // Ignore write errors if stream is already closed

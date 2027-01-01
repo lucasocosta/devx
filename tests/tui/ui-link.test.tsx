@@ -18,10 +18,15 @@ import {
 import { HarnessApp } from "../../src/tui/App.js";
 import { ComposeView } from "../../src/tui/components/ComposeView.js";
 import {
+  flashWindowsTaskbar,
+  formatOscTaskbarState,
   formatOscWindowTitle,
   isTerminalBellEnabled,
+  resolveTrustedWindowsPowerShellPath,
+  startCliPromptAttention,
   TERMINAL_BELL,
   writeTerminalBell,
+  writeTerminalTaskbarState,
   writeTerminalTitle,
 } from "../../src/tui/attention.js";
 import { waitFor, waitForFrame, waitForKeyboard } from "./wait.js";
@@ -197,8 +202,11 @@ describe("TUI Web UI link (porta + clique + Ctrl+U) e destravamento via Inbox We
   });
 
   it("sinaliza pendências externas no badge da Web UI (🔔) e protege BEL/OSC 0 por TTY e DEVX_NO_BELL", async () => {
-    // 1. Sanitização e guardas de attention.ts
+    // 1. Sanitização e guardas de attention.ts (OSC 0, OSC 9;4, BEL, FlashWindowEx e CLI prompt)
     expect(formatOscWindowTitle("devx\x07\x1b[31m · repo\nmalicioso")).toBe("\x1b]0;devx · repo malicioso\x07");
+    expect(formatOscTaskbarState("error")).toBe("\x1b]9;4;2;100\x07");
+    expect(formatOscTaskbarState("paused")).toBe("\x1b]9;4;4;100\x07");
+    expect(formatOscTaskbarState("clear")).toBe("\x1b]9;4;0;0\x07");
     expect(isTerminalBellEnabled({})).toBe(true);
     expect(isTerminalBellEnabled({ DEVX_NO_BELL: "1" })).toBe(false);
     expect(isTerminalBellEnabled({ CI: "true" })).toBe(false);
@@ -208,10 +216,94 @@ describe("TUI Web UI link (porta + clique + Ctrl+U) e destravamento via Inbox We
     const fakePipe = { isTTY: false, write: (chunk: string) => { written.push(chunk); return true; } };
     expect(writeTerminalBell(fakePipe, {})).toBe(false);
     expect(writeTerminalTitle("teste", fakePipe, {})).toBe(false);
+    expect(writeTerminalTaskbarState("error", fakePipe, {})).toBe(false);
     expect(writeTerminalBell(fakeTty, { DEVX_NO_BELL: "1" })).toBe(false);
+    expect(writeTerminalTaskbarState("error", fakeTty, { DEVX_NO_BELL: "1" })).toBe(false);
+    expect(flashWindowsTaskbar(true, { stdout: fakePipe, env: {}, platform: "win32" })).toBe(false);
+    expect(flashWindowsTaskbar(true, { stdout: fakeTty, env: { DEVX_NO_TASKBAR_FLASH: "1" }, platform: "win32" })).toBe(false);
+    expect(flashWindowsTaskbar(true, { stdout: fakeTty, env: {}, platform: "linux" })).toBe(false);
+    expect(resolveTrustedWindowsPowerShellPath({ SystemRoot: "D:\\WinOS" })).toBe(
+      "D:\\WinOS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    );
+    expect(resolveTrustedWindowsPowerShellPath({ SystemRoot: "malicioso;calc" })).toBe(
+      "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    );
+
+    // Mock de spawn no win32: usa caminho absoluto confiável, cancela ativação em voo ao desligar e limpa corretamente
+    const spawnedCalls: Array<{ cmd: string; args: readonly string[]; cwd: unknown; killed: boolean; finish: () => void }> = [];
+    const mockSpawn = (cmd: string, args: readonly string[], opts: { cwd?: unknown }) => {
+      const listeners: Record<string, Array<() => void>> = {};
+      const entry = {
+        cmd,
+        args,
+        cwd: opts.cwd,
+        killed: false,
+        finish: () => { for (const fn of listeners.exit ?? []) fn(); },
+      };
+      spawnedCalls.push(entry);
+      return {
+        once(ev: string, fn: () => void) {
+          (listeners[ev] ??= []).push(fn);
+          return this as never;
+        },
+        kill() {
+          entry.killed = true;
+          return true;
+        },
+        unref() {
+          return this as never;
+        },
+      };
+    };
+    expect(flashWindowsTaskbar(true, {
+      stdout: fakeTty,
+      env: { SystemRoot: "C:\\Windows" },
+      platform: "win32",
+      pid: 1234,
+      spawnFn: mockSpawn,
+    })).toBe(true);
+    expect(spawnedCalls).toHaveLength(1);
+    expect(spawnedCalls[0]!.cmd).toBe("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    expect(spawnedCalls[0]!.cwd).toBe("C:\\Windows\\System32\\WindowsPowerShell\\v1.0");
+    expect(spawnedCalls[0]!.args).toContain("-EncodedCommand");
+    // Desligar enquanto o active=true ainda está em voo cancela o filho antigo e dispara FLASHW_STOP imediatamente
+    expect(flashWindowsTaskbar(false, {
+      stdout: fakeTty,
+      env: { SystemRoot: "C:\\Windows" },
+      platform: "win32",
+      pid: 1234,
+      spawnFn: mockSpawn,
+    })).toBe(true);
+    expect(spawnedCalls[0]!.killed).toBe(true);
+    expect(spawnedCalls).toHaveLength(2);
+    // Ciclo true -> false -> true: nova ativação enfileirada durante STOP não pode ser perdida pelo exit tardio do 1º filho
+    expect(flashWindowsTaskbar(true, {
+      stdout: fakeTty,
+      env: { SystemRoot: "C:\\Windows" },
+      platform: "win32",
+      pid: 1234,
+      spawnFn: mockSpawn,
+    })).toBe(true);
+    spawnedCalls[0]!.finish(); // exit tardio do filho cancelado
+    expect(spawnedCalls).toHaveLength(2);
+    spawnedCalls[1]!.finish(); // conclusão do STOP dispara o 3º spawn enfileirado (active=true)
+    expect(spawnedCalls).toHaveLength(3);
+    spawnedCalls[2]!.finish();
+
     expect(writeTerminalBell(fakeTty, {})).toBe(true);
     expect(writeTerminalTitle("🔴 Aguardando você · devx", fakeTty, {})).toBe(true);
-    expect(written).toEqual([TERMINAL_BELL, "\x1b]0;🔴 Aguardando você · devx\x07"]);
+    expect(writeTerminalTaskbarState("error", fakeTty, {})).toBe(true);
+    expect(written).toEqual([TERMINAL_BELL, "\x1b]0;🔴 Aguardando você · devx\x07", "\x1b]9;4;2;100\x07"]);
+
+    // Helper para CLI sem TUI (`startCliPromptAttention`): dispara BEL + OSC 0 + OSC 9;4 e limpa ao encerrar (sem spawn real em testes)
+    const cliWrites: string[] = [];
+    const cliTty = { isTTY: true, write: (chunk: string) => { cliWrites.push(chunk); return true; } };
+    const stopCliAttn = startCliPromptAttention("Aguardando você", "devx", cliTty, { DEVX_NO_TASKBAR_FLASH: "1" });
+    expect(cliWrites[0]).toBe(TERMINAL_BELL);
+    expect(cliWrites).toContain("\x1b]9;4;2;100\x07");
+    stopCliAttn();
+    expect(cliWrites[cliWrites.length - 2]).toBe("\x1b]9;4;0;0\x07");
+    expect(cliWrites[cliWrites.length - 1]).toBe("\x1b]0;devx\x07");
 
     // 2. ComposeView com Histórico + MCP + badge 🔔2 não estoura largura nem em 80x24 nem em 132x30
     for (const cols of [80, 132]) {
@@ -315,13 +407,15 @@ describe("TUI Web UI link (porta + clique + Ctrl+U) e destravamento via Inbox We
           expect(rawWrites.filter((c) => c === TERMINAL_BELL)).toHaveLength(1);
           expect(rawWrites.some((c) => c.includes("\x1b]0;🔴 (2) Aguardando você"))).toBe(true);
           expect(rawWrites.some((c) => c.includes("\x1b]0;⏸ (2) Aguardando você"))).toBe(true);
+          expect(rawWrites.some((c) => c === "\x1b]9;4;2;100\x07")).toBe(true);
+          expect(rawWrites.some((c) => c === "\x1b]9;4;0;0\x07")).toBe(true);
         },
         2_500,
       );
       // Continua com exatamente 1 BEL (não dispara em loop durante o pisca)
       expect(rawWrites.filter((c) => c === TERMINAL_BELL)).toHaveLength(1);
 
-      // Simula `devx ui stop` (daemon parado e sem pendências): limpa porta/badge e restaura título limpo
+      // Simula `devx ui stop` (daemon parado e sem pendências): limpa porta/badge, barra de tarefas e título
       probeResult = undefined;
       await waitFor(
         () => {
@@ -332,6 +426,8 @@ describe("TUI Web UI link (porta + clique + Ctrl+U) e destravamento via Inbox We
           expect(lastOsc).toBeDefined();
           expect(lastOsc).not.toContain("Aguardando você");
           expect(lastOsc).toContain("devx ·");
+          const lastTaskbar = [...rawWrites].reverse().find((c) => c.startsWith("\x1b]9;4;"));
+          expect(lastTaskbar).toBe("\x1b]9;4;0;0\x07");
         },
         6_000,
       );

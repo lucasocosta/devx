@@ -1,6 +1,7 @@
 import { jsx as _jsx } from "react/jsx-runtime";
 import { render } from "ink";
 import { HarnessApp } from "./App.js";
+import { clearTerminalTaskbarStateIfActive } from "./attention.js";
 import { writeMouseTracking } from "./mouse.js";
 const ENTER_ALT_SCREEN = "\x1b[?1049h\x1b[2J\x1b[H";
 const EXIT_ALT_SCREEN = "\x1b[?1049l";
@@ -14,6 +15,7 @@ export function enterFullScreen(stdout = process.stdout) {
             return;
         restored = true;
         try {
+            clearTerminalTaskbarStateIfActive(stdout);
             stdout.write(EXIT_ALT_SCREEN);
         }
         catch {

@@ -3,6 +3,19 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [2.7.2] - 2027-01-01
+
+### Corrigido
+
+- **Pisca real na barra de tarefas do Windows e na aba do terminal (`src/tui/attention.ts`, `src/tui/App.tsx`, `src/tui/run-tui.tsx` e `src/cli.ts`):**
+  - Emite **`OSC 9;4`** (`\x1b]9;4;2;100\x07` ↔ `\x1b]9;4;0;0\x07`) em sincronia com o título `OSC 0`, fazendo o ícone do Windows Terminal (tanto no Windows nativo quanto no WSL) piscar visivelmente na barra de tarefas do Windows, com limpeza garantida ao zerar, desmontar ou encerrar por sinal/saída (`exit`, `SIGINT`, `SIGTERM`, `SIGHUP`).
+  - No Windows nativo (`win32`), aciona também a API **`FlashWindowEx`** (`FLASHW_ALL | FLASHW_TIMERNOFG`) via caminho absoluto confiável (`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`, sem busca em CWD/PATH e com coalescing single-flight) na janela pai visível (Windows Terminal, VS Code, PowerShell, cmd ou Orca) para piscar laranja na barra de tarefas até o usuário focar a janela, e envia `FLASHW_STOP` ao resolver pela Web UI.
+  - Ativa o mesmo alerta (`BEL` + `OSC 0` + `OSC 9;4` + `FlashWindowEx`) nos prompts interativos da CLI fora da TUI (`devx run --no-tui`, `ask`, `askWorktreeFinalize`, `askUser`, `askElicitation`, `askPermission` e `askShellAuth`).
+- **Pisca confiável na aba do navegador Chrome/Edge no Windows (`src/ui/page.ts` e `src/ui/server.ts`):**
+  - Gera favicons PNG dinâmicos via `<canvas>` (com fallback SVG) e **recria `<link rel="icon">` no `<head>`** a cada alternância, evitando o cache de SVG in-place do Chrome/Edge que impedia o ícone da aba de piscar.
+  - Usa **Web Worker `blob:`** (`worker-src blob:` na CSP) com fallback automático e cancelável para `setInterval` caso `worker.onerror` ocorra, evitando que o throttling de abas em segundo plano do Chrome/Edge congele o polling ou o pisca da aba.
+  - Mantém notificações nativas do Windows visíveis (`requireInteraction: true`) e exibe botão direto **`🔔 Ativar alertas na bandeja do Windows`** na caixa **Aguardando você** quando a permissão ainda não foi concedida.
+
 ## [2.7.1] - 2027-01-01
 
 ### Adicionado
