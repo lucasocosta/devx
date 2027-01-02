@@ -888,7 +888,9 @@ describe("Torre de Controle v2.9.0 (2A web-only/supervisor + 2B worktree)", () =
       }),
     });
     expect(applyRes.status).toBe(200);
-    expect(await readFile(path.join(repoDir, "app.ts"), "utf8")).toBe("export const x = 42;\n");
+    expect((await readFile(path.join(repoDir, "app.ts"), "utf8")).replace(/\r\n/g, "\n")).toBe(
+      "export const x = 42;\n",
+    );
     const updatedApplySession = await sessionStore.getExact("run-wt-apply");
     expect(updatedApplySession?.worktree?.status).toBe("applied");
 
