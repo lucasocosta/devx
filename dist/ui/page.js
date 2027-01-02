@@ -377,11 +377,15 @@ export function renderUiPage() {
       let launchWorkflowId = "";
       let launchTask = "";
       let launchWorktree = true;
+      let launchAutopilot = false;
+      let catalogAutopilotAllowed = true;
       let launchClientReqId = "";
       let launchResolving = false;
       let launchSubmitting = false;
       let launchError = "";
       let launchLoading = false;
+      let resumeAutopilot = new Map();
+      let autopilotBusy = new Set();
       let inboxDrafts = new Map();
       let inboxState = new Map();
       let lastAttentionSignature = "";
@@ -712,6 +716,8 @@ export function renderUiPage() {
           const data = await apiFetch("/api/catalog");
           if (!authenticated || gen !== authGeneration || !launchModalOpen || modalSeq !== launchModalSeq) return;
           launchCatalogProjects = Array.isArray(data.projects) ? data.projects : [];
+          catalogAutopilotAllowed = data.autopilotAllowed !== false;
+          if (!catalogAutopilotAllowed) launchAutopilot = false;
           if (!launchSelectedProject && launchCatalogProjects.length > 0) {
             applyLaunchProject(launchCatalogProjects[0]);
           } else if (launchSelectedProject) {
@@ -825,6 +831,7 @@ export function renderUiPage() {
             revision: wf.revision,
             task: launchTask.trim(),
             worktree: canWt && launchWorktree,
+            autopilot: Boolean(catalogAutopilotAllowed && launchAutopilot),
             clientRequestId: launchClientReqId,
           });
           if (res.status === 401 || !authenticated || gen !== authGeneration) return;
@@ -848,6 +855,7 @@ export function renderUiPage() {
             workflow_revision_mismatch: "O workflow foi alterado em disco; clique em Validar pasta novamente.",
             git_tree_dirty: "O repositório Git tem alterações pendentes; desmarque --worktree ou faça commit.",
             not_a_git_repo: "A pasta não é um repositório Git para usar --worktree.",
+            autopilot_blocked_by_governance: "Piloto automático bloqueado pela política de governança.",
           };
           const code = res.data && res.data.error;
           launchError = errMap[code] || (typeof code === "string" ? code : "Erro HTTP " + res.status);
@@ -994,6 +1002,26 @@ export function renderUiPage() {
                             )
                           : null,
                       ),
+                      el("div", { class: "field-group" },
+                        el("label", { style: "display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--text);" },
+                          (() => {
+                            const cb = el("input", {
+                              type: "checkbox",
+                              disabled: !catalogAutopilotAllowed || launchSubmitting,
+                              onChange: (ev) => {
+                                launchAutopilot = Boolean(ev.target.checked);
+                                launchClientReqId = "";
+                              },
+                            });
+                            cb.checked = Boolean(catalogAutopilotAllowed && launchAutopilot);
+                            return cb;
+                          })(),
+                          "⚡ Piloto automático (aprova permissões comuns automaticamente; gates e regras protegidas continuam exigindo aprovação)",
+                        ),
+                        !catalogAutopilotAllowed
+                          ? el("div", { class: "stage-row-meta" }, "Bloqueado pela política de governança (approve-all desabilitado).")
+                          : null,
+                      ),
                     )
                   : el("div", { class: "stage-row-meta" }, "Informe uma pasta local e clique em Validar pasta para listar os workflows."),
                 launchError ? el("div", { class: "inbox-msg warn" }, launchError) : null,
@@ -1038,12 +1066,52 @@ export function renderUiPage() {
         }
       }
 
+      async function toggleRunAutopilot(runId, nextEnabled) {
+        if (!authenticated || autopilotBusy.has(runId)) return;
+        autopilotBusy.add(runId);
+        renderDrawer(true);
+        try {
+          const res = await apiPostJson("/api/runs/" + encodeURIComponent(runId) + "/autopilot", {
+            enabled: Boolean(nextEnabled),
+          });
+          if (res.status === 401 || !authenticated) return;
+          if (res.status === 200 && res.data && res.data.ok) {
+            const actual = Boolean(res.data.autopilot);
+            if (runDetail && runDetail.runId === runId && runDetail.live) {
+              runDetail.live.autopilotEnabled = actual;
+            }
+            showReceipt({
+              status: "accepted",
+              message: actual
+                ? "⚡ Piloto automático ativado — permissões comuns serão aprovadas automaticamente."
+                : "Piloto automático desativado — voltando às regras de permissão.",
+            });
+            void refreshAll();
+          } else {
+            const code = res.data && res.data.error;
+            const msg = code === "autopilot_blocked_by_governance"
+              ? "Piloto automático bloqueado pela política de governança."
+              : code === "not_supervised"
+                ? "O piloto só pode ser alternado pela Web em execuções iniciadas pela Torre de Controle."
+                : code || "Não foi possível alterar o piloto automático.";
+            showReceipt({ status: "warn", message: "⚠ " + msg });
+          }
+        } catch {
+          showReceipt({ status: "warn", message: "⚠ Falha de rede ao alterar piloto automático." });
+        } finally {
+          autopilotBusy.delete(runId);
+          renderDrawer(true);
+        }
+      }
+
       async function resumeRunFromWeb(runId) {
         if (!authenticated || resumeBusy.has(runId)) return;
         resumeBusy.add(runId);
         renderDrawer(true);
         try {
           const feedback = (resumeDrafts.get(runId) || "").trim();
+          const allowAuto = overview ? overview.autopilotAllowed !== false : true;
+          const useAutopilot = Boolean(allowAuto && resumeAutopilot.get(runId));
           let clientRequestId = resumeClientReqIds.get(runId);
           if (!clientRequestId) {
             clientRequestId = generateUuidV4();
@@ -1051,11 +1119,13 @@ export function renderUiPage() {
           }
           const res = await apiPostJson("/api/runs/" + encodeURIComponent(runId) + "/resume", {
             ...(feedback ? { feedback } : {}),
+            ...(useAutopilot ? { autopilot: true } : {}),
             clientRequestId,
           });
           if (res.status === 401 || !authenticated) return;
           if ((res.status === 202 || res.status === 200) && res.data && res.data.ok && res.data.job) {
             resumeDrafts.delete(runId);
+            resumeAutopilot.delete(runId);
             resumeClientReqIds.delete(runId);
             showReceipt({ status: "accepted", message: "▶ Retomada iniciada pela Web UI…" });
             void refreshAll();
@@ -1465,6 +1535,8 @@ export function renderUiPage() {
           pendingHuman: isLive ? item.pendingHuman : undefined,
           blocker: item.blocker,
           currentStageId: isLive ? item.currentStageId : undefined,
+          autopilotEnabled: isLive ? Boolean(item.autopilotEnabled) : false,
+          autopilotSupported: isLive ? Boolean(item.autopilotSupported) : false,
         };
       }
 
@@ -1639,6 +1711,12 @@ export function renderUiPage() {
             parts.push(el("details", { style: "margin-top:6px;" },
               el("summary", { style: "font-size:11px;color:var(--muted);cursor:pointer;" }, "Ver prévia da saída"),
               el("pre", { class: "inbox-preview" }, item.outputPreview),
+            ));
+          }
+          if (item.previewTruncated) {
+            parts.push(el("div", { class: "inbox-msg warn", style: "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;" },
+              el("span", null, "Prévia longa truncada — revise o conteúdo completo nas abas Artefatos ou Alterações antes de aprovar."),
+              el("button", { class: "small", onClick: () => selectRun(item.runId, "artifacts") }, "Abrir Artefatos"),
             ));
           }
           const fb = el("textarea", {
@@ -1883,6 +1961,13 @@ export function renderUiPage() {
               disabled: busy,
               onClick: () => { void submitInboxAction(item, { action: "approve_session" }); },
             }, item.sessionRuleLabel ? "Sempre (" + item.sessionRuleLabel + ")" : "Sempre nesta sessão"));
+          }
+          if (item.allowedActions && item.allowedActions.includes("approve_autopilot")) {
+            actions.push(el("button", {
+              class: "warn-btn",
+              disabled: busy,
+              onClick: () => { void submitInboxAction(item, { action: "approve_autopilot" }); },
+            }, "⚡ Aprovar + Piloto"));
           }
           actions.push(
             el("button", {
@@ -2176,6 +2261,7 @@ export function renderUiPage() {
             el("strong", { title: run.workingDirectory }, run.repoName),
             el("span", { class: "chip wf-tag" }, run.workflowId),
             run.worktreeBranch ? el("span", { class: "chip branch-tag" }, "⎇ " + run.worktreeBranch) : null,
+            run.isLive && run.autopilotEnabled ? el("span", { class: "badge awaiting_approval", title: "Piloto automático de permissões ativo" }, "⚡ Piloto") : null,
             el("span", { class: "badge " + run.effectiveStatus }, STATUS_LABEL[run.effectiveStatus] || run.effectiveStatus),
             el("div", { class: "meta" }, el("span", { title: run.runId }, run.runId),
               el("span", { class: "chip" }, "◷ " + formatDuration(run.durationMs)),
@@ -2221,6 +2307,7 @@ export function renderUiPage() {
         },
           el("div", { class: "run-top" },
             el("span", { class: "badge " + status }, STATUS_LABEL[status] || status),
+            run.isLive && run.autopilotEnabled ? el("span", { class: "badge awaiting_approval", title: "Piloto automático de permissões ativo" }, "⚡ Piloto") : null,
             el("span", { class: "chip", title: run.workingDirectory }, run.repoName),
             el("span", { class: "chip wf-tag", title: run.workflowName }, run.workflowId),
             run.worktreeBranch ? el("span", { class: "chip branch-tag" }, "⎇ " + run.worktreeBranch) : null,
@@ -2784,6 +2871,9 @@ export function renderUiPage() {
           cachedDiff,
           diffErr,
           activityExpanded,
+          autopilotBusy: autopilotBusy.has(runDetail.runId),
+          autopilotAllowed: overview ? overview.autopilotAllowed !== false : true,
+          resumeAuto: Boolean(resumeAutopilot.get(runDetail.runId)),
         });
         if (!force && signature === lastDrawerSignature) {
           updateSteerFooterDom(runDetail.runId);
@@ -2837,6 +2927,20 @@ export function renderUiPage() {
           ),
           el("div", { style: "display:flex;gap:6px;align-items:center;flex-wrap:wrap;" },
             el("span", { class: "badge " + status }, STATUS_LABEL[status] || status),
+            live && live.autopilotSupported && (live.status === "running" || live.status === "awaiting_approval")
+              ? el("button", {
+                  class: "small " + (live.autopilotEnabled ? "warn-btn" : ""),
+                  disabled: autopilotBusy.has(detailRunId),
+                  title: live.autopilotEnabled
+                    ? "Clique para desativar o Piloto automático de permissões"
+                    : "Clique para ativar o Piloto automático (aprova permissões comuns automaticamente)",
+                  onClick: () => { void toggleRunAutopilot(detailRunId, !live.autopilotEnabled); },
+                }, autopilotBusy.has(detailRunId)
+                  ? "⚡ Piloto…"
+                  : (live.autopilotEnabled ? "⚡ Piloto: ON" : "⚡ Piloto: OFF"))
+              : (live && live.autopilotEnabled
+                  ? el("span", { class: "badge awaiting_approval", title: "Piloto automático ativo no terminal" }, "⚡ Piloto ON")
+                  : null),
             live && live.supervised && (live.status === "running" || live.status === "awaiting_approval")
               ? (abortConfirmRunId === detailRunId
                   ? el("span", { style: "display:inline-flex;gap:4px;" },
@@ -3217,6 +3321,23 @@ export function renderUiPage() {
                     ta.value = resumeDrafts.get(detailRunId) || "";
                     return ta;
                   })(),
+                  (overview ? overview.autopilotAllowed !== false : true)
+                    ? el("label", { style: "display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--text);font-size:12px;margin:6px 0;" },
+                        (() => {
+                          const cb = el("input", {
+                            type: "checkbox",
+                            disabled: resumeBusy.has(detailRunId),
+                            onChange: (ev) => {
+                              resumeAutopilot.set(detailRunId, Boolean(ev.target.checked));
+                              resumeClientReqIds.delete(detailRunId);
+                            },
+                          });
+                          cb.checked = Boolean(resumeAutopilot.get(detailRunId));
+                          return cb;
+                        })(),
+                        "⚡ Retomar com Piloto automático (aprova permissões comuns automaticamente)",
+                      )
+                    : null,
                   el("div", { class: "inbox-actions" },
                     el("button", {
                       class: "small primary",

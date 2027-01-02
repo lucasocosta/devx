@@ -3,6 +3,21 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [2.9.2] - 2027-01-02
+
+### Adicionado
+
+- **Piloto automático na Torre de Controle (`src/core/live-state.ts`, `src/core/live-inbox.ts`, `src/core/workflow-engine.ts`, `src/ui/worker.ts`, `src/ui/supervisor.ts`, `src/ui/server.ts`, `src/ui/daemon.ts`, `src/ui/page.ts`, `src/cli.ts`, `src/tui/App.tsx`):**
+  - Checkbox opt-in explícito (desmarcado por padrão) no modal **`+ Nova execução`** e na caixa **`▶ Retomar pela Web`**.
+  - Toggle ao vivo **`⚡ Piloto: ON / OFF`** no cabeçalho da gaveta para execuções supervisionadas pela Web via `POST /api/runs/:runId/autopilot` + canal IPC privado (liberando imediatamente permissões elegíveis pendentes na fila/inbox) e badge `⚡ Piloto` nos cards ativos (inclusive espelhando o estado do piloto da TUI).
+  - Botão **`⚡ Aprovar + Piloto`** nos cards de permissão da Central de Ação (apenas para execuções supervisionadas quando permitido pela governança e fora de `managedApprovalRequired`).
+  - Propagação ponta a ponta de `governance` (`blockedPermissionModes: ["approve-all"]`) entre CLI, daemon (`ensureDevxUiRunning` / `DEVX_UI_BLOCK_AUTOPILOT` / `/api/health`), servidor HTTP (`/api/runs`, `/resume`, `/autopilot`, `/api/inbox`) e worker filho (`__ui-worker`).
+
+### Corrigido
+
+- **Modelo padrão e configurações globais no worker Web (`src/ui/worker.ts`):** repassados `defaultModel`, `agentModelOverrides`, `defaultReasoningEffort`, `agentEffortOverrides`, orçamento (`maxAiCredits`/`maxCalls`), `infiniteSessions` e `sandboxConfig` de `config.toml` ao iniciar/retomar workflows pela Torre de Controle (evitando cair no modelo padrão do workflow em vez de `default_model`).
+- **Gates com prévia longa sem bloqueio na Web (`src/core/live-inbox.ts`, `src/ui/page.ts`):** ampliado `MAX_OUTPUT_PREVIEW_CHARS` de `6.000` para `16.000` caracteres e separado `previewTruncated` (`outputPreview`/`diffStat`) de `essentialTruncated` (`summary`), exibindo aviso com atalho para a aba **Artefatos** sem abortar o gate nem exigir retomada pelo terminal.
+
 ## [2.9.1] - 2027-01-01
 
 ### Corrigido

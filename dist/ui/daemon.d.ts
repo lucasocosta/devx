@@ -1,3 +1,4 @@
+import { type GovernancePolicy } from "../core/governance.js";
 import { LOCAL_BOOT_ID, LOCAL_MACHINE_ID } from "../core/live-state.js";
 import { type DevxUiServerHandle } from "./server.js";
 declare const UI_STATE_VERSION: 1;
@@ -30,6 +31,7 @@ export type ProbeUiDaemonResult = {
     url: string;
     token: string;
     appVersion?: string;
+    autopilotAllowed?: boolean;
 } | {
     status: "unhealthy";
     reason: "token_insecure_or_missing" | "timeout_or_unreachable" | "protocol_or_auth_mismatch" | "invalid_state";
@@ -104,6 +106,7 @@ export declare function runDevxUiBackgroundServer(options?: {
     homeDir?: string;
     appVersion?: string;
     extraRedactPatterns?: readonly RegExp[];
+    governance?: GovernancePolicy;
     onShutdown?: (reason: "api") => void;
 }): Promise<DevxUiServerHandle | undefined>;
 export declare function safeForwardExecArgv(execArgv: readonly string[]): string[];
@@ -127,5 +130,6 @@ export declare function ensureDevxUiRunning(options?: {
     homeDir?: string;
     appVersion?: string;
     cliEntryPath?: string;
+    governance?: GovernancePolicy;
     waitForReady?: boolean;
 }): Promise<EnsureUiRunningResult | undefined>;

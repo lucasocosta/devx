@@ -211,6 +211,8 @@ export class WorkflowEngine {
     activeSecrets;
     activeAgentRunCount = 0;
     activeParallelCount = 0;
+    activeAutopilotSupported = false;
+    autopilotListeners = new Set();
     activeSteeringTarget;
     constructor(deps) {
         this.homeDir = deps.homeDir;
@@ -230,6 +232,24 @@ export class WorkflowEngine {
         this.observers = deps.observers ? [...deps.observers] : [];
         this.governance = deps.governance;
         this.extraRedactPatterns = getGovernanceRedactPatterns(deps.governance);
+    }
+    /**
+     * Atualiza o estado de Piloto automático no snapshot live e, quando ativado,
+     * libera imediatamente permissões elegíveis aguardando na Web Inbox.
+     */
+    notifyAutopilotState(enabled) {
+        const effective = Boolean(enabled && !isPermissionModeBlockedByGovernance(this.governance, "approve-all"));
+        this.activeLivePublisher?.setAutopilotState(effective, this.activeAutopilotSupported);
+        if (effective) {
+            for (const listener of [...this.autopilotListeners]) {
+                try {
+                    listener(true);
+                }
+                catch {
+                    // Ignora falha individual de ouvinte já encerrado
+                }
+            }
+        }
     }
     subscribe(listener) {
         this.listeners.add(listener);
@@ -406,6 +426,8 @@ export class WorkflowEngine {
             this.pendingInterventions.length = 0;
             this.activeAgentRunCount = 0;
             this.activeParallelCount = 0;
+            this.activeAutopilotSupported = false;
+            this.autopilotListeners.clear();
             this.activeSteeringTarget = undefined;
             this.running = false;
         }
@@ -808,8 +830,13 @@ export class WorkflowEngine {
         }
         const { permissionHandler, userInputHandler, elicitationHandler, shellAuthHandler, mcpLoginHandler, isAutopilotEnabled, onAutopilotActivated } = options;
         const livePub = this.activeLivePublisher;
+        const allowWebAutopilot = Boolean(options.supervisedByUi && !autopilotBlockedByGovernance && onAutopilotActivated);
+        this.activeAutopilotSupported = allowWebAutopilot;
         if (options.supervisedByUi && livePub) {
             livePub.setSupervised(true);
+        }
+        if (livePub) {
+            livePub.setAutopilotState(Boolean(!autopilotBlockedByGovernance && isAutopilotEnabled?.()), allowWebAutopilot);
         }
         const isWebOnlyInteractive = Boolean(options.webOnlyInteractive && livePub && !options.autoApprove);
         const webInboxMeta = (options.enableWebInbox || isWebOnlyInteractive) && livePub && !options.autoApprove
@@ -932,18 +959,43 @@ export class WorkflowEngine {
                     : {}),
             permissionHandler: isWebOnlyInteractive && webInboxMeta && livePub
                 ? ((req, signal) => enqueue(signal, async () => {
+                    // Se o piloto foi ativado enquanto o pedido aguardava na fila, libera permissões não gerenciadas imediatamente.
+                    if (!autopilotBlockedByGovernance && !req.managedApprovalRequired && isAutopilotEnabled?.()) {
+                        assertPermissionModeAllowedByGovernance(this.governance, "approve-all", "piloto automático");
+                        return { action: "approve_autopilot" };
+                    }
                     const authToken = await resolveInboxAuthToken();
-                    const inboxReq = buildPermissionInboxRequest(webInboxMeta, req);
+                    const inboxReq = buildPermissionInboxRequest(webInboxMeta, req, undefined, {
+                        allowAutopilot: allowWebAutopilot,
+                    });
                     const res = await waitForInboxOnly({
                         liveDir: livePub.liveDir,
                         inboxRequest: inboxReq,
                         upstreamSignal: signal,
                         timeoutMs: webOnlyTimeoutMs,
                         authToken,
-                        materializeWebResponse: (submission) => materializePermissionResponse(req, submission),
+                        onExternalResolve: allowWebAutopilot && !req.managedApprovalRequired && !inboxReq.webReplyBlocked
+                            ? (resolveNow) => {
+                                const onToggle = (enabled) => {
+                                    if (enabled && !autopilotBlockedByGovernance) {
+                                        resolveNow({ action: "approve_autopilot" });
+                                    }
+                                };
+                                this.autopilotListeners.add(onToggle);
+                                return () => {
+                                    this.autopilotListeners.delete(onToggle);
+                                };
+                            }
+                            : undefined,
+                        materializeWebResponse: (submission) => materializePermissionResponse(req, submission, { allowAutopilot: allowWebAutopilot }),
                     });
-                    if (res.ok)
+                    if (res.ok) {
+                        if (res.response.action === "approve_autopilot") {
+                            assertPermissionModeAllowedByGovernance(this.governance, "approve-all", "piloto automático");
+                            onAutopilotActivated?.();
+                        }
                         return res.response;
+                    }
                     emitWebOnlyTerminalNotice(req.stageId, "web_only_permission_terminal_required", res.detail ?? "Permissão exige aprovação interativa no terminal.");
                     return { action: "deny" };
                 }))

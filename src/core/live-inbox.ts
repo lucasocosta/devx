@@ -37,7 +37,7 @@ export const LIVE_INBOX_VERSION = 1 as const;
 const MAX_INBOX_FILE_BYTES = 128 * 1024;
 const MAX_FEEDBACK_CHARS = 8_000;
 const MAX_ESSENTIAL_SUMMARY_CHARS = 4_000;
-const MAX_OUTPUT_PREVIEW_CHARS = 6_000;
+const MAX_OUTPUT_PREVIEW_CHARS = 16_000;
 const MAX_DIFF_STAT_CHARS = 4_000;
 const MAX_DETAILS_ITEMS = 12;
 const MAX_DETAIL_LINE_CHARS = 400;
@@ -50,13 +50,19 @@ const ALLOWED_WEB_ELICITATION_ACTIONS = new Set<ElicitationAction>(["accept", "d
 const ALLOWED_WEB_PERMISSION_ACTIONS = new Set<LiveInboxPermissionAction>([
   "approve_once",
   "approve_session",
+  "approve_autopilot",
   "deny",
   "abort",
 ]);
 
 export type LiveInboxKind = "gate" | "ask_user" | "elicitation" | "permission";
 
-export type LiveInboxPermissionAction = "approve_once" | "approve_session" | "deny" | "abort";
+export type LiveInboxPermissionAction =
+  | "approve_once"
+  | "approve_session"
+  | "approve_autopilot"
+  | "deny"
+  | "abort";
 
 export interface LiveInboxRequestBase {
   version: typeof LIVE_INBOX_VERSION;
@@ -91,6 +97,8 @@ export interface LiveInboxGateRequest extends LiveInboxRequestBase {
   verdict?: { field: string; value: string; target: string };
   diffStat?: string;
   worktreeBranch?: string;
+  /** Indica que a prévia (`outputPreview` ou `diffStat`) foi truncada, mas o conteúdo completo pode ser revisado em Artefatos/Alterações. */
+  previewTruncated?: boolean;
   allowSkip: boolean;
   allowedActions: GateAction[];
 }
@@ -620,7 +628,11 @@ export function buildGateInboxRequest(
     ? redactAndLimit(request.diffSummary.statText, MAX_DIFF_STAT_CHARS, redact)
     : undefined;
   const worktreeBranch = request.worktreeBranch ? redactAndLimit(request.worktreeBranch, 140, redact).text : undefined;
-  const essentialTruncated = Boolean(summaryRes.truncated || outputRes?.truncated || diffRes?.truncated);
+  // Em gates de etapa, `outputPreview` e `diffStat` são prévias por natureza (o documento integral
+  // fica disponível nas abas Artefatos e Alterações da Torre de Controle). Somente o truncamento do
+  // resumo/pergunta essencial (`summary`) bloqueia a resposta pela Web.
+  const essentialTruncated = summaryRes.truncated;
+  const previewTruncated = Boolean(outputRes?.truncated || diffRes?.truncated);
 
   return {
     ...makeBase(meta, requestId, request.stageId, request.stageTitle, request.attempt),
@@ -639,6 +651,7 @@ export function buildGateInboxRequest(
       : {}),
     ...(diffRes?.text ? { diffStat: diffRes.text } : {}),
     ...(worktreeBranch ? { worktreeBranch } : {}),
+    ...(previewTruncated ? { previewTruncated: true } : {}),
     allowSkip,
     allowedActions: essentialTruncated ? [] : allowedActions,
     ...(essentialTruncated
@@ -646,7 +659,7 @@ export function buildGateInboxRequest(
           essentialTruncated: true,
           webReplyBlocked: true,
           webReplyBlockedReason:
-            "Conteúdo essencial da aprovação (resumo, saída ou diff) foi truncado; responda no terminal para revisar na íntegra.",
+            "Resumo essencial da aprovação foi truncado; responda no terminal para revisar na íntegra.",
         }
       : {}),
   };
@@ -725,6 +738,7 @@ export function buildPermissionInboxRequest(
   meta: LiveInboxContextMeta,
   request: PermissionPromptRequest,
   requestId = randomUUID(),
+  options?: { allowAutopilot?: boolean },
 ): LiveInboxPermissionRequest {
   const redact = makeSanitizer(meta);
   const summaryRes = redactAndLimit(request.summary, MAX_ESSENTIAL_SUMMARY_CHARS, redact);
@@ -742,16 +756,22 @@ export function buildPermissionInboxRequest(
 
   // Fronteira de confiança explícita:
   // - Aprovações gerenciadas por política (managedApprovalRequired) ficam EXCLUSIVAS no terminal.
-  // - Piloto automático (approve_autopilot) nunca é oferecido pela Web UI.
+  // - Piloto automático (approve_autopilot) só é oferecido quando há suporte real de ativação/desativação
+  //   (execução supervisionada pela UI) e a governança não bloqueia `approve-all`.
   // - sessionRuleKey NUNCA é serializado para a Web UI.
   const managedBlocked = Boolean(request.managedApprovalRequired);
   const onceOnly = managedBlocked || Boolean(request.noSession);
   const webReplyBlocked = managedBlocked || essentialTruncated;
+  const allowAutopilot = Boolean(options?.allowAutopilot && !managedBlocked && !webReplyBlocked);
   const allowedActions: LiveInboxPermissionAction[] = webReplyBlocked
     ? []
-    : onceOnly
-      ? ["approve_once", "deny", "abort"]
-      : ["approve_once", "approve_session", "deny", "abort"];
+    : [
+        "approve_once",
+        ...(onceOnly ? [] : (["approve_session"] as const)),
+        ...(allowAutopilot ? (["approve_autopilot"] as const) : []),
+        "deny",
+        "abort",
+      ];
 
   const webReplyBlockedReason = managedBlocked
     ? "Aprovação gerenciada por política: responda exclusivamente no terminal."
@@ -971,11 +991,13 @@ export function materializeElicitationResponse(
 export function materializePermissionResponse(
   original: PermissionPromptRequest,
   submission: LiveInboxWebSubmission,
+  options?: { allowAutopilot?: boolean },
 ): PermissionPromptResponse | undefined {
   if (!submission || submission.kind !== "permission") return undefined;
   if (!ALLOWED_WEB_PERMISSION_ACTIONS.has(submission.action)) return undefined;
   if (original.managedApprovalRequired) return undefined;
   if (submission.action === "approve_session" && original.noSession) return undefined;
+  if (submission.action === "approve_autopilot" && !options?.allowAutopilot) return undefined;
   return { action: submission.action };
 }
 
@@ -1422,6 +1444,8 @@ export interface WaitForInboxOnlyOptions<TResponse> {
   timeoutMs?: number;
   /** Token obrigatório (fail-closed): assina `.req.json` e exige assinatura HMAC válida em `.res.json`. */
   authToken?: string;
+  /** Permite resolver imediatamente por sinal interno autenticado (ex.: ativação ao vivo de piloto via IPC). */
+  onExternalResolve?: (resolveNow: (response: TResponse) => void) => () => void;
   materializeWebResponse: (submission: LiveInboxWebSubmission) => TResponse | undefined;
 }
 
@@ -1556,7 +1580,13 @@ export async function waitForInboxOnly<TResponse>(
 
   try {
     return await new Promise<WaitForInboxOnlyResult<TResponse>>((resolve, reject) => {
+      let unsubscribeExternal: (() => void) | undefined;
       const cleanup = () => {
+        if (unsubscribeExternal) {
+          const fn = unsubscribeExternal;
+          unsubscribeExternal = undefined;
+          try { fn(); } catch {}
+        }
         if (pollTimer) {
           clearInterval(pollTimer);
           pollTimer = undefined;
@@ -1587,6 +1617,15 @@ export async function waitForInboxOnly<TResponse>(
         return;
       }
       upstreamSignal?.addEventListener("abort", onAbort, { once: true });
+
+      if (options.onExternalResolve) {
+        unsubscribeExternal = options.onExternalResolve((response) => {
+          if (!settled && !upstreamSignal?.aborted) {
+            done({ ok: true, response });
+          }
+        });
+        if (settled) return;
+      }
 
       timeoutTimer = setTimeout(() => {
         done({

@@ -8,16 +8,21 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  buildGateInboxRequest,
   buildPermissionInboxRequest,
   createHarness,
+  ensureDevxUiRunning,
   GitWorktreeSandbox,
   MockAgentRuntime,
+  probeUiDaemonDetailed,
   resolveLiveDir,
   SessionStore,
   startDevxUiServer,
+  stopDevxUiDaemon,
   UI_ORIGIN_PROOF_HEADER,
   waitForInboxOnly,
   type DevxUiServerHandle,
+  type LiveInboxContextMeta,
   type SessionRecord,
   type UiCatalogProject,
   type UiOverviewResponse,
@@ -990,4 +995,401 @@ describe("Torre de Controle v2.9.0 (2A web-only/supervisor + 2B worktree)", () =
     const updatedDiscardSession = await sessionStore.getExact("run-wt-discard-newer");
     expect(updatedDiscardSession?.worktree?.status).toBe("discarded");
   });
+
+  it("v2.9.2: respeita default_model no worker Web, libera gate com saída > 16 KB e alterna Piloto automático via IPC respeitando governança", async () => {
+    const tmp = await makeTempDir("devx-ui-v292-");
+    const homeDir = path.join(tmp, "home");
+    const repoDir = path.join(tmp, "repo");
+    const liveDir = path.join(homeDir, ".devx", "live");
+    await mkdir(path.join(homeDir, ".devx"), { recursive: true });
+    await mkdir(repoDir, { recursive: true });
+    await git(repoDir, ["init", "-b", "main"]);
+    await writeFile(path.join(repoDir, "README.md"), "# demo\n", "utf8");
+    await git(repoDir, ["add", "README.md"]);
+    await git(repoDir, ["commit", "-m", "init"]);
+
+    // Configura default_model e default_reasoning_effort no ~/.devx/config.toml do usuário
+    await writeFile(
+      path.join(homeDir, ".devx", "config.toml"),
+      'default_model = "gpt-6-luna"\ndefault_reasoning_effort = "high"\n',
+      "utf8",
+    );
+
+    // Workflow local simples com 1 etapa + gate para testar default_model e toggle de piloto ao vivo
+    const wfDir = path.join(repoDir, ".devx", "workflows");
+    await mkdir(wfDir, { recursive: true });
+    await writeFile(
+      path.join(wfDir, "pilot-test.toml"),
+      [
+        'id = "pilot-test"',
+        'name = "Teste Piloto e Modelo"',
+        'description = "Valida modelo padrão e piloto automático na Torre"',
+        'version = "1.0.0"',
+        "",
+        "[[stages]]",
+        'id = "plan"',
+        'title = "Planejar"',
+        'agent = "planner"',
+        'prompt_template = "Crie um plano para {{task}}"',
+        'gate = "approval"',
+        "gate_allow_skip = false",
+      ].join("\n"),
+      "utf8",
+    );
+    await git(repoDir, ["add", ".devx/workflows/pilot-test.toml"]);
+    await git(repoDir, ["commit", "-m", "add pilot-test workflow"]);
+
+    const sessionStore = new SessionStore({ homeDir });
+    const ui = await startDevxUiServer({
+      port: 0,
+      homeDir,
+      liveDir,
+      sessionStore,
+      allowMockRuns: true,
+      webOnlyPromptTimeoutMs: 15_000,
+    });
+    openServers.push(ui);
+    const web = await loginWebSession(ui);
+
+    // 1. Catálogo informa autopilotAllowed = true quando governança permite
+    const catRes = await rawRequest(ui.port, {
+      path: "/api/catalog",
+      headers: { Cookie: web.cookie, [UI_ORIGIN_PROOF_HEADER]: web.proof },
+    });
+    expect(catRes.status).toBe(200);
+    expect((JSON.parse(catRes.body) as { autopilotAllowed: boolean }).autopilotAllowed).toBe(true);
+
+    // Resolve o projeto para obter catalogId + revision
+    const resProj = await rawRequest(ui.port, {
+      method: "POST",
+      path: "/api/catalog/resolve",
+      headers: writeHeaders(ui, web),
+      body: JSON.stringify({ cwd: repoDir }),
+    });
+    expect(resProj.status).toBe(200);
+    const proj = (JSON.parse(resProj.body) as { project: { catalogId: string; workflows: Array<{ id: string; revision: string }> } }).project;
+    const wf = proj.workflows.find((w) => w.id === "pilot-test")!;
+    expect(wf).toBeDefined();
+
+    // 2. Inicia execução supervisionada pela Web (com autopilot: false inicialmente)
+    const startRes = await rawRequest(ui.port, {
+      method: "POST",
+      path: "/api/runs",
+      headers: writeHeaders(ui, web),
+      body: JSON.stringify({
+        catalogId: proj.catalogId,
+        workflowId: wf.id,
+        revision: wf.revision,
+        task: "Validar modelo padrão e piloto",
+        worktree: false,
+        autopilot: false,
+        mock: true,
+      }),
+    });
+    expect(startRes.status).toBe(202);
+    const { job } = JSON.parse(startRes.body) as { job: { jobId: string; autopilot: boolean } };
+    expect(job.autopilot).toBe(false);
+
+    // Aguarda o gate aparecer na inbox
+    const gateItem = await waitFor(async () => {
+      const ov = await rawRequest(ui.port, {
+        path: "/api/overview",
+        headers: { Cookie: web.cookie, [UI_ORIGIN_PROOF_HEADER]: web.proof },
+      });
+      if (ov.status !== 200) return undefined;
+      const body = JSON.parse(ov.body) as { inbox: Array<{ requestId: string; runId: string; kind: string }> };
+      return body.inbox.find((i) => i.kind === "gate");
+    }, 15_000);
+
+    // 3. Alterna Piloto automático ON e OFF via IPC (POST /api/runs/:id/autopilot)
+    const onRes = await rawRequest(ui.port, {
+      method: "POST",
+      path: `/api/runs/${encodeURIComponent(gateItem.runId)}/autopilot`,
+      headers: writeHeaders(ui, web),
+      body: JSON.stringify({ enabled: true }),
+    });
+    expect(onRes.status).toBe(200);
+    expect((JSON.parse(onRes.body) as { autopilot: boolean }).autopilot).toBe(true);
+
+    // Overview reflete imediatamente autopilotEnabled: true e autopilotSupported: true
+    const ovOn = await rawRequest(ui.port, {
+      path: "/api/overview",
+      headers: { Cookie: web.cookie, [UI_ORIGIN_PROOF_HEADER]: web.proof },
+    });
+    const activeOn = (JSON.parse(ovOn.body) as { active: Array<{ runId: string; autopilotEnabled?: boolean; autopilotSupported?: boolean }> }).active.find(
+      (a) => a.runId === gateItem.runId,
+    );
+    expect(activeOn?.autopilotEnabled).toBe(true);
+    expect(activeOn?.autopilotSupported).toBe(true);
+
+    const offRes = await rawRequest(ui.port, {
+      method: "POST",
+      path: `/api/runs/${encodeURIComponent(gateItem.runId)}/autopilot`,
+      headers: writeHeaders(ui, web),
+      body: JSON.stringify({ enabled: false }),
+    });
+    expect(offRes.status).toBe(200);
+    expect((JSON.parse(offRes.body) as { autopilot: boolean }).autopilot).toBe(false);
+
+    // 4. Aprova o gate pela Web e verifica que a sessão concluiu usando default_model = "gpt-6-luna"!
+    const approveRes = await rawRequest(ui.port, {
+      method: "POST",
+      path: `/api/inbox/${gateItem.requestId}`,
+      headers: writeHeaders(ui, web),
+      body: JSON.stringify({ action: "approve" }),
+    });
+    expect(approveRes.status).toBe(202);
+
+    const finishedSession = await waitFor(async () => {
+      const s = await sessionStore.getExact(gateItem.runId);
+      return s && s.status === "completed" ? s : undefined;
+    }, 15_000);
+    expect(finishedSession.modelsUsed).toContain("gpt-6-luna");
+    expect(finishedSession.stageRuns.some((sr) => sr.model === "gpt-6-luna")).toBe(true);
+
+    // 5. Piloto em run não supervisionada retorna 409 not_supervised
+    const notSupRes = await rawRequest(ui.port, {
+      method: "POST",
+      path: `/api/runs/${encodeURIComponent(gateItem.runId)}/autopilot`,
+      headers: writeHeaders(ui, web),
+      body: JSON.stringify({ enabled: true }),
+    });
+    expect(notSupRes.status).toBe(409);
+    expect((JSON.parse(notSupRes.body) as { error: string }).error).toBe("not_supervised");
+
+    // 6. waitForInboxOnly com gate de saída > 16 KB (previewTruncated) NÃO aborta e aceita aprovação Web!
+    const hugeGateMeta: LiveInboxContextMeta = {
+      runId: "run-huge-gate",
+      instanceId: "inst-huge-gate",
+      workflowId: "superpowers-devx",
+      workflowName: "Superpowers",
+      workingDirectory: repoDir,
+    };
+    const hugeGateReq = buildGateInboxRequest(hugeGateMeta, {
+      workflowId: "superpowers-devx",
+      stageId: "planejar",
+      stageTitle: "Planejar entregas testáveis",
+      agentId: "planner",
+      attempt: 1,
+      summary: "Revise o plano em .devx/specs/x/plan.md",
+      output: "P".repeat(20_000),
+      loadedSkills: [],
+    });
+    expect(hugeGateReq.previewTruncated).toBe(true);
+    expect(hugeGateReq.webReplyBlocked).toBeUndefined();
+    const waitHuge = waitForInboxOnly({
+      liveDir,
+      inboxRequest: hugeGateReq,
+      authToken: ui.token,
+      timeoutMs: 10_000,
+      pollIntervalMs: 30,
+      materializeWebResponse: (sub) =>
+        sub.kind === "gate" ? { action: sub.action, feedback: sub.feedback } : undefined,
+    });
+    await waitFor(async () => {
+      const ov = await rawRequest(ui.port, {
+        path: "/api/overview",
+        headers: { Cookie: web.cookie, [UI_ORIGIN_PROOF_HEADER]: web.proof },
+      });
+      const body = JSON.parse(ov.body) as { inbox: Array<{ requestId: string; previewTruncated?: boolean }> };
+      return body.inbox.find((i) => i.requestId === hugeGateReq.requestId);
+    }, 5_000);
+    const approveHuge = await rawRequest(ui.port, {
+      method: "POST",
+      path: `/api/inbox/${hugeGateReq.requestId}`,
+      headers: writeHeaders(ui, web),
+      body: JSON.stringify({ action: "approve" }),
+    });
+    expect(approveHuge.status).toBe(202);
+    const hugeOutcome = await waitHuge;
+    expect(hugeOutcome).toEqual({ ok: true, response: { action: "approve", feedback: undefined } });
+
+    // 7. Governança bloqueando approve-all recusa autopilot com 403 em /api/runs, /resume e /autopilot
+    const govUi = await startDevxUiServer({
+      port: 0,
+      homeDir,
+      liveDir,
+      sessionStore,
+      allowMockRuns: true,
+      governance: { blockedPermissionModes: ["approve-all"] },
+    });
+    openServers.push(govUi);
+    const govWeb = await loginWebSession(govUi);
+    const govCat = await rawRequest(govUi.port, {
+      path: "/api/catalog",
+      headers: { Cookie: govWeb.cookie, [UI_ORIGIN_PROOF_HEADER]: govWeb.proof },
+    });
+    expect((JSON.parse(govCat.body) as { autopilotAllowed: boolean }).autopilotAllowed).toBe(false);
+    const govProjRes = await rawRequest(govUi.port, {
+      method: "POST",
+      path: "/api/catalog/resolve",
+      headers: writeHeaders(govUi, govWeb),
+      body: JSON.stringify({ cwd: repoDir }),
+    });
+    const govProj = (JSON.parse(govProjRes.body) as { project: { catalogId: string; workflows: Array<{ id: string; revision: string }> } }).project;
+    const govWf = govProj.workflows.find((w) => w.id === "pilot-test")!;
+    const govRun = await rawRequest(govUi.port, {
+      method: "POST",
+      path: "/api/runs",
+      headers: writeHeaders(govUi, govWeb),
+      body: JSON.stringify({
+        catalogId: govProj.catalogId,
+        workflowId: govWf.id,
+        revision: govWf.revision,
+        task: "bloqueado",
+        worktree: false,
+        autopilot: true,
+        mock: true,
+      }),
+    });
+    expect(govRun.status).toBe(403);
+    expect((JSON.parse(govRun.body) as { error: string }).error).toBe("autopilot_blocked_by_governance");
+
+    const govToggle = await rawRequest(govUi.port, {
+      method: "POST",
+      path: `/api/runs/${encodeURIComponent(gateItem.runId)}/autopilot`,
+      headers: writeHeaders(govUi, govWeb),
+      body: JSON.stringify({ enabled: true }),
+    });
+    expect(govToggle.status).toBe(403);
+    expect((JSON.parse(govToggle.body) as { error: string }).error).toBe("autopilot_blocked_by_governance");
+
+    // 7b. POST /api/runs/:id/resume com autopilot: true sob governança também retorna 403
+    const govResume = await rawRequest(govUi.port, {
+      method: "POST",
+      path: `/api/runs/${encodeURIComponent(gateItem.runId)}/resume`,
+      headers: writeHeaders(govUi, govWeb),
+      body: JSON.stringify({ autopilot: true }),
+    });
+    expect(govResume.status).toBe(403);
+    expect((JSON.parse(govResume.body) as { error: string }).error).toBe("autopilot_blocked_by_governance");
+
+    // 7c. POST /api/inbox/:requestId com action: "approve_autopilot" sob governança retorna 403 e GET /api/inbox omite a ação
+    const govPermMeta: LiveInboxContextMeta = {
+      runId: "run-gov-perm",
+      instanceId: "inst-gov-perm",
+      workflowId: "pilot-test",
+      workflowName: "Teste",
+      workingDirectory: repoDir,
+    };
+    const govPermReq = buildPermissionInboxRequest(
+      govPermMeta,
+      {
+        workflowId: "pilot-test",
+        stageId: "plan",
+        stageTitle: "Planejar",
+        agentId: "planner",
+        attempt: 1,
+        category: "read",
+        source: "sdk",
+        summary: "Ler README.md",
+        target: "README.md",
+        sessionRuleKey: "read:README.md",
+        sessionRuleLabel: "leitura",
+      },
+      undefined,
+      { allowAutopilot: true },
+    );
+    const govWaitPerm = waitForInboxOnly({
+      liveDir,
+      inboxRequest: govPermReq,
+      authToken: govUi.token,
+      timeoutMs: 10_000,
+      pollIntervalMs: 30,
+      materializeWebResponse: (sub) => (sub.kind === "permission" ? { action: sub.action } : undefined),
+    });
+    const visibleGovPerm = await waitFor(async () => {
+      const inboxListRes = await rawRequest(govUi.port, {
+        path: "/api/inbox",
+        headers: { Cookie: govWeb.cookie, [UI_ORIGIN_PROOF_HEADER]: govWeb.proof },
+      });
+      const list = (JSON.parse(inboxListRes.body) as { items: Array<{ requestId: string; allowedActions?: string[] }> }).items;
+      return list.find((i) => i.requestId === govPermReq.requestId);
+    }, 5_000);
+    expect(visibleGovPerm.allowedActions).not.toContain("approve_autopilot");
+
+    const govInboxAutopilot = await rawRequest(govUi.port, {
+      method: "POST",
+      path: `/api/inbox/${govPermReq.requestId}`,
+      headers: writeHeaders(govUi, govWeb),
+      body: JSON.stringify({ action: "approve_autopilot" }),
+    });
+    expect(govInboxAutopilot.status).toBe(403);
+    expect((JSON.parse(govInboxAutopilot.body) as { error: string }).error).toBe("autopilot_blocked_by_governance");
+
+    // Aprovação comum (approve_once) continua funcionando normalmente
+    const govInboxOnce = await rawRequest(govUi.port, {
+      method: "POST",
+      path: `/api/inbox/${govPermReq.requestId}`,
+      headers: writeHeaders(govUi, govWeb),
+      body: JSON.stringify({ action: "approve_once" }),
+    });
+    expect(govInboxOnce.status).toBe(202);
+    expect(await govWaitPerm).toEqual({ ok: true, response: { action: "approve_once" } });
+
+    // 7d. Filho real supervisionado lançado sob govUi (autopilot: false) propaga bloqueio ao engine (autopilotSupported: false)
+    const govChildStart = await rawRequest(govUi.port, {
+      method: "POST",
+      path: "/api/runs",
+      headers: writeHeaders(govUi, govWeb),
+      body: JSON.stringify({
+        catalogId: govProj.catalogId,
+        workflowId: govWf.id,
+        revision: govWf.revision,
+        task: "Execucao sob governanca",
+        worktree: false,
+        autopilot: false,
+        mock: true,
+      }),
+    });
+    expect(govChildStart.status).toBe(202);
+    const govGateItem = await waitFor(async () => {
+      const ov = await rawRequest(govUi.port, {
+        path: "/api/overview",
+        headers: { Cookie: govWeb.cookie, [UI_ORIGIN_PROOF_HEADER]: govWeb.proof },
+      });
+      if (ov.status !== 200) return undefined;
+      const body = JSON.parse(ov.body) as {
+        active: Array<{ runId: string; autopilotSupported?: boolean; autopilotEnabled?: boolean }>;
+        inbox: Array<{ requestId: string; runId: string; kind: string }>;
+      };
+      const g = body.inbox.find((i) => i.kind === "gate" && i.runId !== gateItem.runId);
+      if (!g) return undefined;
+      const act = body.active.find((a) => a.runId === g.runId);
+      return act ? { gate: g, active: act } : undefined;
+    }, 15_000);
+    expect(govGateItem.active.autopilotSupported).toBe(false);
+    expect(govGateItem.active.autopilotEnabled).toBe(false);
+    await rawRequest(govUi.port, {
+      method: "POST",
+      path: `/api/inbox/${govGateItem.gate.requestId}`,
+      headers: writeHeaders(govUi, govWeb),
+      body: JSON.stringify({ action: "approve" }),
+    });
+    await waitFor(async () => {
+      const s = await sessionStore.getExact(govGateItem.gate.runId);
+      return s && s.status === "completed" ? s : undefined;
+    }, 15_000);
+
+    // 7e. Daemon em segundo plano (ensureDevxUiRunning) propaga governança (DEVX_UI_BLOCK_AUTOPILOT)
+    const daemonHome = path.join(tmp, "daemon-gov-home");
+    await mkdir(daemonHome, { recursive: true });
+    try {
+      const startedDaemon = await ensureDevxUiRunning({
+        port: 0,
+        homeDir: daemonHome,
+        cliEntryPath: DIST_CLI,
+        governance: { blockedPermissionModes: ["approve-all"] },
+        waitForReady: true,
+      });
+      expect(startedDaemon?.started).toBe(true);
+      const probed = await probeUiDaemonDetailed(daemonHome);
+      expect(probed.status).toBe("live");
+      if (probed.status === "live") {
+        expect(probed.autopilotAllowed).toBe(false);
+      }
+    } finally {
+      await stopDevxUiDaemon(daemonHome).catch(() => {});
+    }
+  }, 30_000);
 });

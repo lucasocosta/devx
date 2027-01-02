@@ -109,6 +109,10 @@ export interface LiveRunSnapshot {
     steeringEnabled?: boolean;
     /** Indica se a execução foi iniciada e é supervisionada pela Web UI (elegível para `Parar` via Web). */
     supervised?: boolean;
+    /** Indica se o Piloto automático de permissões está ativo nesta execução. */
+    autopilotEnabled?: boolean;
+    /** Indica se a Web UI pode ligar/desligar o Piloto automático ao vivo nesta execução. */
+    autopilotSupported?: boolean;
     /** Contador monotônico do feed de atividade (incluído em /api/overview sem trafegar o array). */
     activitySeq?: number;
     /** Ring buffer enxuto de atividades recentes (até 48 eventos / 8 por etapa / 12 KiB). */
@@ -159,11 +163,14 @@ export declare class LiveRunPublisher {
     private worktreeBranch?;
     private steeringEnabled;
     private supervised;
+    private autopilotEnabled;
+    private autopilotSupported;
     constructor(options: LiveRunPublisherOptions);
     get currentSnapshot(): LiveRunSnapshot | undefined;
     get hasPendingHuman(): boolean;
     setSteeringEnabled(enabled: boolean): void;
     setSupervised(enabled: boolean): void;
+    setAutopilotState(enabled: boolean, supported?: boolean): void;
     get filePath(): string | undefined;
     setWorktreeBranch(branch: string | undefined): void;
     seedUsage(usage: UsageMetrics | undefined): void;

@@ -1,4 +1,5 @@
 import http from "node:http";
+import { type GovernancePolicy } from "../core/governance.js";
 import { type LiveRunSnapshot } from "../core/live-state.js";
 import { type LiveInboxRequest } from "../core/live-inbox.js";
 import { SessionStore, type SessionSummary } from "../core/session-store.js";
@@ -23,6 +24,8 @@ export interface DevxUiServerOptions {
     allowMockRuns?: boolean;
     /** Timeout (ms) para espera web-only nos filhos supervisionados. */
     webOnlyPromptTimeoutMs?: number;
+    /** Política de governança ativa (ex.: bloqueio de `approve-all` para piloto automático). */
+    governance?: GovernancePolicy;
     /** Callback executado quando o servidor encerra via `/api/shutdown`. */
     onShutdown?: (reason: "api") => void;
 }
@@ -43,6 +46,7 @@ export interface UiOverviewResponse {
     recent: SessionSummary[];
     inbox: LiveInboxRequest[];
     jobs?: UiSupervisedJobPublic[];
+    autopilotAllowed?: boolean;
     totals: {
         activeCount: number;
         waitingHumanCount: number;

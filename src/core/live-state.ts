@@ -213,6 +213,10 @@ export interface LiveRunSnapshot {
   steeringEnabled?: boolean;
   /** Indica se a execução foi iniciada e é supervisionada pela Web UI (elegível para `Parar` via Web). */
   supervised?: boolean;
+  /** Indica se o Piloto automático de permissões está ativo nesta execução. */
+  autopilotEnabled?: boolean;
+  /** Indica se a Web UI pode ligar/desligar o Piloto automático ao vivo nesta execução. */
+  autopilotSupported?: boolean;
   /** Contador monotônico do feed de atividade (incluído em /api/overview sem trafegar o array). */
   activitySeq?: number;
   /** Ring buffer enxuto de atividades recentes (até 48 eventos / 8 por etapa / 12 KiB). */
@@ -463,6 +467,8 @@ function fitSnapshotByteBudget(sanitized: LiveRunSnapshot): string {
     artifacts: [],
     ...(sanitized.steeringEnabled ? { steeringEnabled: true } : {}),
     ...(sanitized.supervised ? { supervised: true } : {}),
+    ...(sanitized.autopilotEnabled ? { autopilotEnabled: true } : {}),
+    ...(sanitized.autopilotSupported ? { autopilotSupported: true } : {}),
     ...(sanitized.activitySeq !== undefined ? { activitySeq: sanitized.activitySeq } : {}),
   };
   let minimalBody = JSON.stringify(minimal) + "\n";
@@ -525,6 +531,8 @@ export class LiveRunPublisher {
   private worktreeBranch?: string;
   private steeringEnabled = false;
   private supervised = false;
+  private autopilotEnabled = false;
+  private autopilotSupported = false;
 
   constructor(options: LiveRunPublisherOptions) {
     this.liveDir = path.resolve(options.liveDir ?? resolveLiveDir(options.homeDir));
@@ -561,6 +569,20 @@ export class LiveRunPublisher {
     if (this.snapshot) {
       if (enabled) this.snapshot.supervised = true;
       else delete this.snapshot.supervised;
+      this.scheduleFlush(true);
+    }
+  }
+
+  setAutopilotState(enabled: boolean, supported?: boolean): void {
+    this.autopilotEnabled = enabled;
+    if (supported !== undefined) {
+      this.autopilotSupported = supported;
+    }
+    if (this.snapshot) {
+      if (this.autopilotEnabled) this.snapshot.autopilotEnabled = true;
+      else delete this.snapshot.autopilotEnabled;
+      if (this.autopilotSupported) this.snapshot.autopilotSupported = true;
+      else delete this.snapshot.autopilotSupported;
       this.scheduleFlush(true);
     }
   }
@@ -866,6 +888,8 @@ export class LiveRunPublisher {
           },
           ...(this.steeringEnabled ? { steeringEnabled: true } : {}),
           ...(this.supervised ? { supervised: true } : {}),
+          ...(this.autopilotEnabled ? { autopilotEnabled: true } : {}),
+          ...(this.autopilotSupported ? { autopilotSupported: true } : {}),
           artifacts: [],
         };
         this.startHeartbeat();

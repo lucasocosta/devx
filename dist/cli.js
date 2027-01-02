@@ -1225,7 +1225,7 @@ export async function runCli(argv, extensions) {
 async function executeCli(argv, cliName, secrets, extensions) {
     if (argv[0] === "__ui-worker") {
         const { runUiSupervisedWorker } = await import("./ui/worker.js");
-        return runUiSupervisedWorker();
+        return runUiSupervisedWorker({ governance: extensions?.governance });
     }
     const print = (text) => console.log(sanitizeTerminalDiffText(secrets.redact(text)));
     const printWarning = (text) => console.warn(sanitizeTerminalDiffText(secrets.redact(text)));
@@ -1279,6 +1279,13 @@ async function executeCli(argv, cliName, secrets, extensions) {
         if (parsed.uiServeBackground) {
             const uiHomeDir = process.env.DEVX_UI_HOME_DIR?.trim() || undefined;
             const uiAppVersion = process.env.DEVX_UI_APP_VERSION?.trim() || cliVersion;
+            const blockAutopilotFromEnv = process.env.DEVX_UI_BLOCK_AUTOPILOT === "1";
+            const effectiveDaemonGovernance = blockAutopilotFromEnv
+                ? {
+                    ...(governance ?? {}),
+                    blockedPermissionModes: Array.from(new Set([...(governance?.blockedPermissionModes ?? []), "approve-all"])),
+                }
+                : governance;
             let releaseWait;
             const done = new Promise((resolve) => { releaseWait = resolve; });
             const handle = await runDevxUiBackgroundServer({
@@ -1286,6 +1293,7 @@ async function executeCli(argv, cliName, secrets, extensions) {
                 homeDir: uiHomeDir,
                 appVersion: uiAppVersion,
                 extraRedactPatterns: redactPatterns,
+                ...(effectiveDaemonGovernance ? { governance: effectiveDaemonGovernance } : {}),
                 onShutdown: () => releaseWait(),
             });
             if (!handle)
@@ -1312,6 +1320,7 @@ async function executeCli(argv, cliName, secrets, extensions) {
                 port: parsed.uiPort,
                 token,
                 appVersion: cliVersion,
+                ...(governance ? { governance } : {}),
                 sessionStore: new SessionStore({ extraRedactPatterns: redactPatterns }),
             });
             print(`Torre de Controle ${cliName} ativa em ${uiServer.url}`);
@@ -1340,7 +1349,12 @@ async function executeCli(argv, cliName, secrets, extensions) {
             return 0;
         }
         // Padrão: garante o servidor em segundo plano (sem prender o terminal) e abre no navegador com código descartável de 60s.
-        const live = await ensureDevxUiRunning({ port: parsed.uiPort, appVersion: cliVersion, waitForReady: true });
+        const live = await ensureDevxUiRunning({
+            port: parsed.uiPort,
+            appVersion: cliVersion,
+            ...(governance ? { governance } : {}),
+            waitForReady: true,
+        });
         if (!live) {
             printError("Não foi possível iniciar a Torre de Controle em segundo plano. Tente `devx ui --foreground`.");
             return 1;
@@ -2195,10 +2209,18 @@ async function executeCli(argv, cliName, secrets, extensions) {
         inCI,
     });
     if (autoStartUi) {
-        void ensureDevxUiRunning({ appVersion: cliVersion, waitForReady: false }).catch(() => { });
+        void ensureDevxUiRunning({
+            appVersion: cliVersion,
+            ...(governance ? { governance } : {}),
+            waitForReady: false,
+        }).catch(() => { });
     }
     const openUiInBrowser = async () => {
-        const live = await ensureDevxUiRunning({ appVersion: cliVersion, waitForReady: true }).catch(() => undefined);
+        const live = await ensureDevxUiRunning({
+            appVersion: cliVersion,
+            ...(governance ? { governance } : {}),
+            waitForReady: true,
+        }).catch(() => undefined);
         if (!live)
             return undefined;
         const login = await createDaemonLoginUrl().catch(() => undefined);

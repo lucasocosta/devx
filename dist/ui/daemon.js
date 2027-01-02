@@ -7,6 +7,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { isLiveProcess, withFileLock } from "../core/file-lock.js";
+import { isPermissionModeBlockedByGovernance } from "../core/governance.js";
 import { isProcessFromDeadMachineOrBoot, LOCAL_BOOT_ID, LOCAL_MACHINE_ID, LOCAL_PID_SPACE, } from "../core/live-state.js";
 import { SessionStore } from "../core/session-store.js";
 import { getDevxVersion } from "../core/version.js";
@@ -515,6 +516,7 @@ export async function probeUiDaemonDetailed(homeDir = os.homedir()) {
             url: urlForPort(state.port),
             token,
             appVersion: body.appVersion ?? state.appVersion,
+            autopilotAllowed: body.autopilotAllowed !== false,
         };
     }
     catch {
@@ -643,6 +645,7 @@ export async function stopDevxUiDaemon(homeDir = os.homedir()) {
 export async function runDevxUiBackgroundServer(options = {}) {
     const homeDir = options.homeDir ?? os.homedir();
     const desiredVersion = options.appVersion?.trim() || getDevxVersion();
+    const desiredAutopilotAllowed = !isPermissionModeBlockedByGovernance(options.governance, "approve-all");
     await ensureSafeDevxDir(homeDir);
     const lockPath = resolveUiLockPath(homeDir);
     return withFileLock(lockPath, "devx ui", async () => {
@@ -653,7 +656,8 @@ export async function runDevxUiBackgroundServer(options = {}) {
         if (existing.status === "live") {
             const samePort = !options.port || existing.state.port === options.port;
             const sameVersion = existing.appVersion === desiredVersion;
-            if (samePort && sameVersion) {
+            const samePolicy = desiredAutopilotAllowed || existing.autopilotAllowed === false;
+            if (samePort && sameVersion && samePolicy) {
                 return undefined;
             }
             // Versão diferente (upgrade do devx) ou porta explícita diferente: só substitui se o antigo encerrar de fato.
@@ -685,6 +689,7 @@ export async function runDevxUiBackgroundServer(options = {}) {
             sessionStore,
             token,
             appVersion: desiredVersion,
+            ...(options.governance ? { governance: options.governance } : {}),
             onShutdown: (reason) => {
                 void removeUiDaemonStateIfOwned(process.pid, boundPort, homeDir).finally(() => {
                     options.onShutdown?.(reason);
@@ -769,13 +774,15 @@ export function shouldAutoStartUi(options) {
 export async function ensureDevxUiRunning(options = {}) {
     const homeDir = options.homeDir ?? os.homedir();
     const desiredVersion = options.appVersion?.trim() || getDevxVersion();
+    const desiredAutopilotAllowed = !isPermissionModeBlockedByGovernance(options.governance, "approve-all");
     const existing = await probeUiDaemonDetailed(homeDir);
     if (existing.status === "unhealthy") {
         return undefined;
     }
     if (existing.status === "live" &&
         (!options.port || existing.state.port === options.port) &&
-        existing.appVersion === desiredVersion) {
+        existing.appVersion === desiredVersion &&
+        (desiredAutopilotAllowed || existing.autopilotAllowed === false)) {
         return {
             url: existing.url,
             port: existing.state.port,
@@ -797,6 +804,7 @@ export async function ensureDevxUiRunning(options = {}) {
         DEVX_UI_DAEMON: "1",
         ...(options.homeDir ? { DEVX_UI_HOME_DIR: path.resolve(options.homeDir) } : {}),
         ...(options.appVersion ? { DEVX_UI_APP_VERSION: desiredVersion } : {}),
+        ...(desiredAutopilotAllowed ? {} : { DEVX_UI_BLOCK_AUTOPILOT: "1" }),
     };
     try {
         const child = spawn(process.execPath, args, {
@@ -823,10 +831,11 @@ export async function ensureDevxUiRunning(options = {}) {
     }
     const deadline = Date.now() + STARTUP_WAIT_MS;
     while (Date.now() < deadline) {
-        const live = await probeUiDaemon(homeDir);
-        if (live &&
+        const live = await probeUiDaemonDetailed(homeDir);
+        if (live.status === "live" &&
             (!options.port || live.state.port === options.port) &&
-            live.appVersion === desiredVersion) {
+            live.appVersion === desiredVersion &&
+            (desiredAutopilotAllowed || live.autopilotAllowed === false)) {
             return {
                 url: live.url,
                 port: live.state.port,

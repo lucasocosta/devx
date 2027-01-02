@@ -1,6 +1,8 @@
 import { realpath } from "node:fs/promises";
 import path from "node:path";
-import { loadDevxConfig } from "../core/config.js";
+import { loadDevxConfig, resolveInfiniteSessionsConfig } from "../core/config.js";
+import { isPermissionModeBlockedByGovernance } from "../core/governance.js";
+import { resolveSandboxConfig } from "../core/permissions.js";
 import { redactSecrets } from "../core/redact.js";
 import { buildResumePlan, SessionStore } from "../core/session-store.js";
 import { createHarness } from "../index.js";
@@ -25,7 +27,7 @@ function sendIpc(msg) {
  * - Executa sempre em modo `webOnlyInteractive: true` e `worktreeFinalize: "keep"` (sem ler stdin nem auto-aprovar).
  * - Escuta `{ type: "abort" }` e desconexão do canal IPC (`disconnect`) para encerrar limpo via `AbortController`.
  */
-export async function runUiSupervisedWorker() {
+export async function runUiSupervisedWorker(workerOptions) {
     if (typeof process.send !== "function" || !process.connected) {
         process.stderr.write("devx __ui-worker requer canal IPC ativo do servidor UI.\n");
         return 2;
@@ -56,18 +58,39 @@ export async function runUiSupervisedWorker() {
         return 2;
     }
     const runAbort = new AbortController();
-    const onAbortMsg = (msg) => {
-        if (msg && typeof msg === "object" && msg.type === "abort") {
+    let startedRunId;
+    let activeEngine;
+    let autopilotBlockedByGovernance = startPayload.autopilotAllowed === false ||
+        isPermissionModeBlockedByGovernance(workerOptions?.governance, "approve-all");
+    let autopilotEnabled = Boolean(startPayload.autopilot && !autopilotBlockedByGovernance);
+    const applyAutopilotState = (next) => {
+        const effective = Boolean(next && !autopilotBlockedByGovernance);
+        autopilotEnabled = effective;
+        activeEngine?.notifyAutopilotState(effective);
+        sendIpc({
+            type: "autopilot",
+            jobId: startPayload.jobId,
+            runId: startedRunId,
+            enabled: effective,
+        });
+    };
+    const onControlMsg = (msg) => {
+        if (!msg || typeof msg !== "object")
+            return;
+        const typed = msg;
+        if (typed.type === "abort") {
             runAbort.abort(new Error("aborted_by_ui"));
+        }
+        else if (typed.type === "autopilot") {
+            applyAutopilotState(Boolean(typed.enabled));
         }
     };
     const onDisconnect = () => {
         // Watchdog de desconexão: se o servidor pai encerrar, aborta limpo para nunca ficar órfão aguardando Web Inbox.
         runAbort.abort(new Error("ui_parent_disconnected"));
     };
-    process.on("message", onAbortMsg);
+    process.on("message", onControlMsg);
     process.on("disconnect", onDisconnect);
-    let startedRunId;
     try {
         // 1. Revalida raiz canônica no próprio filho (previne TOCTOU)
         const dirCheck = await validateLocalProjectDir(startPayload.canonicalRoot);
@@ -133,6 +156,14 @@ export async function runUiSupervisedWorker() {
         else {
             sandbox = startPayload.worktree ? new GitWorktreeSandbox({ homeDir }) : new LocalSandbox();
         }
+        // Propaga governança do processo/servidor ao engine filho (fechando bypass de `approve_autopilot` na Inbox!)
+        const baseGovernance = workerOptions?.governance;
+        const effectiveGovernance = startPayload.autopilotAllowed === false
+            ? {
+                ...(baseGovernance ?? {}),
+                blockedPermissionModes: Array.from(new Set([...(baseGovernance?.blockedPermissionModes ?? []), "approve-all"])),
+            }
+            : baseGovernance;
         // Nunca passa symlink externo como diretório de workflows!
         const safeLocalWorkflowsDir = await resolveSafeLocalWorkflowsDir(dirCheck.canonicalRoot);
         const harness = createHarness({
@@ -144,6 +175,7 @@ export async function runUiSupervisedWorker() {
             sandbox,
             mock: Boolean(startPayload.mock),
             runtimeId: startPayload.mock ? "mock" : devxConfig.runtime,
+            ...(effectiveGovernance ? { governance: effectiveGovernance } : {}),
         });
         // Revalida o hash calculado sobre os MESMOS bytes lidos no parse (zero TOCTOU entre parse e hash!)
         await harness.workflowRegistry.discover();
@@ -161,7 +193,13 @@ export async function runUiSupervisedWorker() {
                 throw new Error("Revisão do workflow divergiu antes da execução. Revalide o catálogo.");
             }
         }
-        // Nunca herda `approve-all` de config local/global em execuções iniciadas pela Web UI!
+        // Nunca herda `approve-all` de config local/global em execuções iniciadas pela Web UI;
+        // o Piloto automático só é ativado por opt-in explícito da UI e sujeito à governança.
+        autopilotBlockedByGovernance = isPermissionModeBlockedByGovernance(harness.engine.governance, "approve-all");
+        if (autopilotBlockedByGovernance) {
+            autopilotEnabled = false;
+        }
+        activeEngine = harness.engine;
         const safePermissions = {
             ...(devxConfig.permissions ?? {}),
             mode: devxConfig.permissions?.mode === "rules" ? "rules" : "ask",
@@ -174,6 +212,14 @@ export async function runUiSupervisedWorker() {
                     jobId: startPayload.jobId,
                     runId: ev.runId,
                 });
+                if (autopilotEnabled) {
+                    sendIpc({
+                        type: "autopilot",
+                        jobId: startPayload.jobId,
+                        runId: ev.runId,
+                        enabled: true,
+                    });
+                }
             }
         });
         try {
@@ -182,8 +228,18 @@ export async function runUiSupervisedWorker() {
                 task: effectiveTask,
                 workingDirectory: dirCheck.canonicalRoot,
                 workflowId: effectiveWorkflowId,
+                defaultModel: devxConfig.default_model,
+                agentModelOverrides: devxConfig.agent_models,
+                defaultReasoningEffort: devxConfig.default_reasoning_effort,
+                agentEffortOverrides: devxConfig.agent_efforts,
+                maxAiCredits: devxConfig.budget?.max_ai_credits,
+                maxCalls: devxConfig.budget?.max_calls,
+                infiniteSessions: resolveInfiniteSessionsConfig(devxConfig.context),
+                sandboxConfig: resolveSandboxConfig(devxConfig.permissions),
                 projectContext: devxConfig.project_context ?? {},
                 permissions: safePermissions,
+                isAutopilotEnabled: () => autopilotEnabled && !autopilotBlockedByGovernance,
+                onAutopilotActivated: () => applyAutopilotState(true),
                 autoApprove: false,
                 webOnlyInteractive: true,
                 webOnlyPromptTimeoutMs: startPayload.promptTimeoutMs,
@@ -217,7 +273,8 @@ export async function runUiSupervisedWorker() {
         return aborted ? 130 : 1;
     }
     finally {
-        process.off("message", onAbortMsg);
+        activeEngine = undefined;
+        process.off("message", onControlMsg);
         process.off("disconnect", onDisconnect);
     }
 }

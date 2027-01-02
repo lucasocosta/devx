@@ -500,20 +500,35 @@ describe("Fase 2 — Inbox HITL na Web UI e política de escalonamento", () => {
     expect(elSecretKey.requestedSchema.properties).toEqual({});
     expect(JSON.stringify(elSecretKey)).not.toContain("SECRET_VAL");
 
-    // 4c. Gate com saída ou diff truncados -> webReplyBlocked = true e POST retorna 403
+    // 4c. Gate com resumo essencial truncado -> webReplyBlocked = true; prévia longa (output > 16 KB) -> previewTruncated sem bloquear Web
+    const longSummaryGate = buildGateInboxRequest(meta, {
+      workflowId: "feature",
+      stageId: "plan",
+      stageTitle: "Planejar",
+      agentId: "planner",
+      attempt: 1,
+      summary: "S".repeat(5_000),
+      output: "ok",
+      loadedSkills: [],
+    });
+    expect(longSummaryGate.essentialTruncated).toBe(true);
+    expect(longSummaryGate.webReplyBlocked).toBe(true);
+    expect(longSummaryGate.allowedActions).toEqual([]);
+
     const longOutputGate = buildGateInboxRequest(meta, {
       workflowId: "feature",
       stageId: "plan",
       stageTitle: "Planejar",
       agentId: "planner",
       attempt: 1,
-      summary: "Resumo curto",
-      output: "X".repeat(10_000),
+      summary: "Revise o plano completo na aba Artefatos",
+      output: "X".repeat(20_000),
       loadedSkills: [],
     });
-    expect(longOutputGate.essentialTruncated).toBe(true);
-    expect(longOutputGate.webReplyBlocked).toBe(true);
-    expect(longOutputGate.allowedActions).toEqual([]);
+    expect(longOutputGate.previewTruncated).toBe(true);
+    expect(longOutputGate.essentialTruncated).toBeUndefined();
+    expect(longOutputGate.webReplyBlocked).toBeUndefined();
+    expect(longOutputGate.allowedActions).toContain("approve");
 
     // 4d. Resposta em disco adulterada (sem payload / approve_autopilot / assinatura inválida) é descartada
     // sem travar novos POSTs válidos; e .req.json adulterado em disco é rejeitado pelo Reader e por submitInboxResponse!
