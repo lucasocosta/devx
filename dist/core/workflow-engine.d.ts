@@ -96,6 +96,17 @@ export interface WorkflowRunOptions {
      * apenas em execuções interativas — nunca para handlers programáticos ou `-y`.
      */
     enableWebInbox?: boolean;
+    /**
+     * Modo interativo exclusivo pela Web UI (para subprocessos supervisionados sem TTY):
+     * publica pedidos HITL na caixa de entrada Web sem ler stdin e sem jamais auto-aprovar;
+     * pedidos bloqueados para Web (`managedApprovalRequired`, `shell_auth`, OAuth MCP, timeout)
+     * encerram/bloqueiam de forma segura e retomável com instrução para o terminal.
+     */
+    webOnlyInteractive?: boolean;
+    /** Timeout (ms) para espera de decisões humanas em modo `webOnlyInteractive`. */
+    webOnlyPromptTimeoutMs?: number;
+    /** Marca no snapshot live que o processo é supervisionado pela Web UI (habilita botão Parar). */
+    supervisedByUi?: boolean;
     /** Token opcional para exigir assinatura HMAC em respostas `.res.json` da Web UI. */
     webInboxAuthToken?: string;
     /** Teto opcional de etapas executadas, incluindo filhos, tentativas e ramos paralelos. */

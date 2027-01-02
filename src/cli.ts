@@ -1319,6 +1319,10 @@ export async function runCli(argv: string[], extensions?: DevxCliExtensions): Pr
 }
 
 async function executeCli(argv: string[], cliName: string, secrets: SecretFilter, extensions?: DevxCliExtensions): Promise<number> {
+  if (argv[0] === "__ui-worker") {
+    const { runUiSupervisedWorker } = await import("./ui/worker.js");
+    return runUiSupervisedWorker();
+  }
   const print = (text: string) => console.log(sanitizeTerminalDiffText(secrets.redact(text)));
   const printWarning = (text: string) => console.warn(sanitizeTerminalDiffText(secrets.redact(text)));
   const printError = (text: string) => console.error(sanitizeTerminalDiffText(secrets.redact(text)));

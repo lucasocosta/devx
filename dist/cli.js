@@ -1223,6 +1223,10 @@ export async function runCli(argv, extensions) {
     }
 }
 async function executeCli(argv, cliName, secrets, extensions) {
+    if (argv[0] === "__ui-worker") {
+        const { runUiSupervisedWorker } = await import("./ui/worker.js");
+        return runUiSupervisedWorker();
+    }
     const print = (text) => console.log(sanitizeTerminalDiffText(secrets.redact(text)));
     const printWarning = (text) => console.warn(sanitizeTerminalDiffText(secrets.redact(text)));
     const printError = (text) => console.error(sanitizeTerminalDiffText(secrets.redact(text)));

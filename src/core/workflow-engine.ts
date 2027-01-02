@@ -11,6 +11,7 @@ import {
   materializePermissionResponse,
   materializeUserInputResponse,
   raceHandlerWithInbox,
+  waitForInboxOnly,
   type LiveInboxContextMeta,
 } from "./live-inbox.js";
 import { constants } from "node:fs";
@@ -273,6 +274,17 @@ export interface WorkflowRunOptions {
    * apenas em execuções interativas — nunca para handlers programáticos ou `-y`.
    */
   enableWebInbox?: boolean;
+  /**
+   * Modo interativo exclusivo pela Web UI (para subprocessos supervisionados sem TTY):
+   * publica pedidos HITL na caixa de entrada Web sem ler stdin e sem jamais auto-aprovar;
+   * pedidos bloqueados para Web (`managedApprovalRequired`, `shell_auth`, OAuth MCP, timeout)
+   * encerram/bloqueiam de forma segura e retomável com instrução para o terminal.
+   */
+  webOnlyInteractive?: boolean;
+  /** Timeout (ms) para espera de decisões humanas em modo `webOnlyInteractive`. */
+  webOnlyPromptTimeoutMs?: number;
+  /** Marca no snapshot live que o processo é supervisionado pela Web UI (habilita botão Parar). */
+  supervisedByUi?: boolean;
   /** Token opcional para exigir assinatura HMAC em respostas `.res.json` da Web UI. */
   webInboxAuthToken?: string;
   /** Teto opcional de etapas executadas, incluindo filhos, tentativas e ramos paralelos. */
@@ -1167,8 +1179,12 @@ export class WorkflowEngine {
     }
     const { permissionHandler, userInputHandler, elicitationHandler, shellAuthHandler, mcpLoginHandler, isAutopilotEnabled, onAutopilotActivated } = options;
     const livePub = this.activeLivePublisher;
+    if (options.supervisedByUi && livePub) {
+      livePub.setSupervised(true);
+    }
+    const isWebOnlyInteractive = Boolean(options.webOnlyInteractive && livePub && !options.autoApprove);
     const webInboxMeta: LiveInboxContextMeta | undefined =
-      options.enableWebInbox && livePub && !options.autoApprove
+      (options.enableWebInbox || isWebOnlyInteractive) && livePub && !options.autoApprove
         ? {
             runId,
             instanceId: livePub.instanceId,
@@ -1210,31 +1226,70 @@ export class WorkflowEngine {
       }
     };
     const rawApprovalHandler = options.approvalHandler;
-    const wrappedApprovalHandler: HumanApprovalHandler | undefined = rawApprovalHandler
-      ? webInboxMeta && livePub
-        ? (req, signal) =>
-            enqueue(signal, async () => {
-              const authToken = await resolveInboxAuthToken();
-              // Fail-closed: sem ui.token válido (0600), usa exclusivamente o terminal!
-              if (!authToken) {
-                return rawApprovalHandler(req, signal);
-              }
-              const inboxReq = buildGateInboxRequest(webInboxMeta, req);
-              const { response } = await raceHandlerWithInbox({
-                liveDir: livePub.liveDir,
-                inboxRequest: inboxReq,
-                upstreamSignal: signal,
-                authToken,
-                terminalHandler: (termSignal) => rawApprovalHandler(req, termSignal),
-                materializeWebResponse: (submission) => materializeGateDecision(req, submission),
-              });
-              return response;
-            })
-        : rawApprovalHandler
-      : undefined;
+    const webOnlyTimeoutMs = options.webOnlyPromptTimeoutMs;
+    const emitWebOnlyTerminalNotice = (stageId: string | undefined, code: string, detail: string) => {
+      this.emit({
+        type: "runtime.warning",
+        timestamp: new Date().toISOString(),
+        ...(stageId ? { stageId } : {}),
+        code,
+        message: `${detail} Retome no terminal com: devx resume ${runId}`,
+      });
+    };
+
+    const wrappedApprovalHandler: HumanApprovalHandler | undefined = isWebOnlyInteractive && webInboxMeta && livePub
+      ? (req, signal) =>
+          enqueue(signal, async () => {
+            const authToken = await resolveInboxAuthToken();
+            const inboxReq = buildGateInboxRequest(webInboxMeta, req);
+            const res = await waitForInboxOnly({
+              liveDir: livePub.liveDir,
+              inboxRequest: inboxReq,
+              upstreamSignal: signal,
+              timeoutMs: webOnlyTimeoutMs,
+              authToken,
+              materializeWebResponse: (submission) => materializeGateDecision(req, submission),
+            });
+            if (res.ok) return res.response;
+            const detail = res.detail ?? "Aprovação indisponível pela Web UI.";
+            emitWebOnlyTerminalNotice(req.stageId, "web_only_terminal_required", detail);
+            return {
+              action: "abort",
+              feedback: `${detail} Retome no terminal com: devx resume ${runId}`,
+            };
+          })
+      : rawApprovalHandler
+        ? webInboxMeta && livePub
+          ? (req, signal) =>
+              enqueue(signal, async () => {
+                const authToken = await resolveInboxAuthToken();
+                // Fail-closed: sem ui.token válido (0600), usa exclusivamente o terminal!
+                if (!authToken) {
+                  return rawApprovalHandler(req, signal);
+                }
+                const inboxReq = buildGateInboxRequest(webInboxMeta, req);
+                const { response } = await raceHandlerWithInbox({
+                  liveDir: livePub.liveDir,
+                  inboxRequest: inboxReq,
+                  upstreamSignal: signal,
+                  authToken,
+                  terminalHandler: (termSignal) => rawApprovalHandler(req, termSignal),
+                  materializeWebResponse: (submission) => materializeGateDecision(req, submission),
+                });
+                return response;
+              })
+          : rawApprovalHandler
+        : undefined;
 
     options = {
       ...options,
+      ...(isWebOnlyInteractive
+        ? {
+            approvalHandler: wrappedApprovalHandler,
+            worktreeFinalize: "keep" as const,
+            worktreeFinalizeHandler: undefined,
+          }
+        : {}),
       ...(autopilotBlockedByGovernance
         ? { isAutopilotEnabled: () => false }
         : isAutopilotEnabled
@@ -1245,86 +1300,169 @@ export class WorkflowEngine {
               return enabled;
             } }
           : {}),
-      permissionHandler: permissionHandler && ((req, signal) => enqueue(signal, async () => {
-        let source: "terminal" | "web" = "terminal";
-        let response;
-        if (webInboxMeta && livePub) {
-          const authToken = await resolveInboxAuthToken();
-          if (authToken) {
-            const raced = await raceHandlerWithInbox({
-              liveDir: livePub.liveDir,
-              inboxRequest: buildPermissionInboxRequest(webInboxMeta, req),
-              upstreamSignal: signal,
-              authToken,
-              terminalHandler: (termSignal) => permissionHandler(req, termSignal),
-              materializeWebResponse: (submission) => materializePermissionResponse(req, submission),
-            });
-            source = raced.source;
-            response = raced.response;
-          } else {
-            response = await permissionHandler(req, signal);
-          }
-        } else {
-          response = await permissionHandler(req, signal);
-        }
-        if (response.action === "approve_autopilot") {
-          assertPermissionModeAllowedByGovernance(this.governance, "approve-all", "piloto automático");
-          if (source === "terminal") {
-            onAutopilotActivated?.();
-          }
-        }
-        return response;
-      })),
-      userInputHandler: userInputHandler && ((req, signal) => enqueue(signal, async () => {
-        if (webInboxMeta && livePub) {
-          const authToken = await resolveInboxAuthToken();
-          if (authToken) {
-            const inboxReq = buildAskUserInboxRequest(webInboxMeta, req);
-            const raced = await raceHandlerWithInbox({
+      permissionHandler: isWebOnlyInteractive && webInboxMeta && livePub
+        ? ((req, signal) => enqueue(signal, async () => {
+            const authToken = await resolveInboxAuthToken();
+            const inboxReq = buildPermissionInboxRequest(webInboxMeta, req);
+            const res = await waitForInboxOnly({
               liveDir: livePub.liveDir,
               inboxRequest: inboxReq,
               upstreamSignal: signal,
+              timeoutMs: webOnlyTimeoutMs,
               authToken,
-              terminalHandler: (termSignal) => userInputHandler(req, termSignal),
+              materializeWebResponse: (submission) => materializePermissionResponse(req, submission),
+            });
+            if (res.ok) return res.response;
+            emitWebOnlyTerminalNotice(
+              req.stageId,
+              "web_only_permission_terminal_required",
+              res.detail ?? "Permissão exige aprovação interativa no terminal.",
+            );
+            return { action: "deny" };
+          }))
+        : permissionHandler && ((req, signal) => enqueue(signal, async () => {
+            let source: "terminal" | "web" = "terminal";
+            let response;
+            if (webInboxMeta && livePub) {
+              const authToken = await resolveInboxAuthToken();
+              if (authToken) {
+                const raced = await raceHandlerWithInbox({
+                  liveDir: livePub.liveDir,
+                  inboxRequest: buildPermissionInboxRequest(webInboxMeta, req),
+                  upstreamSignal: signal,
+                  authToken,
+                  terminalHandler: (termSignal) => permissionHandler(req, termSignal),
+                  materializeWebResponse: (submission) => materializePermissionResponse(req, submission),
+                });
+                source = raced.source;
+                response = raced.response;
+              } else {
+                response = await permissionHandler(req, signal);
+              }
+            } else {
+              response = await permissionHandler(req, signal);
+            }
+            if (response.action === "approve_autopilot") {
+              assertPermissionModeAllowedByGovernance(this.governance, "approve-all", "piloto automático");
+              if (source === "terminal") {
+                onAutopilotActivated?.();
+              }
+            }
+            return response;
+          })),
+      userInputHandler: isWebOnlyInteractive && webInboxMeta && livePub
+        ? ((req, signal) => enqueue(signal, async () => {
+            const authToken = await resolveInboxAuthToken();
+            const inboxReq = buildAskUserInboxRequest(webInboxMeta, req);
+            const res = await waitForInboxOnly({
+              liveDir: livePub.liveDir,
+              inboxRequest: inboxReq,
+              upstreamSignal: signal,
+              timeoutMs: webOnlyTimeoutMs,
+              authToken,
               materializeWebResponse: (submission) => materializeUserInputResponse(req, submission),
             });
-            return raced.response;
-          }
-        }
-        return userInputHandler(req, signal);
-      })),
-      elicitationHandler: elicitationHandler && (async (req, signal) => {
-        activeHumanPromptCount += 1;
-        try {
-          if (webInboxMeta && livePub) {
-            const authToken = await resolveInboxAuthToken();
-            if (authToken) {
+            if (res.ok) return res.response;
+            emitWebOnlyTerminalNotice(
+              req.stageId,
+              "web_only_ask_user_deferred",
+              res.detail ?? "Pergunta pausada para resposta no terminal.",
+            );
+            return { answer: "", wasFreeform: false, deferred: true };
+          }))
+        : userInputHandler && ((req, signal) => enqueue(signal, async () => {
+            if (webInboxMeta && livePub) {
+              const authToken = await resolveInboxAuthToken();
+              if (authToken) {
+                const inboxReq = buildAskUserInboxRequest(webInboxMeta, req);
+                const raced = await raceHandlerWithInbox({
+                  liveDir: livePub.liveDir,
+                  inboxRequest: inboxReq,
+                  upstreamSignal: signal,
+                  authToken,
+                  terminalHandler: (termSignal) => userInputHandler(req, termSignal),
+                  materializeWebResponse: (submission) => materializeUserInputResponse(req, submission),
+                });
+                return raced.response;
+              }
+            }
+            return userInputHandler(req, signal);
+          })),
+      elicitationHandler: isWebOnlyInteractive && webInboxMeta && livePub
+        ? (async (req, signal) => {
+            activeHumanPromptCount += 1;
+            try {
+              const authToken = await resolveInboxAuthToken();
               const inboxReq = buildElicitationInboxRequest(webInboxMeta, req);
-              const raced = await raceHandlerWithInbox({
+              const res = await waitForInboxOnly({
                 liveDir: livePub.liveDir,
                 inboxRequest: inboxReq,
                 upstreamSignal: signal,
+                timeoutMs: webOnlyTimeoutMs,
                 authToken,
-                terminalHandler: (termSignal) => elicitationHandler(req, termSignal),
                 materializeWebResponse: (submission) => materializeElicitationResponse(req, submission),
               });
-              return raced.response;
+              if (res.ok) return res.response;
+              emitWebOnlyTerminalNotice(
+                req.stageId,
+                "web_only_elicitation_deferred",
+                res.detail ?? "Formulário exige preenchimento no terminal.",
+              );
+              return { action: "defer" };
+            } finally {
+              activeHumanPromptCount = Math.max(0, activeHumanPromptCount - 1);
             }
-          }
-          return await elicitationHandler(req, signal);
-        } finally {
-          activeHumanPromptCount = Math.max(0, activeHumanPromptCount - 1);
-        }
-      }),
-      shellAuthHandler: shellAuthHandler && ((req, signal) => enqueue(signal, () => shellAuthHandler(req, signal))),
+          })
+        : elicitationHandler && (async (req, signal) => {
+            activeHumanPromptCount += 1;
+            try {
+              if (webInboxMeta && livePub) {
+                const authToken = await resolveInboxAuthToken();
+                if (authToken) {
+                  const inboxReq = buildElicitationInboxRequest(webInboxMeta, req);
+                  const raced = await raceHandlerWithInbox({
+                    liveDir: livePub.liveDir,
+                    inboxRequest: inboxReq,
+                    upstreamSignal: signal,
+                    authToken,
+                    terminalHandler: (termSignal) => elicitationHandler(req, termSignal),
+                    materializeWebResponse: (submission) => materializeElicitationResponse(req, submission),
+                  });
+                  return raced.response;
+                }
+              }
+              return await elicitationHandler(req, signal);
+            } finally {
+              activeHumanPromptCount = Math.max(0, activeHumanPromptCount - 1);
+            }
+          }),
+      shellAuthHandler: isWebOnlyInteractive
+        ? ((req) => {
+            emitWebOnlyTerminalNotice(
+              req.stageId,
+              "web_only_shell_auth_blocked",
+              `Autenticação de shell (${req.program}) exige terminal interativo.`,
+            );
+            return { action: "cancel" };
+          })
+        : shellAuthHandler && ((req, signal) => enqueue(signal, () => shellAuthHandler(req, signal))),
       // A fila só ordena os pedidos: a resposta é a do handler, e o cancelamento equivale a recusar o login.
-      mcpLoginHandler: mcpLoginHandler && ((server, origin, signal) => new Promise<boolean>((resolve, reject) => {
-        enqueue(signal, () => {
-          const answer = mcpLoginHandler(server, origin, signal);
-          answer.then(resolve, reject);
-          return answer;
-        }).catch(() => resolve(false));
-      })),
+      mcpLoginHandler: isWebOnlyInteractive
+        ? ((server) => {
+            emitWebOnlyTerminalNotice(
+              undefined,
+              "web_only_mcp_login_blocked",
+              `Login OAuth do servidor MCP "${server}" exige terminal interativo.`,
+            );
+            return Promise.resolve(false);
+          })
+        : mcpLoginHandler && ((server, origin, signal) => new Promise<boolean>((resolve, reject) => {
+            enqueue(signal, () => {
+              const answer = mcpLoginHandler(server, origin, signal);
+              answer.then(resolve, reject);
+              return answer;
+            }).catch(() => resolve(false));
+          })),
     };
     const sandboxConfig = options.sandboxConfig ?? resolveSandboxConfig(options.permissions);
     const interactivePermissions = Boolean(options.permissionHandler && !options.autoApprove);

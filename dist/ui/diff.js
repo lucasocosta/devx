@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
 import { redactSecrets } from "../core/redact.js";
+import { readOriginalRepoHead } from "./worktree-actions.js";
 const MAX_DIFF_STREAM_BYTES = 128 * 1024;
 const MAX_DIFF_FILES = 100;
 const MAX_DIFF_LINE_CHARS = 500;
@@ -664,10 +665,15 @@ export async function computeSafeUiRunDiff(options) {
         fromCommit = wt.baseCommit;
         toCommit = lastCp?.afterCommit ?? wt.headCommit;
         if (!lastCp && wt.headCommit === wt.baseCommit) {
+            const origHead = wt.originalRoot ? await readOriginalRepoHead(wt.originalRoot) : undefined;
             return {
                 available: true,
                 scope: "total",
                 asOf: session.finishedAt ?? session.startedAt,
+                headCommit: wt.headCommit,
+                ...(origHead ? { originalHeadCommit: origHead } : {}),
+                worktreeBranch: redact(wt.branch),
+                worktreeStatus: wt.status,
                 checkpoints,
                 summary: { filesChanged: 0, insertions: 0, deletions: 0 },
                 files: [],
@@ -724,11 +730,16 @@ export async function computeSafeUiRunDiff(options) {
     const truncated = parsed.truncated;
     const insertions = files.reduce((acc, f) => acc + f.insertions, 0);
     const deletions = files.reduce((acc, f) => acc + f.deletions, 0);
+    const originalHeadCommit = wt.originalRoot ? await readOriginalRepoHead(wt.originalRoot) : undefined;
     return {
         available: true,
         scope,
         ...(resolvedCheckpointId ? { checkpointId: resolvedCheckpointId } : {}),
         asOf: session.finishedAt ?? session.startedAt,
+        headCommit: wt.headCommit,
+        ...(originalHeadCommit ? { originalHeadCommit } : {}),
+        worktreeBranch: redact(wt.branch),
+        worktreeStatus: wt.status,
         checkpoints,
         summary: {
             filesChanged: files.length,

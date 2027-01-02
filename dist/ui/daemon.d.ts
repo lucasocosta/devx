@@ -106,6 +106,7 @@ export declare function runDevxUiBackgroundServer(options?: {
     extraRedactPatterns?: readonly RegExp[];
     onShutdown?: (reason: "api") => void;
 }): Promise<DevxUiServerHandle | undefined>;
+export declare function safeForwardExecArgv(execArgv: readonly string[]): string[];
 export declare function shouldAutoStartUi(options: {
     mock?: boolean;
     replay?: boolean;

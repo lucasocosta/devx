@@ -20,7 +20,11 @@ export * from "./core/observer.js";
 export * from "./core/live-state.js";
 export * from "./core/live-inbox.js";
 export * from "./core/live-steer.js";
+export * from "./ui/catalog.js";
 export * from "./ui/diff.js";
+export * from "./ui/supervisor.js";
+export * from "./ui/worktree-actions.js";
+export * from "./ui/worker.js";
 export * from "./ui/server.js";
 export * from "./ui/daemon.js";
 export * from "./core/attachments.js";
@@ -131,6 +135,7 @@ export function createHarness(options) {
         sandbox,
         integrations: options.integrations,
         sessionStore,
+        liveStateDir: options.liveStateDir,
         observers: options.observers,
         governance: options.governance,
     });

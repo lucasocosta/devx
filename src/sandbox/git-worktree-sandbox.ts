@@ -80,6 +80,7 @@ function buildCleanGitEnv(): NodeJS.ProcessEnv {
   env.LC_ALL = "C";
   env.GIT_OPTIONAL_LOCKS = "0";
   env.GIT_TERMINAL_PROMPT = "0";
+  env.GIT_NO_REPLACE_OBJECTS = "1";
   return env;
 }
 
@@ -1405,7 +1406,10 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
   }
 
   /** Com `includeNested`, os arquivos de repositórios internos são aplicados como comuns, e cada .git é guardado fora da worktree. */
-  async applyToOriginal(context: SandboxContext, options: { includeNested?: boolean } = {}): Promise<WorktreeApplyResult> {
+  async applyToOriginal(
+    context: SandboxContext,
+    options: { includeNested?: boolean; expectedOriginalHead?: string; expectedHeadCommit?: string } = {},
+  ): Promise<WorktreeApplyResult> {
     const wt = context.worktree;
     if (!wt || !isOpen(wt)) await this.assertSafeWorktree(context);
     // Outra aplicação da mesma sessão pode estar removendo a pasta: antes da trava, só confira os caminhos.
@@ -1422,16 +1426,49 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
       if (!isOpen(wt!) || await this.findBranchWithoutFolder(context) === null) {
         return { applied: false, reason: "Outra operação simultânea já aplicou ou descartou a worktree desta sessão. Confira as alterações no repositório original." };
       }
+      if (options.expectedOriginalHead) {
+        const curOrigHead = (await runGit(["rev-parse", "HEAD"], wt!.originalRoot).catch(() => ({ stdout: "" }))).stdout.trim();
+        if (!curOrigHead || curOrigHead !== options.expectedOriginalHead) {
+          return {
+            applied: false,
+            reason: "O HEAD do repositório original mudou antes da aplicação. Recarregue o diff e revise antes de aplicar.",
+          };
+        }
+      }
+      if (options.expectedHeadCommit) {
+        const branchOnlyTip = await this.findBranchWithoutFolder(context);
+        if (branchOnlyTip !== undefined && branchOnlyTip !== options.expectedHeadCommit) {
+          return {
+            applied: false,
+            reason: "A branch da worktree divergiu do commit revisado. Recarregue o diff e inspecione no terminal.",
+          };
+        }
+      }
       await this.recreateFromBranch(context);
-      const result = await this.applyLocked(context, await this.assertSafeWorktree(context), options.includeNested);
+      const result = await this.applyLocked(
+        context,
+        await this.assertSafeWorktree(context),
+        options.includeNested,
+        options.expectedHeadCommit,
+      );
       const nestedBackup = result.applied ? await findNestedBackup(wt!) : undefined;
       return nestedBackup ? { ...result, nestedBackup } : result;
     });
   }
 
-  private async applyLocked(context: SandboxContext, wt: SessionWorktreeState, includeNested?: boolean): Promise<WorktreeApplyResult> {
+  private async applyLocked(
+    context: SandboxContext,
+    wt: SessionWorktreeState,
+    includeNested?: boolean,
+    expectedHeadCommit?: string,
+  ): Promise<WorktreeApplyResult> {
     await recoverNestedRepositories(wt);
-    if (!await this.adoptFinalCheckpoint(wt, await this.getHeadCommit(context))) {
+    const liveHead = await this.getHeadCommit(context);
+    if (expectedHeadCommit) {
+      if (liveHead !== expectedHeadCommit || wt.headCommit !== expectedHeadCommit) {
+        return { applied: false, reason: "O HEAD da worktree divergiu do commit revisado. Recarregue o diff." };
+      }
+    } else if (!await this.adoptFinalCheckpoint(wt, liveHead)) {
       return { applied: false, reason: "HEAD diverge do último checkpoint salvo." };
     }
     // Ensure original repo is still clean before applying.
@@ -1445,10 +1482,26 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
       };
     }
 
+    if (expectedHeadCommit) {
+      const wtStatus = await runGit([...statusArgs, "-z"], wt.worktreePath);
+      if (wtStatus.stdout) {
+        return {
+          applied: false,
+          reason: "A worktree recebeu alterações locais não revisadas durante a aplicação. Resolva no terminal.",
+        };
+      }
+    }
+
     const tree = await snapshot(wt);
+    if (expectedHeadCommit && tree !== await treeOf(wt.worktreePath)) {
+      return {
+        applied: false,
+        reason: "A worktree recebeu alterações locais não revisadas durante a aplicação. Resolva no terminal.",
+      };
+    }
     const blocked = await describeInnerRepositories(wt, tree, includeNested);
     if (blocked) return { applied: false, reason: blocked };
-    if (!includeNested) return this.applyTree(context, wt, tree);
+    if (!includeNested) return this.applyTree(context, wt, tree, expectedHeadCommit);
 
     let nested: Awaited<ReturnType<typeof detachNestedRepositories>>;
     try {
@@ -1458,7 +1511,7 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     }
     let result: WorktreeApplyResult;
     try {
-      result = await this.applyTree(context, wt, nested.tree);
+      result = await this.applyTree(context, wt, nested.tree, expectedHeadCommit);
     } catch (error) {
       await nested.restore().catch((failure: Error) => { throw joinFailures(error, failure.message); });
       throw error;
@@ -1468,15 +1521,24 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     return nested.restore().then(() => result, (error: Error) => ({ ...result, reason: `${result.reason} ${error.message}` }));
   }
 
-  private async applyTree(context: SandboxContext, wt: SessionWorktreeState, tree: string): Promise<WorktreeApplyResult> {
-    // Commit any remaining uncommitted changes in the worktree so baseCommit..HEAD is complete.
+  private async applyTree(
+    context: SandboxContext,
+    wt: SessionWorktreeState,
+    tree: string,
+    expectedHeadCommit?: string,
+  ): Promise<WorktreeApplyResult> {
+    // Commit any remaining uncommitted changes in the worktree so baseCommit..HEAD is complete,
+    // EXCEPT when bound to an explicit reviewed expectedHeadCommit (fail-closed instead of mutating!).
     if (tree !== await treeOf(wt.worktreePath)) {
+      if (expectedHeadCommit) {
+        return { applied: false, reason: "A worktree possui alterações locais não revisadas. Resolva no terminal." };
+      }
       await this.createCheckpoint(context, FINAL_CHECKPOINT);
     }
 
     const headCommit = await this.getHeadCommit(context);
     const changed = (await runGit(statusArgs, wt.worktreePath)).stdout && await snapshot(wt) !== await treeOf(wt.worktreePath);
-    if (headCommit !== wt.headCommit || changed) {
+    if (headCommit !== wt.headCommit || (expectedHeadCommit && headCommit !== expectedHeadCommit) || changed) {
       return { applied: false, reason: "A worktree mudou durante a aplicação. Revise as alterações." };
     }
 
@@ -1486,7 +1548,10 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
 
     if (!patch.length) {
       try {
-        await this.removeWorktreeAndBranch(wt, { deleteBranch: true });
+        await this.removeWorktreeAndBranch(wt, {
+          deleteBranch: true,
+          ...(expectedHeadCommit ? { expectedTip: expectedHeadCommit } : {}),
+        });
       } catch (error) {
         const detail = error instanceof Error ? sanitizeTerminalDiffText(error.message) : "erro desconhecido";
         return { applied: false, reason: `Não há alterações a aplicar, mas a worktree não foi removida: ${detail}` };
@@ -1520,7 +1585,10 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
         }
         written();
         try {
-          await this.removeWorktreeAndBranch(wt, { deleteBranch: true });
+          await this.removeWorktreeAndBranch(wt, {
+            deleteBranch: true,
+            ...(expectedHeadCommit ? { expectedTip: expectedHeadCommit } : {}),
+          });
         } catch (error) {
           // Desfazer o patch agora poderia apagar o que o novo dono da trava fez no repositório.
           if (!(error instanceof LockLostError)) throw error;
@@ -1556,15 +1624,32 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     wt.status = "kept";
   }
 
-  async discard(context: SandboxContext): Promise<void> {
-    if (await this.findBranchWithoutFolder(context) === null) {
+  async discard(context: SandboxContext, options: { expectedHeadCommit?: string } = {}): Promise<void> {
+    const branchOnlyTip = await this.findBranchWithoutFolder(context);
+    if (branchOnlyTip === null) {
       // Uma queda pode ter ocorrido depois da limpeza e antes de a sessão ser salva.
       context.worktree!.status = "discarded";
       return;
     }
+    if (options.expectedHeadCommit && branchOnlyTip !== undefined && branchOnlyTip !== options.expectedHeadCommit) {
+      throw new Error("A branch da worktree divergiu do commit revisado. Resolva no terminal.");
+    }
     await this.recreateFromBranch(context);
     const wt = await this.assertSafeWorktree(context);
-    await this.removeWorktreeAndBranch(wt, { deleteBranch: true });
+    if (options.expectedHeadCommit) {
+      const liveHead = await this.getHeadCommit(context);
+      if (liveHead !== options.expectedHeadCommit) {
+        throw new Error("O HEAD real da worktree divergiu do commit revisado. Resolva no terminal.");
+      }
+      const wtStatus = await runGit([...statusArgs, "-z"], wt.worktreePath);
+      if (wtStatus.stdout) {
+        throw new Error("A worktree possui alterações locais não commitadas. Resolva no terminal.");
+      }
+    }
+    await this.removeWorktreeAndBranch(wt, {
+      deleteBranch: true,
+      ...(options.expectedHeadCommit ? { expectedTip: options.expectedHeadCommit } : {}),
+    });
     wt.status = "discarded";
   }
 
@@ -1608,7 +1693,7 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
 
   private async removeWorktreeAndBranch(
     wt: SessionWorktreeState,
-    options: { deleteBranch: boolean },
+    options: { deleteBranch: boolean; expectedTip?: string },
   ): Promise<void> {
     await this.assertSafeWorktree(createExistingWorktreeContext(wt));
     const parent = path.dirname(wt.worktreePath);
@@ -1627,7 +1712,11 @@ export class GitWorktreeSandbox implements CheckpointableSandbox {
     await assertLockHeld();
     await moveDirectory(wt.worktreePath, trash);
     try {
-      const tip = options.deleteBranch ? (await runGit([gitDir, "rev-parse", "--verify", ref], parent)).stdout.trim() : undefined;
+      const tip = options.deleteBranch
+        ? (options.expectedTip ?? (await runGit([gitDir, "rev-parse", "--verify", ref], parent)).stdout.trim())
+        : undefined;
+      // Quando `expectedTip` é fornecido, `update-ref -d <ref> <expectedTip>` falha atomicamente
+      // se qualquer commit novo tiver movido a branch concorrentemente, devolvendo a pasta intacta!
       if (tip) await runGit([gitDir, "update-ref", "-d", ref, tip], parent);
       try {
         await runGit([gitDir, "worktree", "remove", "--force", "--", wt.worktreePath], parent);

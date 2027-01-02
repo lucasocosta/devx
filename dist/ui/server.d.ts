@@ -2,6 +2,7 @@ import http from "node:http";
 import { type LiveRunSnapshot } from "../core/live-state.js";
 import { type LiveInboxRequest } from "../core/live-inbox.js";
 import { SessionStore, type SessionSummary } from "../core/session-store.js";
+import { type UiSupervisedJobPublic } from "./supervisor.js";
 export declare const DEFAULT_UI_PORT = 47321;
 export declare const UI_ORIGIN_PROOF_HEADER = "x-devx-ui-proof";
 export declare const UI_ADMIN_CHALLENGE_HEADER = "x-devx-ui-admin-challenge";
@@ -16,6 +17,12 @@ export interface DevxUiServerOptions {
     staleMs?: number;
     /** Versão reportada em `/api/health` para detectar upgrades automáticos do daemon. */
     appVersion?: string;
+    /** Caminho explícito da CLI para disparar `__ui-worker` (útil em testes). */
+    cliEntryPath?: string;
+    /** Permite disparar filhos em modo `--mock` via API (somente para testes automatizados). */
+    allowMockRuns?: boolean;
+    /** Timeout (ms) para espera web-only nos filhos supervisionados. */
+    webOnlyPromptTimeoutMs?: number;
     /** Callback executado quando o servidor encerra via `/api/shutdown`. */
     onShutdown?: (reason: "api") => void;
 }
@@ -35,6 +42,7 @@ export interface UiOverviewResponse {
     active: LiveRunSnapshot[];
     recent: SessionSummary[];
     inbox: LiveInboxRequest[];
+    jobs?: UiSupervisedJobPublic[];
     totals: {
         activeCount: number;
         waitingHumanCount: number;

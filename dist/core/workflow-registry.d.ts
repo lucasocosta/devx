@@ -18,6 +18,8 @@ export interface ResolvedWorkflowEntry {
     privateToolDir?: string;
     sourceKind: WorkflowSourceKind;
     nodeKey?: string;
+    /** Hash SHA-256 calculado sobre o caminho real + bytes exatos lidos no parse (sem TOCTOU). */
+    contentRevision?: string;
     /** Exact resolved child entries by dependency ID (populated by WorkflowStore in Fase 3). */
     dependencyEntries?: Record<string, ResolvedWorkflowEntry>;
 }

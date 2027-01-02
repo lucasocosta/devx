@@ -211,6 +211,8 @@ export interface LiveRunSnapshot {
   artifacts: LiveArtifactSummary[];
   /** Indica se a execução aceita orientações ao vivo via Web (`LiveSteerWatcher` ativo). */
   steeringEnabled?: boolean;
+  /** Indica se a execução foi iniciada e é supervisionada pela Web UI (elegível para `Parar` via Web). */
+  supervised?: boolean;
   /** Contador monotônico do feed de atividade (incluído em /api/overview sem trafegar o array). */
   activitySeq?: number;
   /** Ring buffer enxuto de atividades recentes (até 48 eventos / 8 por etapa / 12 KiB). */
@@ -460,6 +462,7 @@ function fitSnapshotByteBudget(sanitized: LiveRunSnapshot): string {
     usage: sanitized.usage,
     artifacts: [],
     ...(sanitized.steeringEnabled ? { steeringEnabled: true } : {}),
+    ...(sanitized.supervised ? { supervised: true } : {}),
     ...(sanitized.activitySeq !== undefined ? { activitySeq: sanitized.activitySeq } : {}),
   };
   let minimalBody = JSON.stringify(minimal) + "\n";
@@ -521,6 +524,7 @@ export class LiveRunPublisher {
   private closed = false;
   private worktreeBranch?: string;
   private steeringEnabled = false;
+  private supervised = false;
 
   constructor(options: LiveRunPublisherOptions) {
     this.liveDir = path.resolve(options.liveDir ?? resolveLiveDir(options.homeDir));
@@ -548,6 +552,15 @@ export class LiveRunPublisher {
     if (this.snapshot) {
       if (enabled) this.snapshot.steeringEnabled = true;
       else delete this.snapshot.steeringEnabled;
+      this.scheduleFlush(true);
+    }
+  }
+
+  setSupervised(enabled: boolean): void {
+    this.supervised = enabled;
+    if (this.snapshot) {
+      if (enabled) this.snapshot.supervised = true;
+      else delete this.snapshot.supervised;
       this.scheduleFlush(true);
     }
   }
@@ -852,6 +865,7 @@ export class LiveRunPublisher {
             outputTokens: this.usage.outputTokens,
           },
           ...(this.steeringEnabled ? { steeringEnabled: true } : {}),
+          ...(this.supervised ? { supervised: true } : {}),
           artifacts: [],
         };
         this.startHeartbeat();

@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import os from "node:os";
 import { LiveRunReader, type LiveRunSnapshot } from "../core/live-state.js";
 import {
   isValidInboxRequestId,
@@ -17,8 +18,11 @@ import {
 import { ArtifactKeySchema } from "../core/schemas.js";
 import { SessionStore, type SessionRecord, type SessionSummary } from "../core/session-store.js";
 import { getDevxVersion } from "../core/version.js";
+import { UiCatalogStore, validateLocalProjectDir } from "./catalog.js";
 import { computeSafeUiRunDiff } from "./diff.js";
 import { renderUiPage } from "./page.js";
+import { isValidClientRequestId, UiRunSupervisor, type UiSupervisedJobPublic } from "./supervisor.js";
+import { executeUiWorktreeAction } from "./worktree-actions.js";
 
 export const DEFAULT_UI_PORT = 47321;
 export const UI_ORIGIN_PROOF_HEADER = "x-devx-ui-proof";
@@ -32,8 +36,12 @@ const MAX_ACTIVE_ADMIN_CHALLENGES = 32;
 const MAX_AUTH_BODY_BYTES = 4 * 1024;
 const MAX_INBOX_POST_BODY_BYTES = 32 * 1024;
 const MAX_STEER_POST_BODY_BYTES = 8 * 1024;
+const MAX_LAUNCH_POST_BODY_BYTES = 16 * 1024;
+const MAX_TASK_BYTES = 8 * 1024;
+const MAX_FEEDBACK_BYTES = 4 * 1024;
 const SAFE_RUN_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const SAFE_CHECKPOINT_ID_RE = /^cp-\d{1,5}$/;
+const SAFE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SAFE_NONCE_RE = /^[a-zA-Z0-9_-]{8,128}$/;
 const MAX_ARTIFACT_RESPONSE_BYTES = 256 * 1024;
 const CLOSE_GRACE_MS = 500;
@@ -48,6 +56,12 @@ export interface DevxUiServerOptions {
   staleMs?: number;
   /** Versão reportada em `/api/health` para detectar upgrades automáticos do daemon. */
   appVersion?: string;
+  /** Caminho explícito da CLI para disparar `__ui-worker` (útil em testes). */
+  cliEntryPath?: string;
+  /** Permite disparar filhos em modo `--mock` via API (somente para testes automatizados). */
+  allowMockRuns?: boolean;
+  /** Timeout (ms) para espera web-only nos filhos supervisionados. */
+  webOnlyPromptTimeoutMs?: number;
   /** Callback executado quando o servidor encerra via `/api/shutdown`. */
   onShutdown?: (reason: "api") => void;
 }
@@ -69,6 +83,7 @@ export interface UiOverviewResponse {
   active: LiveRunSnapshot[];
   recent: SessionSummary[];
   inbox: LiveInboxRequest[];
+  jobs?: UiSupervisedJobPublic[];
   totals: {
     activeCount: number;
     waitingHumanCount: number;
@@ -488,6 +503,16 @@ export async function startDevxUiServer(options: DevxUiServerOptions = {}): Prom
     authToken: token,
   });
   const sessionStore = options.sessionStore ?? new SessionStore({ homeDir: options.homeDir });
+  const effectiveHomeDir = options.homeDir ?? os.homedir();
+  const catalog = new UiCatalogStore(effectiveHomeDir);
+  const supervisor = new UiRunSupervisor({
+    homeDir: effectiveHomeDir,
+    liveDir: liveReader.liveDir,
+    authToken: token,
+    cliEntryPath: options.cliEntryPath,
+    allowMockRuns: options.allowMockRuns,
+    promptTimeoutMs: options.webOnlyPromptTimeoutMs,
+  });
   const pageHtml = renderUiPage();
   const pageBytes = Buffer.byteLength(pageHtml, "utf8");
 
@@ -563,24 +588,29 @@ export async function startDevxUiServer(options: DevxUiServerOptions = {}): Prom
   };
 
   let boundPort = options.port ?? 0;
+  let shuttingDown = false;
   let closePromise: Promise<void> | undefined;
 
   const closeServer = (): Promise<void> => {
+    shuttingDown = true;
     if (closePromise) return closePromise;
     loginCodes.clear();
     adminChallenges.clear();
-    closePromise = new Promise<void>((resolve, reject) => {
-      server.closeIdleConnections?.();
-      const forceTimer = setTimeout(() => {
-        server.closeAllConnections?.();
-      }, CLOSE_GRACE_MS);
-      forceTimer.unref?.();
-      server.close((err) => {
-        clearTimeout(forceTimer);
-        if (err && (err as NodeJS.ErrnoException).code !== "ERR_SERVER_NOT_RUNNING") reject(err);
-        else resolve();
+    closePromise = (async () => {
+      await supervisor.closeAll().catch(() => {});
+      await new Promise<void>((resolve, reject) => {
+        server.closeIdleConnections?.();
+        const forceTimer = setTimeout(() => {
+          server.closeAllConnections?.();
+        }, CLOSE_GRACE_MS);
+        forceTimer.unref?.();
+        server.close((err) => {
+          clearTimeout(forceTimer);
+          if (err && (err as NodeJS.ErrnoException).code !== "ERR_SERVER_NOT_RUNNING") reject(err);
+          else resolve();
+        });
       });
-    });
+    })();
     return closePromise;
   };
 
@@ -660,6 +690,7 @@ export async function startDevxUiServer(options: DevxUiServerOptions = {}): Prom
     }
 
     // POST /api/shutdown: encerramento limpo — exige auth admin (cookie de navegador nunca pode encerrar)
+    // Recusa (409 jobs_active) enquanto houver filhos supervisionados ativos, salvo `force: true`.
     if (pathname === "/api/shutdown") {
       if (method !== "POST") {
         setSecurityHeaders(res, false);
@@ -671,10 +702,334 @@ export async function startDevxUiServer(options: DevxUiServerOptions = {}): Prom
         sendJson(res, 401, { error: "unauthorized" });
         return;
       }
+      const body = await readSmallJsonBody(req, MAX_AUTH_BODY_BYTES);
+      const force = Boolean(body && body.force === true);
+      if (supervisor.activeCount > 0 && !force) {
+        sendJson(res, 409, {
+          ok: false,
+          error: "jobs_active",
+          activeSupervisedJobs: supervisor.activeCount,
+        });
+        return;
+      }
+      shuttingDown = true;
       sendJson(res, 200, { ok: true });
       setTimeout(() => {
         void closeServer().finally(() => options.onShutdown?.("api"));
       }, 10).unref?.();
+      return;
+    }
+
+    // POST /api/catalog/resolve: valida pasta local livre e descobre workflows estaticamente (sem hooks/plugins)
+    if (pathname === "/api/catalog/resolve") {
+      if (method !== "POST") {
+        setSecurityHeaders(res, false);
+        res.setHeader("Allow", "POST");
+        sendJson(res, 405, { error: "method_not_allowed" }, headOnly);
+        return;
+      }
+      const authCheck = hasInteractiveWebWriteAccess(req, instanceSessionKey, boundPort);
+      if (!authCheck.ok) {
+        sendJson(res, authCheck.status, { error: authCheck.error });
+        return;
+      }
+      const body = await readSmallJsonBody(req, MAX_AUTH_BODY_BYTES);
+      if (!body || typeof body.cwd !== "string") {
+        sendJson(res, 400, { error: "invalid_cwd" });
+        return;
+      }
+      const resolved = await catalog.resolveProject(body.cwd);
+      if (!resolved.ok) {
+        sendJson(res, resolved.status, { ok: false, error: resolved.error });
+        return;
+      }
+      sendJson(res, 200, { ok: true, project: resolved.project });
+      return;
+    }
+
+    // POST /api/runs: inicia novo workflow supervisionado pela Web UI em modo web-only
+    if (pathname === "/api/runs") {
+      if (method !== "POST") {
+        setSecurityHeaders(res, false);
+        res.setHeader("Allow", "POST");
+        sendJson(res, 405, { error: "method_not_allowed" }, headOnly);
+        return;
+      }
+      const authCheck = hasInteractiveWebWriteAccess(req, instanceSessionKey, boundPort);
+      if (!authCheck.ok) {
+        sendJson(res, authCheck.status, { error: authCheck.error });
+        return;
+      }
+      if (shuttingDown) {
+        sendJson(res, 503, { ok: false, error: "server_shutting_down" });
+        return;
+      }
+      const body = await readSmallJsonBody(req, MAX_LAUNCH_POST_BODY_BYTES);
+      if (!body) {
+        sendJson(res, 400, { error: "invalid_body" });
+        return;
+      }
+      const catalogId = typeof body.catalogId === "string" ? body.catalogId.trim() : "";
+      const workflowId = typeof body.workflowId === "string" ? body.workflowId.trim() : "";
+      const revision = typeof body.revision === "string" ? body.revision.trim() : "";
+      const task = typeof body.task === "string" ? body.task.trim() : "";
+      const clientRequestId =
+        typeof body.clientRequestId === "string" && body.clientRequestId.trim()
+          ? body.clientRequestId.trim()
+          : undefined;
+      const requestedWorktree = body.worktree === true;
+      const requestedMock = Boolean(options.allowMockRuns && body.mock === true);
+
+      if (!SAFE_UUID_RE.test(catalogId) || !workflowId || !/^[a-f0-9]{64}$/.test(revision)) {
+        sendJson(res, 400, { ok: false, error: "invalid_launch_target" });
+        return;
+      }
+      if (!task || Buffer.byteLength(task, "utf8") > MAX_TASK_BYTES) {
+        sendJson(res, 400, { ok: false, error: "invalid_task" });
+        return;
+      }
+      if (clientRequestId && !isValidClientRequestId(clientRequestId)) {
+        sendJson(res, 400, { ok: false, error: "invalid_client_request_id" });
+        return;
+      }
+      const targetRes = catalog.getLaunchTarget(catalogId, workflowId, revision);
+      if (!targetRes.ok) {
+        sendJson(res, targetRes.status, { ok: false, error: targetRes.error });
+        return;
+      }
+      if (requestedWorktree && (!targetRes.target.isGit || !targetRes.target.isClean)) {
+        sendJson(res, 409, {
+          ok: false,
+          error: targetRes.target.isGit ? "git_tree_dirty" : "not_a_git_repo",
+        });
+        return;
+      }
+      // Reconfere shuttingDown imediatamente antes de iniciar filho (após await de leitura do body)
+      if (shuttingDown) {
+        sendJson(res, 503, { ok: false, error: "server_shutting_down" });
+        return;
+      }
+      const started = supervisor.startJob({
+        mode: "run",
+        canonicalRoot: targetRes.target.canonicalRoot,
+        workflowId: targetRes.target.workflowId,
+        expectedRevision: targetRes.target.expectedRevision,
+        task,
+        worktree: requestedWorktree,
+        clientRequestId,
+        mock: requestedMock,
+      });
+      if (!started.ok) {
+        sendJson(res, started.status, { ok: false, error: started.error });
+        return;
+      }
+      sendJson(res, started.reused ? 200 : 202, { ok: true, job: started.job });
+      return;
+    }
+
+    // POST /api/runs/:runId/resume: retoma sessão blocked/failed/aborted em filho supervisionado
+    const resumePostMatch = /^\/api\/runs\/([^/]+)\/resume$/.exec(pathname);
+    if (resumePostMatch) {
+      if (method !== "POST") {
+        setSecurityHeaders(res, false);
+        res.setHeader("Allow", "POST");
+        sendJson(res, 405, { error: "method_not_allowed" }, headOnly);
+        return;
+      }
+      const authCheck = hasInteractiveWebWriteAccess(req, instanceSessionKey, boundPort);
+      if (!authCheck.ok) {
+        sendJson(res, authCheck.status, { error: authCheck.error });
+        return;
+      }
+      if (shuttingDown) {
+        sendJson(res, 503, { ok: false, error: "server_shutting_down" });
+        return;
+      }
+      let runId: string;
+      try {
+        runId = decodeURIComponent(resumePostMatch[1]!);
+      } catch {
+        sendJson(res, 400, { error: "invalid_run_id" });
+        return;
+      }
+      if (!SAFE_RUN_ID_RE.test(runId) || runId.includes("..")) {
+        sendJson(res, 400, { error: "invalid_run_id" });
+        return;
+      }
+      const body = await readSmallJsonBody(req, MAX_LAUNCH_POST_BODY_BYTES);
+      if (body === undefined) {
+        sendJson(res, 400, { error: "invalid_body" });
+        return;
+      }
+      const feedback = typeof body.feedback === "string" && body.feedback.trim() ? body.feedback.trim() : undefined;
+      if (feedback && Buffer.byteLength(feedback, "utf8") > MAX_FEEDBACK_BYTES) {
+        sendJson(res, 400, { ok: false, error: "feedback_too_large" });
+        return;
+      }
+      const clientRequestId =
+        typeof body.clientRequestId === "string" && body.clientRequestId.trim()
+          ? body.clientRequestId.trim()
+          : undefined;
+      if (clientRequestId && !isValidClientRequestId(clientRequestId)) {
+        sendJson(res, 400, { ok: false, error: "invalid_client_request_id" });
+        return;
+      }
+      const isKnownIdempotentReplay = Boolean(clientRequestId && supervisor.hasClientRequest(clientRequestId));
+      const activeLive = await liveReader.getActive(runId);
+      if (
+        !isKnownIdempotentReplay &&
+        activeLive &&
+        (activeLive.status === "running" || activeLive.status === "awaiting_approval")
+      ) {
+        sendJson(res, 409, { ok: false, error: "run_already_active" });
+        return;
+      }
+      const session = await getExactSession(sessionStore, runId);
+      if (!session) {
+        sendJson(res, 404, { ok: false, error: "run_not_found" });
+        return;
+      }
+      if (!isKnownIdempotentReplay && !["blocked", "failed", "aborted"].includes(session.status)) {
+        sendJson(res, 409, { ok: false, error: "run_not_resumable" });
+        return;
+      }
+      if (session.simulated && !options.allowMockRuns) {
+        sendJson(res, 409, { ok: false, error: "simulated_session_not_resumable" });
+        return;
+      }
+      const dirValid = await validateLocalProjectDir(session.workingDirectory);
+      if (!dirValid.ok) {
+        sendJson(res, 409, { ok: false, error: dirValid.error });
+        return;
+      }
+      if (shuttingDown) {
+        sendJson(res, 503, { ok: false, error: "server_shutting_down" });
+        return;
+      }
+      const started = supervisor.startJob({
+        mode: "resume",
+        canonicalRoot: dirValid.canonicalRoot,
+        workflowId: session.workflowId,
+        worktree: Boolean(session.worktree?.enabled),
+        resumeRunId: runId,
+        feedback,
+        clientRequestId,
+        mock: Boolean(options.allowMockRuns && (body.mock === true || session.simulated)),
+      });
+      if (!started.ok) {
+        sendJson(res, started.status, { ok: false, error: started.error });
+        return;
+      }
+      sendJson(res, started.reused ? 200 : 202, { ok: true, job: started.job });
+      return;
+    }
+
+    // POST /api/runs/:runId/abort: interrompe exclusivamente filho supervisionado por este servidor
+    const abortPostMatch = /^\/api\/runs\/([^/]+)\/abort$/.exec(pathname);
+    if (abortPostMatch) {
+      if (method !== "POST") {
+        setSecurityHeaders(res, false);
+        res.setHeader("Allow", "POST");
+        sendJson(res, 405, { error: "method_not_allowed" }, headOnly);
+        return;
+      }
+      const authCheck = hasInteractiveWebWriteAccess(req, instanceSessionKey, boundPort);
+      if (!authCheck.ok) {
+        sendJson(res, authCheck.status, { error: authCheck.error });
+        return;
+      }
+      let runId: string;
+      try {
+        runId = decodeURIComponent(abortPostMatch[1]!);
+      } catch {
+        sendJson(res, 400, { error: "invalid_run_id" });
+        return;
+      }
+      if (!SAFE_RUN_ID_RE.test(runId) || runId.includes("..")) {
+        sendJson(res, 400, { error: "invalid_run_id" });
+        return;
+      }
+      const aborted = supervisor.abortByRunOrJobId(runId);
+      if (!aborted.ok) {
+        sendJson(res, aborted.status, { ok: false, error: aborted.error });
+        return;
+      }
+      sendJson(res, 202, { ok: true, job: aborted.job });
+      return;
+    }
+
+    // POST /api/runs/:runId/worktree: aplica ou descarta worktree após término sob trava da sessão
+    const wtPostMatch = /^\/api\/runs\/([^/]+)\/worktree$/.exec(pathname);
+    if (wtPostMatch) {
+      if (method !== "POST") {
+        setSecurityHeaders(res, false);
+        res.setHeader("Allow", "POST");
+        sendJson(res, 405, { error: "method_not_allowed" }, headOnly);
+        return;
+      }
+      const authCheck = hasInteractiveWebWriteAccess(req, instanceSessionKey, boundPort);
+      if (!authCheck.ok) {
+        sendJson(res, authCheck.status, { error: authCheck.error });
+        return;
+      }
+      if (shuttingDown) {
+        sendJson(res, 503, { ok: false, error: "server_shutting_down" });
+        return;
+      }
+      let runId: string;
+      try {
+        runId = decodeURIComponent(wtPostMatch[1]!);
+      } catch {
+        sendJson(res, 400, { error: "invalid_run_id" });
+        return;
+      }
+      if (!SAFE_RUN_ID_RE.test(runId) || runId.includes("..")) {
+        sendJson(res, 400, { error: "invalid_run_id" });
+        return;
+      }
+      const body = await readSmallJsonBody(req, MAX_AUTH_BODY_BYTES);
+      if (!body || (body.action !== "apply" && body.action !== "discard")) {
+        sendJson(res, 400, { ok: false, error: "invalid_worktree_action" });
+        return;
+      }
+      const expectedHeadCommit = typeof body.expectedHeadCommit === "string" ? body.expectedHeadCommit.trim() : "";
+      const expectedOriginalHead =
+        typeof body.expectedOriginalHead === "string" && body.expectedOriginalHead.trim()
+          ? body.expectedOriginalHead.trim()
+          : undefined;
+      const confirmationBranch =
+        typeof body.confirmationBranch === "string" ? body.confirmationBranch : undefined;
+
+      if (shuttingDown) {
+        sendJson(res, 503, { ok: false, error: "server_shutting_down" });
+        return;
+      }
+      const result = await executeUiWorktreeAction({
+        runId,
+        action: body.action,
+        expectedHeadCommit,
+        expectedOriginalHead,
+        confirmationBranch,
+        homeDir: effectiveHomeDir,
+        sessionStore,
+        liveReader,
+      });
+      if (!result.ok) {
+        sendJson(res, result.status, {
+          ok: false,
+          error: result.error,
+          ...(result.reason ? { reason: result.reason } : {}),
+          ...(result.conflicts ? { conflicts: result.conflicts } : {}),
+        });
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        action: result.action,
+        worktreeStatus: result.worktreeStatus,
+        branch: result.branch,
+        message: result.message,
+      });
       return;
     }
 
@@ -833,6 +1188,7 @@ export async function startDevxUiServer(options: DevxUiServerOptions = {}): Prom
           port: boundPort,
           version: 1,
           appVersion,
+          activeSupervisedJobs: supervisor.activeCount,
           proof,
           ...(challenge ? { challenge } : {}),
         },
@@ -848,6 +1204,34 @@ export async function startDevxUiServer(options: DevxUiServerOptions = {}): Prom
 
     if (!hasReadAccess(req, token, instanceSessionKey, boundPort)) {
       sendJson(res, 401, { error: "unauthorized" }, headOnly);
+      return;
+    }
+
+    if (pathname === "/api/catalog") {
+      const projects = await catalog.listSuggestedProjects(sessionStore, liveReader);
+      sendJson(res, 200, { version: 1, projects }, headOnly);
+      return;
+    }
+
+    const jobMatch = /^\/api\/jobs\/([^/]+)$/.exec(pathname);
+    if (jobMatch) {
+      let jobId: string;
+      try {
+        jobId = decodeURIComponent(jobMatch[1]!);
+      } catch {
+        sendJson(res, 400, { error: "invalid_job_id" }, headOnly);
+        return;
+      }
+      if (!SAFE_UUID_RE.test(jobId)) {
+        sendJson(res, 400, { error: "invalid_job_id" }, headOnly);
+        return;
+      }
+      const job = supervisor.getJob(jobId);
+      if (!job) {
+        sendJson(res, 404, { error: "job_not_found" }, headOnly);
+        return;
+      }
+      sendJson(res, 200, job, headOnly);
       return;
     }
 
@@ -876,13 +1260,17 @@ export async function startDevxUiServer(options: DevxUiServerOptions = {}): Prom
       for (const item of inbox) {
         waitingIds.add(item.runId);
       }
-      const activeForOverview: LiveRunSnapshot[] = active.map(({ activity: _omit, ...rest }) => rest);
+      const activeForOverview: LiveRunSnapshot[] = active.map(({ activity: _omit, ...rest }) => ({
+        ...rest,
+        ...(rest.supervised || supervisor.isRunSupervised(rest.runId) ? { supervised: true } : {}),
+      }));
       const response: UiOverviewResponse = {
         version: 1,
         generatedAt: new Date().toISOString(),
         active: activeForOverview,
         recent,
         inbox,
+        jobs: supervisor.listActiveJobs(),
         totals: {
           activeCount: active.length,
           waitingHumanCount: waitingIds.size,
@@ -1048,12 +1436,18 @@ export async function startDevxUiServer(options: DevxUiServerOptions = {}): Prom
         return;
       }
       const redact = (text: string) => sessionStore.redactText(text);
+      const liveForDetail = live
+        ? {
+            ...live,
+            ...(live.supervised || supervisor.isRunSupervised(live.runId) ? { supervised: true } : {}),
+          }
+        : null;
       sendJson(
         res,
         200,
         {
           runId,
-          live: live ?? null,
+          live: liveForDetail,
           session: session ? projectSessionForUi(session, redact) : null,
           inbox: inboxAll.filter((i) => i.runId === runId),
           artifacts: buildArtifactList(live, session),

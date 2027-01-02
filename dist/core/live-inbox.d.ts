@@ -185,3 +185,30 @@ export declare function raceHandlerWithInbox<TResponse>(options: RaceWithInboxOp
     source: "terminal" | "web";
     response: TResponse;
 }>;
+export interface WaitForInboxOnlyOptions<TResponse> {
+    liveDir: string;
+    inboxRequest: LiveInboxRequest;
+    upstreamSignal?: AbortSignal;
+    pollIntervalMs?: number;
+    /** Tempo máximo de espera sem resposta da Web (padrão: 30 minutos). */
+    timeoutMs?: number;
+    /** Token obrigatório (fail-closed): assina `.req.json` e exige assinatura HMAC válida em `.res.json`. */
+    authToken?: string;
+    materializeWebResponse: (submission: LiveInboxWebSubmission) => TResponse | undefined;
+}
+export type WaitForInboxOnlyResult<TResponse> = {
+    ok: true;
+    response: TResponse;
+} | {
+    ok: false;
+    reason: "no_auth_token" | "web_reply_blocked" | "publish_failed" | "timeout";
+    detail?: string;
+};
+/**
+ * Espera EXCLUSIVA pela Web UI para execuções supervisionadas sem TTY (`webOnlyInteractive`):
+ * - Nunca lê `stdin` e nunca auto-aprova.
+ * - Falha fechado imediatamente se `authToken` faltar, se `webReplyBlocked` for `true`
+ *   (ex.: `managedApprovalRequired`, schema sensível, texto truncado) ou se a publicação falhar.
+ * - Respeita `upstreamSignal` (abort limpo) e `timeoutMs`, sempre removendo `.req.json`/`.res.json` sob trava.
+ */
+export declare function waitForInboxOnly<TResponse>(options: WaitForInboxOnlyOptions<TResponse>): Promise<WaitForInboxOnlyResult<TResponse>>;
