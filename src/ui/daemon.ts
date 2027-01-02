@@ -7,6 +7,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { isLiveProcess, withFileLock } from "../core/file-lock.js";
+import { isPermissionModeBlockedByGovernance, type GovernancePolicy } from "../core/governance.js";
 import {
   isProcessFromDeadMachineOrBoot,
   LOCAL_BOOT_ID,
@@ -58,7 +59,14 @@ export interface EnsureUiRunningResult {
 
 export type ProbeUiDaemonResult =
   | { status: "none" }
-  | { status: "live"; state: UiDaemonState; url: string; token: string; appVersion?: string }
+  | {
+      status: "live";
+      state: UiDaemonState;
+      url: string;
+      token: string;
+      appVersion?: string;
+      autopilotAllowed?: boolean;
+    }
   | {
       status: "unhealthy";
       reason:
@@ -610,6 +618,7 @@ export async function probeUiDaemonDetailed(homeDir = os.homedir()): Promise<Pro
       pid?: number;
       port?: number;
       appVersion?: string;
+      autopilotAllowed?: boolean;
       proof?: string;
       challenge?: string;
     };
@@ -644,6 +653,7 @@ export async function probeUiDaemonDetailed(homeDir = os.homedir()): Promise<Pro
       url: urlForPort(state.port),
       token,
       appVersion: body.appVersion ?? state.appVersion,
+      autopilotAllowed: body.autopilotAllowed !== false,
     };
   } catch {
     return {
@@ -781,10 +791,12 @@ export async function runDevxUiBackgroundServer(options: {
   homeDir?: string;
   appVersion?: string;
   extraRedactPatterns?: readonly RegExp[];
+  governance?: GovernancePolicy;
   onShutdown?: (reason: "api") => void;
 } = {}): Promise<DevxUiServerHandle | undefined> {
   const homeDir = options.homeDir ?? os.homedir();
   const desiredVersion = options.appVersion?.trim() || getDevxVersion();
+  const desiredAutopilotAllowed = !isPermissionModeBlockedByGovernance(options.governance, "approve-all");
   await ensureSafeDevxDir(homeDir);
   const lockPath = resolveUiLockPath(homeDir);
 
@@ -798,7 +810,8 @@ export async function runDevxUiBackgroundServer(options: {
     if (existing.status === "live") {
       const samePort = !options.port || existing.state.port === options.port;
       const sameVersion = existing.appVersion === desiredVersion;
-      if (samePort && sameVersion) {
+      const samePolicy = desiredAutopilotAllowed || existing.autopilotAllowed === false;
+      if (samePort && sameVersion && samePolicy) {
         return undefined;
       }
       // Versão diferente (upgrade do devx) ou porta explícita diferente: só substitui se o antigo encerrar de fato.
@@ -833,6 +846,7 @@ export async function runDevxUiBackgroundServer(options: {
       sessionStore,
       token,
       appVersion: desiredVersion,
+      ...(options.governance ? { governance: options.governance } : {}),
       onShutdown: (reason) => {
         void removeUiDaemonStateIfOwned(process.pid, boundPort, homeDir).finally(() => {
           options.onShutdown?.(reason);
@@ -933,10 +947,12 @@ export async function ensureDevxUiRunning(options: {
   homeDir?: string;
   appVersion?: string;
   cliEntryPath?: string;
+  governance?: GovernancePolicy;
   waitForReady?: boolean;
 } = {}): Promise<EnsureUiRunningResult | undefined> {
   const homeDir = options.homeDir ?? os.homedir();
   const desiredVersion = options.appVersion?.trim() || getDevxVersion();
+  const desiredAutopilotAllowed = !isPermissionModeBlockedByGovernance(options.governance, "approve-all");
   const existing = await probeUiDaemonDetailed(homeDir);
   if (existing.status === "unhealthy") {
     return undefined;
@@ -944,7 +960,8 @@ export async function ensureDevxUiRunning(options: {
   if (
     existing.status === "live" &&
     (!options.port || existing.state.port === options.port) &&
-    existing.appVersion === desiredVersion
+    existing.appVersion === desiredVersion &&
+    (desiredAutopilotAllowed || existing.autopilotAllowed === false)
   ) {
     return {
       url: existing.url,
@@ -969,6 +986,7 @@ export async function ensureDevxUiRunning(options: {
     DEVX_UI_DAEMON: "1",
     ...(options.homeDir ? { DEVX_UI_HOME_DIR: path.resolve(options.homeDir) } : {}),
     ...(options.appVersion ? { DEVX_UI_APP_VERSION: desiredVersion } : {}),
+    ...(desiredAutopilotAllowed ? {} : { DEVX_UI_BLOCK_AUTOPILOT: "1" }),
   };
 
   try {
@@ -997,11 +1015,12 @@ export async function ensureDevxUiRunning(options: {
 
   const deadline = Date.now() + STARTUP_WAIT_MS;
   while (Date.now() < deadline) {
-    const live = await probeUiDaemon(homeDir);
+    const live = await probeUiDaemonDetailed(homeDir);
     if (
-      live &&
+      live.status === "live" &&
       (!options.port || live.state.port === options.port) &&
-      live.appVersion === desiredVersion
+      live.appVersion === desiredVersion &&
+      (desiredAutopilotAllowed || live.autopilotAllowed === false)
     ) {
       return {
         url: live.url,

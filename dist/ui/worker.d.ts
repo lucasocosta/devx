@@ -1,3 +1,4 @@
+import { type GovernancePolicy } from "../core/governance.js";
 export interface UiWorkerStartPayload {
     jobId: string;
     mode: "run" | "resume";
@@ -9,6 +10,9 @@ export interface UiWorkerStartPayload {
     expectedRevision?: string;
     task?: string;
     worktree?: boolean;
+    autopilot?: boolean;
+    /** Propagado pelo servidor UI conforme governança ativa (se `false`, injeta bloqueio de `approve-all` no engine). */
+    autopilotAllowed?: boolean;
     resumeRunId?: string;
     feedback?: string;
     promptTimeoutMs?: number;
@@ -19,12 +23,20 @@ export type UiWorkerParentMessage = {
     payload: UiWorkerStartPayload;
 } | {
     type: "abort";
+} | {
+    type: "autopilot";
+    enabled: boolean;
 };
 export type UiWorkerChildMessage = {
     type: "started";
     jobId: string;
     runId: string;
     instanceId?: string;
+} | {
+    type: "autopilot";
+    jobId: string;
+    runId?: string;
+    enabled: boolean;
 } | {
     type: "finished";
     jobId: string;
@@ -39,4 +51,6 @@ export type UiWorkerChildMessage = {
  * - Executa sempre em modo `webOnlyInteractive: true` e `worktreeFinalize: "keep"` (sem ler stdin nem auto-aprovar).
  * - Escuta `{ type: "abort" }` e desconexão do canal IPC (`disconnect`) para encerrar limpo via `AbortController`.
  */
-export declare function runUiSupervisedWorker(): Promise<number>;
+export declare function runUiSupervisedWorker(workerOptions?: {
+    governance?: GovernancePolicy;
+}): Promise<number>;

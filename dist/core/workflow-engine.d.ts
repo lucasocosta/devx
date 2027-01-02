@@ -211,8 +211,15 @@ export declare class WorkflowEngine {
     private activeSecrets?;
     private activeAgentRunCount;
     private activeParallelCount;
+    private activeAutopilotSupported;
+    private readonly autopilotListeners;
     private activeSteeringTarget?;
     constructor(deps: WorkflowEngineDependencies);
+    /**
+     * Atualiza o estado de Piloto automático no snapshot live e, quando ativado,
+     * libera imediatamente permissões elegíveis aguardando na Web Inbox.
+     */
+    notifyAutopilotState(enabled: boolean): void;
     subscribe(listener: HarnessEventListener): () => void;
     /**
      * Allows a developer to inject mid-run guidance/feedback while a workflow executes.

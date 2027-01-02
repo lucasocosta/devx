@@ -605,6 +605,7 @@ export const HarnessApp = ({ engine, sessionStore, mcpRegistry, mcpManagerOps, c
         const changed = autopilotEnabledRef.current !== next;
         autopilotEnabledRef.current = next;
         setAutopilotEnabled(next);
+        engine.notifyAutopilotState?.(next);
         const message = next
             ? "Piloto automático ativado — confirmações obrigatórias mantidas."
             : `Piloto automático desativado — voltando à política ${fallbackPolicyMode}.`;

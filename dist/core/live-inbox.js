@@ -13,7 +13,7 @@ export const LIVE_INBOX_VERSION = 1;
 const MAX_INBOX_FILE_BYTES = 128 * 1024;
 const MAX_FEEDBACK_CHARS = 8_000;
 const MAX_ESSENTIAL_SUMMARY_CHARS = 4_000;
-const MAX_OUTPUT_PREVIEW_CHARS = 6_000;
+const MAX_OUTPUT_PREVIEW_CHARS = 16_000;
 const MAX_DIFF_STAT_CHARS = 4_000;
 const MAX_DETAILS_ITEMS = 12;
 const MAX_DETAIL_LINE_CHARS = 400;
@@ -25,6 +25,7 @@ const ALLOWED_WEB_ELICITATION_ACTIONS = new Set(["accept", "decline", "cancel", 
 const ALLOWED_WEB_PERMISSION_ACTIONS = new Set([
     "approve_once",
     "approve_session",
+    "approve_autopilot",
     "deny",
     "abort",
 ]);
@@ -464,7 +465,11 @@ export function buildGateInboxRequest(meta, request, requestId = randomUUID()) {
         ? redactAndLimit(request.diffSummary.statText, MAX_DIFF_STAT_CHARS, redact)
         : undefined;
     const worktreeBranch = request.worktreeBranch ? redactAndLimit(request.worktreeBranch, 140, redact).text : undefined;
-    const essentialTruncated = Boolean(summaryRes.truncated || outputRes?.truncated || diffRes?.truncated);
+    // Em gates de etapa, `outputPreview` e `diffStat` são prévias por natureza (o documento integral
+    // fica disponível nas abas Artefatos e Alterações da Torre de Controle). Somente o truncamento do
+    // resumo/pergunta essencial (`summary`) bloqueia a resposta pela Web.
+    const essentialTruncated = summaryRes.truncated;
+    const previewTruncated = Boolean(outputRes?.truncated || diffRes?.truncated);
     return {
         ...makeBase(meta, requestId, request.stageId, request.stageTitle, request.attempt),
         kind: "gate",
@@ -482,13 +487,14 @@ export function buildGateInboxRequest(meta, request, requestId = randomUUID()) {
             : {}),
         ...(diffRes?.text ? { diffStat: diffRes.text } : {}),
         ...(worktreeBranch ? { worktreeBranch } : {}),
+        ...(previewTruncated ? { previewTruncated: true } : {}),
         allowSkip,
         allowedActions: essentialTruncated ? [] : allowedActions,
         ...(essentialTruncated
             ? {
                 essentialTruncated: true,
                 webReplyBlocked: true,
-                webReplyBlockedReason: "Conteúdo essencial da aprovação (resumo, saída ou diff) foi truncado; responda no terminal para revisar na íntegra.",
+                webReplyBlockedReason: "Resumo essencial da aprovação foi truncado; responda no terminal para revisar na íntegra.",
             }
             : {}),
     };
@@ -552,7 +558,7 @@ export function buildElicitationInboxRequest(meta, request, requestId = randomUU
             : {}),
     };
 }
-export function buildPermissionInboxRequest(meta, request, requestId = randomUUID()) {
+export function buildPermissionInboxRequest(meta, request, requestId = randomUUID(), options) {
     const redact = makeSanitizer(meta);
     const summaryRes = redactAndLimit(request.summary, MAX_ESSENTIAL_SUMMARY_CHARS, redact);
     const targetRes = redactAndLimit(request.target, MAX_ESSENTIAL_SUMMARY_CHARS, redact);
@@ -570,16 +576,22 @@ export function buildPermissionInboxRequest(meta, request, requestId = randomUUI
         : undefined;
     // Fronteira de confiança explícita:
     // - Aprovações gerenciadas por política (managedApprovalRequired) ficam EXCLUSIVAS no terminal.
-    // - Piloto automático (approve_autopilot) nunca é oferecido pela Web UI.
+    // - Piloto automático (approve_autopilot) só é oferecido quando há suporte real de ativação/desativação
+    //   (execução supervisionada pela UI) e a governança não bloqueia `approve-all`.
     // - sessionRuleKey NUNCA é serializado para a Web UI.
     const managedBlocked = Boolean(request.managedApprovalRequired);
     const onceOnly = managedBlocked || Boolean(request.noSession);
     const webReplyBlocked = managedBlocked || essentialTruncated;
+    const allowAutopilot = Boolean(options?.allowAutopilot && !managedBlocked && !webReplyBlocked);
     const allowedActions = webReplyBlocked
         ? []
-        : onceOnly
-            ? ["approve_once", "deny", "abort"]
-            : ["approve_once", "approve_session", "deny", "abort"];
+        : [
+            "approve_once",
+            ...(onceOnly ? [] : ["approve_session"]),
+            ...(allowAutopilot ? ["approve_autopilot"] : []),
+            "deny",
+            "abort",
+        ];
     const webReplyBlockedReason = managedBlocked
         ? "Aprovação gerenciada por política: responda exclusivamente no terminal."
         : essentialTruncated
@@ -785,7 +797,7 @@ export function materializeElicitationResponse(original, submission) {
         content: validation.action === "accept" ? validation.content : {},
     };
 }
-export function materializePermissionResponse(original, submission) {
+export function materializePermissionResponse(original, submission, options) {
     if (!submission || submission.kind !== "permission")
         return undefined;
     if (!ALLOWED_WEB_PERMISSION_ACTIONS.has(submission.action))
@@ -793,6 +805,8 @@ export function materializePermissionResponse(original, submission) {
     if (original.managedApprovalRequired)
         return undefined;
     if (submission.action === "approve_session" && original.noSession)
+        return undefined;
+    if (submission.action === "approve_autopilot" && !options?.allowAutopilot)
         return undefined;
     return { action: submission.action };
 }
@@ -1294,7 +1308,16 @@ export async function waitForInboxOnly(options) {
     let pollRunning = false;
     try {
         return await new Promise((resolve, reject) => {
+            let unsubscribeExternal;
             const cleanup = () => {
+                if (unsubscribeExternal) {
+                    const fn = unsubscribeExternal;
+                    unsubscribeExternal = undefined;
+                    try {
+                        fn();
+                    }
+                    catch { }
+                }
                 if (pollTimer) {
                     clearInterval(pollTimer);
                     pollTimer = undefined;
@@ -1324,6 +1347,15 @@ export async function waitForInboxOnly(options) {
                 return;
             }
             upstreamSignal?.addEventListener("abort", onAbort, { once: true });
+            if (options.onExternalResolve) {
+                unsubscribeExternal = options.onExternalResolve((response) => {
+                    if (!settled && !upstreamSignal?.aborted) {
+                        done({ ok: true, response });
+                    }
+                });
+                if (settled)
+                    return;
+            }
             timeoutTimer = setTimeout(() => {
                 done({
                     ok: false,

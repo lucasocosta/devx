@@ -330,6 +330,8 @@ function fitSnapshotByteBudget(sanitized) {
         artifacts: [],
         ...(sanitized.steeringEnabled ? { steeringEnabled: true } : {}),
         ...(sanitized.supervised ? { supervised: true } : {}),
+        ...(sanitized.autopilotEnabled ? { autopilotEnabled: true } : {}),
+        ...(sanitized.autopilotSupported ? { autopilotSupported: true } : {}),
         ...(sanitized.activitySeq !== undefined ? { activitySeq: sanitized.activitySeq } : {}),
     };
     let minimalBody = JSON.stringify(minimal) + "\n";
@@ -378,6 +380,8 @@ export class LiveRunPublisher {
     worktreeBranch;
     steeringEnabled = false;
     supervised = false;
+    autopilotEnabled = false;
+    autopilotSupported = false;
     constructor(options) {
         this.liveDir = path.resolve(options.liveDir ?? resolveLiveDir(options.homeDir));
         this.instanceId = randomUUID();
@@ -413,6 +417,23 @@ export class LiveRunPublisher {
                 this.snapshot.supervised = true;
             else
                 delete this.snapshot.supervised;
+            this.scheduleFlush(true);
+        }
+    }
+    setAutopilotState(enabled, supported) {
+        this.autopilotEnabled = enabled;
+        if (supported !== undefined) {
+            this.autopilotSupported = supported;
+        }
+        if (this.snapshot) {
+            if (this.autopilotEnabled)
+                this.snapshot.autopilotEnabled = true;
+            else
+                delete this.snapshot.autopilotEnabled;
+            if (this.autopilotSupported)
+                this.snapshot.autopilotSupported = true;
+            else
+                delete this.snapshot.autopilotSupported;
             this.scheduleFlush(true);
         }
     }
@@ -719,6 +740,8 @@ export class LiveRunPublisher {
                     },
                     ...(this.steeringEnabled ? { steeringEnabled: true } : {}),
                     ...(this.supervised ? { supervised: true } : {}),
+                    ...(this.autopilotEnabled ? { autopilotEnabled: true } : {}),
+                    ...(this.autopilotSupported ? { autopilotSupported: true } : {}),
                     artifacts: [],
                 };
                 this.startHeartbeat();

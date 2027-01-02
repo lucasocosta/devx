@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import os from "node:os";
+import { isPermissionModeBlockedByGovernance } from "../core/governance.js";
 import { LiveRunReader } from "../core/live-state.js";
 import { isValidInboxRequestId, LiveInboxReader, submitInboxResponse, } from "../core/live-inbox.js";
 import { isValidSteerCommandId, MAX_STEER_MESSAGE_BYTES, readSteerCommandStatus, submitSteerCommand, } from "../core/live-steer.js";
@@ -420,12 +421,19 @@ export async function startDevxUiServer(options = {}) {
     const sessionStore = options.sessionStore ?? new SessionStore({ homeDir: options.homeDir });
     const effectiveHomeDir = options.homeDir ?? os.homedir();
     const catalog = new UiCatalogStore(effectiveHomeDir);
+    const autopilotAllowed = !isPermissionModeBlockedByGovernance(options.governance, "approve-all");
+    const projectInboxForUi = (items) => autopilotAllowed
+        ? items
+        : items.map((item) => item.kind === "permission" && item.allowedActions.includes("approve_autopilot")
+            ? { ...item, allowedActions: item.allowedActions.filter((a) => a !== "approve_autopilot") }
+            : item);
     const supervisor = new UiRunSupervisor({
         homeDir: effectiveHomeDir,
         liveDir: liveReader.liveDir,
         authToken: token,
         cliEntryPath: options.cliEntryPath,
         allowMockRuns: options.allowMockRuns,
+        autopilotAllowed,
         promptTimeoutMs: options.webOnlyPromptTimeoutMs,
     });
     const pageHtml = renderUiPage();
@@ -680,7 +688,12 @@ export async function startDevxUiServer(options = {}) {
                 ? body.clientRequestId.trim()
                 : undefined;
             const requestedWorktree = body.worktree === true;
+            const requestedAutopilot = body.autopilot === true;
             const requestedMock = Boolean(options.allowMockRuns && body.mock === true);
+            if (requestedAutopilot && !autopilotAllowed) {
+                sendJson(res, 403, { ok: false, error: "autopilot_blocked_by_governance" });
+                return;
+            }
             if (!SAFE_UUID_RE.test(catalogId) || !workflowId || !/^[a-f0-9]{64}$/.test(revision)) {
                 sendJson(res, 400, { ok: false, error: "invalid_launch_target" });
                 return;
@@ -717,6 +730,7 @@ export async function startDevxUiServer(options = {}) {
                 expectedRevision: targetRes.target.expectedRevision,
                 task,
                 worktree: requestedWorktree,
+                autopilot: requestedAutopilot,
                 clientRequestId,
                 mock: requestedMock,
             });
@@ -774,6 +788,11 @@ export async function startDevxUiServer(options = {}) {
                 sendJson(res, 400, { ok: false, error: "invalid_client_request_id" });
                 return;
             }
+            const requestedAutopilot = body.autopilot === true;
+            if (requestedAutopilot && !autopilotAllowed) {
+                sendJson(res, 403, { ok: false, error: "autopilot_blocked_by_governance" });
+                return;
+            }
             const isKnownIdempotentReplay = Boolean(clientRequestId && supervisor.hasClientRequest(clientRequestId));
             const activeLive = await liveReader.getActive(runId);
             if (!isKnownIdempotentReplay &&
@@ -809,6 +828,7 @@ export async function startDevxUiServer(options = {}) {
                 canonicalRoot: dirValid.canonicalRoot,
                 workflowId: session.workflowId,
                 worktree: Boolean(session.worktree?.enabled),
+                autopilot: requestedAutopilot,
                 resumeRunId: runId,
                 feedback,
                 clientRequestId,
@@ -853,6 +873,53 @@ export async function startDevxUiServer(options = {}) {
                 return;
             }
             sendJson(res, 202, { ok: true, job: aborted.job });
+            return;
+        }
+        // POST /api/runs/:runId/autopilot: liga ou desliga Piloto automático ao vivo em filho supervisionado
+        const autopilotPostMatch = /^\/api\/runs\/([^/]+)\/autopilot$/.exec(pathname);
+        if (autopilotPostMatch) {
+            if (method !== "POST") {
+                setSecurityHeaders(res, false);
+                res.setHeader("Allow", "POST");
+                sendJson(res, 405, { error: "method_not_allowed" }, headOnly);
+                return;
+            }
+            const authCheck = hasInteractiveWebWriteAccess(req, instanceSessionKey, boundPort);
+            if (!authCheck.ok) {
+                sendJson(res, authCheck.status, { error: authCheck.error });
+                return;
+            }
+            if (shuttingDown) {
+                sendJson(res, 503, { ok: false, error: "server_shutting_down" });
+                return;
+            }
+            let runId;
+            try {
+                runId = decodeURIComponent(autopilotPostMatch[1]);
+            }
+            catch {
+                sendJson(res, 400, { error: "invalid_run_id" });
+                return;
+            }
+            if (!SAFE_RUN_ID_RE.test(runId) || runId.includes("..")) {
+                sendJson(res, 400, { error: "invalid_run_id" });
+                return;
+            }
+            const body = await readSmallJsonBody(req, MAX_AUTH_BODY_BYTES);
+            if (!body || typeof body.enabled !== "boolean") {
+                sendJson(res, 400, { ok: false, error: "invalid_autopilot_payload" });
+                return;
+            }
+            if (body.enabled && !autopilotAllowed) {
+                sendJson(res, 403, { ok: false, error: "autopilot_blocked_by_governance" });
+                return;
+            }
+            const updated = supervisor.setAutopilotByRunOrJobId(runId, body.enabled);
+            if (!updated.ok) {
+                sendJson(res, updated.status, { ok: false, error: updated.error });
+                return;
+            }
+            sendJson(res, 200, { ok: true, job: updated.job, autopilot: updated.job.autopilot });
             return;
         }
         // POST /api/runs/:runId/worktree: aplica ou descarta worktree após término sob trava da sessão
@@ -956,6 +1023,10 @@ export async function startDevxUiServer(options = {}) {
             const body = await readSmallJsonBody(req, MAX_INBOX_POST_BODY_BYTES);
             if (body === undefined) {
                 sendJson(res, 400, { error: "invalid_body" });
+                return;
+            }
+            if (!autopilotAllowed && typeof body.action === "string" && body.action.trim() === "approve_autopilot") {
+                sendJson(res, 403, { ok: false, error: "autopilot_blocked_by_governance" });
                 return;
             }
             const submitted = await submitInboxResponse({
@@ -1078,6 +1149,7 @@ export async function startDevxUiServer(options = {}) {
                 version: 1,
                 appVersion,
                 activeSupervisedJobs: supervisor.activeCount,
+                autopilotAllowed,
                 proof,
                 ...(challenge ? { challenge } : {}),
             }, headOnly);
@@ -1093,7 +1165,7 @@ export async function startDevxUiServer(options = {}) {
         }
         if (pathname === "/api/catalog") {
             const projects = await catalog.listSuggestedProjects(sessionStore, liveReader);
-            sendJson(res, 200, { version: 1, projects }, headOnly);
+            sendJson(res, 200, { version: 1, projects, autopilotAllowed }, headOnly);
             return;
         }
         const jobMatch = /^\/api\/jobs\/([^/]+)$/.exec(pathname);
@@ -1119,7 +1191,7 @@ export async function startDevxUiServer(options = {}) {
             return;
         }
         if (pathname === "/api/inbox") {
-            const items = await inboxReader.listActive();
+            const items = projectInboxForUi(await inboxReader.listActive());
             sendJson(res, 200, { version: 1, items }, headOnly);
             return;
         }
@@ -1143,17 +1215,28 @@ export async function startDevxUiServer(options = {}) {
             for (const item of inbox) {
                 waitingIds.add(item.runId);
             }
-            const activeForOverview = active.map(({ activity: _omit, ...rest }) => ({
-                ...rest,
-                ...(rest.supervised || supervisor.isRunSupervised(rest.runId) ? { supervised: true } : {}),
-            }));
+            const activeForOverview = active.map(({ activity: _omit, ...rest }) => {
+                const supJob = supervisor.getActiveJobForRun(rest.runId);
+                const isSup = Boolean(rest.supervised || supJob);
+                const effectiveAutopilot = supJob
+                    ? Boolean(autopilotAllowed && supJob.autopilot)
+                    : Boolean(rest.autopilotEnabled);
+                const effectiveAutopilotSupported = Boolean(supJob && autopilotAllowed);
+                return {
+                    ...rest,
+                    ...(isSup ? { supervised: true } : {}),
+                    autopilotEnabled: effectiveAutopilot,
+                    autopilotSupported: effectiveAutopilotSupported,
+                };
+            });
             const response = {
                 version: 1,
                 generatedAt: new Date().toISOString(),
                 active: activeForOverview,
                 recent,
-                inbox,
+                inbox: projectInboxForUi(inbox),
                 jobs: supervisor.listActiveJobs(),
+                autopilotAllowed,
                 totals: {
                     activeCount: active.length,
                     waitingHumanCount: waitingIds.size,
@@ -1307,17 +1390,20 @@ export async function startDevxUiServer(options = {}) {
                 return;
             }
             const redact = (text) => sessionStore.redactText(text);
+            const supJob = live ? supervisor.getActiveJobForRun(live.runId) : undefined;
             const liveForDetail = live
                 ? {
                     ...live,
-                    ...(live.supervised || supervisor.isRunSupervised(live.runId) ? { supervised: true } : {}),
+                    ...(live.supervised || supJob ? { supervised: true } : {}),
+                    autopilotEnabled: supJob ? Boolean(autopilotAllowed && supJob.autopilot) : Boolean(live.autopilotEnabled),
+                    autopilotSupported: Boolean(supJob && autopilotAllowed),
                 }
                 : null;
             sendJson(res, 200, {
                 runId,
                 live: liveForDetail,
                 session: session ? projectSessionForUi(session, redact) : null,
-                inbox: inboxAll.filter((i) => i.runId === runId),
+                inbox: projectInboxForUi(inboxAll.filter((i) => i.runId === runId)),
                 artifacts: buildArtifactList(live, session),
             }, headOnly);
             return;

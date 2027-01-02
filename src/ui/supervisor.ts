@@ -26,6 +26,7 @@ export interface UiSupervisedJobPublic {
   repoName: string;
   workflowId: string;
   worktree: boolean;
+  autopilot: boolean;
   status: UiJobStatus;
   runId?: string;
   createdAt: string;
@@ -48,6 +49,8 @@ export interface UiRunSupervisorOptions {
   cliEntryPath?: string;
   /** Permite disparar filhos em modo `--mock` (exclusivamente para testes automatizados). */
   allowMockRuns?: boolean;
+  /** Se falso, bloqueia piloto automático (`approve-all`) no supervisor e propaga ao worker filho. */
+  autopilotAllowed?: boolean;
   promptTimeoutMs?: number;
 }
 
@@ -89,6 +92,7 @@ function toPublicJob(job: InternalJob): UiSupervisedJobPublic {
     repoName: job.repoName,
     workflowId: job.workflowId,
     worktree: job.worktree,
+    autopilot: job.autopilot,
     status: job.status,
     ...(job.runId ? { runId: job.runId } : {}),
     createdAt: job.createdAt,
@@ -151,6 +155,13 @@ export class UiRunSupervisor {
     return false;
   }
 
+  getActiveJobForRun(runId: string): UiSupervisedJobPublic | undefined {
+    for (const job of this.jobs.values()) {
+      if (isJobActive(job.status) && job.runId === runId) return toPublicJob(job);
+    }
+    return undefined;
+  }
+
   private pruneOldJobs(): void {
     if (this.jobs.size <= MAX_JOB_HISTORY) return;
     const finished = Array.from(this.jobs.values())
@@ -204,11 +215,14 @@ export class UiRunSupervisor {
     expectedRevision?: string;
     task?: string;
     worktree: boolean;
+    autopilot?: boolean;
     resumeRunId?: string;
     feedback?: string;
     clientRequestId?: string;
     mock?: boolean;
   }): { ok: true; job: UiSupervisedJobPublic; reused: boolean } | { ok: false; status: 400 | 409 | 500; error: string } {
+    const autopilotAllowed = this.options.autopilotAllowed !== false;
+    const requestedAutopilot = Boolean(params.autopilot && autopilotAllowed);
     const requestFingerprint = createHash("sha256")
       .update(
         JSON.stringify([
@@ -218,6 +232,7 @@ export class UiRunSupervisor {
           params.expectedRevision ?? "",
           params.task ?? "",
           params.worktree,
+          requestedAutopilot,
           params.resumeRunId ?? "",
           params.feedback ?? "",
           Boolean(params.mock),
@@ -258,6 +273,7 @@ export class UiRunSupervisor {
       repoName: path.basename(params.canonicalRoot) || params.canonicalRoot,
       workflowId: params.workflowId,
       worktree: params.worktree,
+      autopilot: requestedAutopilot,
       status: "starting",
       ...(params.resumeRunId ? { runId: params.resumeRunId } : {}),
       createdAt: new Date().toISOString(),
@@ -308,6 +324,9 @@ export class UiRunSupervisor {
       if (typed.type === "started") {
         job.runId = typed.runId;
         if (job.status === "starting") job.status = "running";
+      } else if (typed.type === "autopilot") {
+        if (typed.runId) job.runId = typed.runId;
+        job.autopilot = Boolean(typed.enabled);
       } else if (typed.type === "finished") {
         if (typed.runId) job.runId = typed.runId;
         const st = typed.status;
@@ -363,6 +382,8 @@ export class UiRunSupervisor {
       expectedRevision: params.expectedRevision,
       task: params.task,
       worktree: params.worktree,
+      autopilot: requestedAutopilot,
+      autopilotAllowed,
       resumeRunId: params.resumeRunId,
       feedback: params.feedback,
       promptTimeoutMs: this.options.promptTimeoutMs,
@@ -434,6 +455,37 @@ export class UiRunSupervisor {
       }
     }
 
+    return { ok: true, job: toPublicJob(target) };
+  }
+
+  setAutopilotByRunOrJobId(
+    runOrJobId: string,
+    enabled: boolean,
+  ): { ok: true; job: UiSupervisedJobPublic } | { ok: false; status: 403 | 409 | 500; error: string } {
+    if (enabled && this.options.autopilotAllowed === false) {
+      return { ok: false, status: 403, error: "autopilot_blocked_by_governance" };
+    }
+    let target: InternalJob | undefined = this.jobs.get(runOrJobId);
+    if (!target) {
+      for (const job of this.jobs.values()) {
+        if (isJobActive(job.status) && job.runId === runOrJobId) {
+          target = job;
+          break;
+        }
+      }
+    }
+    if (!target || !isJobActive(target.status) || target.status === "aborting" || !target.child) {
+      return { ok: false, status: 409, error: "not_supervised" };
+    }
+    if (!target.child.connected) {
+      return { ok: false, status: 409, error: "ipc_disconnected" };
+    }
+    try {
+      target.child.send({ type: "autopilot", enabled });
+    } catch {
+      return { ok: false, status: 500, error: "ipc_send_failed" };
+    }
+    target.autopilot = enabled;
     return { ok: true, job: toPublicJob(target) };
   }
 

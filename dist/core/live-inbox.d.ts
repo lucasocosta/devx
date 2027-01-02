@@ -1,7 +1,7 @@
 import type { ElicitationAction, ElicitationFieldValue, ElicitationRequest, ElicitationResponse, ElicitationSchema, GateAction, GateDecision, GateKind, HumanApprovalRequest, PermissionCategory, PermissionPromptRequest, PermissionPromptResponse, UserInputRequest, UserInputResponse } from "./types.js";
 export declare const LIVE_INBOX_VERSION: 1;
 export type LiveInboxKind = "gate" | "ask_user" | "elicitation" | "permission";
-export type LiveInboxPermissionAction = "approve_once" | "approve_session" | "deny" | "abort";
+export type LiveInboxPermissionAction = "approve_once" | "approve_session" | "approve_autopilot" | "deny" | "abort";
 export interface LiveInboxRequestBase {
     version: typeof LIVE_INBOX_VERSION;
     requestId: string;
@@ -38,6 +38,8 @@ export interface LiveInboxGateRequest extends LiveInboxRequestBase {
     };
     diffStat?: string;
     worktreeBranch?: string;
+    /** Indica que a prévia (`outputPreview` ou `diffStat`) foi truncada, mas o conteúdo completo pode ser revisado em Artefatos/Alterações. */
+    previewTruncated?: boolean;
     allowSkip: boolean;
     allowedActions: GateAction[];
 }
@@ -119,7 +121,9 @@ export interface LiveInboxContextMeta {
 export declare function buildGateInboxRequest(meta: LiveInboxContextMeta, request: HumanApprovalRequest, requestId?: `${string}-${string}-${string}-${string}-${string}`): LiveInboxGateRequest;
 export declare function buildAskUserInboxRequest(meta: LiveInboxContextMeta, request: UserInputRequest, requestId?: `${string}-${string}-${string}-${string}-${string}`): LiveInboxAskUserRequest;
 export declare function buildElicitationInboxRequest(meta: LiveInboxContextMeta, request: ElicitationRequest, requestId?: `${string}-${string}-${string}-${string}-${string}`): LiveInboxElicitationRequest;
-export declare function buildPermissionInboxRequest(meta: LiveInboxContextMeta, request: PermissionPromptRequest, requestId?: `${string}-${string}-${string}-${string}-${string}`): LiveInboxPermissionRequest;
+export declare function buildPermissionInboxRequest(meta: LiveInboxContextMeta, request: PermissionPromptRequest, requestId?: `${string}-${string}-${string}-${string}-${string}`, options?: {
+    allowAutopilot?: boolean;
+}): LiveInboxPermissionRequest;
 export declare function validateInboxWebPayload(req: LiveInboxRequest, rawBody: Record<string, unknown>): {
     ok: true;
     submission: LiveInboxWebSubmission;
@@ -134,7 +138,9 @@ export declare function validateInboxWebPayload(req: LiveInboxRequest, rawBody: 
 export declare function materializeGateDecision(original: HumanApprovalRequest, submission: LiveInboxWebSubmission): GateDecision | undefined;
 export declare function materializeUserInputResponse(original: UserInputRequest, submission: LiveInboxWebSubmission): UserInputResponse | undefined;
 export declare function materializeElicitationResponse(original: ElicitationRequest, submission: LiveInboxWebSubmission): ElicitationResponse | undefined;
-export declare function materializePermissionResponse(original: PermissionPromptRequest, submission: LiveInboxWebSubmission): PermissionPromptResponse | undefined;
+export declare function materializePermissionResponse(original: PermissionPromptRequest, submission: LiveInboxWebSubmission, options?: {
+    allowAutopilot?: boolean;
+}): PermissionPromptResponse | undefined;
 /**
  * Grava atomicamente a resposta vinda da Web UI sob trava exclusiva por `requestId`.
  * Retorna `202` se aceita, `409` se já respondida, `410` se expirada/morta, `403` se bloqueada para web ou `400` se inválida.
@@ -194,6 +200,8 @@ export interface WaitForInboxOnlyOptions<TResponse> {
     timeoutMs?: number;
     /** Token obrigatório (fail-closed): assina `.req.json` e exige assinatura HMAC válida em `.res.json`. */
     authToken?: string;
+    /** Permite resolver imediatamente por sinal interno autenticado (ex.: ativação ao vivo de piloto via IPC). */
+    onExternalResolve?: (resolveNow: (response: TResponse) => void) => () => void;
     materializeWebResponse: (submission: LiveInboxWebSubmission) => TResponse | undefined;
 }
 export type WaitForInboxOnlyResult<TResponse> = {

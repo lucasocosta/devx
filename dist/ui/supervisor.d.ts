@@ -6,6 +6,7 @@ export interface UiSupervisedJobPublic {
     repoName: string;
     workflowId: string;
     worktree: boolean;
+    autopilot: boolean;
     status: UiJobStatus;
     runId?: string;
     createdAt: string;
@@ -19,6 +20,8 @@ export interface UiRunSupervisorOptions {
     cliEntryPath?: string;
     /** Permite disparar filhos em modo `--mock` (exclusivamente para testes automatizados). */
     allowMockRuns?: boolean;
+    /** Se falso, bloqueia piloto automático (`approve-all`) no supervisor e propaga ao worker filho. */
+    autopilotAllowed?: boolean;
     promptTimeoutMs?: number;
 }
 export declare function isValidClientRequestId(id: string): boolean;
@@ -40,6 +43,7 @@ export declare class UiRunSupervisor {
     getJob(jobId: string): UiSupervisedJobPublic | undefined;
     hasClientRequest(clientRequestId: string): boolean;
     isRunSupervised(runId: string): boolean;
+    getActiveJobForRun(runId: string): UiSupervisedJobPublic | undefined;
     private pruneOldJobs;
     private checkConcurrency;
     startJob(params: {
@@ -49,6 +53,7 @@ export declare class UiRunSupervisor {
         expectedRevision?: string;
         task?: string;
         worktree: boolean;
+        autopilot?: boolean;
         resumeRunId?: string;
         feedback?: string;
         clientRequestId?: string;
@@ -68,6 +73,14 @@ export declare class UiRunSupervisor {
     } | {
         ok: false;
         status: 409;
+        error: string;
+    };
+    setAutopilotByRunOrJobId(runOrJobId: string, enabled: boolean): {
+        ok: true;
+        job: UiSupervisedJobPublic;
+    } | {
+        ok: false;
+        status: 403 | 409 | 500;
         error: string;
     };
     closeAll(graceMs?: number): Promise<void>;
