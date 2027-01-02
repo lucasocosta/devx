@@ -10,7 +10,7 @@ import { WorkflowRegistry, type WorkflowSourceKind } from "../core/workflow-regi
 import { WorkflowStore } from "../core/workflow-store.js";
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-const GIT_CHECK_TIMEOUT_MS = 2_000;
+const GIT_CHECK_TIMEOUT_MS = 8_000;
 const MAX_CATALOG_ENTRIES = 64;
 const MAX_SUGGESTED_PROJECTS = 16;
 

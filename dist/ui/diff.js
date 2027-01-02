@@ -6,7 +6,7 @@ import { readOriginalRepoHead } from "./worktree-actions.js";
 const MAX_DIFF_STREAM_BYTES = 128 * 1024;
 const MAX_DIFF_FILES = 100;
 const MAX_DIFF_LINE_CHARS = 500;
-const DIFF_TIMEOUT_MS = 3_000;
+const DIFF_TIMEOUT_MS = 8_000;
 const GIT_OID_RE = /^[0-9a-f]{40,64}$/i;
 const CHECKPOINT_ID_RE = /^cp-(\d+)$/;
 const SENSITIVE_DIFF_PATH_RE = /(?:^|[/\\])(?:\.env(?:\.[^/\\]+)?|ui\.token|\.npmrc|\.netrc|\.pypirc|id_rsa(?:\.[^/\\]+)?|id_ed25519(?:\.[^/\\]+)?|.*(?:secret|token|credential|password|passwd|private[_-]?key).*|[^/\\]+\.(?:pem|key|p12|pfx|jks|kdbx))$/i;

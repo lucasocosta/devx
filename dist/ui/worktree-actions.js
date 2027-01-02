@@ -5,7 +5,7 @@ import { redactSecrets } from "../core/redact.js";
 import { createExistingWorktreeContext, GitWorktreeSandbox, isWorktreeGone, } from "../sandbox/git-worktree-sandbox.js";
 import { repoDefinesGitFilters } from "./catalog.js";
 const GIT_OID_RE = /^[0-9a-f]{40,64}$/i;
-const GIT_HEAD_TIMEOUT_MS = 2_000;
+const GIT_HEAD_TIMEOUT_MS = 10_000;
 function runSafeWorktreeGit(cwd, args) {
     return new Promise((resolve) => {
         let settled = false;

@@ -916,7 +916,7 @@ describe("Torre de Controle v2.9.0 (2A web-only/supervisor + 2B worktree)", () =
         confirmationBranch: ` ${ctx2.worktree!.branch} `,
       }),
     });
-    expect(badConfirm.status).toBe(400);
+    expect(badConfirm.status, badConfirm.body).toBe(400);
 
     // Sessão retomada mais recente compartilhando a mesma worktree → 409 superseded_by_resume
     const newerSession: SessionRecord = {

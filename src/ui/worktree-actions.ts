@@ -13,7 +13,7 @@ import {
 import { repoDefinesGitFilters } from "./catalog.js";
 
 const GIT_OID_RE = /^[0-9a-f]{40,64}$/i;
-const GIT_HEAD_TIMEOUT_MS = 2_000;
+const GIT_HEAD_TIMEOUT_MS = 10_000;
 
 export interface UiWorktreeActionRequest {
   runId: string;
