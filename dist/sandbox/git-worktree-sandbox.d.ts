@@ -56,13 +56,17 @@ export declare class GitWorktreeSandbox implements CheckpointableSandbox {
     /** Com `includeNested`, os arquivos de repositórios internos são aplicados como comuns, e cada .git é guardado fora da worktree. */
     applyToOriginal(context: SandboxContext, options?: {
         includeNested?: boolean;
+        expectedOriginalHead?: string;
+        expectedHeadCommit?: string;
     }): Promise<WorktreeApplyResult>;
     private applyLocked;
     private applyTree;
     keepBranch(context: SandboxContext, options?: {
         removeWorktreeDir?: boolean;
     }): Promise<void>;
-    discard(context: SandboxContext): Promise<void>;
+    discard(context: SandboxContext, options?: {
+        expectedHeadCommit?: string;
+    }): Promise<void>;
     private recreateFromBranch;
     /** Commit da branch quando a pasta não existe, null sem a branch, ou undefined quando a pasta existe. */
     private findBranchWithoutFolder;

@@ -1182,4 +1182,191 @@ export async function raceHandlerWithInbox(options) {
         }
     }
 }
+const DEFAULT_WEB_ONLY_TIMEOUT_MS = 30 * 60 * 1000;
+/**
+ * Espera EXCLUSIVA pela Web UI para execuções supervisionadas sem TTY (`webOnlyInteractive`):
+ * - Nunca lê `stdin` e nunca auto-aprova.
+ * - Falha fechado imediatamente se `authToken` faltar, se `webReplyBlocked` for `true`
+ *   (ex.: `managedApprovalRequired`, schema sensível, texto truncado) ou se a publicação falhar.
+ * - Respeita `upstreamSignal` (abort limpo) e `timeoutMs`, sempre removendo `.req.json`/`.res.json` sob trava.
+ */
+export async function waitForInboxOnly(options) {
+    const { liveDir, inboxRequest, upstreamSignal, authToken, materializeWebResponse } = options;
+    if (upstreamSignal?.aborted) {
+        throw upstreamSignal.reason ?? new Error("Aborted");
+    }
+    if (!authToken?.trim()) {
+        return {
+            ok: false,
+            reason: "no_auth_token",
+            detail: "Token de autenticação local da Web UI indisponível.",
+        };
+    }
+    if (inboxRequest.webReplyBlocked) {
+        return {
+            ok: false,
+            reason: "web_reply_blocked",
+            detail: inboxRequest.webReplyBlockedReason ?? "Este pedido exige interação direta no terminal.",
+        };
+    }
+    const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    const timeoutMs = options.timeoutMs ?? DEFAULT_WEB_ONLY_TIMEOUT_MS;
+    const inboxDir = resolveInboxDir(liveDir);
+    const reqPath = requestFilePath(inboxDir, inboxRequest.requestId);
+    const resPath = responseFilePath(inboxDir, inboxRequest.requestId);
+    const lock = lockFilePath(inboxDir, inboxRequest.requestId);
+    const signedReq = {
+        ...inboxRequest,
+        signature: signInboxRequest(authToken, inboxRequest),
+    };
+    let published = false;
+    try {
+        await ensureSafeInboxDir(inboxDir);
+        void pruneDeadInboxEntries(liveDir).catch(() => { });
+        await withFileLock(lock, "inbox HITL", async () => {
+            await atomicWriteInboxJson(reqPath, signedReq);
+        });
+        published = true;
+    }
+    catch {
+        return {
+            ok: false,
+            reason: "publish_failed",
+            detail: "Não foi possível publicar o pedido na caixa de entrada da Web UI.",
+        };
+    }
+    const tryConsumeValidWebResponseUnlocked = async () => {
+        const envelope = await readSafeInboxJson(resPath);
+        if (!envelope)
+            return undefined;
+        try {
+            if (typeof envelope !== "object" ||
+                envelope === null ||
+                envelope.version !== LIVE_INBOX_VERSION ||
+                envelope.source !== "web" ||
+                envelope.requestId !== inboxRequest.requestId ||
+                envelope.runId !== inboxRequest.runId ||
+                envelope.instanceId !== inboxRequest.instanceId ||
+                envelope.attempt !== inboxRequest.attempt ||
+                envelope.kind !== inboxRequest.kind ||
+                !envelope.payload ||
+                typeof envelope.payload !== "object" ||
+                Array.isArray(envelope.payload) ||
+                envelope.payload.kind !== inboxRequest.kind ||
+                typeof envelope.signature !== "string" ||
+                !/^[a-f0-9]{64}$/.test(envelope.signature)) {
+                await rm(resPath, { force: true }).catch(() => { });
+                return undefined;
+            }
+            const expectedSig = signInboxEnvelope(authToken, {
+                requestId: inboxRequest.requestId,
+                runId: inboxRequest.runId,
+                instanceId: inboxRequest.instanceId,
+                attempt: inboxRequest.attempt,
+                kind: inboxRequest.kind,
+            }, envelope.payload);
+            if (!constantTimeHexMatch(envelope.signature, expectedSig)) {
+                await rm(resPath, { force: true }).catch(() => { });
+                return undefined;
+            }
+            const revalidated = validateInboxWebPayload(inboxRequest, envelope.payload);
+            if (!revalidated.ok) {
+                await rm(resPath, { force: true }).catch(() => { });
+                return undefined;
+            }
+            const materialized = materializeWebResponse(revalidated.submission);
+            if (materialized === undefined) {
+                await rm(resPath, { force: true }).catch(() => { });
+                return undefined;
+            }
+            await rm(reqPath, { force: true }).catch(() => { });
+            await rm(resPath, { force: true }).catch(() => { });
+            return materialized;
+        }
+        catch {
+            await rm(resPath, { force: true }).catch(() => { });
+            return undefined;
+        }
+    };
+    let settled = false;
+    let pollTimer;
+    let timeoutTimer;
+    let pollRunning = false;
+    try {
+        return await new Promise((resolve, reject) => {
+            const cleanup = () => {
+                if (pollTimer) {
+                    clearInterval(pollTimer);
+                    pollTimer = undefined;
+                }
+                if (timeoutTimer) {
+                    clearTimeout(timeoutTimer);
+                    timeoutTimer = undefined;
+                }
+                upstreamSignal?.removeEventListener("abort", onAbort);
+            };
+            const done = (result) => {
+                if (settled)
+                    return;
+                settled = true;
+                cleanup();
+                resolve(result);
+            };
+            const onAbort = () => {
+                if (settled)
+                    return;
+                settled = true;
+                cleanup();
+                reject(upstreamSignal?.reason ?? new Error("Aborted"));
+            };
+            if (upstreamSignal?.aborted) {
+                onAbort();
+                return;
+            }
+            upstreamSignal?.addEventListener("abort", onAbort, { once: true });
+            timeoutTimer = setTimeout(() => {
+                done({
+                    ok: false,
+                    reason: "timeout",
+                    detail: "Tempo limite aguardando decisão pela Web UI esgotado.",
+                });
+            }, timeoutMs);
+            timeoutTimer.unref?.();
+            const pollOnce = async () => {
+                if (settled || pollRunning)
+                    return;
+                pollRunning = true;
+                try {
+                    const webResp = await withFileLock(lock, "inbox HITL", tryConsumeValidWebResponseUnlocked);
+                    if (webResp !== undefined && !settled && !upstreamSignal?.aborted) {
+                        done({ ok: true, response: webResp });
+                    }
+                }
+                catch {
+                    // Erro transitório de lock: tenta no próximo tick.
+                }
+                finally {
+                    pollRunning = false;
+                }
+            };
+            pollTimer = setInterval(() => {
+                void pollOnce();
+            }, pollIntervalMs);
+            pollTimer.unref?.();
+            void pollOnce();
+        });
+    }
+    finally {
+        if (pollTimer)
+            clearInterval(pollTimer);
+        if (timeoutTimer)
+            clearTimeout(timeoutTimer);
+        if (published) {
+            await withFileLock(lock, "inbox HITL", async () => {
+                await rm(reqPath, { force: true }).catch(() => { });
+                await rm(resPath, { force: true }).catch(() => { });
+            }).catch(() => { });
+        }
+    }
+}
 //# sourceMappingURL=live-inbox.js.map

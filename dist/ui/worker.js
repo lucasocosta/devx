@@ -1,0 +1,224 @@
+import { realpath } from "node:fs/promises";
+import path from "node:path";
+import { loadDevxConfig } from "../core/config.js";
+import { redactSecrets } from "../core/redact.js";
+import { buildResumePlan, SessionStore } from "../core/session-store.js";
+import { createHarness } from "../index.js";
+import { GitWorktreeSandbox } from "../sandbox/git-worktree-sandbox.js";
+import { LocalSandbox } from "../sandbox/local-sandbox.js";
+import { resolveSafeLocalWorkflowsDir, validateLocalProjectDir, } from "./catalog.js";
+const START_HANDSHAKE_TIMEOUT_MS = 10_000;
+function sendIpc(msg) {
+    if (typeof process.send === "function" && process.connected) {
+        try {
+            process.send(msg);
+        }
+        catch {
+            // Canal IPC já fechado
+        }
+    }
+}
+/**
+ * Ponto de entrada interno do subprocesso supervisionado pela Torre de Controle (`devx __ui-worker`).
+ * - Recebe todos os parâmetros exclusivamente via IPC (nunca via argv ou variáveis de ambiente).
+ * - Revalida caminho canônico, dono do diretório e revisão SHA-256 do workflow TOML antes de executar.
+ * - Executa sempre em modo `webOnlyInteractive: true` e `worktreeFinalize: "keep"` (sem ler stdin nem auto-aprovar).
+ * - Escuta `{ type: "abort" }` e desconexão do canal IPC (`disconnect`) para encerrar limpo via `AbortController`.
+ */
+export async function runUiSupervisedWorker() {
+    if (typeof process.send !== "function" || !process.connected) {
+        process.stderr.write("devx __ui-worker requer canal IPC ativo do servidor UI.\n");
+        return 2;
+    }
+    const startPayload = await new Promise((resolve) => {
+        let settled = false;
+        const finish = (p) => {
+            if (settled)
+                return;
+            settled = true;
+            clearTimeout(timer);
+            process.off("message", onMessage);
+            process.off("disconnect", onDisconnect);
+            resolve(p);
+        };
+        const timer = setTimeout(() => finish(undefined), START_HANDSHAKE_TIMEOUT_MS);
+        timer.unref?.();
+        const onDisconnect = () => finish(undefined);
+        const onMessage = (msg) => {
+            if (msg && typeof msg === "object" && msg.type === "start") {
+                finish(msg.payload);
+            }
+        };
+        process.on("message", onMessage);
+        process.on("disconnect", onDisconnect);
+    });
+    if (!startPayload) {
+        return 2;
+    }
+    const runAbort = new AbortController();
+    const onAbortMsg = (msg) => {
+        if (msg && typeof msg === "object" && msg.type === "abort") {
+            runAbort.abort(new Error("aborted_by_ui"));
+        }
+    };
+    const onDisconnect = () => {
+        // Watchdog de desconexão: se o servidor pai encerrar, aborta limpo para nunca ficar órfão aguardando Web Inbox.
+        runAbort.abort(new Error("ui_parent_disconnected"));
+    };
+    process.on("message", onAbortMsg);
+    process.on("disconnect", onDisconnect);
+    let startedRunId;
+    try {
+        // 1. Revalida raiz canônica no próprio filho (previne TOCTOU)
+        const dirCheck = await validateLocalProjectDir(startPayload.canonicalRoot);
+        if (!dirCheck.ok || dirCheck.canonicalRoot !== startPayload.canonicalRoot) {
+            throw new Error(dirCheck.ok ? "Raiz canônica divergiu na revalidação." : dirCheck.error);
+        }
+        const homeDir = path.resolve(startPayload.homeDir);
+        const liveDir = path.resolve(startPayload.liveDir);
+        const sessionStore = new SessionStore({ homeDir });
+        const loadedConfig = await loadDevxConfig(dirCheck.canonicalRoot, homeDir);
+        const devxConfig = loadedConfig.config;
+        let effectiveWorkflowId = startPayload.workflowId;
+        let effectiveTask = startPayload.task ?? "";
+        let resumeRunOptions = {};
+        let sandbox;
+        if (startPayload.mode === "resume") {
+            const targetRunId = startPayload.resumeRunId?.trim();
+            if (!targetRunId)
+                throw new Error("resumeRunId ausente.");
+            const session = await sessionStore.getExact(targetRunId);
+            if (!session)
+                throw new Error(`Sessão "${targetRunId}" não encontrada.`);
+            if (!["blocked", "failed", "aborted"].includes(session.status)) {
+                throw new Error(`Sessão "${targetRunId}" não está em estado retomável (${session.status}).`);
+            }
+            if (session.simulated && !startPayload.mock) {
+                throw new Error("Sessões simuladas (mock) não podem ser retomadas em runtime real pela Web UI.");
+            }
+            const sessionDirCheck = await validateLocalProjectDir(session.workingDirectory);
+            if (!sessionDirCheck.ok || sessionDirCheck.canonicalRoot !== dirCheck.canonicalRoot) {
+                throw new Error("Diretório da sessão divergiu da raiz canônica.");
+            }
+            const plan = await buildResumePlan(session, {
+                feedback: startPayload.feedback,
+                homeDir,
+            });
+            effectiveWorkflowId = plan.workflowId;
+            effectiveTask = plan.task;
+            resumeRunOptions = {
+                fromStage: plan.fromStage,
+                automaticResume: plan.automaticResume,
+                continueRunId: plan.continueRunId,
+                continueArtifactsDir: plan.continueArtifactsDir,
+                initialStageStatuses: plan.initialStageStatuses,
+                initialStageDecisions: plan.initialStageDecisions,
+                initialUserInputs: plan.initialUserInputs,
+                initialFeedback: plan.initialFeedback,
+                initialPendingReviews: plan.initialPendingReviews,
+                initialForEachCheckpoints: plan.initialForEachCheckpoints,
+                initialUsageKeys: plan.initialUsageKeys,
+                initialReusableSessions: plan.initialReusableSessions,
+                resumeBlockedStageId: plan.resumeBlockedStageId,
+                resumeBlockedCallPath: plan.resumeBlockedCallPath,
+                resumeBlockedItemId: plan.resumeBlockedItemId,
+                resumedFromRunId: plan.resumedFromRunId,
+                initialArtifacts: plan.initialArtifacts,
+                complexityOverride: plan.complexityOverride,
+            };
+            sandbox = plan.worktree
+                ? new GitWorktreeSandbox({ homeDir, existingWorktree: plan.worktree })
+                : new LocalSandbox();
+        }
+        else {
+            sandbox = startPayload.worktree ? new GitWorktreeSandbox({ homeDir }) : new LocalSandbox();
+        }
+        // Nunca passa symlink externo como diretório de workflows!
+        const safeLocalWorkflowsDir = await resolveSafeLocalWorkflowsDir(dirCheck.canonicalRoot);
+        const harness = createHarness({
+            workingDirectory: dirCheck.canonicalRoot,
+            homeDir,
+            liveStateDir: liveDir,
+            sessionStore,
+            extraWorkflowDirs: safeLocalWorkflowsDir ? [safeLocalWorkflowsDir] : [],
+            sandbox,
+            mock: Boolean(startPayload.mock),
+            runtimeId: startPayload.mock ? "mock" : devxConfig.runtime,
+        });
+        // Revalida o hash calculado sobre os MESMOS bytes lidos no parse (zero TOCTOU entre parse e hash!)
+        await harness.workflowRegistry.discover();
+        const resolvedEntry = harness.workflowRegistry.getEntry(effectiveWorkflowId);
+        if (!resolvedEntry) {
+            throw new Error(`Workflow "${effectiveWorkflowId}" não encontrado na revalidação.`);
+        }
+        const realEntryPath = await realpath(resolvedEntry.filePath).catch(() => undefined);
+        if (!realEntryPath) {
+            throw new Error(`Arquivo do workflow "${effectiveWorkflowId}" indisponível.`);
+        }
+        if (startPayload.mode === "run" && startPayload.expectedRevision) {
+            const parsedRev = resolvedEntry.contentRevision;
+            if (!parsedRev || parsedRev !== startPayload.expectedRevision) {
+                throw new Error("Revisão do workflow divergiu antes da execução. Revalide o catálogo.");
+            }
+        }
+        // Nunca herda `approve-all` de config local/global em execuções iniciadas pela Web UI!
+        const safePermissions = {
+            ...(devxConfig.permissions ?? {}),
+            mode: devxConfig.permissions?.mode === "rules" ? "rules" : "ask",
+        };
+        const unsub = harness.engine.subscribe((ev) => {
+            if (ev.type === "workflow.started") {
+                startedRunId = ev.runId;
+                sendIpc({
+                    type: "started",
+                    jobId: startPayload.jobId,
+                    runId: ev.runId,
+                });
+            }
+        });
+        try {
+            const state = await harness.engine.run({
+                signal: runAbort.signal,
+                task: effectiveTask,
+                workingDirectory: dirCheck.canonicalRoot,
+                workflowId: effectiveWorkflowId,
+                projectContext: devxConfig.project_context ?? {},
+                permissions: safePermissions,
+                autoApprove: false,
+                webOnlyInteractive: true,
+                webOnlyPromptTimeoutMs: startPayload.promptTimeoutMs,
+                supervisedByUi: true,
+                webInboxAuthToken: startPayload.authToken,
+                worktreeFinalize: "keep",
+                ...resumeRunOptions,
+            });
+            sendIpc({
+                type: "finished",
+                jobId: startPayload.jobId,
+                runId: state.runId,
+                status: state.status,
+            });
+            return state.status === "completed" ? 0 : 1;
+        }
+        finally {
+            unsub();
+        }
+    }
+    catch (err) {
+        const aborted = runAbort.signal.aborted;
+        const message = redactSecrets(err instanceof Error ? err.message : String(err));
+        sendIpc({
+            type: "finished",
+            jobId: startPayload.jobId,
+            runId: startedRunId,
+            status: aborted ? "aborted" : "failed",
+            error: aborted ? undefined : message,
+        });
+        return aborted ? 130 : 1;
+    }
+    finally {
+        process.off("message", onAbortMsg);
+        process.off("disconnect", onDisconnect);
+    }
+}
+//# sourceMappingURL=worker.js.map

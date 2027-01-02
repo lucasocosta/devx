@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -9,7 +10,7 @@ import {
   type WorkflowDefinition,
 } from "./schemas.js";
 import { resolveScriptInvocation } from "./script-executor.js";
-import { parseTomlFile } from "./toml.js";
+import { parseTomlFileWithBytes } from "./toml.js";
 import type { TaskComplexity } from "./types.js";
 import { AgentRegistry } from "./agent-registry.js";
 import type { McpRegistry } from "./mcp-registry.js";
@@ -32,8 +33,19 @@ export interface ResolvedWorkflowEntry {
   privateToolDir?: string;
   sourceKind: WorkflowSourceKind;
   nodeKey?: string;
+  /** Hash SHA-256 calculado sobre o caminho real + bytes exatos lidos no parse (sem TOCTOU). */
+  contentRevision?: string;
   /** Exact resolved child entries by dependency ID (populated by WorkflowStore in Fase 3). */
   dependencyEntries?: Record<string, ResolvedWorkflowEntry>;
+}
+
+function hashParsedWorkflowBytes(realFile: string, bytes: Buffer): string {
+  return createHash("sha256")
+    .update("workflow-rev:v1\0")
+    .update(realFile)
+    .update("\0")
+    .update(bytes)
+    .digest("hex");
 }
 
 export interface WorkflowReferenceValidationResult {
@@ -318,7 +330,7 @@ export class WorkflowRegistry {
           if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
             throw new Error(`Manifesto de workflow inválido ou inseguro: "${manifestPath}".`);
           }
-          const workflow = await parseTomlFile(manifestPath, WorkflowDefinitionSchema);
+          const { data: workflow, bytes, realPath } = await parseTomlFileWithBytes(manifestPath, WorkflowDefinitionSchema);
           if (workflow.id !== entry.name) {
             throw new Error(
               `Incompatibilidade de ID de workflow em ${manifestPath}: pasta "${entry.name}" != id "${workflow.id}".`,
@@ -339,19 +351,21 @@ export class WorkflowRegistry {
             privateSkillDir,
             privateToolDir,
             sourceKind,
+            contentRevision: hashParsedWorkflowBytes(realPath, bytes),
           });
           continue;
         }
 
         if (sourceKind === "custom-dir" && entry.isFile() && entry.name.endsWith(".toml")) {
           const filePath = path.join(rootDir, entry.name);
-          const workflow = await parseTomlFile(filePath, WorkflowDefinitionSchema);
+          const { data: workflow, bytes, realPath } = await parseTomlFileWithBytes(filePath, WorkflowDefinitionSchema);
           register({
             workflow,
             filePath,
             rootDir,
             isFolderBundle: false,
             sourceKind,
+            contentRevision: hashParsedWorkflowBytes(realPath, bytes),
           });
         }
       }
@@ -402,7 +416,7 @@ export class WorkflowRegistry {
         if (!manifestStat || manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
           throw new Error(`Manifesto ausente ou inseguro para workflow instalado "${lockNode.id}": "${manifestPath}".`);
         }
-        const workflow = await parseTomlFile(manifestPath, WorkflowDefinitionSchema);
+        const { data: workflow, bytes, realPath } = await parseTomlFileWithBytes(manifestPath, WorkflowDefinitionSchema);
         if (workflow.version !== lockNode.version ||
             Object.keys(workflow.dependencies).length !== Object.keys(lockNode.deps).length ||
             Object.entries(workflow.dependencies).some(([id, source]) => {
@@ -450,6 +464,7 @@ export class WorkflowRegistry {
           privateToolDir,
           sourceKind: "installed",
           nodeKey,
+          contentRevision: hashParsedWorkflowBytes(realPath, bytes),
           dependencyEntries,
         };
         loadedNodeEntries.set(nodeKey, resolved);

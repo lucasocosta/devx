@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { parse as parseTomlRaw } from "smol-toml";
 import { z } from "zod";
 export class TomlValidationError extends Error {
@@ -35,5 +35,15 @@ export function parseTomlString(content, schema, filePath) {
 export async function parseTomlFile(filePath, schema) {
     const content = await readFile(filePath, "utf8");
     return parseTomlString(content, schema, filePath);
+}
+/**
+ * Lê os bytes exatos do arquivo resolvido uma única vez e valida o TOML em memória,
+ * devolvendo também `bytes` e `realPath` para cálculo de revisão sem janela de TOCTOU.
+ */
+export async function parseTomlFileWithBytes(filePath, schema) {
+    const realPath = await realpath(filePath);
+    const bytes = await readFile(realPath);
+    const data = parseTomlString(bytes.toString("utf8"), schema, filePath);
+    return { data, bytes, realPath };
 }
 //# sourceMappingURL=toml.js.map

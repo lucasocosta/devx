@@ -107,6 +107,8 @@ export interface LiveRunSnapshot {
     artifacts: LiveArtifactSummary[];
     /** Indica se a execução aceita orientações ao vivo via Web (`LiveSteerWatcher` ativo). */
     steeringEnabled?: boolean;
+    /** Indica se a execução foi iniciada e é supervisionada pela Web UI (elegível para `Parar` via Web). */
+    supervised?: boolean;
     /** Contador monotônico do feed de atividade (incluído em /api/overview sem trafegar o array). */
     activitySeq?: number;
     /** Ring buffer enxuto de atividades recentes (até 48 eventos / 8 por etapa / 12 KiB). */
@@ -156,10 +158,12 @@ export declare class LiveRunPublisher {
     private closed;
     private worktreeBranch?;
     private steeringEnabled;
+    private supervised;
     constructor(options: LiveRunPublisherOptions);
     get currentSnapshot(): LiveRunSnapshot | undefined;
     get hasPendingHuman(): boolean;
     setSteeringEnabled(enabled: boolean): void;
+    setSupervised(enabled: boolean): void;
     get filePath(): string | undefined;
     setWorktreeBranch(branch: string | undefined): void;
     seedUsage(usage: UsageMetrics | undefined): void;

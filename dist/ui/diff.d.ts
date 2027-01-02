@@ -1,4 +1,5 @@
 import type { SessionRecord } from "../core/session-store.js";
+import type { WorktreeStatus } from "../core/types.js";
 export interface UiDiffCheckpointOption {
     id: string;
     stageId: string;
@@ -26,6 +27,10 @@ export interface UiRunDiffResponse {
     scope: "total" | "checkpoint";
     checkpointId?: string;
     asOf?: string;
+    headCommit?: string;
+    originalHeadCommit?: string;
+    worktreeBranch?: string;
+    worktreeStatus?: WorktreeStatus;
     checkpoints: UiDiffCheckpointOption[];
     summary: {
         filesChanged: number;

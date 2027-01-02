@@ -3,6 +3,21 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [2.9.0] - 2027-01-01
+
+### Adicionado
+
+- **Modo interativo exclusivo pela Web (`webOnlyInteractive`) sem TTY (`src/core/live-inbox.ts`, `src/core/workflow-engine.ts`, `src/core/live-state.ts`):**
+  - Novo árbitro `waitForInboxOnly` que aguarda exclusivamente respostas assinadas da Web Inbox sem ler `stdin` e sem nunca auto-aprovar; pedidos bloqueados para Web (`managedApprovalRequired`, `webReplyBlocked`, `shell_auth`, login OAuth MCP, timeout ou falha de publicação) bloqueiam/abortam de forma retomável com aviso explícito de `devx resume <runId>`.
+  - Suporte completo a gates obrigatórios (`gate_allow_skip = false`) e gravação precisa de `autoApproved: false`, sempre preservando a worktree (`worktreeFinalize: "keep"`) e sinalizando `supervised: true` no snapshot live.
+- **Iniciar, retomar e parar workflows direto da Torre de Controle (`src/ui/catalog.ts`, `src/ui/worker.ts`, `src/ui/supervisor.ts`, `src/ui/server.ts`, `src/ui/daemon.ts`, `src/ui/page.ts`, `src/cli.ts`):**
+  - **Catálogo zero-cadastro:** `GET /api/catalog` sugere projetos recentes do histórico e `POST /api/catalog/resolve` (protegido por `hasInteractiveWebWriteAccess`) valida qualquer pasta local (rejeitando symlinks externos e filtros Git locais diretos/indiretos via `[include]`/`[includeIf]`/`config.worktree`/`.gitattributes`) com descoberta estática de workflows (sem executar hooks/plugins) vinculada a uma revisão SHA-256 calculada sobre os mesmos bytes lidos no parse (`parseTomlFileWithBytes` em `src/core/toml.ts` e `src/core/workflow-registry.ts`).
+  - **Supervisor de filhos via IPC (`devx __ui-worker`):** `POST /api/runs`, `POST /api/runs/:id/resume`, `POST /api/runs/:id/abort` e `GET /api/jobs/:jobId` com limites de concorrência (global, por projeto e sem worktree), idempotência por `clientRequestId` com fingerprint completo, env limpo sem `NODE_OPTIONS`, watchdog de desconexão IPC, escalada de interrupção (`IPC abort` → `SIGTERM` → `SIGKILL`), recusa (`409 not_supervised`) para runs do terminal e proteção de shutdown/auto-upgrade (`409 jobs_active` / `503 server_shutting_down`).
+  - Modal **`+ Nova execução`** no cabeçalho, banner de jobs iniciando, botão **`⏹ Parar`** exclusivo para execuções supervisionadas e caixa **`▶ Retomar pela Web`** para sessões `blocked`/`failed`/`aborted`.
+- **Finalização segura de worktree pela Web UI (`src/ui/worktree-actions.ts`, `src/sandbox/git-worktree-sandbox.ts`, `src/ui/diff.ts`, `src/ui/server.ts`, `src/ui/page.ts`):**
+  - Novo endpoint `POST /api/runs/:id/worktree` (`apply` / `discard`) sob `GitWorktreeSandbox.withRunLock` + `.apply.lock`, exigindo `expectedHeadCommit` (e `expectedOriginalHead` obrigatório no `apply`), conferindo o `HEAD` real e ausência de alterações locais não commitadas dentro da worktree, recusando retomadas mais recentes (`409 superseded_by_resume`), usando `GIT_NO_REPLACE_OBJECTS=1` e `git update-ref -d <ref> <expectedHeadCommit>` (CAS atômico) na remoção da branch, e exigindo digitação exata do nome da branch no descarte.
+  - Painel **Finalizar worktree** integrado na aba **Alterações** após o término da execução.
+
 ## [2.8.0] - 2027-01-01
 
 ### Adicionado

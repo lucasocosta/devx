@@ -243,6 +243,22 @@ export function renderUiPage(): string {
     .steer-box textarea {width:100%;min-height:64px;resize:vertical;margin:6px 0;background:var(--surface)}
     .steer-foot {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
     .steer-status {font-size:12px;color:var(--muted)}
+    .modal-backdrop {position:fixed;inset:0;z-index:10;background:color-mix(in srgb,var(--bg) 72%,transparent);backdrop-filter:blur(4px);display:grid;place-items:center;padding:16px}
+    .modal-card {width:min(620px,100%);max-height:90dvh;overflow:auto;background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:20px;box-shadow:0 20px 60px #0006}
+    .modal-head {display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:14px}
+    .modal-head h3 {margin:0;font-size:17px}
+    .field-group {margin:12px 0}
+    .field-group label {display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:5px}
+    .field-row {display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+    .field-row input,.field-row select {flex:1 1 220px}
+    .modal-card textarea {width:100%;min-height:90px;resize:vertical;background:var(--bg)}
+    .modal-card input[type=text],.modal-card select {width:100%;background:var(--bg)}
+    .canonical-pill {font:12px var(--mono);padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--border);margin-top:6px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+    .wt-panel,.resume-box {margin:12px 0;padding:12px;border:1px solid var(--border);border-radius:12px;background:var(--surface-2)}
+    .wt-panel-head {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;font-size:13px;font-weight:600}
+    .wt-confirm-row {display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px}
+    .wt-confirm-row input {flex:1 1 180px;background:var(--bg)}
+    .job-banner {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:10px 14px;border-radius:12px;background:color-mix(in srgb,var(--accent) 10%,var(--surface));border:1px solid color-mix(in srgb,var(--accent) 40%,var(--border));margin-bottom:14px;font-size:13px}
     @container (max-width:520px) {
       .rail {flex-direction:column;gap:26px}
       .station {flex:auto}
@@ -257,12 +273,14 @@ export function renderUiPage(): string {
 <body>
   <header>
     <div class="brand"><b>devx</b> Torre de Controle</div>
+    <button id="new-run-btn" class="small primary" title="Iniciar novo workflow pela Web UI">+ Nova execução</button>
     <span id="status-dot" class="dot"></span><span id="last-updated"></span>
     <button id="toggle-notify" class="small" title="Receber notificações do navegador">Alertas</button>
     <button id="toggle-poll" class="small">Pausar</button>
     <button id="refresh-now" class="small" title="Atualizar (R)">↻ Atualizar</button>
     <button id="theme" class="small" title="Alternar tema"></button>
   </header>
+  <div id="launch-modal-root"></div>
   <div id="auth-container" style="display:none;"></div>
   <div id="layout" class="layout">
     <main id="main">
@@ -342,6 +360,28 @@ export function renderUiPage(): string {
       let steerActiveToken = new Map();
       let steerTokenSeq = 0;
       let steerBoxKey = "";
+      let abortConfirmRunId = null;
+      let resumeDrafts = new Map();
+      let resumeClientReqIds = new Map();
+      let resumeBusy = new Set();
+      let wtDiscardOpenFor = null;
+      let wtDiscardInput = new Map();
+      let wtActionBusy = new Set();
+      let wtActionMessage = new Map();
+      let launchModalOpen = false;
+      let launchModalSeq = 0;
+      let launchResolveSeq = 0;
+      let launchCatalogProjects = [];
+      let launchSelectedProject = null;
+      let launchCustomCwd = "";
+      let launchWorkflowId = "";
+      let launchTask = "";
+      let launchWorktree = true;
+      let launchClientReqId = "";
+      let launchResolving = false;
+      let launchSubmitting = false;
+      let launchError = "";
+      let launchLoading = false;
       let inboxDrafts = new Map();
       let inboxState = new Map();
       let lastAttentionSignature = "";
@@ -601,6 +641,480 @@ export function renderUiPage(): string {
         return { status: res.status, data };
       }
 
+      async function apiPostJson(url, payload, retried) {
+        const gen = authGeneration;
+        const usedProof = getOriginProof();
+        const headers = { "Content-Type": "application/json; charset=utf-8" };
+        if (usedProof) headers["X-Devx-Ui-Proof"] = usedProof;
+        const res = await fetch(url, {
+          method: "POST",
+          credentials: "same-origin",
+          headers,
+          body: JSON.stringify(payload || {}),
+          cache: "no-store",
+        });
+        if (res.status === 401) {
+          const currentProof = getOriginProof();
+          if (!retried && gen === authGeneration && currentProof && currentProof !== usedProof) {
+            return apiPostJson(url, payload, true);
+          }
+          if (gen === authGeneration) {
+            if (!currentProof || currentProof === usedProof) setOriginProof("");
+            authenticated = false;
+            showAuthGate("Sessão não autenticada neste navegador. Rode devx ui ou cole o token de ~/.devx/ui.token.");
+          }
+          return { status: 401, data: { ok: false, error: "Sessão expirada." } };
+        }
+        if (gen !== authGeneration) {
+          return { status: 401, data: { ok: false, error: "Sessão expirada." } };
+        }
+        const data = await res.json().catch(() => ({ ok: false, error: "Resposta inválida do servidor." }));
+        if (gen !== authGeneration) {
+          return { status: 401, data: { ok: false, error: "Sessão expirada." } };
+        }
+        return { status: res.status, data };
+      }
+
+      function closeLaunchModal() {
+        launchModalSeq += 1;
+        launchModalOpen = false;
+        launchResolving = false;
+        launchSubmitting = false;
+        launchError = "";
+        const root = document.getElementById("launch-modal-root");
+        if (root) root.replaceChildren();
+      }
+
+      function applyLaunchProject(proj) {
+        launchSelectedProject = proj;
+        launchClientReqId = "";
+        if (proj) {
+          launchCustomCwd = proj.canonicalRoot;
+          const wfs = proj.workflows || [];
+          if (!wfs.some((w) => w.id === launchWorkflowId)) {
+            const preferred = wfs.find((w) => w.id === "feature") || wfs[0];
+            launchWorkflowId = preferred ? preferred.id : "";
+          }
+          launchWorktree = Boolean(proj.isGit && proj.isClean);
+        }
+      }
+
+      async function openLaunchModal() {
+        if (!authenticated) return;
+        const modalSeq = ++launchModalSeq;
+        launchModalOpen = true;
+        launchError = "";
+        launchLoading = true;
+        launchClientReqId = "";
+        renderLaunchModal();
+        const gen = authGeneration;
+        try {
+          const data = await apiFetch("/api/catalog");
+          if (!authenticated || gen !== authGeneration || !launchModalOpen || modalSeq !== launchModalSeq) return;
+          launchCatalogProjects = Array.isArray(data.projects) ? data.projects : [];
+          if (!launchSelectedProject && launchCatalogProjects.length > 0) {
+            applyLaunchProject(launchCatalogProjects[0]);
+          } else if (launchSelectedProject) {
+            const refreshed = launchCatalogProjects.find((p) => p.canonicalRoot === launchSelectedProject.canonicalRoot);
+            if (refreshed) applyLaunchProject(refreshed);
+          }
+        } catch (err) {
+          if (err && err.message === "unauthorized") return;
+          if (modalSeq !== launchModalSeq) return;
+          launchError = "Não foi possível carregar o catálogo de projetos.";
+        } finally {
+          if (modalSeq === launchModalSeq) {
+            launchLoading = false;
+            if (launchModalOpen) renderLaunchModal();
+          }
+        }
+      }
+
+      async function resolveCustomLaunchPath() {
+        if (!authenticated || launchSubmitting || !launchCustomCwd.trim()) return;
+        const modalSeq = launchModalSeq;
+        const resolveSeq = ++launchResolveSeq;
+        const gen = authGeneration;
+        launchError = "";
+        launchResolving = true;
+        renderLaunchModal();
+        try {
+          const res = await apiPostJson("/api/catalog/resolve", { cwd: launchCustomCwd.trim() });
+          if (
+            res.status === 401 ||
+            !authenticated ||
+            gen !== authGeneration ||
+            modalSeq !== launchModalSeq ||
+            resolveSeq !== launchResolveSeq
+          ) {
+            return;
+          }
+          if (res.status === 200 && res.data && res.data.ok && res.data.project) {
+            const proj = res.data.project;
+            const idx = launchCatalogProjects.findIndex((p) => p.canonicalRoot === proj.canonicalRoot);
+            if (idx >= 0) launchCatalogProjects[idx] = proj;
+            else launchCatalogProjects.unshift(proj);
+            applyLaunchProject(proj);
+            launchError = "";
+          } else {
+            launchSelectedProject = null;
+            launchError = (res.data && res.data.error) || "Não foi possível validar o diretório informado.";
+          }
+        } catch {
+          if (modalSeq !== launchModalSeq || resolveSeq !== launchResolveSeq) return;
+          launchError = "Falha de rede ao validar pasta.";
+        } finally {
+          if (modalSeq === launchModalSeq && resolveSeq === launchResolveSeq) {
+            launchResolving = false;
+            if (launchModalOpen) renderLaunchModal();
+          }
+        }
+      }
+
+      async function pollJobUntilStarted(jobId) {
+        const gen = authGeneration;
+        for (let i = 0; i < 20; i++) {
+          await new Promise((r) => setTimeout(r, 350));
+          if (!authenticated || gen !== authGeneration) return;
+          try {
+            const job = await apiFetch("/api/jobs/" + encodeURIComponent(jobId));
+            if (!authenticated || gen !== authGeneration) return;
+            // Verifica falhas primeiro (em resume, job.runId já vem preenchido enquanto status === "starting"!)
+            if (job && (job.status === "failed" || job.status === "aborted")) {
+              showReceipt({ status: "warn", message: "⚠ " + (job.error || "Execução falhou ao iniciar.") });
+              await refreshAll();
+              return;
+            }
+            if (job && job.runId && job.status && job.status !== "starting") {
+              await refreshAll();
+              selectRun(job.runId, "stages");
+              return;
+            }
+          } catch (err) {
+            if (err && err.message === "unauthorized") return;
+          }
+        }
+        await refreshAll();
+      }
+
+      async function submitLaunchRun() {
+        if (!authenticated || launchSubmitting || launchResolving || !launchSelectedProject) return;
+        const wf = (launchSelectedProject.workflows || []).find((w) => w.id === launchWorkflowId);
+        if (!wf) {
+          launchError = "Selecione um workflow válido.";
+          renderLaunchModal();
+          return;
+        }
+        if (!launchTask.trim()) {
+          launchError = "Descreva a tarefa a executar.";
+          renderLaunchModal();
+          return;
+        }
+        const modalSeq = launchModalSeq;
+        const gen = authGeneration;
+        const submittedRepoName = launchSelectedProject.repoName;
+        if (!launchClientReqId) launchClientReqId = generateUuidV4();
+        launchSubmitting = true;
+        launchError = "";
+        renderLaunchModal();
+        try {
+          const canWt = Boolean(launchSelectedProject.isGit && launchSelectedProject.isClean);
+          const res = await apiPostJson("/api/runs", {
+            catalogId: launchSelectedProject.catalogId,
+            workflowId: wf.id,
+            revision: wf.revision,
+            task: launchTask.trim(),
+            worktree: canWt && launchWorktree,
+            clientRequestId: launchClientReqId,
+          });
+          if (res.status === 401 || !authenticated || gen !== authGeneration) return;
+          if ((res.status === 202 || res.status === 200) && res.data && res.data.ok && res.data.job) {
+            const job = res.data.job;
+            if (modalSeq === launchModalSeq) {
+              launchTask = "";
+              launchClientReqId = "";
+              closeLaunchModal();
+            }
+            showReceipt({ status: "accepted", message: "▶ Execução iniciada (" + wf.id + " em " + submittedRepoName + ")…" });
+            void refreshAll();
+            void pollJobUntilStarted(job.jobId);
+            return;
+          }
+          if (modalSeq !== launchModalSeq) return;
+          const errMap = {
+            max_concurrent_jobs_reached: "Limite global de execuções simultâneas atingido.",
+            max_concurrent_project_jobs_reached: "Limite de execuções simultâneas neste projeto atingido.",
+            project_busy_without_worktree: "Já existe uma execução ativa neste projeto sem worktree isolada.",
+            workflow_revision_mismatch: "O workflow foi alterado em disco; clique em Validar pasta novamente.",
+            git_tree_dirty: "O repositório Git tem alterações pendentes; desmarque --worktree ou faça commit.",
+            not_a_git_repo: "A pasta não é um repositório Git para usar --worktree.",
+          };
+          const code = res.data && res.data.error;
+          launchError = errMap[code] || (typeof code === "string" ? code : "Erro HTTP " + res.status);
+        } catch {
+          if (modalSeq !== launchModalSeq) return;
+          launchError = "Falha de rede ao iniciar execução.";
+        } finally {
+          if (modalSeq === launchModalSeq) {
+            launchSubmitting = false;
+            if (launchModalOpen) renderLaunchModal();
+          }
+        }
+      }
+
+      function renderLaunchModal() {
+        const root = document.getElementById("launch-modal-root");
+        if (!root) return;
+        if (!launchModalOpen) {
+          root.replaceChildren();
+          return;
+        }
+        const proj = launchSelectedProject;
+        const wfs = (proj && proj.workflows) || [];
+        const canWt = Boolean(proj && proj.isGit && proj.isClean);
+        const card = el("div", { class: "modal-card", role: "dialog", "aria-modal": "true", "aria-label": "Nova execução" },
+          el("div", { class: "modal-head" },
+            el("h3", null, "Iniciar nova execução"),
+            el("button", { class: "small", onClick: closeLaunchModal, "aria-label": "Fechar" }, "✕"),
+          ),
+          launchLoading
+            ? el("div", { class: "empty" }, "Carregando projetos recentes…")
+            : el("div", null,
+                launchCatalogProjects.length
+                  ? el("div", { class: "field-group" },
+                      el("label", null, "Projetos recentes"),
+                      el("select", {
+                        disabled: launchSubmitting,
+                        onChange: (ev) => {
+                          const found = launchCatalogProjects.find((p) => p.catalogId === ev.target.value);
+                          if (found) {
+                            launchResolveSeq += 1;
+                            launchResolving = false;
+                            applyLaunchProject(found);
+                            renderLaunchModal();
+                          }
+                        },
+                      },
+                        launchCatalogProjects.map((p) =>
+                          el("option", {
+                            value: p.catalogId,
+                            selected: proj && proj.catalogId === p.catalogId ? "" : false,
+                          }, p.repoName + " — " + p.canonicalRoot),
+                        ),
+                      ),
+                    )
+                  : null,
+                el("div", { class: "field-group" },
+                  el("label", null, "Ou informe o caminho absoluto de outra pasta local"),
+                  el("div", { class: "field-row" },
+                    el("input", {
+                      type: "text",
+                      value: launchCustomCwd,
+                      disabled: launchSubmitting,
+                      placeholder: "/caminho/absoluto/do/projeto",
+                      onInput: (ev) => {
+                        launchCustomCwd = ev.target.value;
+                        launchClientReqId = "";
+                        launchResolveSeq += 1;
+                        if (launchResolving) {
+                          launchResolving = false;
+                          const valBtn = document.getElementById("launch-validate-btn");
+                          if (valBtn && !launchSubmitting) valBtn.disabled = false;
+                        }
+                        if (launchSelectedProject && launchSelectedProject.canonicalRoot !== ev.target.value.trim()) {
+                          launchSelectedProject = null;
+                          const startBtn = document.getElementById("launch-submit-btn");
+                          if (startBtn) startBtn.disabled = true;
+                        }
+                      },
+                      onKeydown: (ev) => { if (ev.key === "Enter") { ev.preventDefault(); void resolveCustomLaunchPath(); } },
+                    }),
+                    el("button", { id: "launch-validate-btn", class: "small", disabled: launchResolving || launchSubmitting, onClick: () => { void resolveCustomLaunchPath(); } }, launchResolving ? "Validando…" : "Validar pasta"),
+                  ),
+                  proj
+                    ? el("div", { class: "canonical-pill" },
+                        el("span", null, "Raiz confirmada: " + proj.canonicalRoot),
+                        el("span", { class: "badge " + (canWt ? "completed" : proj.isGit ? "awaiting_approval" : "paused") },
+                          canWt ? "Git limpo" : proj.isGit ? "Git sujo" : "Sem Git",
+                        ),
+                      )
+                    : null,
+                ),
+                proj
+                  ? el("div", null,
+                      el("div", { class: "field-group" },
+                        el("label", null, "Workflow (" + wfs.length + " disponíveis)"),
+                        el("select", {
+                          onChange: (ev) => {
+                            launchWorkflowId = ev.target.value;
+                            launchClientReqId = "";
+                          },
+                        },
+                          wfs.map((w) =>
+                            el("option", {
+                              value: w.id,
+                              selected: w.id === launchWorkflowId ? "" : false,
+                            }, w.id + " — " + w.name + " (" + w.stageCount + " etapas · " + w.sourceKind + ")"),
+                          ),
+                        ),
+                      ),
+                      el("div", { class: "field-group" },
+                        el("label", null, "Tarefa"),
+                        (() => {
+                          const ta = el("textarea", {
+                            placeholder: "Descreva o que os agentes devem implementar ou investigar…",
+                            maxlength: "8192",
+                            onInput: (ev) => {
+                              launchTask = ev.target.value;
+                              launchClientReqId = "";
+                            },
+                          });
+                          ta.value = launchTask;
+                          return ta;
+                        })(),
+                      ),
+                      el("div", { class: "field-group" },
+                        el("label", { style: "display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--text);" },
+                          (() => {
+                            const cb = el("input", {
+                              type: "checkbox",
+                              disabled: !canWt,
+                              onChange: (ev) => { launchWorktree = Boolean(ev.target.checked); },
+                            });
+                            cb.checked = canWt && launchWorktree;
+                            return cb;
+                          })(),
+                          "Isolar em worktree Git (--worktree, mantém branch para revisão antes de aplicar)",
+                        ),
+                        !canWt
+                          ? el("div", { class: "stage-row-meta" },
+                              proj.isGit
+                                ? "Worktree indisponível porque o repositório tem alterações não commitadas; será executado na árvore atual."
+                                : "Pasta sem repositório Git; será executado localmente.",
+                            )
+                          : null,
+                      ),
+                    )
+                  : el("div", { class: "stage-row-meta" }, "Informe uma pasta local e clique em Validar pasta para listar os workflows."),
+                launchError ? el("div", { class: "inbox-msg warn" }, launchError) : null,
+                el("div", { class: "inbox-actions", style: "justify-content:flex-end;" },
+                  el("button", { class: "small", onClick: closeLaunchModal }, "Cancelar"),
+                  el("button", {
+                    id: "launch-submit-btn",
+                    class: "small primary",
+                    disabled: launchSubmitting || launchResolving || !proj || !wfs.length,
+                    onClick: () => { void submitLaunchRun(); },
+                  }, launchSubmitting ? "Iniciando…" : "▶ Iniciar execução"),
+                ),
+              ),
+        );
+        const backdrop = el("div", {
+          class: "modal-backdrop",
+          onClick: (ev) => { if (ev.target === backdrop) closeLaunchModal(); },
+        }, card);
+        root.replaceChildren(backdrop);
+      }
+
+      async function abortSupervisedRun(runId) {
+        if (!authenticated) return;
+        abortConfirmRunId = null;
+        renderDrawer(true);
+        try {
+          const res = await apiPostJson("/api/runs/" + encodeURIComponent(runId) + "/abort", {});
+          if (res.status === 401 || !authenticated) return;
+          if (res.status === 202 && res.data && res.data.ok) {
+            showReceipt({ status: "accepted", message: "⏹ Interrupção enviada ao processo supervisionado…" });
+            void refreshAll();
+          } else {
+            showReceipt({
+              status: "warn",
+              message: "⚠ " + ((res.data && res.data.error === "not_supervised")
+                ? "Esta execução foi iniciada no terminal e só pode ser interrompida lá (Ctrl+C)."
+                : (res.data && res.data.error) || "Falha ao parar execução."),
+            });
+          }
+        } catch {
+          showReceipt({ status: "warn", message: "⚠ Falha de rede ao enviar parada." });
+        }
+      }
+
+      async function resumeRunFromWeb(runId) {
+        if (!authenticated || resumeBusy.has(runId)) return;
+        resumeBusy.add(runId);
+        renderDrawer(true);
+        try {
+          const feedback = (resumeDrafts.get(runId) || "").trim();
+          let clientRequestId = resumeClientReqIds.get(runId);
+          if (!clientRequestId) {
+            clientRequestId = generateUuidV4();
+            resumeClientReqIds.set(runId, clientRequestId);
+          }
+          const res = await apiPostJson("/api/runs/" + encodeURIComponent(runId) + "/resume", {
+            ...(feedback ? { feedback } : {}),
+            clientRequestId,
+          });
+          if (res.status === 401 || !authenticated) return;
+          if ((res.status === 202 || res.status === 200) && res.data && res.data.ok && res.data.job) {
+            resumeDrafts.delete(runId);
+            resumeClientReqIds.delete(runId);
+            showReceipt({ status: "accepted", message: "▶ Retomada iniciada pela Web UI…" });
+            void refreshAll();
+            void pollJobUntilStarted(res.data.job.jobId);
+          } else {
+            if (res.status === 409 && res.data && res.data.error === "client_request_id_conflict") {
+              resumeClientReqIds.delete(runId);
+            }
+            showReceipt({ status: "warn", message: "⚠ " + ((res.data && res.data.error) || "Não foi possível retomar esta execução.") });
+          }
+        } catch {
+          showReceipt({ status: "warn", message: "⚠ Falha de rede ao retomar execução." });
+        } finally {
+          resumeBusy.delete(runId);
+          renderDrawer(true);
+        }
+      }
+
+      async function executeWorktreeActionFromWeb(runId, action, diffData) {
+        if (!authenticated || wtActionBusy.has(runId) || !diffData || !diffData.headCommit) return;
+        const payload = {
+          action,
+          expectedHeadCommit: diffData.headCommit,
+          ...(action === "apply" && diffData.originalHeadCommit ? { expectedOriginalHead: diffData.originalHeadCommit } : {}),
+          ...(action === "discard" ? { confirmationBranch: wtDiscardInput.get(runId) || "" } : {}),
+        };
+        wtActionBusy.add(runId);
+        wtActionMessage.delete(runId);
+        renderDrawer(true);
+        try {
+          const res = await apiPostJson("/api/runs/" + encodeURIComponent(runId) + "/worktree", payload);
+          if (res.status === 401 || !authenticated) return;
+          if (res.status === 200 && res.data && res.data.ok) {
+            wtDiscardOpenFor = null;
+            wtDiscardInput.delete(runId);
+            wtActionMessage.set(runId, { status: "accepted", text: "✓ " + (res.data.message || "Worktree finalizada.") });
+            showReceipt({ status: "accepted", message: "✓ " + (res.data.message || "Worktree finalizada.") });
+            diffCache.clear();
+            await refreshAll();
+            if (selectedRunId === runId) {
+              const pref = diffScopeByRun.get(runId) || { scope: "total" };
+              void loadRunDiff(runId, pref.scope, pref.checkpointId, true);
+            }
+          } else {
+            const detail = (res.data && (res.data.reason || res.data.error)) || ("Erro HTTP " + res.status);
+            const conflicts = res.data && Array.isArray(res.data.conflicts) && res.data.conflicts.length
+              ? " Conflitos: " + res.data.conflicts.join(", ")
+              : "";
+            wtActionMessage.set(runId, { status: "warn", text: detail + conflicts });
+            showReceipt({ status: "warn", message: "⚠ " + detail });
+          }
+        } catch {
+          wtActionMessage.set(runId, { status: "warn", text: "Falha de rede ao finalizar worktree." });
+        } finally {
+          wtActionBusy.delete(runId);
+          renderDrawer(true);
+        }
+      }
+
       function showAuthGate(message) {
         authGeneration += 1;
         authenticated = false;
@@ -609,6 +1123,9 @@ export function renderUiPage(): string {
         inFlightDiffs.clear();
         diffSeq += 1;
         steerBoxKey = "";
+        abortConfirmRunId = null;
+        wtDiscardOpenFor = null;
+        closeLaunchModal();
         selectedStage = null;
         jumpToStage = false;
         document.getElementById("receipt")?.replaceChildren();
@@ -1788,11 +2305,25 @@ export function renderUiPage(): string {
         });
 
         const nodes = [];
+        const activeIds = new Set((overview?.active || []).map((r) => r.runId));
+        const startingJobs = (overview?.jobs || []).filter(
+          (j) => (j.status === "starting" || j.status === "running") && (!j.runId || !activeIds.has(j.runId)),
+        );
+        for (const job of startingJobs) {
+          nodes.push(
+            el("div", { class: "job-banner" },
+              el("span", null, "⟳ Iniciando " + job.workflowId + " em " + job.repoName + (job.worktree ? " (--worktree)" : "") + "…"),
+              el("button", { class: "small danger", onClick: () => { void abortSupervisedRun(job.jobId); } }, "Cancelar"),
+            ),
+          );
+        }
 
         if (!filtered.length) {
-          nodes.push(el("div", { class: "empty" },
-            "Nenhuma execução encontrada para o filtro atual. Inicie um processo com devx ou devx run para acompanhar ao vivo.",
-          ));
+          if (!startingJobs.length) {
+            nodes.push(el("div", { class: "empty" },
+              "Nenhuma execução encontrada para o filtro atual. Clique em + Nova execução ou inicie pelo terminal com devx.",
+            ));
+          }
           runsSlot.replaceChildren(...nodes);
           return;
         }
@@ -2304,8 +2835,26 @@ export function renderUiPage(): string {
             ),
             el("p", { style: "margin:8px 0 0;font-size:13px;" }, task),
           ),
-          el("div", { style: "display:flex;gap:6px;align-items:center;" },
+          el("div", { style: "display:flex;gap:6px;align-items:center;flex-wrap:wrap;" },
             el("span", { class: "badge " + status }, STATUS_LABEL[status] || status),
+            live && live.supervised && (live.status === "running" || live.status === "awaiting_approval")
+              ? (abortConfirmRunId === detailRunId
+                  ? el("span", { style: "display:inline-flex;gap:4px;" },
+                      el("button", { class: "small danger", onClick: () => { void abortSupervisedRun(detailRunId); } }, "Confirmar parada"),
+                      el("button", { class: "small", onClick: () => { abortConfirmRunId = null; renderDrawer(true); } }, "Cancelar"),
+                    )
+                  : el("button", { class: "small danger", onClick: () => { abortConfirmRunId = detailRunId; renderDrawer(true); } }, "⏹ Parar"))
+              : null,
+            !live && session && ["blocked", "failed", "aborted"].includes(session.status)
+              ? el("button", {
+                  class: "small primary",
+                  disabled: resumeBusy.has(detailRunId),
+                  onClick: () => {
+                    selectedTab = "decisions";
+                    renderDrawer(true);
+                  },
+                }, "▶ Retomar")
+              : null,
             el("button", { class: "small", "aria-label": "Fechar detalhes", onClick: closeDrawer }, "✕"),
           ),
         );
@@ -2525,7 +3074,59 @@ export function renderUiPage(): string {
               ),
             ));
           }
-          body = el("div", null, topBar, ...notices, diffBody);
+          const wtFinalizable = Boolean(
+            !live &&
+              diffData &&
+              diffData.available &&
+              diffData.headCommit &&
+              (diffData.worktreeStatus === "active" || diffData.worktreeStatus === "kept"),
+          );
+          const wtMsg = wtActionMessage.get(detailRunId);
+          const wtBusy = wtActionBusy.has(detailRunId);
+          const wtPanel = wtFinalizable
+            ? el("div", { class: "wt-panel" },
+                el("div", { class: "wt-panel-head" },
+                  el("span", null, "Finalizar worktree (" + (diffData.worktreeBranch || "branch") + " · " + diffData.headCommit.slice(0, 8) + ")"),
+                  el("div", { style: "display:flex;gap:6px;flex-wrap:wrap;" },
+                    el("button", {
+                      class: "small approve",
+                      disabled: wtBusy,
+                      onClick: () => { void executeWorktreeActionFromWeb(detailRunId, "apply", diffData); },
+                    }, wtBusy ? "Processando…" : "✓ Aplicar no repositório"),
+                    el("button", {
+                      class: "small danger",
+                      disabled: wtBusy,
+                      onClick: () => {
+                        wtDiscardOpenFor = wtDiscardOpenFor === detailRunId ? null : detailRunId;
+                        renderDrawer(true);
+                      },
+                    }, "🗑 Descartar worktree"),
+                  ),
+                ),
+                wtDiscardOpenFor === detailRunId
+                  ? el("div", { class: "wt-confirm-row" },
+                      el("input", {
+                        type: "text",
+                        value: wtDiscardInput.get(detailRunId) || "",
+                        placeholder: "Digite exatamente: " + (diffData.worktreeBranch || ""),
+                        onInput: (ev) => {
+                          wtDiscardInput.set(detailRunId, ev.target.value);
+                          const btn = document.getElementById("wt-confirm-discard-btn");
+                          if (btn) btn.disabled = wtBusy || ev.target.value !== (diffData.worktreeBranch || "");
+                        },
+                      }),
+                      el("button", {
+                        id: "wt-confirm-discard-btn",
+                        class: "small danger",
+                        disabled: wtBusy || (wtDiscardInput.get(detailRunId) || "") !== (diffData.worktreeBranch || ""),
+                        onClick: () => { void executeWorktreeActionFromWeb(detailRunId, "discard", diffData); },
+                      }, "Confirmar descarte"),
+                    )
+                  : null,
+                wtMsg ? el("div", { class: "inbox-msg " + (wtMsg.status === "accepted" ? "ok" : "warn") }, wtMsg.text) : null,
+              )
+            : (wtMsg ? el("div", { class: "inbox-msg " + (wtMsg.status === "accepted" ? "ok" : "warn") }, wtMsg.text) : null);
+          body = el("div", null, topBar, wtPanel, ...notices, diffBody);
         } else if (selectedTab === "artifacts") {
           const artifacts = runDetail.artifacts || [];
           if (!artifacts.length) {
@@ -2598,6 +3199,31 @@ export function renderUiPage(): string {
                   el("p", { style: "margin:6px 0 4px;font-size:13px;" }, blocker.reason),
                   blocker.actionRequired ? el("div", { class: "stage-row-meta" }, "Ação: " + blocker.actionRequired) : null,
                   makeCopyCmd('devx resume ' + detailRunId + ' --feedback "<decisão>"'),
+                )
+              : null,
+            !live && session && ["blocked", "failed", "aborted"].includes(session.status)
+              ? el("div", { class: "resume-box" },
+                  el("div", { class: "wt-panel-head" }, el("span", null, "Retomar execução pela Web UI")),
+                  (() => {
+                    const ta = el("textarea", {
+                      class: "inbox-textarea",
+                      placeholder: "Feedback ou decisão opcional para a retomada (equivalente a --feedback)…",
+                      maxlength: "4096",
+                      onInput: (ev) => {
+                        resumeDrafts.set(detailRunId, ev.target.value);
+                        resumeClientReqIds.delete(detailRunId);
+                      },
+                    });
+                    ta.value = resumeDrafts.get(detailRunId) || "";
+                    return ta;
+                  })(),
+                  el("div", { class: "inbox-actions" },
+                    el("button", {
+                      class: "small primary",
+                      disabled: resumeBusy.has(detailRunId),
+                      onClick: () => { void resumeRunFromWeb(detailRunId); },
+                    }, resumeBusy.has(detailRunId) ? "Retomando…" : "▶ Retomar agora"),
+                  ),
                 )
               : null,
             worktree
@@ -2725,6 +3351,7 @@ export function renderUiPage(): string {
         });
       }
 
+      document.getElementById("new-run-btn")?.addEventListener("click", () => { void openLaunchModal(); });
       document.getElementById("repo-filter").addEventListener("change", renderMain);
       document.getElementById("status-filter").addEventListener("change", renderMain);
       document.getElementById("search-input").addEventListener("input", renderMain);
@@ -2775,8 +3402,13 @@ export function renderUiPage(): string {
       }
 
       document.addEventListener("keydown", (ev) => {
-        if (!authenticated || ev.isComposing || ev.altKey || ev.ctrlKey || ev.metaKey ||
-            ev.target?.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(ev.target?.tagName)) return;
+        if (!authenticated || ev.isComposing || ev.altKey || ev.ctrlKey || ev.metaKey) return;
+        if (ev.key === "Escape" && launchModalOpen) {
+          ev.preventDefault();
+          closeLaunchModal();
+          return;
+        }
+        if (ev.target?.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(ev.target?.tagName)) return;
         if (ev.key === "Escape" && selectedRunId) closeDrawer();
         if (ev.key === "/") {
           ev.preventDefault();

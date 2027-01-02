@@ -329,6 +329,7 @@ function fitSnapshotByteBudget(sanitized) {
         usage: sanitized.usage,
         artifacts: [],
         ...(sanitized.steeringEnabled ? { steeringEnabled: true } : {}),
+        ...(sanitized.supervised ? { supervised: true } : {}),
         ...(sanitized.activitySeq !== undefined ? { activitySeq: sanitized.activitySeq } : {}),
     };
     let minimalBody = JSON.stringify(minimal) + "\n";
@@ -376,6 +377,7 @@ export class LiveRunPublisher {
     closed = false;
     worktreeBranch;
     steeringEnabled = false;
+    supervised = false;
     constructor(options) {
         this.liveDir = path.resolve(options.liveDir ?? resolveLiveDir(options.homeDir));
         this.instanceId = randomUUID();
@@ -401,6 +403,16 @@ export class LiveRunPublisher {
                 this.snapshot.steeringEnabled = true;
             else
                 delete this.snapshot.steeringEnabled;
+            this.scheduleFlush(true);
+        }
+    }
+    setSupervised(enabled) {
+        this.supervised = enabled;
+        if (this.snapshot) {
+            if (enabled)
+                this.snapshot.supervised = true;
+            else
+                delete this.snapshot.supervised;
             this.scheduleFlush(true);
         }
     }
@@ -706,6 +718,7 @@ export class LiveRunPublisher {
                         outputTokens: this.usage.outputTokens,
                     },
                     ...(this.steeringEnabled ? { steeringEnabled: true } : {}),
+                    ...(this.supervised ? { supervised: true } : {}),
                     artifacts: [],
                 };
                 this.startHeartbeat();

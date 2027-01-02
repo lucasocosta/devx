@@ -580,6 +580,14 @@ async function stopDevxUiDaemonUnlocked(homeDir) {
     }
     const res = await authenticatedSingleSocketAdminPost(probe.state, probe.token, "/api/shutdown", 1_500);
     if (!res.ok || res.status !== 200) {
+        if (res.ok && res.status === 409) {
+            return {
+                stopped: false,
+                status: "error",
+                port: probe.state.port,
+                error: `A Torre de Controle na porta ${probe.state.port} possui execuções supervisionadas ativas. Encerre-as pela Web UI antes de parar ou atualizar.`,
+            };
+        }
         return {
             stopped: false,
             status: "error",
@@ -649,8 +657,12 @@ export async function runDevxUiBackgroundServer(options = {}) {
                 return undefined;
             }
             // Versão diferente (upgrade do devx) ou porta explícita diferente: só substitui se o antigo encerrar de fato.
+            // Se houver filhos supervisionados ativos (409), adia o upgrade silenciosamente preservando as execuções em curso.
             const stopRes = await stopDevxUiDaemonUnlocked(homeDir);
             if (!stopRes.stopped) {
+                if (!options.port && stopRes.error?.includes("execuções supervisionadas ativas")) {
+                    return undefined;
+                }
                 throw new Error(stopRes.error ?? `Não foi possível encerrar a instância anterior da UI na porta ${existing.state.port}.`);
             }
         }
@@ -709,7 +721,7 @@ export async function runDevxUiBackgroundServer(options = {}) {
         return handle;
     });
 }
-function safeForwardExecArgv(execArgv) {
+export function safeForwardExecArgv(execArgv) {
     const out = [];
     for (let i = 0; i < execArgv.length; i++) {
         const arg = execArgv[i];
