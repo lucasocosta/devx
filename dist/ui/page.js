@@ -215,6 +215,34 @@ export function renderUiPage() {
     .waypoint {padding:5px 8px;font:12px var(--mono);color:var(--tone)}
     .waypoint[aria-pressed=true],.timeline .target {outline:2px solid var(--accent);outline-offset:2px}
     .timeline .target {background:color-mix(in srgb,var(--accent) 10%,var(--bg))}
+    .activity-box {margin-top:14px;border:1px solid var(--border);border-radius:12px;background:var(--bg);padding:0 12px 10px}
+    .activity-box>summary {margin:0;padding:10px 0;font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+    .activity-list {display:grid;gap:6px;max-height:260px;overflow:auto;padding-top:4px}
+    .activity-row {display:grid;grid-template-columns:auto auto minmax(0,1fr);align-items:baseline;gap:6px 8px;padding:6px 8px;border-radius:8px;background:var(--surface);border:1px solid var(--border);font-size:12px}
+    .activity-time {font-family:var(--mono);font-size:11px;color:var(--muted);white-space:nowrap}
+    .activity-tool {font-family:var(--mono);font-size:11px;padding:1px 6px;border-radius:5px;background:var(--surface-2);color:var(--accent);white-space:nowrap}
+    .activity-label {font-family:var(--mono);font-size:12px;overflow-wrap:anywhere}
+    .diff-bar {display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+    .diff-bar select {flex:1 1 200px}
+    .diff-stats {display:flex;align-items:center;gap:6px;font:600 12px var(--mono)}
+    .diff-add-count {color:var(--green)}
+    .diff-del-count {color:var(--red)}
+    .diff-notice {font-size:12px;padding:8px 10px;border-radius:8px;margin-bottom:10px;border:1px solid color-mix(in srgb,var(--amber) 45%,var(--border));background:color-mix(in srgb,var(--amber) 8%,var(--bg));color:var(--amber)}
+    .diff-file {margin:10px 0;border:1px solid var(--border);border-radius:10px;background:var(--bg);overflow:hidden}
+    .diff-file>summary {margin:0;padding:8px 12px;background:var(--surface-2);font:500 12px var(--mono);letter-spacing:0;text-transform:none;display:flex;align-items:center;gap:8px;justify-content:space-between}
+    .diff-file-path {flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .diff-code {font:12px/1.55 var(--mono);overflow-x:auto;padding:4px 0;max-height:420px;overflow-y:auto}
+    .diff-line {padding:1px 12px;white-space:pre;min-width:max-content}
+    .diff-line.diff-add {background:color-mix(in srgb,var(--green) 14%,transparent);color:var(--green)}
+    .diff-line.diff-del {background:color-mix(in srgb,var(--red) 14%,transparent);color:var(--red)}
+    .diff-line.diff-hunk {background:color-mix(in srgb,var(--accent) 11%,transparent);color:var(--accent);font-weight:600}
+    .diff-line.diff-meta {color:var(--muted)}
+    .diff-line.diff-ctx {color:var(--text)}
+    .steer-box {margin-top:16px;padding:12px;border:1px solid color-mix(in srgb,var(--accent) 40%,var(--border));border-radius:12px;background:var(--bg)}
+    .steer-head {display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;font-size:12px;font-weight:600}
+    .steer-box textarea {width:100%;min-height:64px;resize:vertical;margin:6px 0;background:var(--surface)}
+    .steer-foot {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+    .steer-status {font-size:12px;color:var(--muted)}
     @container (max-width:520px) {
       .rail {flex-direction:column;gap:26px}
       .station {flex:auto}
@@ -302,6 +330,18 @@ export function renderUiPage() {
       let inFlightArtifacts = new Set();
       let staleArtifacts = new Set();
       let pendingArtifactRevalidate = new Set();
+      let activityExpanded = true;
+      let diffCache = new Map();
+      let diffErrors = new Map();
+      let inFlightDiffs = new Map();
+      let diffScopeByRun = new Map();
+      let diffSeq = 0;
+      let steerDrafts = new Map();
+      let steerCommandIds = new Map();
+      let steerUiState = new Map();
+      let steerActiveToken = new Map();
+      let steerTokenSeq = 0;
+      let steerBoxKey = "";
       let inboxDrafts = new Map();
       let inboxState = new Map();
       let lastAttentionSignature = "";
@@ -510,11 +550,65 @@ export function renderUiPage() {
         return { status: res.status, data };
       }
 
+      function generateUuidV4() {
+        try {
+          if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+            return crypto.randomUUID();
+          }
+          if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+            const bytes = new Uint8Array(16);
+            crypto.getRandomValues(bytes);
+            bytes[6] = (bytes[6] & 0x0f) | 0x40;
+            bytes[8] = (bytes[8] & 0x3f) | 0x80;
+            const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+            return hex.slice(0, 8) + "-" + hex.slice(8, 12) + "-" + hex.slice(12, 16) + "-" + hex.slice(16, 20) + "-" + hex.slice(20);
+          }
+        } catch {}
+        return "00000000-0000-4000-8000-" + String(Date.now()).padStart(12, "0").slice(-12);
+      }
+
+      async function apiPostSteer(runId, payload, retried) {
+        const gen = authGeneration;
+        const usedProof = getOriginProof();
+        const headers = { "Content-Type": "application/json; charset=utf-8" };
+        if (usedProof) headers["X-Devx-Ui-Proof"] = usedProof;
+        const res = await fetch("/api/runs/" + encodeURIComponent(runId) + "/steer", {
+          method: "POST",
+          credentials: "same-origin",
+          headers,
+          body: JSON.stringify(payload),
+          cache: "no-store",
+        });
+        if (res.status === 401) {
+          const currentProof = getOriginProof();
+          if (!retried && gen === authGeneration && currentProof && currentProof !== usedProof) {
+            return apiPostSteer(runId, payload, true);
+          }
+          if (gen === authGeneration) {
+            if (!currentProof || currentProof === usedProof) setOriginProof("");
+            authenticated = false;
+            showAuthGate("Sessão não autenticada neste navegador. Rode devx ui ou cole o token de ~/.devx/ui.token.");
+          }
+          return { status: 401, data: { ok: false, error: "Sessão expirada." } };
+        }
+        if (gen !== authGeneration) {
+          return { status: 401, data: { ok: false, error: "Sessão expirada." } };
+        }
+        const data = await res.json().catch(() => ({ ok: false, error: "Resposta inválida do servidor." }));
+        if (gen !== authGeneration) {
+          return { status: 401, data: { ok: false, error: "Sessão expirada." } };
+        }
+        return { status: res.status, data };
+      }
+
       function showAuthGate(message) {
         authGeneration += 1;
         authenticated = false;
         overview = null;
         historicalFlows.clear();
+        inFlightDiffs.clear();
+        diffSeq += 1;
+        steerBoxKey = "";
         selectedStage = null;
         jumpToStage = false;
         document.getElementById("receipt")?.replaceChildren();
@@ -1780,9 +1874,12 @@ export function renderUiPage() {
           selectedArtifactKey = null;
           wasSelectedLive = false;
           lastDrawerSignature = "";
+          steerBoxKey = "";
           artifactSeq += 1;
+          diffSeq += 1;
           inFlightArtifacts.clear();
           pendingArtifactRevalidate.clear();
+          inFlightDiffs.clear();
         }
         document.getElementById("layout").classList.add("with-drawer");
         const drawer = document.getElementById("drawer");
@@ -1793,6 +1890,10 @@ export function renderUiPage() {
         }
         renderMain();
         if (runDetail && tab) renderDrawer(true);
+        if (selectedTab === "diff") {
+          const pref = diffScopeByRun.get(runId) || { scope: "total" };
+          void loadRunDiff(runId, pref.scope, pref.checkpointId, false);
+        }
         return loadRunDetail();
       }
 
@@ -1804,10 +1905,13 @@ export function renderUiPage() {
         selectedArtifactKey = null;
         wasSelectedLive = false;
         lastDrawerSignature = "";
+        steerBoxKey = "";
         detailSeq += 1;
         artifactSeq += 1;
+        diffSeq += 1;
         inFlightArtifacts.clear();
         pendingArtifactRevalidate.clear();
+        inFlightDiffs.clear();
         document.getElementById("layout").classList.remove("with-drawer");
         document.getElementById("drawer").style.display = "none";
         renderMain();
@@ -1840,6 +1944,10 @@ export function renderUiPage() {
           renderDrawer();
           if (selectedTab === "artifacts" && selectedArtifactKey && (isNowLive || transitionedToFinished)) {
             void loadArtifact(targetRunId, selectedArtifactKey, true);
+          }
+          if (selectedTab === "diff" && transitionedToFinished) {
+            const pref = diffScopeByRun.get(targetRunId) || { scope: "total" };
+            void loadRunDiff(targetRunId, pref.scope, pref.checkpointId, true);
           }
         } catch (err) {
           if (err && err.message === "unauthorized") return;
@@ -1891,6 +1999,234 @@ export function renderUiPage() {
         }
       }
 
+      function diffCacheKeyFor(runId, scope, checkpointId) {
+        return runId + "::" + (scope || "total") + "::" + (scope === "checkpoint" && checkpointId ? checkpointId : "");
+      }
+
+      async function loadRunDiff(runId, scope, checkpointId, forceReload) {
+        if (!authenticated || !runId) return;
+        const effectiveScope = scope === "checkpoint" ? "checkpoint" : "total";
+        const effectiveCp = effectiveScope === "checkpoint" ? checkpointId : undefined;
+        diffScopeByRun.set(runId, { scope: effectiveScope, checkpointId: effectiveCp });
+        const key = diffCacheKeyFor(runId, effectiveScope, effectiveCp);
+        if (!forceReload && diffCache.has(key)) {
+          renderDrawer(true);
+          return;
+        }
+        if (inFlightDiffs.has(key)) return;
+        const seq = ++diffSeq;
+        inFlightDiffs.set(key, seq);
+        const gen = authGeneration;
+        diffErrors.delete(key);
+        if (!diffCache.has(key)) renderDrawer(true);
+        try {
+          const qs = new URLSearchParams({ scope: effectiveScope });
+          if (effectiveCp) qs.set("checkpointId", effectiveCp);
+          const data = await apiFetch("/api/runs/" + encodeURIComponent(runId) + "/diff?" + qs.toString());
+          if (!authenticated || gen !== authGeneration || seq !== diffSeq || selectedRunId !== runId) return;
+          diffCache.set(key, data);
+          diffErrors.delete(key);
+          if (selectedTab === "diff") renderDrawer(true);
+        } catch (err) {
+          if (err && err.message === "unauthorized") return;
+          if (seq !== diffSeq || selectedRunId !== runId) return;
+          diffErrors.set(key, "Não foi possível carregar as alterações desta execução.");
+          if (selectedTab === "diff") renderDrawer(true);
+        } finally {
+          if (inFlightDiffs.get(key) === seq) {
+            inFlightDiffs.delete(key);
+          }
+        }
+      }
+
+      function formatSteerAckToast(ack) {
+        if (!ack) return { status: "warn", message: "Orientação sem confirmação do processo." };
+        if (ack.status === "immediate") {
+          return { status: "accepted", message: "✓ Orientação entregue ao vivo" + (ack.stageId ? " (" + ack.stageId + ")" : "") };
+        }
+        if (ack.status === "queued") {
+          return { status: "accepted", message: "✓ Orientação enfileirada para a próxima etapa elegível" };
+        }
+        if (ack.status === "expired") {
+          return { status: "warn", message: "⚠ Orientação expirou antes de ser entregue." };
+        }
+        return { status: "warn", message: "⚠ " + (ack.reason || "Orientação recusada pelo processo.") };
+      }
+
+      async function pollSteerCommand(runId, commandId, token) {
+        const gen = authGeneration;
+        for (let i = 0; i < 14; i++) {
+          await new Promise((r) => setTimeout(r, 320));
+          if (!authenticated || gen !== authGeneration || steerActiveToken.get(runId) !== token) return;
+          try {
+            const st = await apiFetch("/api/commands/" + encodeURIComponent(commandId));
+            if (!authenticated || gen !== authGeneration || steerActiveToken.get(runId) !== token) return;
+            if (st && st.status && st.status !== "pending") {
+              const toast = formatSteerAckToast(st);
+              steerUiState.set(runId, { busy: false, status: toast.status, message: toast.message });
+              showReceipt(toast);
+              updateSteerFooterDom(runId);
+              if (selectedRunId === runId) void loadRunDetail();
+              return;
+            }
+          } catch (err) {
+            if (err && err.message === "unauthorized") return;
+          }
+        }
+        if (authenticated && gen === authGeneration && steerActiveToken.get(runId) === token) {
+          const msg = { status: "warn", message: "Sem confirmação ainda — acompanhe em Atividade ou no terminal." };
+          steerUiState.set(runId, { busy: false, status: "warn", message: msg.message });
+          updateSteerFooterDom(runId);
+        }
+      }
+
+      async function submitSteerForRun(runId, instanceId) {
+        if (!authenticated) return;
+        const message = (steerDrafts.get(runId) || "").trim();
+        if (!message) return;
+        const token = ++steerTokenSeq;
+        steerActiveToken.set(runId, token);
+        let commandId = steerCommandIds.get(runId);
+        if (!commandId) {
+          commandId = generateUuidV4();
+          steerCommandIds.set(runId, commandId);
+        }
+        steerUiState.set(runId, { busy: true, status: "pending", message: "Enviando orientação…" });
+        updateSteerFooterDom(runId);
+        try {
+          const res = await apiPostSteer(runId, { instanceId, commandId, message });
+          if (res.status === 401 || !authenticated || steerActiveToken.get(runId) !== token) {
+            if (steerActiveToken.get(runId) === token) steerUiState.delete(runId);
+            return;
+          }
+          if ((res.status === 202 || res.status === 200) && res.data && res.data.ok) {
+            steerDrafts.delete(runId);
+            steerCommandIds.delete(runId);
+            const ta = document.getElementById("drawer-steer-input");
+            if (ta && selectedRunId === runId && ta.getAttribute("data-run-id") === runId) {
+              ta.value = "";
+            }
+            if (res.data.ack) {
+              const toast = formatSteerAckToast(res.data.ack);
+              steerUiState.set(runId, { busy: false, status: toast.status, message: toast.message });
+              showReceipt(toast);
+              updateSteerFooterDom(runId);
+            } else {
+              steerUiState.set(runId, { busy: false, status: "accepted", message: "202 · Enviada — aguardando confirmação do agente…" });
+              showReceipt({ status: "accepted", message: "202 · Orientação enviada ao agente…" });
+              updateSteerFooterDom(runId);
+              void pollSteerCommand(runId, res.data.commandId || commandId, token);
+            }
+            return;
+          }
+          const errCode = res.data && res.data.error;
+          const errMap = {
+            human_prompt_active: "Responda primeiro à pendência humana (gate/pergunta/permissão) antes de orientar.",
+            run_not_active: "Esta execução já foi encerrada ou mudou de instância.",
+            steering_unavailable: "Esta execução não habilitou orientação ao vivo pela Web.",
+            command_id_conflict: "Conflito de comando; tente enviar novamente.",
+            invalid_steer_payload: "Mensagem inválida ou acima do limite de 2 KiB.",
+          };
+          if (errCode === "command_id_conflict" || errCode === "run_not_active") {
+            steerCommandIds.delete(runId);
+          }
+          const msg = errMap[errCode] || (typeof errCode === "string" ? errCode : "Erro HTTP " + res.status);
+          steerUiState.set(runId, { busy: false, status: "warn", message: msg });
+          showReceipt({ status: "warn", message: "⚠ " + msg });
+          updateSteerFooterDom(runId);
+        } catch {
+          if (steerActiveToken.get(runId) !== token) return;
+          steerUiState.set(runId, { busy: false, status: "warn", message: "Falha de rede ao enviar orientação. Tente novamente." });
+          updateSteerFooterDom(runId);
+        }
+      }
+
+      function updateSteerFooterDom(runId) {
+        const host = document.getElementById("drawer-steer-host");
+        if (!host || !runDetail || runDetail.runId !== runId) return;
+        const live = runDetail.live;
+        const canShow = Boolean(live && live.status === "running" && live.steeringEnabled);
+        if (!canShow) {
+          if (steerBoxKey !== "") {
+            steerBoxKey = "";
+            host.replaceChildren();
+          }
+          return;
+        }
+        const isSteerBlockedNow = () =>
+          Boolean(
+            runDetail &&
+              runDetail.runId === runId &&
+              runDetail.live &&
+              (runDetail.live.pendingHuman || (runDetail.live.pendingHumans && runDetail.live.pendingHumans.length > 0)),
+          );
+        const blockedByHuman = isSteerBlockedNow();
+        const uiSt = steerUiState.get(runId);
+        const nextKey = runId + "::" + live.instanceId;
+        if (steerBoxKey !== nextKey) {
+          steerBoxKey = nextKey;
+          const ta = el("textarea", {
+            id: "drawer-steer-input",
+            "data-run-id": runId,
+            placeholder: "Envie uma orientação ao vivo para o agente (ex.: priorize testes de borda)…",
+            maxlength: "2048",
+            onInput: (ev) => {
+              steerDrafts.set(runId, ev.target.value);
+              steerCommandIds.delete(runId);
+              const sendBtn = document.getElementById("drawer-steer-send");
+              const curUi = steerUiState.get(runId);
+              if (sendBtn) sendBtn.disabled = isSteerBlockedNow() || Boolean(curUi && curUi.busy) || !ev.target.value.trim();
+            },
+            onKeydown: (ev) => {
+              if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+                ev.preventDefault();
+                const curUi = steerUiState.get(runId);
+                if (!isSteerBlockedNow() && !(curUi && curUi.busy)) {
+                  void submitSteerForRun(runId, live.instanceId);
+                }
+              }
+            },
+          });
+          ta.value = steerDrafts.get(runId) || "";
+          const statusSpan = el("span", { id: "drawer-steer-status", class: "steer-status" }, "");
+          const sendBtn = el("button", {
+            id: "drawer-steer-send",
+            class: "small primary",
+            onClick: () => { void submitSteerForRun(runId, live.instanceId); },
+          }, "Enviar orientação");
+          host.replaceChildren(
+            el("div", { class: "steer-box" },
+              el("div", { class: "steer-head" },
+                el("span", null, "Orientação ao vivo (Steering)"),
+                el("span", { class: "stage-row-meta", style: "margin:0;" }, "Ctrl+Enter"),
+              ),
+              ta,
+              el("div", { class: "steer-foot" }, statusSpan, sendBtn),
+            ),
+          );
+        }
+        const ta = document.getElementById("drawer-steer-input");
+        const statusSpan = document.getElementById("drawer-steer-status");
+        const sendBtn = document.getElementById("drawer-steer-send");
+        if (ta) ta.disabled = blockedByHuman || Boolean(uiSt && uiSt.busy);
+        if (sendBtn) {
+          sendBtn.disabled = blockedByHuman || Boolean(uiSt && uiSt.busy) || !((steerDrafts.get(runId) || "").trim());
+          sendBtn.textContent = uiSt && uiSt.busy ? "Enviando…" : "Enviar orientação";
+        }
+        if (statusSpan) {
+          if (blockedByHuman) {
+            statusSpan.textContent = "Responda primeiro à pendência humana acima para enviar orientação.";
+            statusSpan.className = "steer-status warn";
+          } else if (uiSt && uiSt.message) {
+            statusSpan.textContent = uiSt.message;
+            statusSpan.className = "steer-status " + (uiSt.status === "accepted" ? "ok" : uiSt.status === "warn" ? "warn" : "");
+          } else {
+            statusSpan.textContent = "Entregue ao vivo no turno atual ou enfileirada para a próxima etapa.";
+            statusSpan.className = "steer-status";
+          }
+        }
+      }
+
       function renderDrawer(force) {
         const drawer = document.getElementById("drawer");
         if (!selectedRunId || !runDetail || runDetail.runId !== selectedRunId) return;
@@ -1899,6 +2235,10 @@ export function renderUiPage() {
         const cacheKey = selectedArtifactKey ? selectedRunId + "::" + selectedArtifactKey : "";
         const cachedArt = cacheKey ? artifactCache.get(cacheKey) : undefined;
         const artError = cacheKey ? artifactErrors.get(cacheKey) : undefined;
+        const diffPref = diffScopeByRun.get(selectedRunId) || { scope: "total" };
+        const curDiffKey = diffCacheKeyFor(selectedRunId, diffPref.scope, diffPref.checkpointId);
+        const cachedDiff = selectedTab === "diff" ? diffCache.get(curDiffKey) : undefined;
+        const diffErr = selectedTab === "diff" ? diffErrors.get(curDiffKey) : undefined;
         const signature = JSON.stringify({
           runId: runDetail.runId,
           tab: selectedTab,
@@ -1909,8 +2249,15 @@ export function renderUiPage() {
           artifacts: runDetail.artifacts,
           cachedArt,
           artError,
+          diffPref: selectedTab === "diff" ? diffPref : null,
+          cachedDiff,
+          diffErr,
+          activityExpanded,
         });
-        if (!force && signature === lastDrawerSignature) return;
+        if (!force && signature === lastDrawerSignature) {
+          updateSteerFooterDom(runDetail.runId);
+          return;
+        }
         lastDrawerSignature = signature;
 
         const prevDrawerScroll = drawer.scrollTop;
@@ -1918,6 +2265,15 @@ export function renderUiPage() {
         const sameArtifact = prevCodeNode && prevCodeNode.getAttribute("data-key") === cacheKey;
         const prevCodeScroll = sameArtifact ? prevCodeNode.scrollTop : 0;
         const prevCodeLeft = sameArtifact ? prevCodeNode.scrollLeft : 0;
+
+        let mainHost = document.getElementById("drawer-main-host");
+        let steerHost = document.getElementById("drawer-steer-host");
+        if (!mainHost || !steerHost || !drawer.contains(mainHost) || !drawer.contains(steerHost)) {
+          mainHost = el("div", { id: "drawer-main-host" });
+          steerHost = el("div", { id: "drawer-steer-host" });
+          steerBoxKey = "";
+          drawer.replaceChildren(mainHost, steerHost);
+        }
 
         const detailRunId = runDetail.runId;
         const live = runDetail.live;
@@ -1955,8 +2311,8 @@ export function renderUiPage() {
         );
 
         const tabs = el("div", { class: "tabs" },
-          ["stages", "artifacts", "decisions"].map((t) => {
-            const labels = { stages: "Etapas", artifacts: "Artefatos", decisions: "Decisões & Bloqueios" };
+          ["stages", "diff", "artifacts", "decisions"].map((t) => {
+            const labels = { stages: "Etapas", diff: "Alterações", artifacts: "Artefatos", decisions: "Decisões & Bloqueios" };
             return el("button", {
               class: "small tab-btn" + (selectedTab === t ? " active" : ""),
               onClick: () => {
@@ -1965,6 +2321,10 @@ export function renderUiPage() {
                 renderDrawer(true);
                 if (t === "artifacts" && selectedArtifactKey && staleArtifacts.has(detailRunId + "::" + selectedArtifactKey)) {
                   void loadArtifact(detailRunId, selectedArtifactKey, true);
+                }
+                if (t === "diff") {
+                  const pref = diffScopeByRun.get(detailRunId) || { scope: "total" };
+                  void loadRunDiff(detailRunId, pref.scope, pref.checkpointId, Boolean(live));
                 }
               },
             }, labels[t]);
@@ -2041,7 +2401,131 @@ export function renderUiPage() {
                   ),
                 )
               : null,
+            live && Array.isArray(live.activity) && live.activity.length
+              ? el("details", {
+                  class: "activity-box",
+                  open: activityExpanded ? "" : false,
+                  onToggle: (ev) => { activityExpanded = Boolean(ev.currentTarget.open); },
+                },
+                  el("summary", null,
+                    el("span", null, "Atividade ao vivo (" + live.activity.length + ")"),
+                    el("span", { class: "stage-row-meta", style: "margin:0;" }, "seq #" + (live.activitySeq || live.activity.length)),
+                  ),
+                  el("div", { class: "activity-list" },
+                    live.activity.slice().reverse().map((act) => {
+                      const timeStr = act.at ? new Date(act.at).toLocaleTimeString("pt-BR") : "";
+                      const statusIcon =
+                        act.status === "completed" || act.status === "immediate" || act.status === "queued" ? "✓"
+                        : act.status === "failed" || act.status === "blocked" ? "✗"
+                        : act.status === "waiting" ? "⏸"
+                        : act.status === "skipped" ? "↷"
+                        : "⟳";
+                      return el("div", { class: "activity-row" },
+                        el("span", { class: "activity-time" }, timeStr),
+                        el("span", { class: "activity-tool" }, statusIcon + " " + act.tool),
+                        el("span", { class: "activity-label" },
+                          (act.label || act.stageKey) + (act.stageKey ? " · " + act.stageKey : ""),
+                        ),
+                      );
+                    }),
+                  ),
+                )
+              : null,
           );
+        } else if (selectedTab === "diff") {
+          const pref = diffScopeByRun.get(detailRunId) || { scope: "total" };
+          const dKey = diffCacheKeyFor(detailRunId, pref.scope, pref.checkpointId);
+          const diffData = diffCache.get(dKey);
+          const dErr = diffErrors.get(dKey);
+          const loadingDiff = inFlightDiffs.has(dKey);
+          if (!diffData && !dErr && !loadingDiff) {
+            void loadRunDiff(detailRunId, pref.scope, pref.checkpointId, false);
+          }
+          const checkpoints = (diffData && Array.isArray(diffData.checkpoints)) ? diffData.checkpoints : [];
+          const selector = el("select", {
+            "aria-label": "Escopo das alterações",
+            onChange: (ev) => {
+              const val = ev.target.value;
+              if (val === "total") {
+                void loadRunDiff(detailRunId, "total", undefined, false);
+              } else {
+                void loadRunDiff(detailRunId, "checkpoint", val, false);
+              }
+            },
+          },
+            el("option", { value: "total", selected: pref.scope === "total" ? "" : false }, "Acumulado (base → último checkpoint)"),
+            checkpoints.map((cp, idx) =>
+              el("option", {
+                value: cp.id,
+                selected: pref.scope === "checkpoint" && pref.checkpointId === cp.id ? "" : false,
+              }, "#" + (idx + 1) + " · " + cp.stageId + " (+" + (cp.insertions || 0) + " -" + (cp.deletions || 0) + ")"),
+            ),
+          );
+          const diffSummary = (diffData && diffData.summary) || { filesChanged: 0, insertions: 0, deletions: 0 };
+          const sensitiveCount = (diffData && Array.isArray(diffData.files))
+            ? diffData.files.filter((f) => f.sensitive).length
+            : 0;
+          const binaryCount = (diffData && Array.isArray(diffData.files))
+            ? diffData.files.filter((f) => f.binary && !f.sensitive).length
+            : 0;
+          const topBar = el("div", { class: "diff-bar" },
+            selector,
+            el("button", {
+              class: "small",
+              onClick: () => { void loadRunDiff(detailRunId, pref.scope, pref.checkpointId, true); },
+            }, "↻ Recarregar"),
+            diffData && diffData.available
+              ? el("div", { class: "diff-stats" },
+                  el("span", { class: "chip" }, diffSummary.filesChanged + " arq"),
+                  el("span", { class: "diff-add-count" }, "+" + diffSummary.insertions),
+                  el("span", { class: "diff-del-count" }, "-" + diffSummary.deletions),
+                )
+              : null,
+          );
+          const notices = [];
+          if (diffData && diffData.truncated) {
+            notices.push(el("div", { class: "diff-notice" }, "Diff truncado no limite seguro (128 KiB ou 100 arquivos). Use devx worktree diff " + detailRunId + " no terminal para inspeção completa."));
+          }
+          if (sensitiveCount > 0) {
+            notices.push(el("div", { class: "diff-notice" }, sensitiveCount + " arquivo(s) sensível(is) omitido(s) por segurança."));
+          }
+          if (binaryCount > 0) {
+            notices.push(el("div", { class: "diff-notice" }, binaryCount + " arquivo(s) binário(s) omitido(s)."));
+          }
+          let diffBody;
+          if (dErr) {
+            diffBody = el("div", { class: "empty" },
+              el("div", null, dErr),
+              el("button", { class: "small", style: "margin-top:8px;", onClick: () => { void loadRunDiff(detailRunId, pref.scope, pref.checkpointId, true); } }, "Tentar novamente"),
+            );
+          } else if (!diffData) {
+            diffBody = el("div", { class: "empty" }, "Carregando alterações…");
+          } else if (!diffData.available) {
+            diffBody = el("div", { class: "empty" }, diffData.reason || "Alterações indisponíveis para esta execução.");
+          } else if (!diffData.files || !diffData.files.length) {
+            diffBody = el("div", { class: "empty" }, "Nenhuma alteração textual registrada neste escopo.");
+          } else {
+            const statusShort = { added: "A", modified: "M", deleted: "D", binary: "B" };
+            const statusTone = { added: "completed", modified: "running", deleted: "failed", binary: "paused" };
+            diffBody = el("div", null, diffData.files.map((file) =>
+              el("details", { class: "diff-file", open: file.sensitive || file.binary ? false : "" },
+                el("summary", null,
+                  el("span", { class: "badge " + (statusTone[file.status] || "running") }, statusShort[file.status] || file.status),
+                  el("span", { class: "diff-file-path", title: file.path }, file.path),
+                  el("span", { class: "diff-stats" },
+                    el("span", { class: "diff-add-count" }, "+" + (file.insertions || 0)),
+                    el("span", { class: "diff-del-count" }, "-" + (file.deletions || 0)),
+                  ),
+                ),
+                file.omittedReason
+                  ? el("div", { class: "stage-row-meta", style: "padding:10px 12px;margin:0;" }, file.omittedReason)
+                  : el("div", { class: "diff-code" },
+                      (file.lines || []).map((ln) => el("div", { class: "diff-line diff-" + ln.kind }, ln.text)),
+                    ),
+              ),
+            ));
+          }
+          body = el("div", null, topBar, ...notices, diffBody);
         } else if (selectedTab === "artifacts") {
           const artifacts = runDetail.artifacts || [];
           if (!artifacts.length) {
@@ -2148,7 +2632,8 @@ export function renderUiPage() {
           );
         }
 
-        drawer.replaceChildren(head, tabs, body);
+        mainHost.replaceChildren(head, tabs, body);
+        updateSteerFooterDom(detailRunId);
         drawer.scrollTop = prevDrawerScroll;
         if (jumpToStage && selectedTab === "stages") {
           const target = drawer.querySelector(".timeline .target");

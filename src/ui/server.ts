@@ -8,9 +8,16 @@ import {
   submitInboxResponse,
   type LiveInboxRequest,
 } from "../core/live-inbox.js";
+import {
+  isValidSteerCommandId,
+  MAX_STEER_MESSAGE_BYTES,
+  readSteerCommandStatus,
+  submitSteerCommand,
+} from "../core/live-steer.js";
 import { ArtifactKeySchema } from "../core/schemas.js";
 import { SessionStore, type SessionRecord, type SessionSummary } from "../core/session-store.js";
 import { getDevxVersion } from "../core/version.js";
+import { computeSafeUiRunDiff } from "./diff.js";
 import { renderUiPage } from "./page.js";
 
 export const DEFAULT_UI_PORT = 47321;
@@ -24,7 +31,9 @@ const ADMIN_CHALLENGE_TTL_MS = 10 * 1000;
 const MAX_ACTIVE_ADMIN_CHALLENGES = 32;
 const MAX_AUTH_BODY_BYTES = 4 * 1024;
 const MAX_INBOX_POST_BODY_BYTES = 32 * 1024;
+const MAX_STEER_POST_BODY_BYTES = 8 * 1024;
 const SAFE_RUN_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const SAFE_CHECKPOINT_ID_RE = /^cp-\d{1,5}$/;
 const SAFE_NONCE_RE = /^[a-zA-Z0-9_-]{8,128}$/;
 const MAX_ARTIFACT_RESPONSE_BYTES = 256 * 1024;
 const CLOSE_GRACE_MS = 500;
@@ -713,6 +722,81 @@ export async function startDevxUiServer(options: DevxUiServerOptions = {}): Prom
       return;
     }
 
+    // POST /api/runs/:runId/steer: envia orientação ao vivo para uma execução ativa (mesma fila do TUI)
+    const steerPostMatch = /^\/api\/runs\/([^/]+)\/steer$/.exec(pathname);
+    if (steerPostMatch) {
+      if (method !== "POST") {
+        setSecurityHeaders(res, false);
+        res.setHeader("Allow", "POST");
+        sendJson(res, 405, { error: "method_not_allowed" }, headOnly);
+        return;
+      }
+      const authCheck = hasInteractiveWebWriteAccess(req, instanceSessionKey, boundPort);
+      if (!authCheck.ok) {
+        sendJson(res, authCheck.status, { error: authCheck.error });
+        return;
+      }
+      let runId: string;
+      try {
+        runId = decodeURIComponent(steerPostMatch[1]!);
+      } catch {
+        sendJson(res, 400, { error: "invalid_run_id" });
+        return;
+      }
+      if (!SAFE_RUN_ID_RE.test(runId) || runId.includes("..")) {
+        sendJson(res, 400, { error: "invalid_run_id" });
+        return;
+      }
+      const body = await readSmallJsonBody(req, MAX_STEER_POST_BODY_BYTES);
+      if (body === undefined) {
+        sendJson(res, 400, { error: "invalid_body" });
+        return;
+      }
+      const instanceId = typeof body.instanceId === "string" ? body.instanceId.trim() : "";
+      const message = typeof body.message === "string" ? body.message.trim() : "";
+      const commandId = typeof body.commandId === "string" && body.commandId.trim() ? body.commandId.trim() : undefined;
+      if (!instanceId || !message || Buffer.byteLength(message, "utf8") > MAX_STEER_MESSAGE_BYTES) {
+        sendJson(res, 400, { error: "invalid_steer_payload" });
+        return;
+      }
+      if (commandId && !isValidSteerCommandId(commandId)) {
+        sendJson(res, 400, { error: "invalid_command_id" });
+        return;
+      }
+      const live = await liveReader.getActive(runId);
+      if (!live || live.instanceId !== instanceId || live.status !== "running") {
+        sendJson(res, 409, { ok: false, error: "run_not_active" });
+        return;
+      }
+      if (!live.steeringEnabled) {
+        sendJson(res, 409, { ok: false, error: "steering_unavailable" });
+        return;
+      }
+      if (live.pendingHuman || (live.pendingHumans && live.pendingHumans.length > 0)) {
+        sendJson(res, 409, { ok: false, error: "human_prompt_active" });
+        return;
+      }
+      const submitted = await submitSteerCommand({
+        liveDir: liveReader.liveDir,
+        authToken: token,
+        runId,
+        instanceId,
+        message,
+        commandId,
+      });
+      if (!submitted.ok) {
+        sendJson(res, submitted.status, { ok: false, error: submitted.error });
+        return;
+      }
+      sendJson(res, submitted.status === "pending" ? 202 : 200, {
+        ok: true,
+        commandId: submitted.commandId,
+        status: submitted.status,
+        ...(submitted.ack ? { ack: submitted.ack } : {}),
+      });
+      return;
+    }
+
     if (method !== "GET" && !headOnly) {
       setSecurityHeaders(res, false);
       res.setHeader("Allow", "GET, HEAD");
@@ -792,10 +876,11 @@ export async function startDevxUiServer(options: DevxUiServerOptions = {}): Prom
       for (const item of inbox) {
         waitingIds.add(item.runId);
       }
+      const activeForOverview: LiveRunSnapshot[] = active.map(({ activity: _omit, ...rest }) => rest);
       const response: UiOverviewResponse = {
         version: 1,
         generatedAt: new Date().toISOString(),
-        active,
+        active: activeForOverview,
         recent,
         inbox,
         totals: {
@@ -808,6 +893,90 @@ export async function startDevxUiServer(options: DevxUiServerOptions = {}): Prom
         },
       };
       sendJson(res, 200, response, headOnly);
+      return;
+    }
+
+    const commandMatch = /^\/api\/commands\/([^/]+)$/.exec(pathname);
+    if (commandMatch) {
+      let commandId: string;
+      try {
+        commandId = decodeURIComponent(commandMatch[1]!);
+      } catch {
+        sendJson(res, 400, { error: "invalid_command_id" }, headOnly);
+        return;
+      }
+      if (!isValidSteerCommandId(commandId)) {
+        sendJson(res, 400, { error: "invalid_command_id" }, headOnly);
+        return;
+      }
+      const status = await readSteerCommandStatus({
+        liveDir: liveReader.liveDir,
+        authToken: token,
+        commandId,
+      });
+      if (!status) {
+        sendJson(res, 404, { error: "command_not_found" }, headOnly);
+        return;
+      }
+      sendJson(res, 200, status, headOnly);
+      return;
+    }
+
+    const diffMatch = /^\/api\/runs\/([^/]+)\/diff$/.exec(pathname);
+    if (diffMatch) {
+      let runId: string;
+      try {
+        runId = decodeURIComponent(diffMatch[1]!);
+      } catch {
+        sendJson(res, 400, { error: "invalid_run_id" }, headOnly);
+        return;
+      }
+      if (!SAFE_RUN_ID_RE.test(runId) || runId.includes("..")) {
+        sendJson(res, 400, { error: "invalid_run_id" }, headOnly);
+        return;
+      }
+      const rawScope = parsedUrl.searchParams.get("scope") ?? "total";
+      if (rawScope !== "total" && rawScope !== "checkpoint") {
+        sendJson(res, 400, { error: "invalid_scope" }, headOnly);
+        return;
+      }
+      const rawCheckpointId = parsedUrl.searchParams.get("checkpointId") ?? undefined;
+      if (rawCheckpointId !== undefined && !SAFE_CHECKPOINT_ID_RE.test(rawCheckpointId)) {
+        sendJson(res, 400, { error: "invalid_checkpoint_id" }, headOnly);
+        return;
+      }
+      const [live, session] = await Promise.all([
+        liveReader.getActive(runId),
+        getExactSession(sessionStore, runId),
+      ]);
+      if (!live && !session) {
+        sendJson(res, 404, { error: "run_not_found" }, headOnly);
+        return;
+      }
+      if (!session) {
+        sendJson(
+          res,
+          200,
+          {
+            available: false,
+            scope: rawScope,
+            reason: "Aguardando o primeiro checkpoint persistido desta execução.",
+            checkpoints: [],
+            summary: { filesChanged: 0, insertions: 0, deletions: 0 },
+            files: [],
+            truncated: false,
+          },
+          headOnly,
+        );
+        return;
+      }
+      const diffResult = await computeSafeUiRunDiff({
+        session,
+        scope: rawScope,
+        checkpointId: rawScope === "checkpoint" ? rawCheckpointId : undefined,
+        redact: (text) => sessionStore.redactText(text),
+      });
+      sendJson(res, 200, diffResult, headOnly);
       return;
     }
 

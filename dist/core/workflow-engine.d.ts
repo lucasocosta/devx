@@ -209,7 +209,9 @@ export declare class WorkflowEngine {
      * immediate steering, delivers the prompt live in the current turn; otherwise queues it
      * for the next stage/attempt without duplicating or losing messages.
      */
-    intervene(message: string): Promise<InterventionDelivery | undefined>;
+    intervene(message: string, options?: {
+        abortIf?: () => boolean;
+    }): Promise<InterventionDelivery | undefined>;
     private emit;
     private running;
     private readonly memoryKey;

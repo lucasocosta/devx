@@ -548,4 +548,217 @@ describe("LiveRunPublisher & LiveRunReader", () => {
 
     await p.close();
   });
+
+  it("mantém ring buffer de atividade com limites (8/etapa, 48 global, 12 KiB), redação e descarte prioritário no orçamento", async () => {
+    const dir = await makeTempDir();
+    const liveDir = path.join(dir, "live");
+    const now = new Date().toISOString();
+    const secret = "ghp_secretActivityToken9876543210abcdef";
+    const publisher = new LiveRunPublisher({
+      liveDir,
+      workingDirectory: dir,
+      debounceMs: 5,
+      heartbeatMs: 0,
+      extraRedactPatterns: [/CLIENTE-SECRETO-\d+/g],
+    });
+    publisher.onEvent({
+      type: "workflow.started",
+      timestamp: now,
+      runId: "run-act",
+      workflowId: "feature",
+      workflowName: "Feature",
+      complexity: "medium",
+      task: "Testar atividade",
+      stages: [
+        { id: "plan", title: "Planejar", agent: "planner", gate: "none" },
+        { id: "build", title: "Construir", agent: "developer", gate: "none" },
+      ],
+    });
+    publisher.onEvent({
+      type: "stage.started",
+      timestamp: now,
+      stageId: "build",
+      stageTitle: "Construir",
+      agentId: "developer",
+      attempt: 1,
+      requiredSkills: [],
+      optionalSkills: [],
+      subagents: [],
+    });
+
+    // 1. Verifica casos sensíveis ANTES de qualquer despejo (inclusive currentAction, extensão .key com espaço e atribuições curtas)
+    publisher.onEvent({
+      type: "tool.started",
+      timestamp: now,
+      stageId: "build",
+      toolCallId: "tc-env",
+      toolName: "view",
+      toolTitle: ".env.local",
+      args: { path: ".env.local" },
+    });
+    await publisher.flush();
+    const snapEnv = publisher.currentSnapshot!;
+    expect(snapEnv.stages.find((s) => s.id === "build")?.currentAction).toBe("read");
+    expect(await readFile(publisher.filePath!, "utf8")).not.toContain(".env.local");
+
+    publisher.onEvent({
+      type: "tool.started",
+      timestamp: now,
+      stageId: "build",
+      toolCallId: "tc-key-space",
+      toolName: "view",
+      toolTitle: "certs/client cert.key",
+      args: { path: "certs/client cert.key" },
+    });
+    await publisher.flush();
+    expect(publisher.currentSnapshot!.stages.find((s) => s.id === "build")?.currentAction).toBe("read");
+    expect(await readFile(publisher.filePath!, "utf8")).not.toContain("client cert.key");
+
+    publisher.onEvent({
+      type: "tool.started",
+      timestamp: now,
+      stageId: "build",
+      toolCallId: "tc-assign",
+      toolName: "bash",
+      displayCommand: "TOKEN=short123 npm test",
+    });
+    await publisher.flush();
+    const rawAssign = await readFile(publisher.filePath!, "utf8");
+    expect(rawAssign).not.toContain("short123");
+    expect(rawAssign).not.toContain("TOKENshort123");
+    expect(publisher.currentSnapshot!.stages.find((s) => s.id === "build")?.currentAction).toBe("shell");
+
+    publisher.onEvent({
+      type: "tool.started",
+      timestamp: now,
+      stageId: "build",
+      toolCallId: "tc-secret-cmd",
+      toolName: "bash",
+      displayCommand: `curl -H "Authorization: Bearer ${secret}" https://example.com`,
+    });
+    await publisher.flush();
+    expect(await readFile(publisher.filePath!, "utf8")).not.toContain(secret);
+
+    // 2. Emite mais 10 ferramentas na mesma etapa para testar limite de 8 entradas por etapa
+    for (let i = 0; i < 10; i++) {
+      publisher.onEvent({
+        type: "tool.started",
+        timestamp: now,
+        stageId: "build",
+        toolCallId: `tc-${i}`,
+        toolName: "edit",
+        args: { path: `src/mod-${i}.ts` },
+      });
+      publisher.onEvent({
+        type: "tool.completed",
+        timestamp: now,
+        stageId: "build",
+        toolCallId: `tc-${i}`,
+        toolName: "edit",
+        success: true,
+      });
+    }
+    publisher.onEvent({
+      type: "human.intervention",
+      timestamp: now,
+      stageId: "build",
+      message: `Foque em CLIENTE-SECRETO-42 com ${secret}`,
+      delivery: "immediate",
+    });
+
+    await publisher.flush();
+    const rawDisk = await readFile(publisher.filePath!, "utf8");
+    expect(rawDisk).not.toContain(secret);
+    expect(rawDisk).not.toContain("CLIENTE-SECRETO-42");
+    expect(rawDisk).not.toContain(".env.local");
+
+    const snap = publisher.currentSnapshot!;
+    expect(snap.activitySeq).toBeGreaterThanOrEqual(14);
+    expect(snap.activity).toBeDefined();
+    // Limite de 8 entradas por etapa (todas são de "build")
+    expect(snap.activity!.length).toBeLessThanOrEqual(8);
+    expect(Buffer.byteLength(JSON.stringify(snap.activity), "utf8")).toBeLessThanOrEqual(12 * 1024);
+    expect(snap.activity!.some((a) => a.kind === "intervention" && a.status === "immediate")).toBe(true);
+    await publisher.close();
+
+    // 3. Teto global de 48 eventos entre múltiplas etapas + descarte prioritário em fitSnapshotByteBudget
+    const multiStages = Array.from({ length: 12 }, (_, i) => ({
+      id: `s-${i}`,
+      title: `Etapa ${i}`,
+      agent: "developer",
+      gate: "none" as const,
+    }));
+    const pubGlobal = new LiveRunPublisher({ liveDir, workingDirectory: dir, debounceMs: 5, heartbeatMs: 0 });
+    pubGlobal.onEvent({
+      type: "workflow.started",
+      timestamp: now,
+      runId: "run-act-global",
+      workflowId: "multi",
+      workflowName: "Multi",
+      complexity: "complex",
+      task: "Testar limite global 48",
+      stages: multiStages,
+    });
+    for (let s = 0; s < 12; s++) {
+      pubGlobal.onEvent({
+        type: "stage.started",
+        timestamp: now,
+        stageId: `s-${s}`,
+        stageTitle: `Etapa ${s}`,
+        agentId: "developer",
+        attempt: 1,
+        requiredSkills: [],
+        optionalSkills: [],
+        subagents: [],
+      });
+      for (let t = 0; t < 5; t++) {
+        pubGlobal.onEvent({
+          type: "tool.started",
+          timestamp: now,
+          stageId: `s-${s}`,
+          toolCallId: `g-${s}-${t}`,
+          toolName: "edit",
+          args: { path: `src/f-${s}-${t}.ts` },
+        });
+      }
+    }
+    await pubGlobal.flush();
+    expect(pubGlobal.currentSnapshot!.activity!.length).toBe(48);
+    expect(pubGlobal.currentSnapshot!.activitySeq).toBeGreaterThanOrEqual(72);
+    await pubGlobal.close();
+
+    // 4. Descarte prioritário de activity em fitSnapshotByteBudget preservando activitySeq
+    const pubBudget = new LiveRunPublisher({ liveDir, workingDirectory: dir, debounceMs: 5, heartbeatMs: 0 });
+    pubBudget.onEvent({
+      type: "workflow.started",
+      timestamp: now,
+      runId: "run-act-budget",
+      workflowId: "big",
+      workflowName: "Big",
+      complexity: "complex",
+      task: "Orçamento",
+      stages: Array.from({ length: 1_500 }, (_, i) => ({
+        id: `st-${i}`,
+        title: `Etapa ${i} ` + "a".repeat(100),
+        agent: "developer",
+        gate: "none" as const,
+      })),
+    });
+    pubBudget.onEvent({
+      type: "stage.started",
+      timestamp: now,
+      stageId: "st-0",
+      stageTitle: "Etapa 0",
+      agentId: "developer",
+      attempt: 1,
+      requiredSkills: [],
+      optionalSkills: [],
+      subagents: [],
+    });
+    await pubBudget.flush();
+    const budgetDisk = JSON.parse(await readFile(pubBudget.filePath!, "utf8")) as LiveRunSnapshot;
+    expect(budgetDisk.activitySeq).toBeGreaterThanOrEqual(1);
+    expect(budgetDisk.activity).toBeUndefined();
+    await pubBudget.close();
+  });
 });

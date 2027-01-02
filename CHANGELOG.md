@@ -3,6 +3,21 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [2.8.0] - 2027-01-01
+
+### Adicionado
+
+- **Mini-feed de atividade ao vivo por etapa (`src/core/live-state.ts`, `src/ui/server.ts` e `src/ui/page.ts`):**
+  - Ring buffer enxuto `activity` no `LiveRunPublisher` (máximo de **48 eventos globais**, **8 por etapa** e **12 KiB UTF-8**, descartado primeiro em `fitSnapshotByteBudget` preservando `activitySeq`) cobrindo `stage`, `tool`, `subagent`, `gate` e `intervention`, com classificação segura de ferramentas, redação antes do corte, filtragem de caminhos sensíveis (inclusive nomes com espaço como `client cert.key`) e comandos shell sem atribuições ou argumentos arbitrários — também aplicado a `stage.currentAction`.
+  - `GET /api/overview` trafega apenas `activitySeq` (mantendo o polling de 1 s enxuto), enquanto `GET /api/runs/:id` entrega o feed completo, exibido em uma seção recolhível **Atividade ao vivo** dentro da aba **Etapas** do painel lateral (mantendo o **Fluxo agêntico** limpo).
+- **Aba `Alterações` com diff colorido sob demanda (`src/ui/diff.ts`, `src/ui/server.ts` e `src/ui/page.ts`):**
+  - Novo endpoint somente leitura `GET /api/runs/:id/diff?scope=total|checkpoint&checkpointId=cp-N` que lê exclusivamente commits imutáveis de checkpoints da worktree (`baseCommit..lastCheckpoint` ou `beforeCommit..afterCommit`), nunca escreve objetos no Git (`GIT_ALLOW_PROTOCOL=""`, `--no-replace-objects`, env limpo, limite de 128 KiB / 100 arquivos / 3 s).
+  - Defesa em profundidade contra exposição de segredos: listagem exata via `git diff --name-only -z` com rejeição fail-closed de nomes UTF-8 inválidos, varredura de blobs PEM completos via `git grep -l -z --literal-pathspecs`, remoção do contexto de função nos cabeçalhos `@@`, mascaramento multilinha de blocos PEM, omissão de arquivos sensíveis e binários sob rótulos genéricos (`Arquivo sensível #N (omitido)`) e renderização colorida 100% via `textContent` (zero `innerHTML`) em tema Escuro e Claro.
+- **Orientação ao vivo (`Steering`) pela Web UI (`src/core/live-steer.ts`, `src/core/workflow-engine.ts`, `src/ui/server.ts` e `src/ui/page.ts`):**
+  - Novos endpoints `POST /api/runs/:id/steer` (protegido por `hasInteractiveWebWriteAccess`: `Origin` exato, `Sec-Fetch-Site: same-origin`, `Content-Type: application/json`, Cookie `HttpOnly` + `X-Devx-Ui-Proof`, limite de 2 KiB e validação de `instanceId`/opt-in/HITL) → `202` e `GET /api/commands/:commandId` para confirmação assinada.
+  - Canal privado em `~/.devx/live/steer/` (`0700` / `0600` atômico, `O_NOFOLLOW`, `nlink === 1`, trava por `commandId` UUID v4, HMAC-SHA256 com domínios distintos para comando e ACK + `messageHash`, idempotência com detecção de conflito `409`, retenção alinhada, recuperação de falha de gravação de ACK sem reexecução e preservação de ACK válido em disco), integrado à fila unificada de `WorkflowEngine.intervene` com revalidação de HITL ativo pós-fila.
+  - Caixa **Orientação ao vivo (Steering)** fixa no rodapé do painel lateral com atalho `Ctrl+Enter`, preservação de rascunho e foco durante o polling de 1 s, controle de geração (`authGeneration` e token por envio) e toast de recibo (`Entregue ao vivo` / `Enfileirada` / `Recusada`).
+
 ## [2.7.3] - 2027-01-01
 
 ### Adicionado
