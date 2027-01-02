@@ -12,14 +12,19 @@ const MAX_CATALOG_ENTRIES = 64;
 const MAX_SUGGESTED_PROJECTS = 16;
 function buildSafeGitEnv(cwd) {
     const env = {};
-    for (const key of ["PATH", "Path", "HOME", "USERPROFILE", "SYSTEMROOT", "SystemRoot", "TMP", "TEMP", "TMPDIR", "LANG", "LC_ALL"]) {
+    for (const key of [
+        "PATH", "Path", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+        "SYSTEMROOT", "SystemRoot", "PROGRAMDATA", "ProgramData",
+        "TMP", "TEMP", "TMPDIR", "LANG", "LC_ALL",
+    ]) {
         const val = process.env[key];
         if (val !== undefined)
             env[key] = val;
     }
+    // Preserva config de sistema/global (ex.: core.autocrlf no Windows, safe.directory) para que
+    // `git status` concorde com o checkout real do repositório; hooks/fsmonitor/filtros seguem bloqueados.
+    env.GIT_OPTIONAL_LOCKS = "0";
     env.GIT_TERMINAL_PROMPT = "0";
-    env.GIT_CONFIG_NOSYSTEM = "1";
-    env.GIT_CONFIG_GLOBAL = process.platform === "win32" ? "NUL" : "/dev/null";
     env.GIT_ATTR_NOSYSTEM = "1";
     env.GIT_NO_REPLACE_OBJECTS = "1";
     env.GIT_ALLOW_PROTOCOL = "";
@@ -31,7 +36,15 @@ function runShortGit(cwd, args) {
         let settled = false;
         const chunks = [];
         let total = 0;
-        const child = spawn("git", ["--no-replace-objects", "-c", "core.fsmonitor=false", ...args], {
+        const child = spawn("git", [
+            "--no-replace-objects",
+            "-c", "core.fsmonitor=false",
+            "-c", "core.hooksPath=/dev/null",
+            "-c", "core.attributesfile=",
+            "-c", "diff.external=",
+            "-c", "color.ui=false",
+            ...args,
+        ], {
             cwd,
             env: buildSafeGitEnv(cwd),
             stdio: ["ignore", "pipe", "ignore"],
@@ -224,9 +237,6 @@ export async function inspectGitStatusForUi(canonicalRoot) {
         return { isGit: true, isClean: false };
     }
     const status = await runShortGit(canonicalRoot, [
-        "-c", "core.hooksPath=/dev/null",
-        "-c", "core.attributesfile=/dev/null",
-        "-c", "diff.external=",
         "status",
         "--porcelain",
     ]);
