@@ -28,6 +28,8 @@ export * from "./core/governance.js";
 export * from "./core/observer.js";
 export * from "./core/live-state.js";
 export * from "./core/live-inbox.js";
+export * from "./core/live-steer.js";
+export * from "./ui/diff.js";
 export * from "./ui/server.js";
 export * from "./ui/daemon.js";
 export * from "./core/attachments.js";

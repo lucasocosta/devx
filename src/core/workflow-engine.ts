@@ -1,5 +1,6 @@
 import { redactSecrets, redactSecretsInPayload } from "./redact.js";
 import { LiveRunPublisher, resolveLiveDir } from "./live-state.js";
+import { LiveSteerWatcher } from "./live-steer.js";
 import {
   buildAskUserInboxRequest,
   buildElicitationInboxRequest,
@@ -557,9 +558,13 @@ export class WorkflowEngine {
    * immediate steering, delivers the prompt live in the current turn; otherwise queues it
    * for the next stage/attempt without duplicating or losing messages.
    */
-  async intervene(message: string): Promise<InterventionDelivery | undefined> {
+  async intervene(
+    message: string,
+    options?: { abortIf?: () => boolean },
+  ): Promise<InterventionDelivery | undefined> {
     const trimmed = message.trim();
     if (!trimmed) return undefined;
+    if (options?.abortIf?.()) return undefined;
 
     const target =
       this.activeAgentRunCount === 1 &&
@@ -572,6 +577,8 @@ export class WorkflowEngine {
     if (target) {
       // Serializa os envios e registra o fallback antes de preparar a próxima etapa.
       const delivery = (target.tail ?? Promise.resolve()).then(async () => {
+        // Revalida após a fila de steering (ex.: HITL aberto enquanto aguardava a vez).
+        if (options?.abortIf?.()) return undefined;
         let delivered = false;
         if (this.activeSteeringTarget === target) {
           const closed = new Promise<boolean>((resolve) => { target.cancel = () => resolve(false); });
@@ -583,7 +590,10 @@ export class WorkflowEngine {
             target.cancel = undefined;
           }
         }
-        if (!delivered) this.pendingInterventions.push(trimmed);
+        if (!delivered) {
+          if (options?.abortIf?.()) return undefined;
+          this.pendingInterventions.push(trimmed);
+        }
         const result: InterventionDelivery = delivered ? "immediate" : "queued";
         this.emit({
           type: "human.intervention",
@@ -598,6 +608,7 @@ export class WorkflowEngine {
       return delivery;
     }
 
+    if (options?.abortIf?.()) return undefined;
     this.pendingInterventions.push(trimmed);
     this.emit({
       type: "human.intervention",
@@ -1123,19 +1134,25 @@ export class WorkflowEngine {
     const autopilotBlockedByGovernance = isPermissionModeBlockedByGovernance(this.governance, "approve-all");
     // All surfaces share one FIFO, including concurrent requests of different kinds.
     let tail = Promise.resolve();
+    let activeHumanPromptCount = 0;
     function enqueue<T>(signal: AbortSignal | undefined, action: () => Promise<T> | T): Promise<T> {
       const result = tail.then(async () => {
-        if (!signal) return action();
-        signal.throwIfAborted();
-        let cancel!: () => void;
-        const cancelled = new Promise<never>((_, reject) => {
-          cancel = () => reject(signal.reason);
-          signal.addEventListener("abort", cancel, { once: true });
-        });
+        activeHumanPromptCount += 1;
         try {
-          return await Promise.race([action(), cancelled]);
+          if (!signal) return await action();
+          signal.throwIfAborted();
+          let cancel!: () => void;
+          const cancelled = new Promise<never>((_, reject) => {
+            cancel = () => reject(signal.reason);
+            signal.addEventListener("abort", cancel, { once: true });
+          });
+          try {
+            return await Promise.race([action(), cancelled]);
+          } finally {
+            signal.removeEventListener("abort", cancel);
+          }
         } finally {
-          signal.removeEventListener("abort", cancel);
+          activeHumanPromptCount = Math.max(0, activeHumanPromptCount - 1);
         }
       });
       tail = result.then(() => {}, () => {});
@@ -1277,22 +1294,27 @@ export class WorkflowEngine {
         return userInputHandler(req, signal);
       })),
       elicitationHandler: elicitationHandler && (async (req, signal) => {
-        if (webInboxMeta && livePub) {
-          const authToken = await resolveInboxAuthToken();
-          if (authToken) {
-            const inboxReq = buildElicitationInboxRequest(webInboxMeta, req);
-            const raced = await raceHandlerWithInbox({
-              liveDir: livePub.liveDir,
-              inboxRequest: inboxReq,
-              upstreamSignal: signal,
-              authToken,
-              terminalHandler: (termSignal) => elicitationHandler(req, termSignal),
-              materializeWebResponse: (submission) => materializeElicitationResponse(req, submission),
-            });
-            return raced.response;
+        activeHumanPromptCount += 1;
+        try {
+          if (webInboxMeta && livePub) {
+            const authToken = await resolveInboxAuthToken();
+            if (authToken) {
+              const inboxReq = buildElicitationInboxRequest(webInboxMeta, req);
+              const raced = await raceHandlerWithInbox({
+                liveDir: livePub.liveDir,
+                inboxRequest: inboxReq,
+                upstreamSignal: signal,
+                authToken,
+                terminalHandler: (termSignal) => elicitationHandler(req, termSignal),
+                materializeWebResponse: (submission) => materializeElicitationResponse(req, submission),
+              });
+              return raced.response;
+            }
           }
+          return await elicitationHandler(req, signal);
+        } finally {
+          activeHumanPromptCount = Math.max(0, activeHumanPromptCount - 1);
         }
-        return elicitationHandler(req, signal);
       }),
       shellAuthHandler: shellAuthHandler && ((req, signal) => enqueue(signal, () => shellAuthHandler(req, signal))),
       // A fila só ordena os pedidos: a resposta é a do handler, e o cancelamento equivale a recusar o login.
@@ -1355,6 +1377,25 @@ export class WorkflowEngine {
         this.emit({ type: "session.reusable_updated", timestamp: new Date().toISOString(), stageKey: key, entry: undefined });
       }
     };
+    const isHitlActive = () => activeHumanPromptCount > 0 || Boolean(livePub?.hasPendingHuman);
+    const steerWatcher =
+      webInboxMeta && livePub
+        ? new LiveSteerWatcher({
+            liveDir: livePub.liveDir,
+            runId,
+            instanceId: livePub.instanceId,
+            resolveAuthToken: resolveInboxAuthToken,
+            isHumanPromptActive: isHitlActive,
+            onSteer: async (message) => {
+              const delivery = await this.intervene(message, { abortIf: isHitlActive });
+              return delivery ? { delivery, stageId: this.activeStageId } : undefined;
+            },
+          })
+        : undefined;
+    if (steerWatcher && livePub) {
+      livePub.setSteeringEnabled(true);
+      steerWatcher.start();
+    }
     try {
       if (resumedInPlace && previous?.worktree?.enabled &&
           previous.worktree.worktreePath !== sandboxCtx.worktree?.worktreePath) {
@@ -1815,6 +1856,8 @@ export class WorkflowEngine {
       }
       throw error;
     } finally {
+      livePub?.setSteeringEnabled(false);
+      await steerWatcher?.stop();
       this.activeStageId = undefined;
       state.currentStageId = undefined;
       state.finishedAt = new Date().toISOString();

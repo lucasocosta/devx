@@ -52,6 +52,18 @@ export interface LiveArtifactSummary {
     relativePath?: string;
     stageId?: string;
 }
+export type LiveActivityKind = "tool" | "subagent" | "stage" | "gate" | "intervention";
+export type LiveActivityStatus = "started" | "completed" | "failed" | "blocked" | "skipped" | "queued" | "immediate";
+export interface LiveActivityEntry {
+    seq: number;
+    at: string;
+    stageKey: string;
+    attempt?: number;
+    kind: LiveActivityKind;
+    tool: string;
+    status: LiveActivityStatus;
+    label?: string;
+}
 export interface LiveRunSnapshot {
     version: typeof LIVE_SNAPSHOT_VERSION;
     runId: string;
@@ -93,6 +105,12 @@ export interface LiveRunSnapshot {
         outputTokens: number;
     };
     artifacts: LiveArtifactSummary[];
+    /** Indica se a execução aceita orientações ao vivo via Web (`LiveSteerWatcher` ativo). */
+    steeringEnabled?: boolean;
+    /** Contador monotônico do feed de atividade (incluído em /api/overview sem trafegar o array). */
+    activitySeq?: number;
+    /** Ring buffer enxuto de atividades recentes (até 48 eventos / 8 por etapa / 12 KiB). */
+    activity?: LiveActivityEntry[];
 }
 export declare function resolveLiveDir(homeDir?: string): string;
 export interface LiveRunPublisherOptions {
@@ -125,18 +143,23 @@ export declare class LiveRunPublisher {
     private seededUsage?;
     private usage;
     private activeToolCallByStage;
+    private activeActivityByToolCall;
     private pendingHumansByKey;
     private rawToPublicStageKey;
     private publicToRawCallPath;
     private nestedStageSeq;
+    private activitySeq;
     private debounceTimer?;
     private heartbeatTimer?;
     private dirty;
     private writing?;
     private closed;
     private worktreeBranch?;
+    private steeringEnabled;
     constructor(options: LiveRunPublisherOptions);
     get currentSnapshot(): LiveRunSnapshot | undefined;
+    get hasPendingHuman(): boolean;
+    setSteeringEnabled(enabled: boolean): void;
     get filePath(): string | undefined;
     setWorktreeBranch(branch: string | undefined): void;
     seedUsage(usage: UsageMetrics | undefined): void;
@@ -153,6 +176,12 @@ export declare class LiveRunPublisher {
     clearShellAuthPending(requestId: string): void;
     private sanitizeText;
     private sanitizeCompact;
+    private classifyToolToken;
+    private sanitizeSafeRelativePath;
+    private buildSafeShellLabel;
+    private buildSafeToolActivityLabel;
+    private enforceActivityBudget;
+    private pushActivity;
     private summarizeToolAction;
     private resolvePublicStageKey;
     onEvent(event: HarnessEvent): void;

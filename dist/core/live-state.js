@@ -13,10 +13,16 @@ const DEFAULT_STALE_MS = 25_000;
 const MAX_SNAPSHOT_BYTES = 256 * 1024;
 const MAX_NESTED_STAGES = 60;
 const MAX_ARTIFACTS = 80;
+const MAX_ACTIVITY_EVENTS = 48;
+const MAX_ACTIVITY_PER_STAGE = 8;
+const MAX_ACTIVITY_BYTES = 12 * 1024;
+const MAX_ACTIVITY_LABEL_CHARS = 80;
 const MAX_TASK_CHARS = 240;
 const MAX_SUMMARY_CHARS = 280;
 const MAX_ACTION_CHARS = 140;
 const SAFE_RUN_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const SENSITIVE_PATH_RE = /(?:^|[/\\])(?:\.env(?:\.[^/\\]+)?|ui\.token|\.npmrc|\.netrc|\.pypirc|id_rsa(?:\.[^/\\]+)?|id_ed25519(?:\.[^/\\]+)?|.*(?:secret|token|credential|password|passwd|private[_-]?key).*|[^/\\]+\.(?:pem|key|p12|pfx|jks|kdbx))$/i;
+const SAFE_SHELL_PREFIX_RE = /^(?:npm\s+(?:test|run\s+[a-zA-Z0-9:_-]{1,32}|ci|install)|npx\s+[a-zA-Z0-9@/_-]{1,32}(?:\s+run)?|pnpm\s+(?:test|run\s+[a-zA-Z0-9:_-]{1,32}|build|typecheck)|yarn\s+(?:test|build|typecheck|[a-zA-Z0-9:_-]{1,32})|git\s+(?:status|diff|log|branch|rev-parse|show)|(?:vitest|jest|tsc|eslint|prettier|pytest|mypy|ruff|cargo\s+(?:test|build|check|clippy)|go\s+(?:test|build|vet)|dotnet\s+(?:test|build)|mvn\s+(?:test|package)|gradle\s+(?:test|build)|make\s+[a-zA-Z0-9_-]{1,24}|node))/;
 export const LOCAL_BOOT_ID = (() => {
     try {
         const raw = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
@@ -115,6 +121,14 @@ const LIVE_KEEP_FIELDS = {
     artifacts: {
         "*": {
             stageId: true,
+        },
+    },
+    activity: {
+        "*": {
+            stageKey: true,
+            kind: true,
+            tool: true,
+            status: true,
         },
     },
 };
@@ -249,6 +263,13 @@ function fitSnapshotByteBudget(sanitized) {
     let body = JSON.stringify(sanitized) + "\n";
     if (Buffer.byteLength(body, "utf8") <= MAX_SNAPSHOT_BYTES)
         return body;
+    // 0. Descarta primeiro o mini-feed de atividade (mantendo activitySeq)
+    if (sanitized.activity && sanitized.activity.length > 0) {
+        delete sanitized.activity;
+        body = JSON.stringify(sanitized) + "\n";
+        if (Buffer.byteLength(body, "utf8") <= MAX_SNAPSHOT_BYTES)
+            return body;
+    }
     // 1. Remove sub-etapas aninhadas
     const rootOnly = sanitized.stages.filter((s) => !s.isNested);
     const omittedNested = sanitized.stages.length - rootOnly.length;
@@ -307,8 +328,22 @@ function fitSnapshotByteBudget(sanitized) {
         ...(sanitized.blocker ? { blocker: sanitized.blocker } : {}),
         usage: sanitized.usage,
         artifacts: [],
+        ...(sanitized.steeringEnabled ? { steeringEnabled: true } : {}),
+        ...(sanitized.activitySeq !== undefined ? { activitySeq: sanitized.activitySeq } : {}),
     };
-    return JSON.stringify(minimal) + "\n";
+    let minimalBody = JSON.stringify(minimal) + "\n";
+    if (Buffer.byteLength(minimalBody, "utf8") > MAX_SNAPSHOT_BYTES) {
+        minimal.stages = kept.slice(0, 3).map((s) => ({
+            key: s.key,
+            id: s.id,
+            title: compactText(s.title, 32),
+            status: s.status,
+            attempt: s.attempt,
+        }));
+        delete minimal.blocker;
+        minimalBody = JSON.stringify(minimal) + "\n";
+    }
+    return minimalBody;
 }
 /**
  * Projeta eventos `HarnessEvent` em um arquivo JSON atômico isolado por instância em
@@ -328,16 +363,19 @@ export class LiveRunPublisher {
     seededUsage;
     usage = createEmptyUsageMetrics();
     activeToolCallByStage = new Map();
+    activeActivityByToolCall = new Map();
     pendingHumansByKey = new Map();
     rawToPublicStageKey = new Map();
     publicToRawCallPath = new Map();
     nestedStageSeq = 0;
+    activitySeq = 0;
     debounceTimer;
     heartbeatTimer;
     dirty = false;
     writing;
     closed = false;
     worktreeBranch;
+    steeringEnabled = false;
     constructor(options) {
         this.liveDir = path.resolve(options.liveDir ?? resolveLiveDir(options.homeDir));
         this.instanceId = randomUUID();
@@ -352,6 +390,19 @@ export class LiveRunPublisher {
     }
     get currentSnapshot() {
         return this.snapshot ? structuredClone(this.snapshot) : undefined;
+    }
+    get hasPendingHuman() {
+        return this.pendingHumansByKey.size > 0 || Boolean(this.snapshot?.pendingHuman);
+    }
+    setSteeringEnabled(enabled) {
+        this.steeringEnabled = enabled;
+        if (this.snapshot) {
+            if (enabled)
+                this.snapshot.steeringEnabled = true;
+            else
+                delete this.snapshot.steeringEnabled;
+            this.scheduleFlush(true);
+        }
     }
     get filePath() {
         const runId = this.snapshot?.runId;
@@ -445,14 +496,143 @@ export class LiveRunPublisher {
     sanitizeCompact(text, maxChars) {
         return compactText(this.sanitizeText(text), maxChars);
     }
-    summarizeToolAction(event) {
-        const title = event.toolTitle?.trim();
-        if (title)
-            return this.sanitizeCompact(title, MAX_ACTION_CHARS);
-        const cmd = event.displayCommand?.trim();
-        if (cmd)
-            return this.sanitizeCompact(cmd, MAX_ACTION_CHARS);
-        return this.sanitizeCompact(event.toolName, MAX_ACTION_CHARS);
+    classifyToolToken(toolName, mcpServer) {
+        if (mcpServer)
+            return "mcp";
+        const lower = toolName.toLowerCase();
+        if (/^(read|view|cat|get_file|read_file|open)/.test(lower))
+            return "read";
+        if (/^(edit|replace|patch|str_replace|apply_patch|multi_edit)/.test(lower))
+            return "edit";
+        if (/^(write|create|save)/.test(lower))
+            return "write";
+        if (/^(grep|rg|search|find|glob|list|ls|ripgrep)/.test(lower))
+            return "search";
+        if (/^(bash|shell|exec|run_command|terminal|powershell|cmd)/.test(lower))
+            return "shell";
+        if (/^(ask_user|elicit)/.test(lower))
+            return "ask_user";
+        const safe = lower.replace(/[^a-z0-9_-]/g, "").slice(0, 20);
+        return safe || "tool";
+    }
+    sanitizeSafeRelativePath(rawPath) {
+        if (!rawPath)
+            return undefined;
+        const trimmed = rawPath.trim();
+        if (!trimmed)
+            return undefined;
+        let rel = trimmed;
+        if (path.isAbsolute(trimmed)) {
+            const computed = path.relative(this.workingDirectory, trimmed);
+            if (!computed || computed.startsWith("..") || path.isAbsolute(computed))
+                return undefined;
+            rel = computed;
+        }
+        const normalized = rel.replace(/\\/g, "/").replace(/^\.\//, "");
+        if (!normalized || normalized.startsWith("../") || normalized === "..")
+            return undefined;
+        if (SENSITIVE_PATH_RE.test(normalized))
+            return undefined;
+        const redacted = this.sanitizeCompact(normalized, MAX_ACTIVITY_LABEL_CHARS);
+        if (!redacted || redacted.includes("[REDACTED"))
+            return undefined;
+        return redacted;
+    }
+    buildSafeShellLabel(command) {
+        if (!command)
+            return undefined;
+        const sanitized = this.sanitizeText(command).replace(/\s+/g, " ").trim();
+        if (!sanitized || sanitized.includes("[REDACTED"))
+            return undefined;
+        // Ignora pipelines/encadeamentos complexos ou qualquer segmento com atribuições (ex.: TOKEN=abc)
+        const firstSegment = sanitized.split(/[;&|]/)[0]?.trim() ?? "";
+        if (!firstSegment || /[=]/.test(firstSegment)) {
+            return undefined;
+        }
+        const matched = SAFE_SHELL_PREFIX_RE.exec(firstSegment);
+        if (matched) {
+            return compactText(matched[0], MAX_ACTIVITY_LABEL_CHARS);
+        }
+        const bin = firstSegment.split(/\s+/)[0]?.replace(/[^a-zA-Z0-9._-]/g, "");
+        return bin && bin.length <= 24 ? bin : undefined;
+    }
+    buildSafeToolActivityLabel(toolToken, event) {
+        if (event.mcpServer) {
+            const safeServer = event.mcpServer.replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 32);
+            const safeTool = event.toolName.replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 32);
+            return safeServer && safeTool ? `${safeServer}/${safeTool}` : undefined;
+        }
+        if (toolToken === "shell") {
+            return this.buildSafeShellLabel(event.displayCommand);
+        }
+        const argsObj = event.args && typeof event.args === "object" && !Array.isArray(event.args)
+            ? event.args
+            : undefined;
+        const candidatePath = typeof argsObj?.path === "string"
+            ? argsObj.path
+            : typeof argsObj?.filePath === "string"
+                ? argsObj.filePath
+                : typeof argsObj?.file === "string"
+                    ? argsObj.file
+                    : undefined;
+        if (candidatePath) {
+            const safeRel = this.sanitizeSafeRelativePath(candidatePath);
+            if (safeRel)
+                return safeRel;
+        }
+        return undefined;
+    }
+    enforceActivityBudget() {
+        if (!this.snapshot?.activity)
+            return;
+        const list = this.snapshot.activity;
+        // 1. Limite por etapa (mantém os mais recentes de cada stageKey)
+        const countByStage = new Map();
+        const keptRev = [];
+        for (let i = list.length - 1; i >= 0; i--) {
+            const entry = list[i];
+            const c = countByStage.get(entry.stageKey) ?? 0;
+            if (c >= MAX_ACTIVITY_PER_STAGE)
+                continue;
+            countByStage.set(entry.stageKey, c + 1);
+            keptRev.push(entry);
+        }
+        keptRev.reverse();
+        // 2. Limite global de 48 itens
+        while (keptRev.length > MAX_ACTIVITY_EVENTS) {
+            keptRev.shift();
+        }
+        // 3. Limite estrito de 12 KiB em UTF-8
+        while (keptRev.length > 0 && Buffer.byteLength(JSON.stringify(keptRev), "utf8") > MAX_ACTIVITY_BYTES) {
+            keptRev.shift();
+        }
+        this.snapshot.activity = keptRev;
+    }
+    pushActivity(entry) {
+        if (!this.snapshot)
+            return 0;
+        const seq = ++this.activitySeq;
+        this.snapshot.activitySeq = seq;
+        this.snapshot.activity ??= [];
+        const safeLabel = entry.label ? this.sanitizeCompact(entry.label, MAX_ACTIVITY_LABEL_CHARS) : undefined;
+        this.snapshot.activity.push({
+            seq,
+            at: entry.at,
+            stageKey: entry.stageKey,
+            ...(entry.attempt !== undefined ? { attempt: entry.attempt } : {}),
+            kind: entry.kind,
+            tool: entry.tool,
+            status: entry.status,
+            ...(safeLabel ? { label: safeLabel } : {}),
+        });
+        this.enforceActivityBudget();
+        return seq;
+    }
+    summarizeToolAction(toolToken, safeLabel) {
+        if (safeLabel) {
+            return compactText(`${toolToken}: ${safeLabel}`, MAX_ACTION_CHARS);
+        }
+        return compactText(toolToken, MAX_ACTION_CHARS);
     }
     resolvePublicStageKey(stageId, callPath) {
         const rawKey = rawStageKeyFor(stageId, callPath);
@@ -478,9 +658,11 @@ export class LiveRunPublisher {
                     return;
                 this.usage = this.seededUsage ? structuredClone(this.seededUsage) : createEmptyUsageMetrics();
                 this.activeToolCallByStage.clear();
+                this.activeActivityByToolCall.clear();
                 this.rawToPublicStageKey.clear();
                 this.publicToRawCallPath.clear();
                 this.nestedStageSeq = 0;
+                this.activitySeq = 0;
                 const cwd = path.resolve(event.workingDirectory ?? this.workingDirectory);
                 const branch = event.worktree?.branch ?? this.worktreeBranch;
                 const initialStatuses = event.initialStageStatuses ?? {};
@@ -523,6 +705,7 @@ export class LiveRunPublisher {
                         inputTokens: this.usage.inputTokens,
                         outputTokens: this.usage.outputTokens,
                     },
+                    ...(this.steeringEnabled ? { steeringEnabled: true } : {}),
                     artifacts: [],
                 };
                 this.startHeartbeat();
@@ -552,6 +735,15 @@ export class LiveRunPublisher {
                 this.activeToolCallByStage.delete(publicKey);
                 this.snapshot.currentStageId = publicKey;
                 this.snapshot.status = "running";
+                this.pushActivity({
+                    at: now,
+                    stageKey: publicKey,
+                    attempt: event.attempt,
+                    kind: "stage",
+                    tool: event.stageKind ?? "stage",
+                    status: "started",
+                    label: event.stageTitle,
+                });
                 this.snapshot.updatedAt = now;
                 this.snapshot.heartbeatAt = now;
                 this.scheduleFlush(true);
@@ -563,8 +755,20 @@ export class LiveRunPublisher {
                 const stage = this.findStage(event.stageId, event.callPath);
                 if (!stage)
                     return;
-                stage.currentAction = this.summarizeToolAction(event);
+                const toolToken = this.classifyToolToken(event.toolName, event.mcpServer);
+                const label = this.buildSafeToolActivityLabel(toolToken, event);
+                stage.currentAction = this.summarizeToolAction(toolToken, label);
                 this.activeToolCallByStage.set(stage.key, event.toolCallId);
+                const seq = this.pushActivity({
+                    at: now,
+                    stageKey: stage.key,
+                    attempt: stage.attempt || undefined,
+                    kind: "tool",
+                    tool: toolToken,
+                    status: "started",
+                    label,
+                });
+                this.activeActivityByToolCall.set(event.toolCallId, seq);
                 this.snapshot.updatedAt = now;
                 this.snapshot.heartbeatAt = now;
                 this.scheduleFlush(false);
@@ -580,6 +784,34 @@ export class LiveRunPublisher {
                     this.activeToolCallByStage.delete(stage.key);
                     stage.currentAction = undefined;
                 }
+                const toolToken = this.classifyToolToken(event.toolName);
+                const editedPath = event.fileEdits?.length
+                    ? this.sanitizeSafeRelativePath(event.fileEdits[0]?.path)
+                    : undefined;
+                const startedSeq = this.activeActivityByToolCall.get(event.toolCallId);
+                this.activeActivityByToolCall.delete(event.toolCallId);
+                const existing = startedSeq !== undefined
+                    ? this.snapshot.activity?.find((a) => a.seq === startedSeq)
+                    : undefined;
+                if (existing) {
+                    existing.status = event.success ? "completed" : "failed";
+                    existing.at = now;
+                    if (!existing.label && editedPath)
+                        existing.label = editedPath;
+                    this.snapshot.activitySeq = ++this.activitySeq;
+                    this.enforceActivityBudget();
+                }
+                else {
+                    this.pushActivity({
+                        at: now,
+                        stageKey: stage.key,
+                        attempt: stage.attempt || undefined,
+                        kind: "tool",
+                        tool: toolToken,
+                        status: event.success ? "completed" : "failed",
+                        label: editedPath,
+                    });
+                }
                 this.snapshot.updatedAt = now;
                 this.snapshot.heartbeatAt = now;
                 this.scheduleFlush(false);
@@ -592,6 +824,15 @@ export class LiveRunPublisher {
                 if (!stage)
                     return;
                 stage.currentAction = this.sanitizeCompact(`subagente: ${event.displayName || event.agentName}`, MAX_ACTION_CHARS);
+                this.pushActivity({
+                    at: now,
+                    stageKey: stage.key,
+                    attempt: stage.attempt || undefined,
+                    kind: "subagent",
+                    tool: "subagent",
+                    status: "started",
+                    label: event.displayName || event.agentName,
+                });
                 this.snapshot.updatedAt = now;
                 this.snapshot.heartbeatAt = now;
                 this.scheduleFlush(false);
@@ -604,6 +845,15 @@ export class LiveRunPublisher {
                 if (!stage)
                     return;
                 stage.currentAction = undefined;
+                this.pushActivity({
+                    at: now,
+                    stageKey: stage.key,
+                    attempt: stage.attempt || undefined,
+                    kind: "subagent",
+                    tool: "subagent",
+                    status: event.success ? "completed" : "failed",
+                    label: event.agentName,
+                });
                 this.snapshot.updatedAt = now;
                 this.snapshot.heartbeatAt = now;
                 this.scheduleFlush(false);
@@ -644,6 +894,15 @@ export class LiveRunPublisher {
                     ...(event.request.allowSkip !== undefined ? { allowSkip: event.request.allowSkip } : {}),
                     requestedAt: now,
                 });
+                this.pushActivity({
+                    at: now,
+                    stageKey: publicKey,
+                    attempt: event.request.attempt,
+                    kind: "gate",
+                    tool: "gate",
+                    status: "started",
+                    label: event.request.stageTitle,
+                });
                 this.snapshot.updatedAt = now;
                 this.snapshot.heartbeatAt = now;
                 this.scheduleFlush(true);
@@ -670,6 +929,33 @@ export class LiveRunPublisher {
                 if (this.snapshot.status === "awaiting_approval" && !this.snapshot.pendingHumans?.some((p) => p.kind === "gate")) {
                     this.snapshot.status = "running";
                 }
+                this.pushActivity({
+                    at: now,
+                    stageKey: publicKey,
+                    kind: "gate",
+                    tool: "gate",
+                    status: event.decision.action === "abort" ? "failed" : "completed",
+                    label: `gate: ${event.decision.action}`,
+                });
+                this.snapshot.updatedAt = now;
+                this.snapshot.heartbeatAt = now;
+                this.scheduleFlush(true);
+                break;
+            }
+            case "human.intervention": {
+                if (!this.snapshot)
+                    return;
+                const stageKey = event.stageId
+                    ? this.resolvePublicStageKey(event.stageId)
+                    : (this.snapshot.currentStageId ?? "workflow");
+                this.pushActivity({
+                    at: now,
+                    stageKey,
+                    kind: "intervention",
+                    tool: "steer",
+                    status: event.delivery === "immediate" ? "immediate" : "queued",
+                    label: event.delivery === "immediate" ? "Orientação entregue ao vivo" : "Orientação enfileirada",
+                });
                 this.snapshot.updatedAt = now;
                 this.snapshot.heartbeatAt = now;
                 this.scheduleFlush(true);
@@ -820,6 +1106,21 @@ export class LiveRunPublisher {
                 if (r.error)
                     stage.error = this.sanitizeCompact(r.error, MAX_SUMMARY_CHARS);
                 this.activeToolCallByStage.delete(stage.key);
+                this.pushActivity({
+                    at: now,
+                    stageKey: stage.key,
+                    attempt: r.attempt,
+                    kind: "stage",
+                    tool: stage.kind ?? "stage",
+                    status: r.status === "passed"
+                        ? "completed"
+                        : r.status === "blocked"
+                            ? "blocked"
+                            : r.status === "skipped"
+                                ? "skipped"
+                                : "failed",
+                    label: r.verdict ? `${stage.id} · ${r.verdict}` : stage.id,
+                });
                 if (this.snapshot.pendingHuman?.stageId === r.stageId) {
                     this.snapshot.pendingHuman = undefined;
                 }
