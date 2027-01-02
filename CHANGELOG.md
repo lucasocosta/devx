@@ -3,6 +3,14 @@
 Este arquivo segue o formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 As versões publicadas seguem [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [2.9.1] - 2027-01-01
+
+### Corrigido
+
+- **Compatibilidade com Windows (`core.autocrlf=true`) e timeouts Git na Torre de Controle (`src/ui/worktree-actions.ts`, `src/ui/catalog.ts`, `src/ui/diff.ts`):**
+  - Removido o bloqueio de `GIT_CONFIG_NOSYSTEM`/`GIT_CONFIG_GLOBAL` nas consultas de `git status` da UI (alinhando com `GitWorktreeSandbox.buildCleanGitEnv()`), preservando `core.autocrlf` e `safe.directory` do sistema/usuário e eliminando falsos erros `409 worktree_dirty` em repositórios/worktrees limpos no Windows, mantendo `core.hooksPath=/dev/null`, `core.fsmonitor=false`, `core.attributesfile=`, `diff.external=`, `GIT_ATTR_NOSYSTEM=1`, `GIT_OPTIONAL_LOCKS=0` e `GIT_NO_REPLACE_OBJECTS=1` bloqueados.
+  - Ampliados os timeouts de comandos Git auxiliares sob carga concorrente no Windows (`10 s` em `worktree-actions.ts`, `8 s` em `catalog.ts` e `diff.ts`).
+
 ## [2.9.0] - 2027-01-01
 
 ### Adicionado
